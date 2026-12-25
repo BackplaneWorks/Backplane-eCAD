@@ -388,8 +388,8 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     if (try kicad_cli.model.checked_root(src, "kicad_pcb")) is .Err(_) { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
     let (board, nodes) = kicad_cli.model.checked_export_board(src, stem, false, .None, keep) catch {
         kicad_sexpr.Bad { at } => {
-            std.sys.Stdio.eprintln("error: invalid board at byte $at in ${w.input}")
-            fail code(BAD_ARGS)
+            std.sys.Stdio.eprintln("Failed to load board: invalid board at byte $at in '${w.input}'.")
+            fail code(3)
         }
     }
     // Everything below knows the origin of the drill file. The board's own comes first, then the grid's, then the person's.

@@ -814,7 +814,7 @@ priv fn drill_sheet(f: Form, board: kicad_cli.model.BoardModel, o: Order, mut l:
         add_cuts(mut attrs, s.form, pad.front_cut, pad.back_cut)
         let m = Mark { attrs: move attrs }
         if slotted(pad) {
-            let half = (std.num.max(pad.drill_nm, pad.drill_y_nm) + 1) / 2 - (drill_size(pad) + 1) / 2
+            let half = (std.num.max(pad.drill_nm, pad.drill_y_nm) - drill_size(pad)) / 2
             let d = if pad.drill_nm > pad.drill_y_nm { xform_rot(0, 0, pad.angle_mdeg, half, 0) } else { xform_rot(0, 0, pad.angle_mdeg, 0, half) }
             put_line(mut s, pad.x - d.x, pad.y - d.y, pad.x + d.x, pad.y + d.y, drill_size(pad), mut m)
         } else { put_flash(mut s, "r${fmt_um(s.form, drill_size(pad))}", pad.x, pad.y, 0, mut m) }

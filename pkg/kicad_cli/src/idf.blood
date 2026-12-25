@@ -523,7 +523,7 @@ pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         }
         opts.origin = "user"
     }
-    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board: invalid board in '$input_path'."); return 3 } }
     let heights = explicit_heights(raw)
     if !opts.explicit_height {
         let dir = kicad_cli.paths.parent(input_path)

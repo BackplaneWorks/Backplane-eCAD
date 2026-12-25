@@ -1628,10 +1628,12 @@ pub fn hidden_layers(input: str, board: kicad_cli.model.BoardModel) -> Set<str> 
     move hidden
 }
 
+/// How far an oval hole or land reaches, added to `box`. KiCad halves its sides before anything else, rounding up.
 priv fn slot_reach(box: kicad_cli.model.BBox, at: kicad_cli.model.Pt, w: i64, h: i64, turn: i64) -> kicad_cli.model.BBox {
     if w <= 0 || h <= 0 { return box }
-    let r = std.num.min(w/2, h/2)
-    let d = xform_rot(0, 0, turn, w/2-r, h/2-r)
+    let (across, up) = ((w + 1) / 2, (h + 1) / 2)
+    let r = std.num.min(across, up)
+    let d = xform_rot(0, 0, turn, across - r, up - r)
     let far = kicad_cli.model.Pt { x: abs_i64(d.x)+r, y: abs_i64(d.y)+r }
     kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(box, at.x-far.x, at.y-far.y), at.x+far.x, at.y+far.y)
 }
@@ -1639,7 +1641,8 @@ priv fn slot_reach(box: kicad_cli.model.BBox, at: kicad_cli.model.Pt, w: i64, h:
 /// How far a land reaches, turned and moved off its hole, added to `box`.
 priv fn land_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, lp: kicad_cli.model.Pt, turn: i64, error: i64) -> kicad_cli.model.BBox {
     let at = xform_rot(lp.x, lp.y, turn, pad.offset_x, pad.offset_y)
-    if pad.shape == "circle" { return slot_reach(box, at, pad.sx, pad.sx, turn) }
+    // The half of a round one is rounded down.
+    if pad.shape == "circle" || pad.shape == "oval" && pad.sx == pad.sy { return slot_reach(box, at, pad.sx / 2 * 2, pad.sx / 2 * 2, turn) }
     if pad.shape == "oval" { return slot_reach(box, at, pad.sx, pad.sy, turn) }
     let out = box
     let r: i64 = 0

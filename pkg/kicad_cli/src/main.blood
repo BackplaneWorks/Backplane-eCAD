@@ -877,8 +877,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         if loaded is .None { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
         let (board, board_nodes) = loaded ?? kicad_cli.model.checked_export_board(src, stem, ipc_anonymous || fmt == "ipc2581" && !ipc_words.is_empty(), settle_project, keep_nodes, fmt == "ipc2581") catch {
             kicad_sexpr.Bad { at } => {
-                std.sys.Stdio.eprintln("error: invalid board at byte $at in $input_path")
-                return 1
+                std.sys.Stdio.eprintln("Failed to load board: invalid board at byte $at in '$input_path'.")
+                return 3
             }
         }
         if fmt == "gerbers" {
@@ -889,6 +889,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             }
             kicad_cli.gerber.complete_layers(mut board)
         }
+        // Only fills from before this need the whole text read for what KiCad says of them.
+        if board.version < 20250210 { kicad_cli.upgrade.say_fills(kicad_cli.upgrade.fill_warning(src), 1) }
         let layers = parse_layers_arg(layers_arg, board)
 
         if fmt == "gerbers" {
@@ -1086,9 +1088,12 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                     part: ipc_words.lookup("--bom-col-int-id") ?? "", mpn: ipc_words.lookup("--bom-col-mfg-pn") ?? "", maker: ipc_words.lookup("--bom-col-mfg") ?? ""
                     dist_pn: ipc_words.lookup("--bom-col-dist-pn") ?? "", dist: ipc_words.lookup("--bom-col-dist") ?? ""
                 },
+                when: kicad_cli.drill.creation_date()[0..19].clone()
                 bom_rev: if ipc_rev.is_empty() { kicad_cli.ipc2581.read_pro_bom_rev(input_path) } else { ipc_rev.clone() },
             }
-            let xml = kicad_cli.ipc2581.export_ipc2581_with_config(board, cfg)
+            let told: Vec<str> = []
+            let xml = kicad_cli.ipc2581.export_ipc2581_told(board, cfg, mut told)
+            for line in told { std.sys.Stdio.eprintln(line) }
             if ipc_zip { return if kicad_cli.job_archive.compressed_xml(dest, xml) { 0 } else { 1 } }
             if !kicad_cli.paths.write_export(dest, xml) { return 1 }
             return 0

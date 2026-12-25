@@ -35,7 +35,7 @@ echo "==> Building release blood-kicad-cli..."
 printf '%s' '(kicad_pcb' > "$ISO/incomplete.txt"
 status=0
 "$BIN" pcb export pos -o "$ISO/invalid.csv" "$ISO/incomplete.txt" 2>"$ISO/error" || status=$?
-test "$status" = 1
+test "$status" = 3
 grep -q 'invalid board' "$ISO/error"
 test ! -e "$ISO/invalid.csv"
 

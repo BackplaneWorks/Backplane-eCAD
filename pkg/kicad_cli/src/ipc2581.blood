@@ -26,6 +26,8 @@ pub struct Ipc2581Config {
     pub columns: BomColumns = BomColumns {}
     /// Valid rigid-flex construction of the board, or an empty one.
     pub structure: pcbnew.structure.Structure = pcbnew.structure.Structure {}
+    /// When the file is made, as in `2026-12-25T17:00:37`.
+    pub when: str = "2026-01-01T00:00:00"
 }
 
 @derive(Copy)
@@ -662,6 +664,8 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
 }
 
 priv struct Dicts {
+    // What to tell the person about the board, in turn.
+    told: Vec<str> = []
     // Whether sets name the part they belong to, and pins theirs.
     include_refdes: bool = true
     pin_refs: bool = true
@@ -3257,6 +3261,12 @@ priv fn at_home(fp: kicad_cli.model.Footprint) -> kicad_cli.model.Footprint {
 }
 
 pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc2581Config) -> str {
+    let told: Vec<str> = []
+    export_ipc2581_told(input, opts, mut told)
+}
+
+/// The same, with what KiCad says about the board while it writes the file added to `told`.
+pub fn export_ipc2581_told(input: kicad_cli.model.BoardModel, opts: Ipc2581Config, mut told: Vec<str>) -> str {
     let board = with_layer_names(input)
     let via_open: Vec<Vec<bool>> = []
     for via in mut board.vias {
@@ -3276,7 +3286,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     let ref_pool = pool_new()
     for fp in mut board.footprints {
         fp.shown_ref = fp.refdes.clone()
-        if fp.refdes.is_empty() { fp.refdes = "NOREF_${if fp.uuid.len() < 8 { "00000000" } else { fp.uuid[0..8] }}" }
+        if fp.refdes.is_empty() { fp.refdes = "NOREF_${if fp.uuid.len() != 36 { "00000000" } else { fp.uuid[0..8] }}" }
         fp.refdes = pool_name(mut ref_pool, opts.rev_b, fp.refdes)
         let base = fp.refdes.clone()
         let n: u64 = 0
@@ -3507,7 +3517,8 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
         for vi in 0..board.vias.len() {
             let via = board.vias[vi]
             // One with no ring anywhere has no padstack, and KiCad leaves its hole out.
-            if via_hole[vi] != hi || stacks.vias[vi].is_empty() { continue }
+            if via_hole[vi] != hi { continue }
+            if stacks.vias[vi].is_empty() { dicts.told.push("Via uses unsupported padstack; omitted from drill data."); continue }
             let ps_id = stacks.vias[vi].clone()
             lf_buf.push_str("          <Set geometry=\""); lf_buf.push_str(ps_id); lf_buf.push_str("\"")
             if opts.include_nets && !via.net.is_empty() {
@@ -3527,7 +3538,10 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
                 if pad.drill_nm <= 0 || is_drill_slot(pad) { continue }
                 // One that shows on no layer still has the padstack its package gave it.
                 if stacks.pads[fi][pi].is_empty() {
-                    let .Some(known) = dicts.ps_map.lookup(pad_stack_key(dicts, pad, ps_layers, pad.angle_mdeg - fp.angle_mdeg)) else { continue }
+                    let .Some(known) = dicts.ps_map.lookup(pad_stack_key(dicts, pad, ps_layers, pad.angle_mdeg - fp.angle_mdeg)) else {
+                        dicts.told.push("Pad uses unsupported padstack; hole was omitted from drill data.")
+                        continue
+                    }
                     stacks.pads[fi][pi] = move known
                 }
                 let diam = round_drill(pad)
@@ -3728,6 +3742,9 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     }
     loops = settled_profile(if islands { every } else { loops })
     if !has.contains("U") { loops = [] }
+    // KiCad gives its warnings first and then what is wrong.
+    for line in dicts.told { told.push(line.clone()) }
+    if has.contains("U") && needs_cad && loops.is_empty() { told.push("Board outline is invalid or missing.  Please run DRC.") }
     let has_cad = needs_cad && !declared_layers.is_empty()
     let declared_kinds: Vec<(str, str)> = []
     if has_cad { for dl in declared_layers { declared_kinds.push((dl.1.clone(), dl.2.clone())) } }
@@ -3798,7 +3815,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str(firms)
     out.push_str("    <Person name=\"UNKNOWN\" enterpriseRef=\"UNKNOWN\" roleRef=\"Owner\"/>\n")
     out.push_str("  </LogisticHeader>\n")
-    out.push_str("  <HistoryRecord number=\"1\" origination=\"2026-01-01T00:00:00\" software=\"KiCad EDA\" lastChange=\"2026-01-01T00:00:00\">\n")
+    out.push_str("  <HistoryRecord number=\"1\" origination=\"${opts.when}\" software=\"KiCad EDA\" lastChange=\"${opts.when}\">\n")
     out.push_str("    <FileRevision fileRevisionId=\"1\" comment=\"NO COMMENT\" label=\"NO LABEL\">\n")
     out.push_str("      <SoftwarePackage name=\"kicad-blood\" revision=\"10.99.0\" vendor=\"Backplane\"><Certification certificationStatus=\"SELFTEST\"/></SoftwarePackage>\n")
     out.push_str("    </FileRevision>\n")
@@ -4108,7 +4125,7 @@ pub fn export_ipc2581_with_config(input: kicad_cli.model.BoardModel, opts: Ipc25
     out.push_str("  </Ecad>\n")
     if has_bom {
     out.push_str("  <Avl name=\"Primary_Vendor_List\">\n")
-    out.push_str("    <AvlHeader title=\"BOM\" source=\"KiCad\" author=\"OWNER\" datetime=\"2026-01-01T00:00:00\" version=\"1\"/>\n")
+    out.push_str("    <AvlHeader title=\"BOM\" source=\"KiCad\" author=\"OWNER\" datetime=\"${opts.when}\" version=\"1\"/>\n")
     out.push_str(vendor_rows)
     out.push_str("  </Avl>\n")
     }

@@ -1471,7 +1471,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
     let dest = if !out_path.is_empty() { out_path } else { "$stem.dsn" }
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Board file does not exist or is not accessible"); return 3 } }
-    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to parse $input_path"); return 1 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board: invalid board in '$input_path'."); return 3 } }
     let rules = read_rules(input_path)
     b.setup.max_error = rules.max_error_nm
     // Names from before KiCad 6 have their bars written anew.
