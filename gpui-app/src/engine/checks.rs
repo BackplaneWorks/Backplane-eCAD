@@ -94,9 +94,62 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
         }
     }
     if !any {
-        return Ok(path.to_owned());
+        return Ok(adjacent_top_project(path).unwrap_or_else(|| path.to_owned()));
     }
     next_best.ok_or_else(|| format!("Cannot locate root schematic for {}", path.display()))
+}
+
+// A top sheet with only drawings has no symbol or sheet instances. Look
+// beside it for an explicit registration, never guessing from a project name
+// alone. A same-stem project takes precedence even if another one shares it.
+fn adjacent_top_project(sheet: &Path) -> Option<PathBuf> {
+    if sheet.with_extension("kicad_pro").is_file() {
+        return None;
+    }
+    let dir = sheet.parent()?;
+    let entries = fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }).ok()?;
+    let candidates = entries.flatten().filter_map(|entry| {
+        let project = dir.join(entry.file_name());
+        if project.extension()? != "kicad_pro" || !project.is_file() {
+            return None;
+        }
+        let root = project.with_extension("kicad_sch");
+        if !root.is_file() {
+            return None;
+        }
+        let settings = serde_json::from_slice(&fs::read(project).ok()?).ok()?;
+        Some((root, settings))
+    });
+    unique_top_project(sheet, candidates)
+}
+
+fn unique_top_project(
+    sheet: &Path,
+    candidates: impl IntoIterator<Item = (PathBuf, serde_json::Value)>,
+) -> Option<PathBuf> {
+    let mut matches = candidates.into_iter().filter_map(|(root, settings)| {
+        let tops = settings["schematic"]["top_level_sheets"].as_array()?;
+        let dir = root.parent()?;
+        tops.iter().any(|top| top["filename"].as_str()
+            .is_some_and(|file| dir.join(file) == sheet)).then_some(root)
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
+#[test]
+fn drawing_only_sheet_requires_unambiguous_registration() {
+    let sheet = Path::new("demo/cover.kicad_sch");
+    let candidate = |stem: &str, file: &str| (
+        PathBuf::from(format!("demo/{stem}.kicad_sch")),
+        json!({"schematic": {"top_level_sheets": [{"filename": file}]}}),
+    );
+    let first = candidate("first", "./cover.kicad_sch");
+    let second = candidate("second", "cover.kicad_sch");
+    let unrelated = candidate("other", "elsewhere/cover.kicad_sch");
+    assert_eq!(unique_top_project(sheet, [unrelated.clone()]), None);
+    assert_eq!(unique_top_project(sheet, [unrelated, first.clone()]), Some(first.0.clone()));
+    assert_eq!(unique_top_project(sheet, [first, second]), None);
 }
 
 #[test]
@@ -1202,6 +1255,12 @@ fn secondary_top_opens_its_project() {
     let root = PathBuf::from(std::env::var_os("KICAD_TEST_FILE").unwrap());
     let path = root.with_file_name("top_level_sheet_1.kicad_sch");
     let text = fs::read_to_string(&path).unwrap();
+    // Simulate a live sheet after its last instance-bearing item was removed.
+    let empty = "(kicad_sch (uuid s))";
+    assert_eq!(root_sheet(&path, empty).unwrap(), root);
+    assert_eq!(root_sheet(&root, empty).unwrap(), root);
+    let shared = root.with_file_name("shared1.kicad_sch");
+    assert_eq!(root_sheet(&shared, empty).unwrap(), shared);
     assert_eq!(root_sheet(&path, &text).unwrap(), root);
     // An obsolete instance from a different file must not confer membership.
     assert!(root_sheet(&root.with_file_name("unrelated.kicad_sch"), &text).is_err());
