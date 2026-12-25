@@ -1,0 +1,68 @@
+namespace kicad_import
+
+/// Board 2/16 of `test/parity/easypc_pcb_import.py`, whose import by KiCad 17.4 is what the test expects.
+const EPC_BOARD: [str; 16] = [
+    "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"
+]
+
+fn epc_board_file() -> Vec<u8> {
+    let text = ""
+    for part in EPC_BOARD { text.push(part) }
+    let packed = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch { _ => return [] }
+    std.compress.zstd.decompress(packed, 1000000) catch { _ => [] }
+}
+
+test "an Easy-PC board comes out as KiCad has it" {
+    provide { std.sys.Clock.Fixed } {
+        let data = epc_board_file()
+        assert is_easypc_pcb(data) && !is_easypc_sch(data)
+        let map: [(str, str); 4] = [("Bottom Copper", "In3.Cu"), ("Power Plane 0", "F.Cu"), ("Notes", "Cmts.User"), ("[Top]", "F.SilkS")]
+        let b = read_easypc_pcb(move data, map, true) catch { _ => { assert false; Board.new() } }
+        assert b.copper == 8 && b.names.lookup(8) == .Some("Bottom Copper") && b.names.lookup(19) == .Some("Notes")
+        assert b.foots.len() == 4 && b.vias.len() == 2 && b.tracks.len() == 5 && b.clusters.len() == 3
+        let backs: u64 = 0
+        for f in b.foots { if f.pads[0].layers.has(B_CU) { backs += 1 } }
+        assert backs == 1
+        assert b.zones.len() == 1 && b.zones[0].filled && b.zones[0].clear == 254000 && b.zones[0].layers.has(8)
+        assert b.zones[0].fills[0].1.polys.len() == 1 && b.zones[0].fills[0].1.polys[0][0].len() == 702
+    }
+}
+
+test "an Easy-PC board cut short is refused" {
+    provide { std.sys.Clock.Fixed } {
+        let data = epc_board_file()
+        data.truncate(data.len() / 2)
+        let read = true
+        let _ = read_easypc_pcb(move data, [], false) catch { _ => { read = false; Board.new() } }
+        assert !read
+    }
+}
+
+test "a land of no size keeps its clearance" {
+    let l = Land { layer: F_CU, look: Look.Custom, size: pt(1, 1), offset: pt(0, 0) }
+    let s = l.drawn(pt(1000, 2000), 0.0, 254000, EPC_FINE, true)
+    assert s.polys.len() == 1 && s.polys[0][0].len() == 36
+    assert s.polys[0][0].any({ p => p.x == 256000 && p.y == 2000 })
+}
+
+test "copper past the board's own turns over with an Easy-PC part" {
+    let on = layers_of([F_CU, IN1_CU, IN1_CU + 4])
+    // Of four layers the second inner one takes the place of the first, and a third goes there too.
+    assert on.over(4).same(layers_of([B_CU, IN1_CU + 2, IN1_CU]))
+    assert epc_mm(123456) == "12.3456mm" && epc_mm(5) == "0.0005mm"
+}

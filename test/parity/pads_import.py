@@ -131,7 +131,7 @@ def load(cli, file, side):
     r = subprocess.run([cli, 'pcb', 'import', 'in/' + n, '-o', 'out.kicad_pcb', '--report-format', 'json', '--report-file', 'r.json'] + more, cwd=d, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
     said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', r.stdout + r.stderr)
     text = lambda p: open(p).read() if os.path.exists(p) else None
-    return r.returncode, said, text(d + '/r.json'), text(f'{d}/in/{stem}.kicad_dru'), d + '/out.kicad_pcb'
+    return r.returncode, said, text(d + '/r.json'), (text(f'{d}/in/{stem}.kicad_dru') or '') + (text(d + '/out.kicad_dru') or ''), d + '/out.kicad_pcb'
 
 def one(file):
     n = os.path.basename(file)

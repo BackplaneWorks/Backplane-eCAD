@@ -226,6 +226,7 @@ fn mirrored(a: P, b: P, p: P) -> P {
 fn round_corners(all: [Knee], more: i64, error: i64, outside: bool = false) -> Vec<P> {
     let out: Vec<P> = []
     let n = all.len()
+    if n == 0 { return out }
     let into = minus(all[0].at, all[n - 1].at)
     for i in 0..n {
         let away = minus(all[(i + 1) % n].at, all[i].at)

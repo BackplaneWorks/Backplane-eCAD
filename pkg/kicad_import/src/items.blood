@@ -121,6 +121,8 @@ pub struct Pad {
     paste: Option<i64> = .None, share: Option<f64> = .None, mask: Option<i64> = .None, clear: Option<i64> = .None, tent_front: Option<bool> = .None, tent_back: Option<bool> = .None
     locked: bool = false, die: i64 = 0, die_delay: i64 = 0, contact: bool = false, more: bool = false, odd: bool = false, tear: bool = false, stamp: u64 = 0
     custom_props: Vec<(str, str)> = []
+    /// `trimmed` when it has no land on inner layers where nothing meets it; `flashed` are the layers where a zone does.
+    trimmed: bool = false, flashed: Vec<i64> = []
 }
 
 /// A zone or a rule area. `join`: 0 with spokes, 1 whole, 2 not at all, 3 with spokes only at holes. `islands`: 0 all go, 1 all stay, 2 those smaller than `least` go.
@@ -144,6 +146,8 @@ pub struct Words {
     text: str, layer: i64, at: kicad_plot.P, angle: f64 = 0.0, wide: i64, high: i64, pen: i64 = 0, bold: bool = false, italic: bool = false
     mirror: bool = false, across: i64 = 0, down: i64 = 0, face: str = "", knock: bool = false, free: bool = false, hidden: bool = false
     boxed: bool = false, room: kicad_plot.P, margin: i64 = 0, stamp: u64 = 0, locked: bool = false
+    /// How far apart its lines are, of what is usual.
+    spacing: f64 = 1.0
 }
 
 /// A 3D body; `outside` when its file is not kept in the board.
@@ -181,6 +185,8 @@ pub struct Via {
     at: kicad_plot.P, size: i64, drill: i64, from: i64, to: i64, kind: u64, net: u64, locked: bool, tent_front: bool, tent_back: bool
     mode: u64, sizes: Vec<(i64, i64)>, usual_tents: bool = false, tents: str = "", tear: bool = false, stamp: u64 = 0
     custom_props: Vec<(str, str)> = []
+    /// As those of a pad.
+    trimmed: bool = false, flashed: Vec<i64> = []
 }
 
 pub struct Track { a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P, center: kicad_plot.P, round: bool, width: i64, layer: i64, net: u64, union: u64 = 0, stamp: u64 = 0, locked: bool = false }

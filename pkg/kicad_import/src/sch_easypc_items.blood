@@ -8,6 +8,8 @@ struct EpcItem {
     class: str
     kin: u8 = 0
     schema: u64 = 0
+    /// Where in the file it starts.
+    from: u64 = 0
     parent: u64 = 0
     attrs: u64 = 0
     /// What an item with a version of its own says about itself.
@@ -63,6 +65,9 @@ const EPC_DEEPEST: u64 = 6000
 const EPC_LONGEST: u64 = 100000
 const EPC_NEWEST: i64 = 30001
 const EPC_ALWAYS: i64 = 0x7fffffff
+/// Which two kinds of things the distances of an old file are for, in its order.
+const EPC_SPACES: [i64; 20] = [0x40004, 0x40002, 0x100004, 0x200004, 0x40001, 0x20002, 0x100002, 0x200002, 0x20001, 0x100010, 0x200010, 0x100001, 0x200020, 0x200001,
+    0x80004, 0x80002, 0x80008, 0x100008, 0x200008, 0x80001]
 const EPC_THERMAL: str = "o o a o a o a o a 12 o"
 
 const EPC_SHOWS_NAME: u64 = 0x1
@@ -125,6 +130,20 @@ struct Epc {
     buses: u64 = 0
     text_style: u64 = 0
     upright: bool = false
+    /// A board, with what only boards have.
+    pcb: bool = false
+    areas: u64 = 0
+    boards: u64 = 0
+    layers: u64 = 0
+    classes: u64 = 0
+    pads: u64 = 0
+    spacings: u64 = 0
+    groups: u64 = 0
+    defaults: u64 = 0
+    isolation: i64 = 0
+    relief: i64 = 0
+    slanted: bool = false
+    settings: Vec<i64> = []
 }
 
 /// Whether Easy-PC's file type is that of a schematic.
@@ -226,13 +245,20 @@ fn Epc.rows(mut e: Epc, v: i64, rows: [(i64, i64, str)]) fails { Broken } {
 }
 
 fn Epc.object(mut e: Epc) -> u64 fails { Broken } {
+    let from = e.r.pos
     let (k, fresh) = e.named_next()?
     if !fresh { return k }
+    e.all[k].from = from
     let before = e.schema
     e.schema = e.all[k].schema
     e.fill(k, false)?
     e.schema = before
     k
+}
+
+fn epc_hex(n: u64) -> str {
+    let digit = "0123456789ABCDEF"[n % 16..n % 16 + 1]
+    if n < 16 { digit.clone() } else { "${epc_hex(n / 16)}$digit" }
 }
 
 /// The object the file names next, and whether its fields follow now.
@@ -399,10 +425,25 @@ fn Epc.list(mut e: Epc, k: u64) fails { Broken } {
     match e.all[k].class {
         "CAttributeArray" => e.skip("o")?,
         "CFreePadArray" => e.skip("b2 i")?,
-        "CNetArray" | "CLayerArray" => e.skip("i")?,
+        "CNetArray" => e.skip("i")?,
+        "CLayerArray" => {
+            e.skip("i")?
+            // The first set of layers on the back goes to the end.
+            for i in 0..e.all[k].list.len() {
+                let l = e.all[k].list[i]
+                if !e.is_layer(l) || e.all[l].n != 1 { continue }
+                let kind = e.all[l].label
+                if (if kind != 0 { e.all[kind].nums[0] } else { e.all[l].pen }) & 1 == 0 { continue }
+                let _ = (try e.all[k].list.remove(i)).ok()
+                e.all[k].list.push(l)
+                break
+            }
+        },
         _ => {},
     }
 }
+
+fn Epc.is_layer(e: Epc, k: u64) -> bool { k != 0 && (e.all[k].class == "CLayer" || e.all[k].class == "CLayerSpan") }
 
 fn Epc.is_point(e: Epc, k: u64) -> bool { e.all[k].kin == EPC_POINT || e.all[k].kin == EPC_OWNED_POINT }
 
@@ -476,12 +517,14 @@ fn Epc.owned_shape(mut e: Epc, k: u64) fails { Broken } {
     if !early { let up = e.object()?; e.all[k].parent = up }
     let up = e.all[k].parent
     if e.all[k].class == "CTrack" {
-        e.skip("oo")?
+        e.skip("o")?
+        let layer = e.object()?
+        e.all[k].node = layer
         if !e.is_item(up) { return }
         let own = e.format(up)?
         if own > 8002 { let _ = e.flag() }
         if own > 8999 { e.r.skip(1) }
-    } else if e.all[k].class != "CCommonShape" && e.is_item(up) && e.format(up)? > 12001 { let _ = e.run()? }
+    } else if e.all[k].class != "CCommonShape" && e.is_item(up) && e.format(up)? > 12001 { for o in e.run()? { e.all[k].nums.push(o.to_i64()) } }
 }
 
 fn Epc.member(mut e: Epc, k: u64, owned: bool) fails { Broken } {
@@ -510,13 +553,22 @@ fn Epc.member(mut e: Epc, k: u64, owned: bool) fails { Broken } {
         },
         _ => {
             e.pieces(4)
-            if v > 8999 { let _ = e.word()?; e.counted(4) }
+            if v > 8999 { let _ = e.word()?; for _ in 0..e.count() { let n = e.long(); e.ok()?; e.settings.push(n) } }
             e.rows(v, [(13000, EPC_ALWAYS, "1"), (14000, EPC_ALWAYS, "s"), (0x36b2, EPC_ALWAYS, "s"), (17000, EPC_ALWAYS, "s")])?
             if v > 17999 { e.skip(EPC_THERMAL)? }
             if v >= 22000 { e.r.skip(4) }
+            // What is newer than the file has its usual value.
+            if v < 22000 {
+                let fourth = e.setting(4)
+                for (at, n) in [(24u64, 0x6338i64), (25, 0xf80c), (27, 0), (31, 0), (28, fourth)] { e.set_setting(at, n) }
+            }
+            if v < 26000 { e.set_setting(37, 0xfe); e.set_setting(38, 0) }
         },
     }
 }
+
+fn Epc.setting(e: Epc, k: u64) -> i64 { if k < e.settings.len() { e.settings[k] } else { 0 } }
+fn Epc.set_setting(mut e: Epc, k: u64, n: i64) { while e.settings.len() <= k { e.settings.push(0) }; e.settings[k] = n }
 
 fn Epc.colours(mut e: Epc, v: i64) fails { Broken } {
     e.rows(v, [(0, EPC_ALWAYS, "i2 b i6"), (9000, EPC_ALWAYS, "i"), (0, EPC_ALWAYS, "b i b i b i5 b i b8"), (0, 0x837, "b"), (0x838, EPC_ALWAYS, "b2"),
@@ -546,12 +598,14 @@ fn Epc.wiring(mut e: Epc, k: u64) -> bool fails { Broken } {
                 e.all[k].label = name
                 e.all[k].texts = number
                 if v < 2103 { return true }
-                e.skip("o")?
+                let own = e.object()?
+                e.all[k].style = own
                 if v < 9000 { return true }
             } else {
                 let places = e.object()?
                 e.all[k].places = places
-                e.skip("o")?
+                let own = e.object()?
+                e.all[k].style = own
             }
             e.r.skip(8 + (if v > 15000 { 4 } else { 0 }) + (if v > 22999 { 4 } else { 0 }) + (if v > 23999 { 12 } else { 0 }))
         },
@@ -563,7 +617,11 @@ fn Epc.wiring(mut e: Epc, k: u64) -> bool fails { Broken } {
             e.all[k].name = name
             e.all[k].shape = wires
             e.all[k].node = nodes
-            e.skip("o b i")?
+            // Its class, and how far it wants the others to stay away.
+            let class = e.object()?
+            let _ = e.flag()
+            e.all[k].label = class
+            e.all[k].size = e.long()
             v = e.format(k)?
             if v > 5999 { let _ = e.flag(); e.r.skip(4) }
             if v > 8999 { if v < 15003 { let _ = e.flag() } else { e.r.skip(4) } }
@@ -594,7 +652,7 @@ fn Epc.wiring(mut e: Epc, k: u64) -> bool fails { Broken } {
                 let _ = e.flag()
                 if v > 10000 { e.skip("o")? }
                 if v > 17000 { e.r.skip(1) }
-                if v >= 25000 { e.r.skip(1) }
+                if v >= 25000 { e.all[k].filled = e.yes() }
             }
         },
         "CBusTerminal" => { e.connect_point(k, v)?; e.all[k].x2 = e.long(); e.all[k].y2 = e.long() },
@@ -642,6 +700,7 @@ fn Epc.symbol_instance(mut e: Epc, k: u64, v: i64) fails { Broken } {
             e.all[place].y = o.y
             e.all[place].angle = o.angle
             e.all[place].n = o.n
+            e.all[place].node = o.node
         }
         name = e.made("CDesignList", 0)
         e.all[name].list.push(place)
@@ -711,11 +770,13 @@ fn Epc.text_place(mut e: Epc, k: u64) fails { Broken } {
     let style = e.object()?
     e.all[k].style = style
     // A schematic shows no text mirrored.
-    let _ = e.flag()
+    let mirrored = e.flag()
+    e.all[k].mirrored = mirrored && e.pcb
     e.all[k].x = e.long()
     e.all[k].y = e.long()
     e.all[k].angle = e.long()
-    e.skip("o")?
+    let layer = e.object()?
+    e.all[k].node = layer
     e.all[k].n = e.long()
     if e.format(k)? > 18999 { e.r.skip(9); e.skip("o")? }
 }
@@ -758,26 +819,39 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
             if v > 29999 { let _ = e.word()? }
         },
         "CPadStyle" => {
-            let _ = e.word()?
+            let name = e.word()?
             e.all[k].size = e.long()
-            e.skip("i3 o")?
-            if v > 8999 { let _ = e.flag(); e.r.skip(4) }
+            // Shape, drill, length; whether plated, a third size; and the shape, length and corners of the hole.
+            let nums: Vec<i64> = [e.long(), e.long(), e.long(), 1, 0, 0, 0, 0]
+            let own = e.object()?
+            if v > 8999 { nums[3] = if e.flag() { 1 } else { 0 }; nums[4] = e.long() }
             if v > 12000 {
-                let round = e.long() == 0
-                e.r.skip(8)
-                if e.yes() && !round { fail broken("") }
+                for i in 5..8u64 { nums[i] = e.long() }
+                if e.yes() && nums[5] != 0 { fail broken(if e.pcb && !e.r.bad { "CPadStyle at offset 0x${epc_hex(e.all[k].from)}: Unsupported Easy-PC turned slot in pad style '$name'." } else { "" }) }
             }
+            e.all[k].name = name
+            e.all[k].nums = nums
+            e.all[k].pads = own
             e.r.skip((if v > 17999 { 4 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
         },
         "CPadStyleException" => {
-            e.skip("o i3")?
+            let layer = e.object()?
+            let nums: Vec<i64> = [e.long(), e.long(), e.long(), 0]
             v = e.format(k)?
-            e.r.skip((if v > 10000 { 4 } else { 0 }) + (if v > 17999 { 4 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
+            if v > 10000 { nums[3] = e.long() }
+            e.all[k].label = layer
+            e.all[k].nums = nums
+            e.r.skip((if v > 17999 { 4 } else { 0 }) + (if v > 23999 { 4 } else { 0 }))
         },
         "CLayerType" => {
-            e.skip("s i b4")?
-            if v > 8999 { e.r.skip(8) }
-            if v >= 0x2ee6 { e.r.skip(1) }
+            let name = e.word()?
+            // Use, then whether pads on all layers, vias, pads of parts on one layer and those on all show; how much larger and in what; pads on one layer.
+            let nums: Vec<i64> = [e.long()]
+            for _ in 0..4u64 { nums.push(if e.flag() { 1 } else { 0 }) }
+            if v > 8999 { nums.push(e.long()); nums.push(e.long()) } else { nums.push(0); nums.push(0) }
+            nums.push(if v < 0x2ee6 { nums[1] } else if e.yes() { 1 } else { 0 })
+            e.all[k].name = name
+            e.all[k].nums = nums
             e.rows(v, [(13000, EPC_ALWAYS, "b"), (21000, EPC_ALWAYS, "b i"), (0x6d63, EPC_ALWAYS, "13")])?
         },
         "CLayer" => e.layer(k, v)?,
@@ -786,18 +860,36 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
             for _ in 0..2u64 { let o = e.object()?; if o != 0 && e.all[o].class != "CLayer" && e.all[o].class != "CLayerSpan" { fail broken("") } }
         },
         "CNetClass" => {
-            e.skip("s i")?
-            let _ = e.only("CTrackStyle")?
-            let _ = e.only("CTrackStyle")?
-            let _ = e.only("CPadStyle")?
+            let name = e.word()?
+            e.r.skip(4)
+            let one = e.only("CTrackStyle")?
+            let two = e.only("CTrackStyle")?
+            let via = e.only("CPadStyle")?
+            e.all[k].name = name
+            e.all[k].style = one
+            e.all[k].shape = two
+            e.all[k].node = via
+            e.all[k].size = 10000
             v = e.format(k)?
             if v > 0x32c9 { e.r.skip(14) }
             if v > 17999 { e.skip(EPC_THERMAL)?; e.r.skip(9) }
-            e.r.skip((if v > 24999 { 14 } else { 0 }) + (if v > 26999 { 10 } else { 0 }))
+            // Whether its vias are covered, and the gap of its pairs.
+            if v > 24999 { e.all[k].n = e.long(); e.r.skip(1); e.all[k].size = e.long(); e.r.skip(5) }
+            if v > 26999 { e.r.skip(10) }
         },
         "CSpacings" | "CDesignSpacings" => {
-            if v < 0x3a98 { e.r.skip(if v > 0x1f42 { 84 } else { 80 }) }
-            else { e.r.skip(1); e.counted(8) }
+            // Pairs of a key and a distance; the last of a key counts.
+            let nums: Vec<i64> = []
+            if e.all[k].class == "CDesignSpacings" { for key in EPC_SPACES { nums.push(key); nums.push(2540) }; nums.push(0x400040); nums.push(0) }
+            e.all[k].filled = true
+            if v < 0x3a98 {
+                for key in EPC_SPACES { nums.push(key); nums.push(e.long()) }
+                if v > 0x1f42 { nums.push(0x400040); nums.push(e.long()) }
+            } else {
+                e.all[k].filled = e.yes()
+                for _ in 0..e.count() { nums.push(e.long()); nums.push(e.long()); e.ok()? }
+            }
+            e.all[k].nums = nums
             if e.all[k].class == "CDesignSpacings" && e.format(k)? > 15000 { e.skip("o")? }
         },
         "CBarcodeFont" => e.skip("i s i")?,
@@ -809,17 +901,31 @@ fn Epc.styling(mut e: Epc, k: u64) -> bool fails { Broken } {
 }
 
 fn Epc.layer(mut e: Epc, k: u64, v: i64) fails { Broken } {
-    e.skip("s i")?
-    if v < 3000 { let _ = e.word()? } else { let _ = e.only("CLayerType")? }
-    e.skip("i b")?
-    if v > 17999 {
-        let n = e.r.uint(4)
-        e.r.skip(8 * n + 4)
-        e.skip("o b3 i b o")?
-        return
+    let name = e.word()?
+    e.all[k].name = name
+    // 0 the front, 1 the back, 2 inside, 3 all.
+    e.all[k].n = e.long()
+    if v < 3000 {
+        let kind = e.word()?
+        let used = e.long()
+        e.all[k].pen = used
+        if !kind.is_empty() {
+            let shows: i64 = if epc_same(kind, "Silk Screen") { 0 } else { 1 }
+            let made = e.made("CLayerType", 0)
+            e.all[made].name = kind
+            e.all[made].nums = [used, shows, shows, shows, shows, 0, 0, shows]
+            e.all[k].label = made
+        }
+    } else {
+        let kind = e.only("CLayerType")?
+        e.all[k].label = kind
+        e.all[k].pen = e.long()
     }
-    e.r.skip(40)
-    e.skip("o")?
+    let _ = e.flag()
+    e.r.skip(if v > 17999 { 8 * e.r.uint(4) + 4 } else { 40 })
+    let net = e.object()?
+    e.all[k].node = net
+    if v > 17999 { e.skip("b3 i b o")?; return }
     e.rows(v, [(0x7d3, EPC_ALWAYS, "i"), (5000, EPC_ALWAYS, "b"), (7000, 0x2711, "b"), (8000, 0x2711, "i"), (0x2712, EPC_ALWAYS, "b2 i"), (9000, EPC_ALWAYS, "i"),
         (0x2716, EPC_ALWAYS, "i"), (9000, EPC_ALWAYS, "i"), (13000, EPC_ALWAYS, "i2"), (14000, EPC_ALWAYS, "b")])?
     if v > 0x3a99 { e.skip("o")? }
@@ -827,10 +933,12 @@ fn Epc.layer(mut e: Epc, k: u64, v: i64) fails { Broken } {
 
 fn Epc.group(mut e: Epc, k: u64) fails { Broken } {
     let v = e.format(k)?
-    if v <= 10999 { let _ = e.inside("CDesignList", false)?; return }
-    let _ = e.word()?
+    if v <= 10999 { let list = e.inside("CDesignList", false)?; e.all[k].list = e.all[list].list.clone(); return }
+    let name = e.word()?
+    e.all[k].name = name
     if v < 11003 { e.r.skip(1) } else { e.r.skip(4) }
-    let _ = e.run()?
+    let all = e.run()?
+    e.all[k].list = all
     if v > 28999 { let _ = e.run()?; let _ = e.run()? }
 }
 
@@ -850,18 +958,24 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
     match e.all[k].class {
         "CDesignItem" => {},
         "CShapeItem" => e.shape_item(k, v)?,
-        "CLayeredShapeItem" => { e.shape_item(k, v)?; e.skip("o")? },
+        "CLayeredShapeItem" => { e.shape_item(k, v)?; let layer = e.object()?; e.all[k].label = layer },
         "CArea" => {
             e.shape_item(k, v)?
-            e.skip("o")?
+            let layer = e.object()?
+            e.all[k].label = layer
             v = e.format(k)?
-            if v >= 4000 && v < 8000 { e.skip("s i")? }
+            // Its kind, net, copper and flags.
+            if v >= 4000 && v < 8000 { let _ = e.word()?; e.all[k].n = e.long() }
             else if v >= 8000 {
-                e.skip("i o2")?
-                if v > 11000 { e.r.skip(4) }
+                e.all[k].n = e.long()
+                let net = e.object()?
+                let copper = e.object()?
+                e.all[k].node = net
+                e.all[k].pads = copper
+                if v > 11000 { e.all[k].size = e.long() }
                 if v > 8999 {
                     e.r.skip(if v >= 12008 { 5 } else { 4 })
-                    if v > 12999 { let _ = e.word()? }
+                    if v > 12999 { let name = e.word()?; e.all[k].name = name }
                 }
             }
             if e.format(k)? > 17999 { e.skip(EPC_THERMAL)? }
@@ -869,9 +983,11 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
         },
         "CFreeCopper" => {
             e.shape_item(k, v)?
-            e.skip("o")?
+            let layer = e.object()?
             v = e.format(k)?
-            e.skip("o")?
+            let ends = e.object()?
+            e.all[k].label = layer
+            e.all[k].pads = ends
             if v > 3999 { e.r.skip(4) }
             if v > 5999 { let _ = e.flag() }
             if v > 10000 { e.r.skip(4) }
@@ -883,7 +999,8 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             // A version below nothing counts as a very high one.
             v = e.format(k)?
             let high = v < 0
-            e.skip("o")?
+            let layer = e.object()?
+            e.all[k].shape = layer
             if v < 10003 && !high {
                 let name = e.object()?
                 let number = e.object()?
@@ -909,11 +1026,13 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             e.all[k].value = text
             e.all[k].x = e.long()
             e.all[k].y = e.long()
-            let _ = e.flag()
+            let mirrored = e.flag()
+            e.all[k].mirrored = mirrored && e.pcb
             e.all[k].angle = e.long()
             let style = e.object()?
+            let layer = e.object()?
             e.all[k].style = style
-            e.skip("o")?
+            e.all[k].node = layer
             if e.format(k)? > 5999 { let _ = e.flag() }
         },
         "CValuePosition" => {
@@ -945,7 +1064,7 @@ fn Epc.other(mut e: Epc, k: u64) fails { Broken } {
             e.all[k].style = style
             e.skip("o s5 o b4")?
             if v > 0x7d4 { let _ = e.word()? }
-            if v > 0x7d6 { let _ = e.word()? }
+            if v > 0x7d6 { let class = e.word()?; e.all[k].name = class }
             e.rows(v, [(7000, EPC_ALWAYS, "o4 s i3 b i2"), (8001, EPC_ALWAYS, "b s o b s o3"), (0x1f43, EPC_ALWAYS, "s"), (9000, EPC_ALWAYS, "o"), (0x2716, EPC_ALWAYS, "s"),
                 (0x2717, EPC_ALWAYS, "o2 s i3 o2 s 1 i3"), (12001, EPC_ALWAYS, "o2 s"), (0x2ee4, EPC_ALWAYS, "s 12"), (0x2ee6, EPC_ALWAYS, "o4 s"),
                 (14000, EPC_ALWAYS, "o6 s3 i3 1 i2 13"), (0x36b2, EPC_ALWAYS, "s"), (0x36b3, EPC_ALWAYS, "1 s i2"), (16001, EPC_ALWAYS, "i s"), (18000, EPC_ALWAYS, "1 i2 1 s i2 13")])?
@@ -1010,6 +1129,7 @@ fn Epc.symbol(mut e: Epc, k: u64) fails { Broken } {
         e.all[place].x = e.all[origin].x
         e.all[place].y = e.all[origin].y
         e.all[place].style = e.all[origin].style
+        e.all[place].node = e.all[origin].node
         e.all[place].types = if e.all[origin].node != 0 { 0xf } else { 0x1f }
         let list = e.made("CDesignList", 0)
         e.all[list].list.push(place)
@@ -1064,8 +1184,8 @@ fn Epc.pcb_part(mut e: Epc, k: u64) fails { Broken } {
 }
 
 /// The whole design, up to the last byte of the stream.
-fn read_epc(move data: Vec<u8>) -> Epc fails { Broken } {
-    let e = Epc { r: Reader { d: data } }
+fn read_epc(move data: Vec<u8>, pcb: bool = false) -> Epc fails { Broken } {
+    let e = Epc { r: Reader { d: data }, pcb }
     e.all.push(EpcItem { class: "" })
     e.load.push(("", 0, 0))
     for _ in 0..e.r.uint(4) { let _ = e.object()? }
@@ -1075,30 +1195,38 @@ fn read_epc(move data: Vec<u8>) -> Epc fails { Broken } {
     e.byte_flags = v > 7999
     if v >= 0x1f44 { e.product = e.long() }
     e.skip(if v < 0x834 { "i4 b i" } else { "i4" })?
-    e.skip("o2")?
+    e.areas = e.object()?
+    e.boards = e.object()?
     e.coppers = e.object()?
-    e.skip(if v > 0x2713 { "o4" } else if v > 2999 { "o3" } else { "o2" })?
+    if v > 2999 { e.skip("o")? }
+    e.layers = e.object()?
+    if v > 0x2713 { e.skip("o")? }
+    e.classes = e.object()?
     e.symbols = e.object()?
     e.nets = e.object()?
-    e.skip("o2")?
+    e.pads = e.object()?
+    e.skip("o")?
     e.texts = e.object()?
-    e.skip("o5")?
+    e.skip("o")?
+    e.spacings = e.object()?
+    e.skip("o3")?
     e.parts = e.object()?
     e.skip("o")?
     let set = e.only("CDefaults")?
+    e.defaults = set
     if set != 0 { e.text_style = e.all[set].style }
     e.skip("o3")?
     e.buses = e.object()?
     e.skip("o")?
     e.skip(if v < 0x835 { "i3 o2" } else { "i o2" })?
-    e.r.skip(4)
+    e.isolation = e.long()
     if v > 3999 { e.r.skip(8) }
-    e.r.skip(4)
+    e.relief = e.long()
     if v > 15000 { e.r.skip(4) }
-    if v > 0x3e81 { e.r.skip(1) }
+    if v > 0x3e81 { e.slanted = e.yes() }
     e.r.skip(4)
     if v > 0x7d5 { e.skip("b i2")? }
-    if v > 0x835 { e.skip("o")? }
+    if v > 0x835 { e.groups = e.object()? }
     if v > 2999 { e.skip("s b o")?; e.upright = e.flag() }
     if v >= 0x2713 { e.skip("o")? }
     e.rows(v, [(12000, EPC_ALWAYS, "o"), (16000, EPC_ALWAYS, "o2"), (17000, EPC_ALWAYS, "o"), (22000, EPC_ALWAYS, "o"), (0x6d62, EPC_ALWAYS, "s"),
@@ -1118,6 +1246,9 @@ fn read_epc(move data: Vec<u8>) -> Epc fails { Broken } {
     if v > 22999 { let _ = e.inside("CComponentRules", false)? }
     if v > 23999 { let _ = e.inside("CComponentColours", false)? }
     if e.r.bad || e.r.left() != 0 { fail broken("") }
+    // A net without a class has the first one.
+    let classes = e.items(e.classes)
+    if !classes.is_empty() { for net in e.of(e.nets, "CNet") { if e.all[net].label == 0 { e.all[net].label = classes[0] } } }
     // Old schematics say nothing about it and turn every text to be read.
     e.upright = e.upright || v <= 2999 || e.product == 0xcf153 || e.product == 0xe002e || e.product == 0x311f3
     e

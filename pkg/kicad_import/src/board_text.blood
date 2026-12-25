@@ -162,6 +162,7 @@ fn effects(w: Words) -> str {
     let out = "(effects (font "
     if !w.face.is_empty() { out.push("(face ${quoted(w.face)})") }
     out.push("(size ${mm(w.high)} ${mm(w.wide)})")
+    if w.spacing != 1.0 { out.push("(line_spacing ${real_text(w.spacing)})") }
     if w.pen > 0 { out.push("(thickness ${mm(w.pen)})") }
     if w.bold { out.push("(bold yes)") }
     if w.italic { out.push("(italic yes)") }
@@ -245,6 +246,13 @@ fn Sheet.layer_land(mut s: Sheet, l: Land) {
     if l.full { s.put("(zone_connect 2)") } else if l.join is .Some(v) { s.put("(zone_connect $v)") }
 }
 
+/// The copper layers on which a zone meets a pad or via that has no land elsewhere.
+fn Sheet.flashed(mut s: Sheet, on: [i64], copper: i64) {
+    s.put("(zone_layer_connections")
+    for k in copper_of(copper) { if on.any({ f => f == k }) { s.put(" ${quoted(layer_text(k))}") } }
+    s.put(")")
+}
+
 fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, home: bool) {
     let l = p.lands[0].clone()
     s.put("(pad ${quoted(p.name)} ${match p.mount { .Smd => if p.contact { "connect" } else { "smd" }, .Plated => "thru_hole", .Bare => "np_thru_hole" }} ${land_text(l)}")
@@ -264,7 +272,7 @@ fn Sheet.pad(mut s: Sheet, p: Pad, f: Foot, copper: i64, nets: [str], all: i64, 
         s.put(")")
     }
     s.put(layers_text(p.layers, all, false))
-    if p.mount == Mount.Plated { s.put("(remove_unused_layers no)") }
+    if p.mount == Mount.Plated { if p.trimmed { s.put("(remove_unused_layers yes)(keep_end_layers yes)"); if home { s.flashed(p.flashed, copper) } } else { s.put("(remove_unused_layers no)") } }
     s.put(corners_text(l))
     if p.net > 0 { s.put("(net ${quoted(nets[p.net])})") }
     if p.die != 0 { s.put("(die_length ${mm(p.die)})") }
@@ -436,9 +444,11 @@ fn Sheet.dimension(mut s: Sheet, d: Dimension) {
     s.put(")")
 }
 
-fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str) {
+fn Sheet.via(mut s: Sheet, v: Via, nets: [str], id: str, copper: i64) {
     s.put("(via${match v.kind { 1 => " blind", 2 => " buried", 3 => " micro", _ => "" }} (at ${mm2(v.at)}) (size ${mm(v.size)}) (drill ${mm(v.drill)}) (layers ${quoted(layer_text(v.from))} ${quoted(layer_text(v.to))})")
+    if v.trimmed { s.put("(remove_unused_layers yes)(keep_end_layers yes)") }
     if v.locked { s.put("(locked yes)") }
+    if v.trimmed { s.flashed(v.flashed, copper) }
     if !v.tents.is_empty() { s.put("(tenting ${v.tents})") }
     if !v.usual_tents { s.put("(tenting (front ${yes_no(v.tent_front)}) (back ${yes_no(v.tent_back)}))") }
     if v.mode == 1 { s.put("(padstack (mode front_inner_back) (layer \"Inner\" (size ${mm(v.sizes[1].1)})) (layer \"B.Cu\" (size ${mm(v.sizes[2].1)})))") }
@@ -497,7 +507,7 @@ fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put("(layers")
     // A layer beyond the board's own is there too when something was sent to it.
     let copper: Vec<i64> = [F_CU]
-    for k in b.enabled.either(layers_of(copper_of(b.copper))).list() { if is_inner(k) { copper.push(k) } }
+    for k in (if b.bare { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
     if b.copper > 1 { copper.push(B_CU) }
     for k in copper {
         let name = b.names.lookup(k) ?? layer_text(k)
@@ -581,7 +591,7 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     for t in b.targets { s.target(t) }
     for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { held.lookup((1, i)) ?? "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
-    for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "") }
+    for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "", b.copper) }
     for i in 0..b.zones.len() { s.zone(b.zones[i], .None, b.enabled, b.nets, held.lookup((5, i)) ?? "") }
     s.groups(b.groups, "")
     s.bundles(b, held)

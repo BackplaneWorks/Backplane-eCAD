@@ -248,12 +248,14 @@ class Archive:
         if not early: self.obj(o.parent)
         owned = o.parent is not None and o.parent.item
         if o.kind == "CTrack":
-            self.skip("o2")
+            self.obj(None); self.obj(o.layer)
             if owned:
                 v = self.fmt(o.parent)
                 if v > 8002: self.flag(0)
                 if v > 8999: self.junk(1)
-        elif owned and self.fmt(o.parent) > 12001: self.u16(0)
+        elif owned and self.fmt(o.parent) > 12001:
+            for x in o.cutouts or []: self.obj(x)
+            self.u16(0)
     w_CDesignShape = w_CTrack = w_shape
 
     def w_CAttributeName(self, o):
@@ -309,9 +311,9 @@ class Archive:
         if v >= 8000: self.junk(16)
 
     def w_CFreeCopper(self, o):
-        self.shape_item(o, self.itm(o)); self.obj(None)
+        self.shape_item(o, self.itm(o)); self.obj(o.layer)
         v = self.fmt(o)
-        self.obj(None)
+        self.obj(o.ends)
         if v > 3999: self.junk(4)
         if v > 5999: self.flag(0)
         if v > 10000: self.junk(4)
@@ -328,7 +330,7 @@ class Archive:
         if v > 16001: self.obj(None)
 
     def place(self, o):
-        self.obj(o.style); self.flag(o.mirrored); self.i32(o.x); self.i32(o.y); self.i32(o.angle or 0); self.obj(None); self.i32(o.across or 0)
+        self.obj(o.style); self.flag(o.mirrored); self.i32(o.x); self.i32(o.y); self.i32(o.angle or 0); self.obj(o.layer); self.i32(o.across or 0)
         if self.fmt(o) > 18999: self.junk(9); self.obj(None)
 
     def w_CTextPosition(self, o): self.itm(o); self.place(o)
@@ -350,7 +352,7 @@ class Archive:
             self.place(o); self.text(o.text); self.flag(0)
             if v > 27999: self.flag(0); self.junk(4)
             return
-        self.text(o.text); self.i32(o.x); self.i32(o.y); self.flag(o.mirrored); self.i32(o.angle or 0); self.obj(o.style); self.obj(None)
+        self.text(o.text); self.i32(o.x); self.i32(o.y); self.flag(o.mirrored); self.i32(o.angle or 0); self.obj(o.style); self.obj(o.layer)
         if self.fmt(o) > 5999: self.flag(0)
 
     def w_CValuePosition(self, o):
@@ -365,7 +367,7 @@ class Archive:
     def w_CFreePad(self, o):
         self.connect(o, self.itm(o))
         v = self.fmt(o)
-        self.obj(None)
+        self.obj(o.layer)
         if v < 10003: self.obj(o.old_name); self.obj(o.old_number)
         else: self.obj(o.places)
         self.i32(o.number)
@@ -386,7 +388,7 @@ class Archive:
             origin = o.origin
             if v > 2999: self.slots += 1
             self.itm(origin)
-            self.i32(origin.x); self.i32(origin.y); self.obj(origin.style); self.obj(None)
+            self.i32(origin.x); self.i32(origin.y); self.obj(origin.style); self.obj(origin.layer)
             if self.fmt(origin) > 2001: self.junk(4); self.flag(0)
         elif v >= 12003:
             self.obj(None)
@@ -466,9 +468,9 @@ class Archive:
         if v < 10003:
             self.obj(o.old_name); self.obj(o.old_number)
             if v < 2103: return
-            self.obj(None)
+            self.obj(o.own)
             if v < 9000: return
-        else: self.obj(o.places); self.obj(None)
+        else: self.obj(o.places); self.obj(o.own)
         self.junk(8 + 4 * (v > 15000) + 4 * (v > 22999) + 12 * (v > 23999))
 
     def w_CNet(self, o):
