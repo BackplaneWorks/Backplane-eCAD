@@ -464,8 +464,9 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         return 1
     }
     let raw_src = std.sys.Fs.read_text(board_path) catch { _ => {
-        std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
-        return 2
+        if std.sys.Fs.exists(board_path) ?? false { return kicad_cli.plot.give_up("a board that is not UTF-8") }
+        std.sys.Stdio.eprintln("Failed to load board")
+        return 3
     } }
     let run_variants: Vec<str> = if variants.is_empty() { [""] } else { variants.clone() }
     let board_dir = kicad_cli.paths.parent(board_path)
@@ -479,8 +480,8 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proc
         }
         let dest = if variant.is_empty() { out_path.clone() } else { out_path.replace(r#"${VARIANT}"#, variant) }
         let (board, _) = kicad_cli.model.checked_board_with_nodes(src, leaf, false, kicad_cli.model.Settled {}, true) catch { _ => {
-            std.sys.Stdio.eprintln("Failed to parse board '${board_path}'")
-            return 2
+            std.sys.Stdio.eprintln("Failed to load board")
+            return 3
         } }
         prepare_body(mut board)
         let selection = Selection {}

@@ -181,8 +181,12 @@ priv fn tell_saved(path: str, saved: bool) -> bool needs { std.sys.Stdio } {
     true
 }
 
-// Says what stopped a native plot when no companion can finish it.
-priv fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+// Says what stopped a native plot when no companion can finish it. A file that is no board fails here as it does in KiCad.
+pub fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    if what == "board file" {
+        std.sys.Stdio.eprintln("Failed to load board")
+        return 3
+    }
     if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
     BRIDGE
 }
@@ -903,14 +907,14 @@ priv fn picked(b: kicad_plot.BoardPlot, r: BoardRequest) -> Option<(Vec<u64>, Ve
     .Some((all, common))
 }
 
-priv fn no_board(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+pub fn no_board(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Fs.exists(path) ?? false { return false }
     std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
     true
 }
 
 priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
-    let text = if r.given.is_empty() { std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "board file" } } } else { r.given.clone() }
+    let text = if r.given.is_empty() { std.sys.Fs.read_text(r.input) catch { _ => fail kicad_plot.Unsupported { what: "a board that is not UTF-8" } } } else { r.given.clone() }
     if r.check_zones {
         text = match kicad_cli.board_zones.refilled(r.input, text, if r.variants.is_empty() { "" } else { r.variants[0] }) {
             .Ok(s) => move s

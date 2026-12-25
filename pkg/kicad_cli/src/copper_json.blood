@@ -436,7 +436,8 @@ pub fn write_board(r: Request, src: str, mut b: kicad_plot.BoardPlot, project: s
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(r) = read_request(args) else { return kicad_cli.plot.BRIDGE }
     let path = kicad_cli.paths.portable(r.input)
-    let src = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.BRIDGE }
+    if kicad_cli.plot.no_board(path) { return 3 }
+    let src = std.sys.Fs.read_text(path) catch { _ => return kicad_cli.plot.give_up("a board that is not UTF-8") }
     let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
     if r.check_zones {
         src = match kicad_cli.board_zones.refilled(path, src) {
@@ -452,10 +453,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         let b = kicad_cli.plot.gerber_board(path, src)?
         out = write_board(r, src, mut b, project)?
         for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
-    } catch { kicad_plot.Unsupported { what } => {
-        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
-        return kicad_cli.plot.BRIDGE
-    } }
+    } catch { kicad_plot.Unsupported { what } => return kicad_cli.plot.give_up(what) }
     let dest = kicad_cli.paths.portable(if r.out.is_empty() { "${kicad_plot.base_name(r.input[0..r.input.len() - 10])}_copper.json" } else { r.out.clone() })
     let dir = std.path.parent(dest) catch { _ => "" }
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
@@ -463,5 +461,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         std.sys.Stdio.eprintln("Failed to create file '$dest'.")
         return 6
     }
+    std.sys.Stdio.write_out("Wrote copper JSON to '$dest'.\n") ?? ()
     0
 }
