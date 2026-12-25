@@ -300,3 +300,13 @@ fn native_svg_ellipse_reaches_board_and_sheet_clipboard_preview() {
         assert!(!preview.shapes.is_empty(), "board={board}");
     }
 }
+
+#[test]
+fn opposite_handle_offsets_do_not_turn_a_distorted_svg_loop_into_a_circle() {
+    let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+        <path fill="none" stroke="black" d="M15 10 C15 16.76142 12.76142 11 10 15 C7.23858 15 5 12.76142 5 10 C5 7.23858 7.23858 5 10 5 C12.76142 5 15 7.23858 15 10 Z"/>
+        <path fill="red" d="M15 10 C15 12.762 12.762 15 10 15 C7.238 15 5 12.762 5 10 C5 7.238 7.238 5 10 5 C12.762 5 15 7.238 15 10 Z"/>
+    </svg>"#).unwrap();
+    let m = made(&d, true, 0.);
+    assert_eq!(m.items.iter().map(Sexpr::key).collect::<Vec<_>>(), ["gr_poly", "gr_circle"]);
+}

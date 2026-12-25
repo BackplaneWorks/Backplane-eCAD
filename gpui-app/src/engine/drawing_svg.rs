@@ -97,20 +97,36 @@ fn ellipse(bits: &[Bit]) -> Option<Shape> {
 
 /// A circle that was written as four or more curves.
 fn circle(ring: &[Bit]) -> Option<(XY, f64)> {
-    let mut points = vec![];
-    for b in ring {
-        let Bit::Curve([a, b, c, d]) = *b else { return None };
-        points.push(a);
-        points.push(mix(mix(mix(a, b, 0.5), mix(b, c, 0.5), 0.5), mix(mix(b, c, 0.5), mix(c, d, 0.5), 0.5), 0.5));
-    }
     if ring.len() < 4 {
         return None;
+    }
+    let mut points = Vec::with_capacity(2 * ring.len());
+    let sample = |[a, b, c, d]: [XY; 4], t| {
+        let middle = mix(b, c, t);
+        mix(mix(mix(a, b, t), middle, t), mix(middle, mix(c, d, t), t), t)
+    };
+    for bit in ring {
+        let Bit::Curve(p) = *bit else { return None };
+        points.push(p[0]);
+        points.push(sample(p, 0.5));
     }
     let n = points.len() as f64;
     let sum = points.iter().fold([0.; 2], |s, p| [s[0] + p[0], s[1] + p[1]]);
     let c = [sum[0] / n, sum[1] / n];
     let r = points.iter().map(|p| far(*p, c)).sum::<f64>() / n;
-    points.iter().all(|p| (far(*p, c) - r).abs() < r * 5e-4 + 1e-5).then_some((c, r))
+    let on_circle = |p: XY| (far(p, c) - r).abs() < r * 5e-4 + 1e-5;
+    if !points.into_iter().all(on_circle) {
+        return None;
+    }
+    // Equal and opposite handle offsets cancel at the midpoint. Check both
+    // halves independently without changing the radius fitted above.
+    for bit in ring {
+        let Bit::Curve(p) = *bit else { return None };
+        if !on_circle(sample(p, 0.25)) || !on_circle(sample(p, 0.75)) {
+            return None;
+        }
+    }
+    Some((c, r))
 }
 
 // Discover fonts once, on the first text span. SVGs made of paths and
