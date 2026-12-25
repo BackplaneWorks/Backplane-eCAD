@@ -58,6 +58,9 @@ mod bulk;
 mod symbol_fields;
 #[path = "pane/print.rs"]
 mod print;
+#[path = "pane/side_panels.rs"]
+mod side_panels;
+use side_panels::NARROW as INSPECTOR_WIDTH;
 #[path = "pane/statistics.rs"]
 mod statistics;
 #[path = "pane/sync_pins.rs"]
@@ -987,11 +990,6 @@ struct Transaction {
     pending: Vec<PendingEdit>,
 }
 
-// Keep 360 logical pixels for the drawing after the 44 px rail. The
-// inspector takes 248 px and the hierarchy another 216 px when docked.
-const INSPECTOR_WIDTH: f32 = 44. + 360. + 248.;
-const TREE_WIDTH: f32 = INSPECTOR_WIDTH + 216.;
-
 pub struct KicadBloodPane {
     options: Options,
     me: WeakEntity<KicadBloodPane>,
@@ -1076,6 +1074,8 @@ pub struct KicadBloodPane {
     pane_width: Rc<Cell<f32>>,
     compact_tree: bool,
     compact_inspector: bool,
+    /// The side panels that the person opened.
+    own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
     hierarchy: HierarchyNavState,
     /// Searchable Place Symbol / Place Power library browser modal.
@@ -1370,6 +1370,7 @@ impl KicadBloodPane {
             pane_width: Default::default(),
             compact_tree: false,
             compact_inspector: false,
+            own_sides: Default::default(),
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
             footprints: Default::default(),
@@ -5587,10 +5588,8 @@ impl KicadBloodPane {
         // Measure the host allocation, not the enclosing desktop window.
         // Compact panels float above the drawing without changing its camera.
         let width = self.pane_width.get();
-        let dock_tree = width >= TREE_WIDTH;
-        // Panes beside each other leave the room to their drawings.
-        let dock_inspector = width >= INSPECTOR_WIDTH + if self.group.is_split() { 200. } else { 0. };
         let schematic = mode == EditorMode::Schematic;
+        let side_panels::Sides { tree: dock_tree, inspector: dock_inspector } = self.docked_sides(schematic, editing);
         if dock_tree || !schematic {
             self.compact_tree = false;
         }
@@ -5618,9 +5617,8 @@ impl KicadBloodPane {
         if editing && !dock_inspector {
             let button = ui::icons::icon_button("compact-inspector", ui::icons::Icon::PanelRight,
                 "Layers and properties", "", self.compact_inspector, theme)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.compact_tree = false;
-                    this.compact_inspector = !this.compact_inspector;
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_inspector(schematic);
                     cx.notify();
                 }));
             middle = middle.child(div().absolute().bottom_2().right_2().occlude().bg(theme.panel()).child(button));
@@ -5696,7 +5694,7 @@ impl KicadBloodPane {
                     .relative()
                     .child(measure_width)
                     .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
-                    .when(schematic && dock_tree && self.hierarchy.sidebar_open, |d| {
+                    .when(dock_tree, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
                     })
                     .child(middle)
@@ -5848,15 +5846,6 @@ impl KicadBloodPane {
         }
         self.fit_footprints();
         cx.notify();
-    }
-
-    fn toggle_tree(&mut self) {
-        if self.pane_width.get() < TREE_WIDTH {
-            self.compact_inspector = false;
-            self.compact_tree = !self.compact_tree;
-        } else {
-            self.hierarchy.sidebar_open = !self.hierarchy.sidebar_open;
-        }
     }
 
     fn handle_hierarchy_action(
