@@ -3180,7 +3180,7 @@ impl KicadBloodPane {
                     });
             }
             let cli = find_blood_cli()
-                .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
+                .ok_or("No blood-kicad-cli beside the editor or installed (or set KICAD_BLOOD_CLI)")?;
             let mut warnings = Vec::new();
             let mut export_to = |out: &Path| {
                 let mut cmd = std::process::Command::new(&cli);
@@ -7598,6 +7598,7 @@ fn find_blood_cli() -> Option<PathBuf> {
         &|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from),
         exe.as_deref(),
     )
+    .or_else(|| kicad_blood_sys::program("blood-kicad-cli"))
 }
 
 fn find_blood_cli_for(
