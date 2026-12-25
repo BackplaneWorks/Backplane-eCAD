@@ -4,7 +4,8 @@
   variants_diff.py CLI [SCHEMATIC ...]
 
 Without a schematic: those with variants in the KiCad sources' qa and demos. Files are read where they are.
-Only dates are left out of the comparison. JOBS sets how many run at once."""
+KICAD_SRC overrides the reference source tree. JOBS sets how many run at once.
+Compare every output, including Allegro device files, ignoring generated dates."""
 import concurrent.futures, difflib, os, re, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import bom_diff
 
 ROOT = Path(__file__).resolve().parents[2]
+SRC = Path(os.environ.get("KICAD_SRC") or ROOT / ".ref/Backplane_KiCad")
 KICAD = bom_diff.KICAD
 ENV = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "KICAD_RUNTIME": str(Path(KICAD).resolve().parents[1])}
 FORMATS = ["kicadsexpr", "kicadxml", "orcadpcb2", "pads", "cadstar", "allegro", "spice", "spicemodel"]
@@ -33,27 +35,38 @@ def names(schematic):
 def netlist(cli, schematic, variant, form, folder):
     dest = os.path.join(folder, "out")
     r = subprocess.run([cli, "sch", "export", "netlist", "--format", form, "--variant", variant, "-o", dest, schematic], capture_output=True, text=True, env=ENV, timeout=120)
-    text = open(dest, errors="replace").read() if os.path.exists(dest) else None
-    return r.returncode, text and DATE.sub("DATE", text)
+    root = Path(folder)
+    files = {f.relative_to(root).as_posix(): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+    if "out" in files:
+        text = files["out"].decode("utf-8", "surrogateescape")
+        files["out"] = DATE.sub("DATE", text).encode("utf-8", "surrogateescape")
+    return r.returncode, files
 
 
 def check(cli, schematic, variant, form, options):
     if form == "bom": return bom_diff.check(cli, schematic, ["--variant", variant, *options])
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-        want, got = netlist(KICAD, schematic, variant, form, a), netlist(cli, schematic, variant, form, b)
+        rc, want = netlist(KICAD, schematic, variant, form, a)
+        code, got = netlist(cli, schematic, variant, form, b)
+    if rc or code or not want.get("out") or not got.get("out"):
+        return "FAIL", f"exit {rc} / {code}, files {len(want)} / {len(got)}"
+    if want.keys() != got.keys():
+        return "FAIL", f"missing {sorted(want.keys() - got.keys())[:3]}, extra {sorted(got.keys() - want.keys())[:3]}"
     if want == got: return "SAME", ""
-    if want[1] is None or got[1] is None: return "FAIL", f"exit {want[0]} / {got[0]}"
-    d = [l.strip() for l in difflib.unified_diff(want[1].splitlines(), got[1].splitlines(), n=0, lineterm="") if l[:3] not in ("---", "+++") and l[:2] != "@@"]
-    return "FAIL", f"{len(d)} lines: " + " ".join(d[:4])[:300]
+    name = next(n for n in sorted(want) if want[n] != got[n])
+    x, y = (files[name].decode("utf-8", "replace").splitlines() for files in (want, got))
+    d = [l.strip() for l in difflib.unified_diff(x, y, n=0, lineterm="") if l[:3] not in ("---", "+++") and l[:2] != "@@"]
+    return "FAIL", f"{name}, {len(d)} lines: " + " ".join(d[:4])[:300]
 
 
 def main():
     cli, *files = sys.argv[1:]
     if not files:
         for top in ("qa", "demos"):
-            for f in sorted((ROOT / ".ref/Backplane_KiCad" / top).rglob("*.kicad_sch")):
+            for f in sorted((SRC / top).rglob("*.kicad_sch")):
                 if f.with_suffix(".kicad_pro").exists() and names(f): files.append(str(f))
     jobs = [(f, v, form, o) for f in files for v in names(f) + ["No such variant"] for form in ["bom", *FORMATS] for o in (TABLES if form == "bom" else [[]])]
+    jobs.extend((f, "all", form, []) for f in files for form in FORMATS)
     count = Counter()
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "5"))) as pool:
         for job, (state, why) in zip(jobs, pool.map(lambda j: check(cli, *j), jobs)):
