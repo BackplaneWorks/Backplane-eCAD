@@ -263,6 +263,8 @@ pub struct BoardPlot {
     error: i64
     /// The line width of the graphic drawn last, as its endings go by it.
     last_width: i64 = 0
+    /// Whether closed shapes have endings, too: KiCad keeps them for the ink of a graphic but does not plot them.
+    closed_ends: bool = false
     fab_pen: i64
     /// The faces used by the board that are installed, and whether it brings its own.
     faces: Set<str>
@@ -1328,7 +1330,7 @@ fn BoardPlot.strike(mut b: BoardPlot, mut c: Canvas, i: u64, raw: str, part: u64
 fn BoardPlot.shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, part: u64, layer: u64) fails { Unsupported } {
     b.outlined_shape(mut c, i, on, part, layer)?
     let form = b.d.name(i).to_owned()
-    if form.len() > 3 && b.has_endings(i) {
+    if form.len() > 3 && b.has_endings(i) && b.may_end(i, form[3..form.len()], part) {
         // What the graphic was drawn with stays set.
         for t in b.tips(i, form[3..form.len()], part, b.last_width)? { t.draw(mut c) }
     }
@@ -1346,7 +1348,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         b.boxed_text(mut c, i, part, layer)?
         return
     }
-    if kind == "table" || kind == "drill_chart" {
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
         b.table(mut c, i, part, layer)?
         if kind == "drill_chart" && part == NOWHERE { b.chart_marks(mut c, i)? }
         return
@@ -1393,7 +1395,7 @@ fn BoardPlot.outlined_shape(mut b: BoardPlot, mut c: Canvas, i: u64, on: Mask, p
         solid = false
     }
     b.last_width = width
-    let (first, last) = b.endings(i, form)?
+    let (first, last) = if b.may_end(i, form, part) { b.endings(i, form)? } else { (Ending {}, Ending {}) }
     let cuts = (first.depth(width), last.depth(width))
     if is_dashed(style) {
         for s in b.dashes(i, form, part, style, cuts)? { c.segment(s.a, s.b, width) }

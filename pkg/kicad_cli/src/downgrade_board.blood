@@ -732,8 +732,10 @@ priv fn Work.text_of(w: Work, t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree
     x
 }
 
-/// A footprint's shape, whose points KiCad 10 and before took back from the board.
+/// A footprint's shape, whose points KiCad 10 and before took back from the board. One just made there
+/// (`settled`) has come back already, and a second time could move a corner by a nanometre.
 priv fn Work.shape(w: Work, t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
+    if t.find("settled").is_some() { return w.plain(t.without(["settled"])) }
     let head = t.head()
     if f.square || !head.starts_with("fp_") || head == "fp_rect" || (head == "fp_text_box" && t.find("start") is .Some(_)) { return w.plain(t) }
     let out: Vec<kicad_sexpr.Tree> = []
@@ -808,10 +810,12 @@ priv fn new_words(s: str, v9: bool) -> bool {
 
 /// `src` for the older KiCad, or why this cannot do it. `project` is the text of its project file.
 /// With `omit`, what could only be approximated is left out.
-pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.board < "20260101"
     if new_words(src, v9) || new_words(project, v9) { fail kicad_cli.upgrade.NoUpgrade { what: "text the older version reads differently" } }
-    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? src, true, v9)?
+    // Filled before the upgrade, which drops numbers of the stackup that KiCad still shows.
+    let filled: Option<str> = if src.contains("(stackup_table") { kicad_plot.refreshed_charts(src, "", project) catch { kicad_plot.Unsupported { what } => fail refuse(what) } } else { .None }
+    let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9)?
     if v9 && src.contains("(embedded_files") {
         // KiCad 9 cannot read a file without contents, so KiCad stops there.
         let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
@@ -838,8 +842,6 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         let note = r.note.clone()
         if omit && !r.left_out.is_empty() { fate = .Drop; note = r.left_out.clone() }
         if fate is .Block { blocked = true }
-        // These need the outline of the thing itself.
-        if !blocked && !dry && fate is .Lower && has(["Live stackup tables", "Graphic line endings"], r.what) { fail kicad_cli.upgrade.NoUpgrade { what: "${r.what} in this file" } }
         if omit && r.what == "Knockout table cells" { fail kicad_cli.upgrade.NoUpgrade { what: "leaving out ${r.what}" } }
         losses.push(Loss { fate: fate, what: r.what.clone(), note: move note, count: count })
     }
@@ -848,6 +850,8 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     if now.tree.find("layers") is .Some(l) { for x in l.parts() { if x.parts().len() > 1 && x.parts()[1].text().ends_with(".Cu") { copper += 1 } } }
     let w = Work { v9: v9, copper: copper, omit: omit, gone: Map.new(), nets: Map.new(), sums: old_sums(now.tree)? }
     let gone: Map<str, Vec<str>> = Map.new()
+    if !omit && target.board < "20260818" && n.contains("Graphic line endings") { now.tree = flatten_endings(now.tree, project)? }
+    if !omit && n.contains("Live stackup tables") { now.tree = flatten_stack_tables(now.tree, mut gone) }
     if v9 && !omit && n.contains("Barcodes") { now.tree = flatten_codes(now.tree, project, mut gone)? }
     note_gone(now.tree, w, mut gone)
     if n.contains("Ellipse graphics") || (v9 && n.contains("Rounded rectangles")) {
@@ -981,13 +985,28 @@ test "a teardrop gets the id KiCad derives from its layer and outline" {
 }
 
 test "a board for KiCad 9 numbers its nets and says what is lost" {
-    let src = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0)) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-0000-0000-000000000009\")) (point (at 1 1) (size 1) (layer \"F.Fab\") (uuid \"00000000-0000-0000-0000-000000000001\")))"
-    let v9 = Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" }
-    let done = downgrade_board(src, "", v9, false, false)?
-    assert done.losses.len() > 0
-    let t = kicad_sexpr.tree(done.text)?
-    assert t.value("version", 0) == "20241229"
-    assert t.find("point") is .None
-    assert done.text.contains("(net 1 \"GND\")")
-    assert (t.find("segment") ?? .List([])).value("net", 0) == "1"
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (pad_to_mask_clearance 0)) (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-0000-0000-000000000009\")) (point (at 1 1) (size 1) (layer \"F.Fab\") (uuid \"00000000-0000-0000-0000-000000000001\")))"
+        let v9 = Target { name: "KiCad 9.0", id: "9.0", board: "20241229", sheet: "20250114" }
+        let done = downgrade_board(src, "", v9, false, false)?
+        assert done.losses.len() > 0
+        let t = kicad_sexpr.tree(done.text)?
+        assert t.value("version", 0) == "20241229"
+        assert t.find("point") is .None
+        assert done.text.contains("(net 1 \"GND\")")
+        assert (t.find("segment") ?? .List([])).value("net", 0) == "1"
+    }
+}
+
+test "a line with an arrow becomes KiCad's polygon, corner for corner" {
+    provide { std.sys.MemFs() } {
+        let src = r#"(kicad_pcb (version 20261030) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user)) (setup (pad_to_mask_clearance 0))
+            (gr_line (start 152 20) (end 156.16 14.943) (stroke (width 0.2) (type solid)) (end_shape arrow (length 1.5) (width 1.2)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-000000000001")))"#
+        let done = downgrade_board(src, "", Target { name: "KiCad 10.0", id: "10.0", board: "20260206", sheet: "20260306" }, false, false)?
+        let shape = kicad_sexpr.tree(done.text)?.find("gr_poly") ?? .List([])
+        let want = kicad_sexpr.tree("(pts (xy 155.67043 16.482585) (xy 155.284292 16.16494) (xy 152.077227 20.063529) (xy 152.06335 20.077375) (xy 152.028917 20.095728) (xy 151.990083 20.099507) (xy 151.952758 20.088138) (xy 151.922625 20.06335) (xy 151.904272 20.028917) (xy 151.900493 19.990083) (xy 151.911862 19.952758) (xy 151.922773 19.936471) (xy 155.129838 16.037882) (xy 154.743701 15.720237) (xy 156.16 14.943))")?
+        assert (shape.find("pts") ?? .List([])).pretty() == want.pretty()
+        assert shape.value("uuid", 0) == "00000000-0000-0000-0000-000000000001"
+        assert shape.find("end_shape").is_none() && shape.find("settled").is_none()
+    }
 }

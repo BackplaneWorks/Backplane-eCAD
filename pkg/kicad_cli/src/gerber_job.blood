@@ -262,14 +262,22 @@ fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], b
 }
 
 /// The stackup: the layers the board has, in order, with what the file says of each. Where the file leaves out
-/// one of them, or has no setup, KiCad gives no thickness.
+/// one of them, or has no setup, KiCad gives no thickness. It gives colours only where the file has just the layers
+/// of the board.
 fn job_stack(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel, listed: bool) {
     let rows = default_stack(board)
     let measured = listed
+    let colored = true
+    for s in board.stack {
+        let known = false
+        for r in rows { if r.layer == s.layer { known = true } }
+        if !known { colored = false }
+    }
     for r in mut rows {
         if board.stack.is_empty() { break }
         let found = false
         for s in board.stack { if s.layer == r.layer { found = true; r = s.clone(); break } }
+        if !found { colored = false }
         if !found && !r.layer.starts_with("dielectric ") { measured = false }
     }
     let full = board.stack.is_empty() == false
@@ -300,7 +308,7 @@ fn job_stack(mut out: std.bytes.Bytes, board: kicad_cli.model.BoardModel, listed
                 }
                 note = "Type: $label (from $a to $b)"
             }
-            if !sheet.color.is_empty() && sheet.color != "Not specified" { out.push_str(",\"Color\":${std.json.encode(job_color(sheet.color))}") }
+            if colored && !sheet.color.is_empty() && sheet.color != "Not specified" { out.push_str(",\"Color\":${std.json.encode(job_color(sheet.color))}") }
             if measured && (sheet.thickness != 0 || k > 0) { out.push_str(",\"Thickness\":${job_mm(sheet.thickness)}") }
             if (!sheet.material.is_empty() || k > 0) && sheet.material != "Not specified" {
                 out.push_str(",\"Material\":${std.json.encode(sheet.material)}")

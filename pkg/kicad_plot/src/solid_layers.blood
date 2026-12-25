@@ -158,10 +158,16 @@ fn BoardPlot.solid_item(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
     }
     if kind == "barcode" { return b.item_areas(t, part, layer, mut out)? }
     // Only graphics of the board itself have dashes and endings here.
-    if part == NOWHERE && (is_dashed(b.d.string(b.d.kid(i, "stroke"), "type")) || b.has_endings(i)) {
+    let dashed = is_dashed(b.d.string(b.d.kid(i, "stroke"), "type"))
+    if part == NOWHERE && !dashed && b.has_endings(i) && b.hatch_kind(i) is .None {
+        out.append(b.ended_ink(t, part)?)
+        return
+    }
+    if part == NOWHERE && (dashed || b.has_endings(i)) {
         let c = Canvas.new(1000000.0)
         c.dash_ratio = b.dash_ratio
         c.gap_ratio = b.gap_ratio
+        c.as_given = kind.ends_with("_curve")
         b.shape(mut c, i, t.on, part, layer)?
         b.areas(c, mut out)?
         return

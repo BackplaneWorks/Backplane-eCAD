@@ -25,6 +25,13 @@ fn BoardPlot.endings(b: BoardPlot, i: u64, form: str) -> (Ending, Ending) fails 
     (b.ending(i, "start_shape")?, b.ending(i, "end_shape")?)
 }
 
+// Whether a plot shows what stands at the ends of a graphic: not where it closes.
+fn BoardPlot.may_end(b: BoardPlot, i: u64, form: str, part: u64) -> bool {
+    if b.closed_ends { return true }
+    if form == "curve" { return if b.curve_of(i, part) is .Some(q) { !is_at(q.0, q.3) } else { true } }
+    form != "poly"
+}
+
 fn BoardPlot.has_endings(b: BoardPlot, i: u64) -> bool { b.d.kid(i, "start_shape") != NO_ENDING || b.d.kid(i, "end_shape") != NO_ENDING }
 
 fn BoardPlot.bow(b: BoardPlot, i: u64, part: u64) -> Bow {

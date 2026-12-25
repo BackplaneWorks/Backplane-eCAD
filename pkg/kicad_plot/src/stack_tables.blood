@@ -1,0 +1,77 @@
+/// Stackup tables as KiCad fills them in from the stackup: BuildStackupTableRows.
+namespace kicad_plot
+
+priv fn stack_column(id: str) -> Option<(str, str, bool)> {
+    let v: (str, str, bool) = match id {
+        "layer" => ("Layer Name", "left", true),
+        "type" => ("Type", "left", true),
+        "material" => ("Material", "left", true),
+        "thickness" => ("Thickness", "right", true),
+        "color" => ("Color", "left", true),
+        "epsilon_r" => ("Epsilon R", "right", true),
+        "loss_tangent" => ("Loss Tangent", "right", true),
+        _ => return .None,
+    }
+    .Some(v)
+}
+
+// A capital first and small letters after it.
+priv fn capital_first(s: str) -> str { if s.is_empty() { "" } else { "${s[0..1].upper()}${s[1..s.len()].lower()}" } }
+
+// As many of ten decimals as say something.
+priv fn plain_number(v: f64) -> str {
+    let t = fixed_text(v, 10)
+    while t.ends_with("0") { t = t[0..t.len() - 1].clone() }
+    if t.ends_with(".") { t[0..t.len() - 1].clone() } else { t }
+}
+
+/// The text of the stackup table `i` as it should be. None when it already says so.
+fn BoardPlot.stack_table_text(mut b: BoardPlot, i: u64) -> Option<str> fails { Unsupported } {
+    let columns = b.chart_columns(i, stack_column, ["layer", "type", "material", "thickness", "color", "epsilon_r", "loss_tangent"])
+    let (units, places) = b.table_measure(i)
+    let words = Reported { rows: [], sum: .None }
+    let above = ""
+    for line in b.stackup()?.lines {
+        if line.kind == .Copper { above = layer_title(line.layer ?? 0) }
+        for k in 0..line.plies.len() {
+            let p = line.plies[k].clone()
+            let name = if line.layer is .Some(l) { b.title_of(l) } else { "Dielectric ${line.number}${if line.plies.len() > 1 { " (${k + 1}/${line.plies.len()})" } else { "" }}" }
+            let cells: Vec<str> = []
+            for c in columns {
+                cells.push(match c.id {
+                    "layer" => name.clone(),
+                    "type" => capital_first(line.title),
+                    "material" => p.material.clone(),
+                    "thickness" => if line.kind == .Paste || line.kind == .Silk { "Not specified" } else { length_text(p.thickness, units, places) },
+                    "color" => p.color.clone(),
+                    "epsilon_r" => plain_number(p.epsilon),
+                    _ => plain_number(p.loss),
+                })
+            }
+            words.rows.push((if line.layer is .Some(l) { "L:${layer_title(l)}" } else { "D:$above:$k" }, move cells))
+        }
+    }
+    if b.says_already(i, columns, words) { return .None }
+    .Some(b.table_text(i, columns, words)?)
+}
+
+// PCB_GENERATED_TABLE::IsStale, the other way round.
+fn BoardPlot.says_already(b: BoardPlot, i: u64, columns: [ChartColumn], words: Reported) -> bool {
+    let cells = b.table_cells(i)
+    let across = columns.len()
+    if near(b.d.real(b.d.kid(i, "column_count"), 0)).to_u64() != across || cells.len() != across * (words.rows.len() + 1) { return false }
+    let keys: Map<u64, str> = Map.new()
+    let named = b.d.kid(i, "row_keys")
+    if named == MISSING { return false }
+    let j = named + 2
+    while j < b.d.n[named].after {
+        keys.insert(near(b.d.real(j, 0)).to_u64(), b.d.word(j, 1))
+        j = b.d.n[j].after
+    }
+    for col in 0..across { if b.d.said(cells[col], 0) != columns[col].heading { return false } }
+    for r in 0..words.rows.len() {
+        if (keys.lookup(r + 1) ?? "") != words.rows[r].0 { return false }
+        for col in 0..across { if b.d.said(cells[(r + 1) * across + col], 0) != words.rows[r].1[col] { return false } }
+    }
+    true
+}

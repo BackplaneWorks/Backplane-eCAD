@@ -82,14 +82,14 @@ def settled(lines):
 def board_order(lines):
     """Sort whole generated records within the same parent, keeping known IDs in order."""
     out = []
-    records = re.compile(r"^(\t{1,2})\((segment|via|arc|pad|fp_text|zone|gr_text|gr_line|gr_arc|gr_circle)\b")
+    records = re.compile(r"^(\t{1,2})\((segment|via|arc|pad|fp_text|zone|gr_text|gr_line|gr_arc|gr_circle|gr_poly|fp_poly)\b")
 
     def key(line):
         match = records.match(line)
         if match:
             indent, kind = match.groups()
             # Lines, circles and arcs share a single drawing order.
-            return indent, "shape" if kind in ("gr_line", "gr_arc", "gr_circle") else kind
+            return indent, "shape" if kind in ("gr_line", "gr_arc", "gr_circle", "gr_poly") else kind
 
     i = 0
     while i < len(lines):

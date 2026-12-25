@@ -91,7 +91,7 @@ priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
         if !is_list(x, "layer") { out.push(x.clone()); continue }
         if seen.lookup(x.arg(0)) is .Some(_) { fail NoUpgrade { what: "a stackup that lists ${x.arg(0)} twice" } }
         seen.insert(x.arg(0), true)
-        if !x.arg(0).starts_with("dielectric") { out.push(x.clone()); continue }
+        if !x.arg(0).starts_with("dielectric") { out.push(told_stuff(x)); continue }
         // Each dielectric can be a pile of sublayers.
         let layer: Vec<kicad_sexpr.Tree> = []
         let part: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("part")]
@@ -117,8 +117,15 @@ priv fn dielectric(part: [kicad_sexpr.Tree], first: bool, mut layer: Vec<kicad_s
     if t.find("epsilon_r") is .Some(_) {
         t = missing(t, ["layer", "type", "color", "thickness", "material", "epsilon_r"], [node("loss_tangent", "0.02"), node("spec_frequency", if first { "1000000000" } else { "0" }), node("dielectric_model", "constant")])
     }
-    let kept = t.items()
+    let kept = told_stuff(t).items()
     for i in 1..kept.len() { layer.push(kept[i].clone()) }
+}
+
+/// KiCad writes how a layer's material behaves only where it says what material that is.
+priv fn told_stuff(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out = t.clone()
+    for key in ["color", "material"] { if t.find(key).is_some() && !kicad_plot.is_told(t.value(key, 0)) { out = out.without([key.clone()]) } }
+    if out.find("material").is_some() { out } else { out.without(["epsilon_r", "loss_tangent", "spec_frequency", "dielectric_model"]) }
 }
 
 /// The layer table under KiCad's own numbers and in its own order, with the four layers every board has.
@@ -749,8 +756,8 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         }
         return if in_footprint { "1$layer${point(t, "at")}$turn$size$stroke$slant$flipped" } else { "1$layer$face\t$size$stroke$turn$slant$across$up$flipped${point(t, "at")}${kicad_sexpr.unquote(t.arg(0))}\t${t.value("uuid", 0)}" }
     }
-    let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, _ => 6 }
-    if rank == 6 { return "2$layer" }
+    let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, "ellipse" => 6, "ellipse_arc" => 7, _ => 8 }
+    if rank == 8 { return "2$layer" }
     let start = point(t, if kind == "circle" { "center" } else { "start" })
     let end = point(t, "end")
     let corners: u64 = 0
@@ -761,8 +768,36 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         if kind == "curve" && corners > 0 { start = all[0].clone(); end = all[corners - 1].clone() }
         for c in all { path.push(c) }
     }
+    if rank > 5 {
+        let turn = t.value("rotation_angle", 0)
+        let (major, minor) = (t.value("major_radius", 0), t.value("minor_radius", 0))
+        let (a, b) = kicad_plot.oval_ends(corner_at(t, "center"), nanometres(major), nanometres(minor), number(turn), number(t.value("start_angle", 0)), number(t.value("end_angle", 0)), rank == 7)
+        start = "${place_at(a.x)}${place_at(a.y)}"
+        end = "${place_at(b.x)}${place_at(b.y)}"
+        path = "${point(t, "center")}${place(major)}${place(minor)}${place(turn)}"
+    }
     let rest = "${wide(corners, 9)}$path${t.value("uuid", 0)}"
     if in_footprint { "0$layer$rank$start$end$rest" } else { "0$layer$start$end$rank$rest" }
+}
+
+/// Where KiCad puts an ellipse among the shapes of its footprint: by where its centre is on the board.
+priv fn oval_place(t: kicad_sexpr.Tree, stands: kicad_cli.downgrade.Frame) -> str {
+    let c = corner_at(t, "center")
+    let (x, y) = stands.out(c.x, c.y)
+    "0${layer_place(t)}${if t.is("fp_ellipse") { "6" } else { "7" }}${place_at(x)}${place_at(y)}${place(t.value("major_radius", 0))}${place(t.value("minor_radius", 0))}${place(t.value("rotation_angle", 0))}${place(t.value("start_angle", 0))}${place(t.value("end_angle", 0))}${t.value("uuid", 0)}"
+}
+
+/// `t` without what closed shapes say about their ends, which KiCad does not write.
+priv fn without_closed_ends(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x.is("footprint") { out.push(without_closed_ends(x)); continue }
+        let head = x.head()
+        let closed = (head.starts_with("gr_") || head.starts_with("fp_")) && (head.ends_with("_rect") || head.ends_with("_circle") || head.ends_with("_ellipse") || head.ends_with("_poly"))
+        if head.ends_with("_curve") { if x.find("pts") is .Some(p) { let q = p.parts(); closed = q.len() == 5 && q[1].arg(0) == q[4].arg(0) && q[1].arg(1) == q[4].arg(1) } }
+        out.push(if closed && (x.find("start_shape").is_some() || x.find("end_shape").is_some()) { x.without(["start_shape", "end_shape"]) } else { x.clone() })
+    }
+    .List(move out)
 }
 
 /// The corners KiCad has for an outline. It lays points along an arc, which starts on the point before if it can.
@@ -858,7 +893,7 @@ priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
     if t is .Atom(_) { return 0 }
     let head = t.head()
     if is_drawing(head) { return 2 }
-    match head { "footprint" => 1, "dimension" | "grid_item" | "drill_chart" | "drill_map" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
+    match head { "footprint" => 1, "dimension" | "grid_item" | "drill_chart" | "stackup_table" | "drill_map" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
 }
 
 /// Net chains keep their nets; KiCad finds their end pads again itself.
@@ -869,14 +904,16 @@ priv fn without_pads(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 /// Runs of footprints, drawings, pads and zones in the order KiCad saves them; everything else stays put.
-priv fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
+pub fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
+    let stands = kicad_cli.downgrade.frame_at("0", "0", "0")
+    if in_footprint { for x in items { if x.is("transform") { stands = kicad_cli.downgrade.frame_at(x.value("translate", 0), x.value("translate", 1), x.value("rotate", 0)) } } }
     let out: Vec<kicad_sexpr.Tree> = []
     let i: u64 = 0
     while i < items.len() {
         let kind = run_kind(items[i])
         if kind == 0 { out.push(taken(mut items, i)); i += 1; continue }
         let keys: Vec<str> = []
-        while i < items.len() && run_kind(items[i]) == kind { keys.push("${place_of(items[i], in_footprint)} ${wide(i, 9)}"); i += 1 }
+        while i < items.len() && run_kind(items[i]) == kind { keys.push("${if in_footprint && items[i].head().starts_with("fp_ellipse") { oval_place(items[i], stands) } else { place_of(items[i], in_footprint) }} ${wide(i, 9)}"); i += 1 }
         keys.sort()
         if kind == 3 { settle(mut keys) }
         for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
@@ -1060,14 +1097,14 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     if head == "gr_poly" { for i in 0..out.len() { if is_list(out[i], "pts") { out[i] = corners_once(out[i], false) } } }
     if head == "gr_bbox" { return kicad_sexpr.Tree.List(move out).without(["width"]) }
     if (head.starts_with("gr_") || head.starts_with("fp_")) && !head.contains("text") {
-        let rows = arranged(out, ["start", "mid", "center", "end", "radius", "pts", "stroke", "width", "fill", "start_shape", "end_shape", "locked", "layer", "layers", "solder_mask_margin", "net", "uuid", "tstamp"], [])
+        let rows = arranged(out, ["start", "mid", "center", "end", "radius", "major_radius", "minor_radius", "rotation_angle", "start_angle", "end_angle", "pts", "stroke", "width", "fill", "start_shape", "end_shape", "locked", "layer", "layers", "solder_mask_margin", "net", "uuid", "tstamp"], [])
         // A line without a width gets KiCad's own, a filled shape needs none.
         let shape: kicad_sexpr.Tree = upright(one_way(.List(move rows)))
         for end in ["start_shape", "end_shape"] { if shape.value(end, 0) == "none" { shape = shape.without([end.clone()]) } }
         if shape.find("stroke") is .Some(s) {
             if number(s.value("width", 0)) <= 0.0 { shape = shape.with("stroke", s.with("width", node("width", if shape.value("fill", 0) == "yes" { "0" } else { "0.1" }))) }
         }
-        return if head.ends_with("_rect") || head.ends_with("_circle") || head.ends_with("_poly") { missing(shape, ["start", "center", "end", "pts", "stroke", "width"], [node("fill", "no")]) } else { shape }
+        return if head.ends_with("_rect") || head.ends_with("_circle") || head.ends_with("_ellipse") || head.ends_with("_poly") { missing(shape, ["start", "center", "end", "major_radius", "minor_radius", "rotation_angle", "pts", "stroke", "width"], [node("fill", "no")]) } else { shape }
     }
     if head == "members" { return quoted_members(t) }
     if (head == "solder_mask_margin" || head == "solder_paste_margin" || head == "clearance") && out.len() == 2 { return node(head, within_reach(out[1].raw())) }
@@ -1129,10 +1166,11 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
 
 /// File upgrades can also resolve the project's drills and outline fonts.
 pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
-    if !src.contains("(drill_chart") && !src.contains("(render_cache") { return upgrade_board(src)? }
+    let tables = src.contains("(drill_chart") || src.contains("(stackup_table")
+    if !tables && !src.contains("(render_cache") { return upgrade_board(src)? }
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
-    let charts: Option<str> = if src.contains("(drill_chart") {
+    let charts: Option<str> = if tables {
         kicad_plot.refreshed_charts(src, path, pro) catch { kicad_plot.Unsupported { what } => fail NoUpgrade { what } }
     } else { .None }
     let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
@@ -1209,6 +1247,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false)
         read = .List(move rows)
     }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
+    if !lower && (src.contains("(start_shape") || src.contains("(end_shape")) { whole = without_closed_ends(whole) }
     if version < KICAD_9 && src.contains("(padstack") { fail NoUpgrade { what: "pads with a shape per layer from before KiCad 9" } }
     if !lower && !refreshed && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
     let tables: Map<str, bool> = Map.new()
@@ -1462,4 +1501,15 @@ test "bold outline text keeps its stroke and a pad's polygon does not end where 
     let pad = "(pad \"1\" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 0)) (width 0) (fill yes))))"
     let t = everywhere(kicad_sexpr.tree(pad) catch { _ => .List([]) }, true)
     assert !t.pretty().contains("(xy 1 1) (xy 0 0)")
+}
+
+test "parts of ellipses sort by where they start, and closed shapes lose their endings" {
+    let t = kicad_sexpr.tree(upgrade_board(r#"(kicad_pcb (version 20261030) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user)) (setup (pad_to_mask_clearance 0))
+        (gr_line (start 198 20) (end 199 20) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-000000000002"))
+        (gr_ellipse_arc (center 200 20) (major_radius 4) (minor_radius 2) (rotation_angle 0) (start_angle 180) (end_angle 270) (stroke (width 0.2) (type solid)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-000000000003"))
+        (gr_poly (pts (xy 1 1) (xy 2 1) (xy 2 2)) (stroke (width 0.2) (type solid)) (fill no) (start_shape arrow (length 1.5) (width 1.2)) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-000000000004")))"#)?)?
+    let heads = ""
+    for x in t.parts() { if x.head().starts_with("gr_") { heads = "$heads ${x.head()}" } }
+    assert heads == " gr_poly gr_ellipse_arc gr_line"
+    assert (t.find("gr_poly") ?? .List([])).find("start_shape").is_none()
 }

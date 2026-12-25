@@ -248,9 +248,10 @@ fn BoardPlot.edged(mut b: BoardPlot, mut out: Canvas, t: Thing, part: u64, layer
     let dashed = is_dashed(b.d.string(b.d.kid(i, "stroke"), "type"))
     let box = kind == "gr_rect" || kind == "fp_rect"
     let poly = kind == "gr_poly" || kind == "fp_poly"
-    if kind == "drill_chart" && part == NO_PLACE {
+    if (kind == "drill_chart" || kind == "stackup_table") && part == NO_PLACE {
         b.table(mut c, i, part, layer)?
         b.sides(c, mut out, false, false)?
+        if kind == "stackup_table" { return }
         let marks = b.fresh()
         b.chart_marks(mut marks, i)?
         b.plain(marks, mut out)?
@@ -431,6 +432,10 @@ fn BoardPlot.areas(mut b: BoardPlot, c: Canvas, mut out: PolySet, least: i64 = 0
         let pen = op.pen.width
         match op.shape {
             .Path(pts) => for k in 1..pts.len() { out.oval(pts[k - 1], pts[k], pen, b.error, least) },
+            .Bezier(p, q, r, s) => {
+                let pts = curve_points(p, q, r, s, b.error)
+                for k in 1..pts.len() { out.oval(P { x: near(pts[k - 1].x), y: near(pts[k - 1].y) }, P { x: near(pts[k].x), y: near(pts[k].y) }, pen, b.error, least) }
+            }
             .Circle(at, d) => if op.fill { out.circle(at, d / 2, b.error, least) } else { out.hoop(at, d / 2, pen, b.error, true) },
             .Arc(at, r, start, sweep) => {
                 let o = P { x: near(at.x), y: near(at.y) }
@@ -495,7 +500,7 @@ fn BoardPlot.item_areas(mut b: BoardPlot, t: Thing, part: u64, layer: u64, mut o
         if words != NO_PLACE { b.text_areas(words, b.dimension_text(t.node), NO_PLACE, layer, mut out)? }
         return
     }
-    if kind == "table" || kind == "drill_chart" || kind == "target" || kind == "barcode" {
+    if kind == "table" || kind == "drill_chart" || kind == "stackup_table" || kind == "target" || kind == "barcode" {
         let c = Canvas.new(1000000.0)
         c.dash_ratio = b.dash_ratio
         c.gap_ratio = b.gap_ratio
