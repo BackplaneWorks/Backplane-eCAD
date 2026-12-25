@@ -526,14 +526,11 @@ impl KicadBloodPane {
         });
         let (theme, project) = (self.theme, self.project.read(cx).project().map(|p| p.file.clone()));
         let (mils, grid) = (self.ui.status_bar.use_mils, self.ui.status_bar.grid_style);
-        let small = self.pane_width.get() < 2. * INSPECTOR_WIDTH;
         self.group.put(self.id(), down, Leaf::Editor(pane.clone()), cx);
         pane.update(cx, |pane, cx| {
             pane.set_theme(theme, cx);
             pane.ui.status_bar.use_mils = mils;
             pane.ui.status_bar.grid_style = grid;
-            // Half a pane has little room for a tree beside the drawing.
-            pane.hierarchy.sidebar_open = !small;
             if let Some(file) = project {
                 pane.project.update(cx, |p, cx| p.load(file, cx));
             }
