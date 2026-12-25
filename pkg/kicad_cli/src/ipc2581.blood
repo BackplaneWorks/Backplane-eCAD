@@ -28,6 +28,8 @@ pub struct Ipc2581Config {
     pub structure: pcbnew.structure.Structure = pcbnew.structure.Structure {}
     /// When the file is made, as in `2026-12-25T17:00:37`.
     pub when: str = "2026-01-01T00:00:00"
+    /// The layers its project does not show, whose references and values do not count in the box of a part.
+    pub hidden: Set<str> = Set.new()
 }
 
 @derive(Copy)
@@ -664,6 +666,7 @@ pub fn extract_edge_loops(whole: kicad_cli.model.BoardModel) -> Vec<Vec<kicad_cl
 }
 
 priv struct Dicts {
+    hidden: Set<str> = Set.new()
     // What to tell the person about the board, in turn.
     told: Vec<str> = []
     // Whether sets name the part they belong to, and pins theirs.
@@ -2327,9 +2330,10 @@ priv fn has_ring(board: kicad_cli.model.BoardModel, v: kicad_cli.model.Via, laye
 /// middle is central. Texts and shown fields count by their boxes.
 priv fn pin_one(d: Dicts, fp: kicad_cli.model.Footprint) -> (str, str) {
     let first = fp.pads.len()
-    for i in 0..fp.pads.len() {
-        if fp.pads[i].kind == "np_thru_hole" { continue }
-        match fp.pads[i].num { "1" | "A1" | "A" | "a1" | "a" => { first = i; break }, _ => {} }
+    // The names a first pin goes by, the likeliest first.
+    for known in ["1", "A1", "A", "a", "a1", "Anode", "ANODE"] {
+        for i in 0..fp.pads.len() { if fp.pads[i].num == known && fp.pads[i].kind != "np_thru_hole" { first = i; break } }
+        if first < fp.pads.len() { break }
     }
     if first == fp.pads.len() { return ("UNKNOWN", "OTHER") }
     let name = fp.pads[first].num.clone()
@@ -2344,8 +2348,8 @@ priv fn pin_one(d: Dicts, fp: kicad_cli.model.Footprint) -> (str, str) {
     let texts = fp.texts.clone()
     for t in fp.blanks { texts.push(t.clone()) }
     for t in texts {
-        // A field on a layer the board doesn't have is not seen.
-        if t.is_field && d.labels.lookup(canon_layer(t.layer)) is .None { continue }
+        // A field on a layer that is hidden, or not in the board, is not seen.
+        if t.is_field && (d.hidden.contains(t.layer) || d.labels.lookup(canon_layer(t.layer)) is .None) { continue }
         let txt = t.text.replace(r#"${REFERENCE}"#, fp.shown_ref).replace(r#"${VALUE}"#, fp.value)
         if txt.is_empty() {
             let one = t.clone(); one.size_x_nm = 0
@@ -3319,6 +3323,7 @@ pub fn export_ipc2581_told(input: kicad_cli.model.BoardModel, opts: Ipc2581Confi
     let dicts = dicts_new()
     dicts.has = has.clone()
     dicts.rev_b = opts.rev_b
+    dicts.hidden = opts.hidden.clone()
     dicts.include_refdes = opts.include_refdes && has.contains("A")
     dicts.pin_refs = (opts.rev_b || opts.include_refdes) && has.contains(if opts.rev_b { "A" } else { "B" })
 

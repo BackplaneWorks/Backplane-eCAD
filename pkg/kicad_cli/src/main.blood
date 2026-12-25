@@ -1088,7 +1088,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                     part: ipc_words.lookup("--bom-col-int-id") ?? "", mpn: ipc_words.lookup("--bom-col-mfg-pn") ?? "", maker: ipc_words.lookup("--bom-col-mfg") ?? ""
                     dist_pn: ipc_words.lookup("--bom-col-dist-pn") ?? "", dist: ipc_words.lookup("--bom-col-dist") ?? ""
                 },
-                when: kicad_cli.drill.creation_date()[0..19].clone()
+                when: kicad_cli.drill.creation_date()[0..19].clone(), hidden: kicad_cli.odb.hidden_layers(input_path, board)
                 bom_rev: if ipc_rev.is_empty() { kicad_cli.ipc2581.read_pro_bom_rev(input_path) } else { ipc_rev.clone() },
             }
             let told: Vec<str> = []

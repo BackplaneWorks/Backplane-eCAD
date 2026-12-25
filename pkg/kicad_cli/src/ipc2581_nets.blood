@@ -183,3 +183,23 @@ test "ipc2581 says what is wrong with the board" {
     let _ = export_ipc2581_told(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Config { sections: "KBCA" }, mut quiet)
     assert quiet.is_empty()
 }
+
+priv fn first_pin(pads: str, hidden: Set<str>) -> str {
+    let pcb = "(kicad_pcb (version 20261031) (general (thickness 1.6))
+        (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user))
+        (footprint \"T:P\" (layer \"F.Cu\") (at 5 5)
+            (property \"Reference\" \"R1\" (at 0 6) (layer \"F.SilkS\") (effects (font (size 1 1) (thickness 0.15)))) $pads))"
+    let xml = flat(export_ipc2581_with_config(kicad_cli.model.parse_board(pcb, "t"), Ipc2581Config { hidden: hidden.clone() }))
+    let at = xml.find("pinOne=") ?? return ""
+    xml[at..at + (xml[at..xml.len()].find(">") ?? 0)].clone()
+}
+
+test "ipc2581 finds the first pin and where it lies" {
+    let two = "(pad \"1\" smd rect (at -2 0) (size 1 1) (layers \"F.Cu\")) (pad \"2\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\"))"
+    // The reference below the pads makes the box taller, unless its layer is hidden.
+    assert first_pin(two, Set.new()) == "pinOne=\"1\" pinOneOrientation=\"UPPER_LEFT\""
+    let hidden: Set<str> = Set.new(); hidden.insert("F.SilkS")
+    assert first_pin(two, hidden) == "pinOne=\"1\" pinOneOrientation=\"LEFT\""
+    assert first_pin("(pad \"A1\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\")) $two", Set.new()).starts_with("pinOne=\"1\"")
+    assert first_pin("(pad \"K\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\")) (pad \"Anode\" smd rect (at -2 0) (size 1 1) (layers \"F.Cu\"))", Set.new()).starts_with("pinOne=\"Anode\" pinOneOrientation=\"OTHER\"")
+}
