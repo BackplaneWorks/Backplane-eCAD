@@ -1498,7 +1498,9 @@ priv fn package_key(fp: kicad_cli.model.Footprint, copper: i64) -> str {
         art.push("B ${c.width_nm} ${c.style} ${ends_key(fp, c.pts[0].x, c.pts[0].y, c.pts[3].x, c.pts[3].y)} ${p.x} ${p.y} ${q.x} ${q.y}")
     }
     for r in fp.rects {
-        art.push("R ${r.width_nm} ${r.style} ${r.fill} ${r.hatch} ${r.radius_nm} ${ends_key(fp, r.x1, r.y1, r.x2, r.y2)}")
+        // It is the same whichever of its corners the file starts from.
+        let (p, q) = (fp_local_pt(fp, r.x1, r.y1), fp_local_pt(fp, r.x2, r.y2))
+        art.push("R ${r.width_nm} ${r.style} ${r.fill} ${r.hatch} ${r.radius_nm} ${std.num.min(p.x, q.x)} ${std.num.min(p.y, q.y)} ${std.num.max(p.x, q.x)} ${std.num.max(p.y, q.y)}")
     }
     for poly in fp.polys {
         let row = std.bytes.Bytes.new()
@@ -3596,4 +3598,13 @@ priv fn test_square(x: i64, y: i64, size: i64) -> Vec<kicad_plot.P> {
 test "overlapping cutouts do not make a board of several" {
     assert !kicad_cli.ipc2581.apart([test_square(0, 0, 100), test_square(10, 10, 20), test_square(20, 20, 20)])
     assert kicad_cli.ipc2581.apart([test_square(0, 0, 100), test_square(200, 0, 50)])
+}
+
+priv fn boxed_part(corners: str) -> str { "(footprint \"B\" (layer \"F.Cu\") (at 5 5 90) (fp_rect $corners (stroke (width 0.05) (type solid)) (fill no) (layer \"F.CrtYd\")))" }
+
+test "a rectangle may start from any corner in one package" {
+    let board = kicad_cli.model.parse_board("(kicad_pcb (version 20240101) ${boxed_part("(start -3 -2) (end 3 2)")} ${boxed_part("(start 3 -2) (end -3 2)")} ${boxed_part("(start -3 2) (end 3 -2)")} ${boxed_part("(start -3 -2) (end 3 1)")})", "test")
+    let keys: Vec<str> = []
+    for fp in board.footprints { keys.push(package_key(fp, 2)) }
+    assert keys[0] == keys[1] && keys[0] == keys[2] && keys[0] != keys[3]
 }
