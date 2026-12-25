@@ -1072,6 +1072,230 @@ pub fn solve_wavelength(freq_mhz: f64, er: f64, ur: f64) -> Option<WavelengthRes
     })
 }
 
+// ---- 9. Cable Size (KiCad panel_cable_size.cpp) & Galvanic Corrosion (panel_galvanic_corrosion.cpp)
+
+pub const VACUUM_PERMEABILITY: f64 = 1.256_637e-6;
+
+/// Exact KiCad `panel_cable_size.cpp` AWG0000..AWG30 wire table `(name, radius_m)`.
+pub const AWG_TABLE: &[(&str, f64)] = &[
+    ("AWG0000", 0.005842),
+    ("AWG000", 0.00520192),
+    ("AWG00", 0.00463296),
+    ("AWG0", 0.00412623),
+    ("AWG1", 0.00367411),
+    ("AWG2", 0.00327152),
+    ("AWG3", 0.00291338),
+    ("AWG4", 0.00259461),
+    ("AWG5", 0.00231013),
+    ("AWG6", 0.00205740),
+    ("AWG7", 0.00183261),
+    ("AWG8", 0.00163195),
+    ("AWG9", 0.00145288),
+    ("AWG10", 0.00129413),
+    ("AWG11", 0.00115189),
+    ("AWG12", 0.00102616),
+    ("AWG13", 0.0009144),
+    ("AWG14", 0.00081407),
+    ("AWG15", 0.00072517),
+    ("AWG16", 0.00064516),
+    ("AWG17", 0.00057531),
+    ("AWG18", 0.00051181),
+    ("AWG19", 0.00045593),
+    ("AWG20", 0.0004046),
+    ("AWG21", 0.00036195),
+    ("AWG22", 0.00032258),
+    ("AWG23", 0.00028702),
+    ("AWG24", 0.00025527),
+    ("AWG25", 0.00022773),
+    ("AWG26", 0.00020193),
+    ("AWG27", 0.00018034),
+    ("AWG28", 0.00016002),
+    ("AWG29", 0.00014351),
+    ("AWG30", 0.000127),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CableMaterial {
+    Copper,
+    Aluminum,
+    Silver,
+    Gold,
+}
+
+impl CableMaterial {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copper => "Copper",
+            Self::Aluminum => "Aluminum",
+            Self::Silver => "Silver",
+            Self::Gold => "Gold",
+        }
+    }
+    /// Reference resistivity at 20 °C (Ω·m) and thermal coefficient (/°C), matching KiCad.
+    pub fn props(self) -> (f64, f64) {
+        match self {
+            Self::Copper => (1.72e-8, 3.93e-3),
+            Self::Aluminum => (2.65e-8, 4.29e-3),
+            Self::Silver => (1.59e-8, 3.80e-3),
+            Self::Gold => (2.44e-8, 3.40e-3),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CableSizeResult {
+    pub area_mm2: f64,
+    pub resistivity_ohm_m: f64,
+    pub linear_resistance_ohm_per_m: f64,
+    pub max_freq_hz: f64,
+    pub ampacity_a: f64,
+    pub dc_resistance_ohm: f64,
+    pub voltage_drop_v: f64,
+    pub power_loss_w: f64,
+}
+
+/// Exact KiCad `PANEL_CABLE_SIZE::updateAll` formulas (`panel_cable_size.cpp:544-570`).
+pub fn solve_cable_size(
+    diameter_mm: f64,
+    temp_c: f64,
+    current_a: f64,
+    length_m: f64,
+    amp_density_a_per_mm2: f64,
+    material: CableMaterial,
+) -> Option<CableSizeResult> {
+    if !diameter_mm.is_finite()
+        || !temp_c.is_finite()
+        || !current_a.is_finite()
+        || !length_m.is_finite()
+        || !amp_density_a_per_mm2.is_finite()
+        || diameter_mm <= 0.0
+        || current_a < 0.0
+        || length_m < 0.0
+        || amp_density_a_per_mm2 <= 0.0
+    {
+        return None;
+    }
+    let (rho_ref, alpha) = material.props();
+    let rho = rho_ref * (1.0 + alpha * (temp_c - 20.0));
+    if !rho.is_finite() || rho <= 0.0 {
+        return None;
+    }
+    let r_m = (diameter_mm * 1e-3) * 0.5;
+    let area_m2 = std::f64::consts::PI * r_m * r_m;
+    let area_mm2 = area_m2 * 1e6;
+    let linear_resistance_ohm_per_m = rho / area_m2;
+    let max_freq_hz = rho / (area_m2 * VACUUM_PERMEABILITY);
+    let ampacity_a = area_mm2 * amp_density_a_per_mm2;
+    let dc_resistance_ohm = linear_resistance_ohm_per_m * length_m;
+    let voltage_drop_v = dc_resistance_ohm * current_a;
+    let power_loss_w = voltage_drop_v * current_a;
+    Some(CableSizeResult {
+        area_mm2,
+        resistivity_ohm_m: rho,
+        linear_resistance_ohm_per_m,
+        max_freq_hz,
+        ampacity_a,
+        dc_resistance_ohm,
+        voltage_drop_v,
+        power_loss_w,
+    })
+}
+
+/// Exact KiCad `panel_galvanic_corrosion.cpp` 36-entry MIL-STD-889D / NASA-STD-6012 galvanic series
+/// `(name, symbol, potential_v_vs_cu)`.
+pub const GALVANIC_METALS: &[(&str, &str, f64)] = &[
+    ("Rhodium", "Rh", -0.60),
+    ("Platinum", "Pt", -0.57),
+    ("Palladium", "Pd", -0.50),
+    ("Gold", "Au", -0.44),
+    ("Stainless steel 316L", "316L", -0.35),
+    ("Inconel", "Inconel", -0.35),
+    ("Indium", "In", -0.34),
+    ("Titanium, passive", "Ti", -0.32),
+    ("Stainless steel 18-9", "18-9 SS", -0.32),
+    ("Silver", "Ag", -0.22),
+    ("Mercury", "Hg", -0.22),
+    ("ENEPIG (Ni/Pd/Au)", "ENEPIG", -0.18),
+    ("ENIG (Ni/Au)", "ENIG", -0.15),
+    ("Nickel", "Ni", -0.14),
+    ("Carbon (Graphitic)", "C", -0.10),
+    ("Copper", "Cu", 0.00),
+    ("Copper-Aluminium", "CuAl10", 0.03),
+    ("Brass", "CuZn39Pb", 0.08),
+    ("Beryllium copper", "CuBe2", 0.15),
+    ("Lead-free Solder", "SAC305", 0.15),
+    ("Phosphor bronze", "CuSnP", 0.15),
+    ("Bronze", "CuSn12", 0.20),
+    ("Tin-Nickel (Sn/Ni)", "SnNi", 0.21),
+    ("Solder 63/37 (Eutectic)", "Sn63Pb37", 0.21),
+    ("Solder 60/40 (Leaded)", "Sn60Pb40", 0.22),
+    ("Tin", "Sn", 0.23),
+    ("Lead", "Pb", 0.27),
+    ("2xxx series Al alloy", "AlCu4Mg", 0.37),
+    ("Cast iron", "Fe-C-Si", 0.38),
+    ("Carbon steel", "Fe-C", 0.43),
+    ("Aluminium, chromated", "Al-Chromate", 0.50),
+    ("Aluminium, pure, passive", "Al", 0.52),
+    ("Cadmium", "Cd", 0.53),
+    ("Iron", "Fe", 0.535),
+    ("Chrome, passive", "Cr", 0.63),
+    ("Zinc", "Zn", 0.83),
+    ("Steel, zinc-plated", "Fe-Zn", 0.83),
+    ("Manganese", "Mn", 0.90),
+    ("Magnesium", "Mg", 1.38),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalvanicRating {
+    HarshSafe,
+    NormalSafe,
+    ControlledOnly,
+    HighRisk,
+}
+
+impl GalvanicRating {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HarshSafe => "Safe for harsh / marine environments (<= 0.15 V)",
+            Self::NormalSafe => "Safe for normal outdoor / humid environments (<= 0.25 V)",
+            Self::ControlledOnly => "Controlled indoor environments only (<= 0.50 V)",
+            Self::HighRisk => "High galvanic corrosion risk (> 0.50 V)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GalvanicResult {
+    pub delta_v: f64,
+    pub rating: GalvanicRating,
+    /// Index of the more anodic (corroding) metal, or `None` when potentials are equal.
+    pub anode_idx: Option<usize>,
+}
+
+pub fn solve_galvanic_corrosion(idx_a: usize, idx_b: usize) -> Option<GalvanicResult> {
+    let (_, _, pa) = *GALVANIC_METALS.get(idx_a)?;
+    let (_, _, pb) = *GALVANIC_METALS.get(idx_b)?;
+    let delta_v = (pa - pb).abs();
+    let rating = if delta_v <= 0.15 + 1e-9 {
+        GalvanicRating::HarshSafe
+    } else if delta_v <= 0.25 + 1e-9 {
+        GalvanicRating::NormalSafe
+    } else if delta_v <= 0.50 + 1e-9 {
+        GalvanicRating::ControlledOnly
+    } else {
+        GalvanicRating::HighRisk
+    };
+    // In KiCad's table, more positive values are more anodic (less noble, corrode first).
+    let anode_idx = if (pa - pb).abs() < 1e-9 {
+        None
+    } else if pa > pb {
+        Some(idx_a)
+    } else {
+        Some(idx_b)
+    };
+    Some(GalvanicResult { delta_v, rating, anode_idx })
+}
+
 // ---- GPUI Interactive PCB Calculator View
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,10 +1308,11 @@ pub enum CalcTab {
     ColorCode,
     BoardClass,
     PthWavelength,
+    CableGalvanic,
 }
 
 impl CalcTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::TrackWidth,
         Self::Transline,
         Self::ViaSize,
@@ -1096,6 +1321,7 @@ impl CalcTab {
         Self::ColorCode,
         Self::BoardClass,
         Self::PthWavelength,
+        Self::CableGalvanic,
     ];
 
     fn label(self) -> &'static str {
@@ -1108,6 +1334,7 @@ impl CalcTab {
             Self::ColorCode => "Color Code",
             Self::BoardClass => "Board Class",
             Self::PthWavelength => "PTH / λ",
+            Self::CableGalvanic => "Cable / Galvanic",
         }
     }
 }
@@ -1161,6 +1388,12 @@ enum FieldId {
     WlFreqMhz,
     WlEr,
     WlUr,
+    // Cable Size
+    CableDiam,
+    CableTemp,
+    CableCurrent,
+    CableLength,
+    CableDensity,
 }
 
 pub struct PcbCalculatorView {
@@ -1244,6 +1477,17 @@ pub struct PcbCalculatorView {
     wl_freq_mhz: String,
     wl_er: String,
     wl_ur: String,
+
+    // Cable Size & Galvanic Corrosion inputs
+    cable_awg: Option<usize>,
+    cable_mat: CableMaterial,
+    cable_diam_mm: String,
+    cable_temp_c: String,
+    cable_current_a: String,
+    cable_length_m: String,
+    cable_density: String,
+    galv_a: usize,
+    galv_b: usize,
 }
 
 impl Focusable for PcbCalculatorView {
@@ -1324,6 +1568,16 @@ impl PcbCalculatorView {
             wl_freq_mhz: "1000.0".into(),
             wl_er: "4.5".into(),
             wl_ur: "1.0".into(),
+
+            cable_awg: Some(21), // AWG18 (1.02362 mm)
+            cable_mat: CableMaterial::Copper,
+            cable_diam_mm: format!("{:.5}", AWG_TABLE[21].1 * 2000.0),
+            cable_temp_c: "20.0".into(),
+            cable_current_a: "1.0".into(),
+            cable_length_m: "1.0".into(),
+            cable_density: "3.0".into(),
+            galv_a: 15, // Copper (0.00 V)
+            galv_b: 12, // ENIG (-0.15 V)
         }
     }
 
@@ -1373,6 +1627,11 @@ impl PcbCalculatorView {
             FieldId::WlFreqMhz => &mut self.wl_freq_mhz,
             FieldId::WlEr => &mut self.wl_er,
             FieldId::WlUr => &mut self.wl_ur,
+            FieldId::CableDiam => &mut self.cable_diam_mm,
+            FieldId::CableTemp => &mut self.cable_temp_c,
+            FieldId::CableCurrent => &mut self.cable_current_a,
+            FieldId::CableLength => &mut self.cable_length_m,
+            FieldId::CableDensity => &mut self.cable_density,
         }
     }
 
@@ -1389,6 +1648,9 @@ impl PcbCalculatorView {
     }
     fn store(&mut self) {
         if let Some(field) = self.active_field {
+            if field == FieldId::CableDiam {
+                self.cable_awg = None;
+            }
             *self.field_mut(field) = self.edit.text.clone();
         }
     }
@@ -2388,6 +2650,300 @@ impl Render for PcbCalculatorView {
                             .child("Enter positive frequency, εr, and μr"),
                     })
             }
+            CalcTab::CableGalvanic => {
+                let cable = parse_f64_opt(&self.cable_diam_mm)
+                    .zip(parse_f64_opt(&self.cable_temp_c))
+                    .zip(parse_f64_opt(&self.cable_current_a))
+                    .zip(parse_f64_opt(&self.cable_length_m))
+                    .zip(parse_f64_opt(&self.cable_density))
+                    .and_then(|((((d, tc), i), l), den)| {
+                        solve_cable_size(d, tc, i, l, den, self.cable_mat)
+                    });
+                let galv = solve_galvanic_corrosion(self.galv_a, self.galv_b);
+                let awg_idx = self.cable_awg;
+                let awg_label = awg_idx.map_or("Custom", |idx| AWG_TABLE[idx].0);
+                let (ma_name, ma_sym, ma_v) = GALVANIC_METALS[self.galv_a];
+                let (mb_name, mb_sym, mb_v) = GALVANIC_METALS[self.galv_b];
+                let n_galv = GALVANIC_METALS.len();
+                let n_awg = AWG_TABLE.len();
+                let quick_metals: &[usize] = &[3, 12, 15, 19, 23, 25, 13, 31, 4, 35];
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("CABLE SIZE (AWG / SKIN DEPTH / VOLTAGE DROP)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .children([
+                                CableMaterial::Copper,
+                                CableMaterial::Aluminum,
+                                CableMaterial::Silver,
+                                CableMaterial::Gold,
+                            ].into_iter().map(|mat| {
+                                let sel = self.cable_mat == mat;
+                                div()
+                                    .id(mat.label())
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(mat.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.cable_mat = mat;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                div()
+                                    .id("cable-awg-prev")
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(t.raise())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .child("<")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this.cable_awg.map_or(21, |i| i.saturating_sub(1));
+                                        this.cable_awg = Some(next);
+                                        this.cable_diam_mm = format!("{:.5}", AWG_TABLE[next].1 * 2000.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .bg(t.bg())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .text_color(t.text())
+                                    .child(awg_label),
+                            )
+                            .child(
+                                div()
+                                    .id("cable-awg-next")
+                                    .px_2()
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(t.raise())
+                                    .border_1()
+                                    .border_color(t.line())
+                                    .text_size(px(10.))
+                                    .child(">")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this.cable_awg.map_or(21, |i| (i + 1).min(n_awg - 1));
+                                        this.cable_awg = Some(next);
+                                        this.cable_diam_mm = format!("{:.5}", AWG_TABLE[next].1 * 2000.0);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(input_row("cable-diam", FieldId::CableDiam, "Conductor diameter", &self.cable_diam_mm, "mm", cx))
+                    .child(input_row("cable-temp", FieldId::CableTemp, "Conductor temp", &self.cable_temp_c, "°C", cx))
+                    .child(input_row("cable-curr", FieldId::CableCurrent, "Current", &self.cable_current_a, "A", cx))
+                    .child(input_row("cable-len", FieldId::CableLength, "Length", &self.cable_length_m, "m", cx))
+                    .child(input_row("cable-dens", FieldId::CableDensity, "Current density", &self.cable_density, "A/mm²", cx))
+                    .child(match cable {
+                        Some(r) => {
+                            let fmax = if r.max_freq_hz >= 1e6 {
+                                format!("{:.3} MHz", r.max_freq_hz / 1e6)
+                            } else if r.max_freq_hz >= 1e3 {
+                                format!("{:.3} kHz", r.max_freq_hz / 1e3)
+                            } else {
+                                format!("{:.2} Hz", r.max_freq_hz)
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(result_row("Cross-section", format!("{:.4} mm²", r.area_mm2)))
+                                .child(result_row("Linear resistance", format!("{}/m", fmt_ohm(r.linear_resistance_ohm_per_m))))
+                                .child(result_row("Max freq (skin=r)", fmax))
+                                .child(result_row("Ampacity", format!("{:.2} A", r.ampacity_a)))
+                                .child(result_row("DC resistance", fmt_ohm(r.dc_resistance_ohm)))
+                                .child(result_row("Voltage drop", format!("{:.4} V ({:.2} mV)", r.voltage_drop_v, r.voltage_drop_v * 1e3)))
+                                .child(result_row("Power loss", format!("{:.4} W ({:.2} mW)", r.power_loss_w, r.power_loss_w * 1e3)))
+                        }
+                        None => div()
+                            .text_size(px(11.))
+                            .text_color(t.warn())
+                            .child("Enter positive diameter/density, non-negative current/length, and valid temperature"),
+                    })
+                    .child(div().h(px(6.)))
+                    .child(div().text_size(px(10.)).text_color(t.faint()).child("GALVANIC CORROSION (MIL-STD-889D / NASA-STD-6012)"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(t.dim()).child("Metal A"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("galv-a-prev")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child("<")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_a = (this.galv_a + n_galv - 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .bg(t.bg())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(format!("{ma_name} ({ma_sym}, {ma_v:+.2} V)")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("galv-a-next")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(">")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_a = (this.galv_a + 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(11.)).text_color(t.dim()).child("Metal B"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("galv-b-prev")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child("<")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_b = (this.galv_b + n_galv - 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.))
+                                            .bg(t.bg())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(format!("{mb_name} ({mb_sym}, {mb_v:+.2} V)")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("galv-b-next")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .cursor_pointer()
+                                            .bg(t.raise())
+                                            .border_1()
+                                            .border_color(t.line())
+                                            .text_size(px(10.))
+                                            .child(">")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.galv_b = (this.galv_b + 1) % n_galv;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(quick_metals.iter().copied().map(|idx| {
+                                let (_, sym, _) = GALVANIC_METALS[idx];
+                                let sel = self.galv_b == idx;
+                                div()
+                                    .id(("galv-q", idx))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(9.))
+                                    .child(sym)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.galv_b = idx;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .when_some(galv, |d, r| {
+                        let col = match r.rating {
+                            GalvanicRating::HarshSafe => t.ok(),
+                            GalvanicRating::NormalSafe => t.accent(),
+                            GalvanicRating::ControlledOnly => t.warn(),
+                            GalvanicRating::HighRisk => t.danger(),
+                        };
+                        let anode_text = match r.anode_idx {
+                            Some(i) => format!("{} ({})", GALVANIC_METALS[i].0, GALVANIC_METALS[i].1),
+                            None => "None (equal potential)".into(),
+                        };
+                        d.child(result_row("Potential ΔV", format!("{:.3} V", r.delta_v)))
+                            .child(result_row("Anode (corrodes)", anode_text))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(t.bg())
+                                    .border_1()
+                                    .border_color(col)
+                                    .text_size(px(10.))
+                                    .text_color(col)
+                                    .child(r.rating.label()),
+                            )
+                    })
+            }
         };
         self.order = order.into_inner();
 
@@ -2752,5 +3308,46 @@ mod tests {
         assert!((wl.lambda_med_mm - 149.896_229).abs() < 1e-6);
         assert!((wl.quarter_wave_mm - 37.474_057).abs() < 1e-5);
         assert!(solve_wavelength(0.0, 4.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn cable_size_and_galvanic_corrosion_match_kicad_formulas() {
+        // AWG18 Copper (r = 0.51181 mm, d = 1.02362 mm), 20 °C, 1 A, 1 m, 3 A/mm²
+        assert_eq!(AWG_TABLE.len(), 34);
+        assert_eq!(AWG_TABLE[21].0, "AWG18");
+        let d_mm = AWG_TABLE[21].1 * 2000.0;
+        let cu = solve_cable_size(d_mm, 20.0, 1.0, 1.0, 3.0, CableMaterial::Copper).unwrap();
+        let expected_area = std::f64::consts::PI * 0.51181_f64.powi(2);
+        assert!((cu.area_mm2 - expected_area).abs() < 1e-6);
+        assert!((cu.linear_resistance_ohm_per_m - 1.72e-8 / (expected_area * 1e-6)).abs() < 1e-6);
+        assert!((cu.ampacity_a - expected_area * 3.0).abs() < 1e-6);
+        assert!((cu.voltage_drop_v - cu.dc_resistance_ohm).abs() < 1e-9);
+        assert!((cu.power_loss_w - cu.dc_resistance_ohm).abs() < 1e-9);
+        // At 70 °C (+50 °C), resistivity increases by 1 + 3.93e-3 * 50 = 1.1965x
+        let hot = solve_cable_size(d_mm, 70.0, 2.0, 2.0, 3.0, CableMaterial::Copper).unwrap();
+        assert!((hot.resistivity_ohm_m / cu.resistivity_ohm_m - 1.1965).abs() < 1e-6);
+        assert!((hot.power_loss_w - hot.dc_resistance_ohm * 4.0).abs() < 1e-9);
+        // Reject invalid inputs (zero diameter or physically invalid sub-zero resistivity)
+        assert!(solve_cable_size(0.0, 20.0, 1.0, 1.0, 3.0, CableMaterial::Copper).is_none());
+        assert!(solve_cable_size(1.0, -300.0, 1.0, 1.0, 3.0, CableMaterial::Copper).is_none());
+
+        // Galvanic corrosion table (KiCad MIL-STD-889D / NASA-STD-6012)
+        assert_eq!(GALVANIC_METALS[15].0, "Copper");
+        assert_eq!(GALVANIC_METALS[12].1, "ENIG");
+        let cu_enig = solve_galvanic_corrosion(15, 12).unwrap();
+        assert!((cu_enig.delta_v - 0.15).abs() < 1e-9);
+        assert_eq!(cu_enig.rating, GalvanicRating::HarshSafe);
+        assert_eq!(cu_enig.anode_idx, Some(15)); // Copper (0.00) is anodic to ENIG (-0.15)
+
+        // Gold (-0.44 V) vs Tin (+0.23 V) -> ΔV = 0.67 V, HighRisk, Tin corrodes
+        let au_sn = solve_galvanic_corrosion(3, 25).unwrap();
+        assert!((au_sn.delta_v - 0.67).abs() < 1e-9);
+        assert_eq!(au_sn.rating, GalvanicRating::HighRisk);
+        assert_eq!(au_sn.anode_idx, Some(25));
+
+        // Identical metals -> ΔV = 0, no anode
+        let same = solve_galvanic_corrosion(15, 15).unwrap();
+        assert_eq!(same.delta_v, 0.0);
+        assert_eq!(same.anode_idx, None);
     }
 }
