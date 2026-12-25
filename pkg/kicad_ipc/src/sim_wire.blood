@@ -61,9 +61,69 @@ priv fn sim_symbol_model(x: eeschema.sim.SymbolModel) -> std.bytes.Bytes {
     for v in x.pins { put_message(mut o, 16, sim_pin_map(v)) }
     for v in x.params { put_message(mut o, 17, sim_param(v)) }
     put_text(mut o, 18, x.netlist_line)
-    put_uint(mut o, 19, sim_enum(x.error_kind, ["ME_NONE", "ME_NO_MODEL", "ME_LIBRARY_NOT_FOUND", "ME_MODEL_NOT_IN_LIBRARY", "ME_PIN_MISMATCH", "ME_BAD_PARAMS", "ME_OTHER"]))
+    put_uint(mut o, 19, sim_error_kind(x.error_kind))
     put_text(mut o, 20, x.error)
     o
+}
+
+priv fn sim_error_kind(name: str) -> u64 {
+    sim_enum(name, ["ME_NONE", "ME_NO_MODEL", "ME_LIBRARY_NOT_FOUND", "ME_MODEL_NOT_IN_LIBRARY", "ME_PIN_MISMATCH", "ME_BAD_PARAMS", "ME_OTHER"])
+}
+
+priv fn sim_params(b: [u8]) -> Vec<eeschema.sim.ParamAsk> {
+    let out: Vec<eeschema.sim.ParamAsk> = []
+    for f in every(b, 3) {
+        let p = b[f.from..f.to]
+        out.push(eeschema.sim.ParamAsk { name: text(p, 1), value: text(p, 2) })
+    }
+    out
+}
+
+priv fn assign_simulation_model(mut s: Server, di: u64, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let base = simulation_request(s, di, "GetSimulationSetup", body) catch {
+        Failed { why } => return refuse(INTERNAL, why)
+    }
+    let q = eeschema.sim.AssignRequest {
+        path: base.path.clone(), texts: base.texts.clone(), vars: base.vars.clone(), share: base.share.clone(),
+        references: sim_strings(body, 2), exclude_from_sim: sim_flag(body, 8), partial: uint(body, 9) != 0,
+    }
+    // The last model in wire order wins the protobuf oneof.
+    let model: u64 = 0
+    let at: u64 = 0
+    let ok = true
+    loop {
+        let f = step(body, mut at, mut ok)
+        if f.num == 0 { break }
+        if f.num >= 3 && f.num <= 6 { model = f.num }
+    }
+    let b = part(body, model)
+    match model {
+        3 => { q.builtin = .Some(eeschema.sim.BuiltinAsk { device: text(b, 1), type: text(b, 2), params: sim_params(b) }) }
+        4 => { q.library = .Some(eeschema.sim.LibraryAsk { library: text(b, 1), name: text(b, 2), params: sim_params(b) }) }
+        5 => { q.raw = .Some(eeschema.sim.RawAsk { primitive: text(b, 1), model: text(b, 2), library: text(b, 3) }) }
+        6 => { q.clear = uint(body, 6) != 0 }
+        _ => {}
+    }
+    for f in every(body, 7) {
+        let pin = body[f.from..f.to]
+        q.pins.push(eeschema.sim.PinAsk { pin_number: text(pin, 1), model_node: text(pin, 3) })
+    }
+    let result = eeschema.sim.assign(q)
+    if !result.refused.is_empty() { return refuse(BAD, result.refused) }
+    if sw_apply_sch_files(mut s, di, c, "AssignSimulationModel", result.files) is .Some(err) { return err }
+    let out = std.bytes.Bytes.new()
+    for r in result.results {
+        let row = std.bytes.Bytes.new()
+        put_text(mut row, 1, r.reference)
+        put_bool(mut row, 2, r.changed)
+        if r.model is .Some(m) { put_message(mut row, 3, sim_symbol_model(m)) }
+        put_uint(mut row, 4, sim_error_kind(r.error_kind))
+        put_text(mut row, 5, r.error)
+        put_message(mut out, 1, row)
+    }
+    put_uint(mut out, 2, result.changed)
+    put_uint(mut out, 3, result.failed)
+    good("kiapi.backplane.sim.AssignSimulationModelResponse", move out)
 }
 
 priv fn sim_get_simulation_models_response(x: eeschema.sim.ModelsReply) -> std.bytes.Bytes {

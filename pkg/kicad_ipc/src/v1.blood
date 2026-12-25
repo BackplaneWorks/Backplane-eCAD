@@ -86,7 +86,7 @@ priv fn meta_ready(name: str) -> bool {
 priv fn simulation_doc(name: str) -> u64 {
     match cut_dots(name) {
         "GetOpenEmsSettings" | "SetOpenEmsSettings" | "ListOpenEmsDevices" | "RunOpenEmsSim" | "ExportOpenEms" | "OpenOpenEmsFrame" => DOC_PCB,
-        "GetSimulationSetup" | "SetSimulationSetup" | "GetSimulationModels" | "GetSimulationNetlist" => DOC_SCH,
+        "GetSimulationSetup" | "SetSimulationSetup" | "GetSimulationModels" | "AssignSimulationModel" | "GetSimulationNetlist" => DOC_SCH,
         _ => 0,
     }
 }

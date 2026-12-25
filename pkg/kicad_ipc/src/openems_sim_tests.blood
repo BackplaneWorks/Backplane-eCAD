@@ -104,6 +104,22 @@ test "sim.proto models, workbook setup, run limits, and min-max envelope thinnin
             assert rep.code == OK && int(rep.body.view_of(), 2) == 1
         }
 
+        // A bad reference vetoes the whole change unless partial was requested.
+        let assign = sim_call("kiapi.backplane.sim.AssignSimulationModel")
+        assert(simulation_doc(assign.kind) == DOC_SCH)
+        let batch = std.bytes.Bytes.new()
+        put_text(mut batch, 2, "R1")
+        put_text(mut batch, 2, "absent")
+        put_bool(mut batch, 8, true)
+        let rejected = handle_sim(mut s, assign, batch.view_of())
+        assert(rejected.code == OK && uint(rejected.body.view_of(), 2) == 0 && uint(rejected.body.view_of(), 3) == 1)
+        put_bool(mut batch, 9, true)
+        let partial = handle_sim(mut s, assign, batch.view_of())
+        assert(partial.code == OK && uint(partial.body.view_of(), 2) == 1 && uint(partial.body.view_of(), 3) == 1)
+        let models = handle_sim(mut s, sim_call("kiapi.backplane.sim.GetSimulationModels"), [])
+        assert(uint(part(models.body.view_of(), 1), 6) == 1)
+        assert((std.sys.Fs.read_text(spath) ?? "") == sch)
+
         // SetSimulationSetup -> GetSimulationSetup persists workbook
         let ss = std.bytes.Bytes.new()
         put_text(mut ss, 2, ".tran 1u 10m")

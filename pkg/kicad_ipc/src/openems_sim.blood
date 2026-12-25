@@ -335,6 +335,7 @@ priv fn handle_sim(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.
         "kiapi.backplane.sim.GetSimulationSetup" | "kiapi.backplane.sim.GetSimulationModels" | "kiapi.backplane.sim.GetSimulationNetlist" => {
             read_simulation(s, di, cut_dots(c.kind), body) catch { _ => refuse(INTERNAL, "invalid simulation response") }
         }
+        "kiapi.backplane.sim.AssignSimulationModel" => assign_simulation_model(mut s, di, c, body)
         "kiapi.backplane.sim.SetSimulationSetup" => set_simulation_setup(s, di, body)
         _ => refuse(UNIMPLEMENTED, "no solver is connected for ${cut_dots(c.kind)}")
     }
