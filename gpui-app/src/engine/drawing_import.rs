@@ -97,6 +97,21 @@ fn mix(a: XY, b: XY, t: f64) -> XY {
 fn far(a: XY, b: XY) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
+/// Principal axes of center + u cos(t) + v sin(t), even after shear.
+fn ellipse_axes(center: XY, u: XY, v: XY) -> Option<Oval> {
+    // The eigenvalues of [u v] [u v]ᵀ are the squared principal radii.
+    let xx = u[0] * u[0] + v[0] * v[0];
+    let yy = u[1] * u[1] + v[1] * v[1];
+    let twice_xy = 2. * (u[0] * u[1] + v[0] * v[1]);
+    let long = ((xx + yy + (xx - yy).hypot(twice_xy)) * 0.5).sqrt();
+    let short = (u[0] * v[1] - u[1] * v[0]).abs() / long;
+    if !short.is_finite() || short < 1e-6 {
+        return None;
+    }
+    let turn = (0.5 * twice_xy.atan2(xx - yy).to_degrees()).rem_euclid(180.);
+    Some(Oval { center, long, short, turn, part: None })
+}
+
 /// Centre and radius of the circle through three points.
 fn through(a: XY, b: XY, c: XY) -> Option<(XY, f64)> {
     let (p, q) = ([b[0] - a[0], b[1] - a[1]], [c[0] - a[0], c[1] - a[1]]);
@@ -238,10 +253,18 @@ impl Drawing {
                 }
                 Shape::Ellipse(o) => {
                     let (s, c) = o.turn.to_radians().sin_cos();
-                    let dx = (o.long * c).hypot(o.short * s);
-                    let dy = (o.long * s).hypot(o.short * c);
-                    add([o.center[0] - dx, o.center[1] - dy]);
-                    add([o.center[0] + dx, o.center[1] + dy]);
+                    // Extrema of each coordinate occur half a turn apart.
+                    let x = (-o.short * s).atan2(o.long * c).to_degrees();
+                    let y = (o.short * c).atan2(o.long * s).to_degrees();
+                    if let Some([a, b]) = o.ends() {
+                        add(a);
+                        add(b);
+                    }
+                    for t in [x, x + 180., y, y + 180.] {
+                        if o.part.is_none_or(|[a, b]| (t - a).rem_euclid(360.) <= (b - a).rem_euclid(360.)) {
+                            add(o.at(t));
+                        }
+                    }
                 }
                 Shape::Outline(bits) => bits.iter().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Area(rings, _) => rings.iter().flatten().for_each(|b| b.flat(0.01, &mut points)),
@@ -311,10 +334,12 @@ fn join_ends(pieces: &mut [(Piece, String)], gap: f64) -> (usize, usize) {
     use std::collections::{HashMap, HashSet};
     let mut all: Vec<(usize, bool, XY)> = vec![];
     for (i, (p, _)) in pieces.iter().enumerate() {
-        if let Shape::Bit(b) = &p.shape {
-            let [a, z] = b.ends();
-            all.extend([(i, false, a), (i, true, z)]);
-        }
+        let [a, z] = match &p.shape {
+            Shape::Bit(b) => b.ends(),
+            Shape::Ellipse(o) if o.part.is_some() => o.ends().unwrap(),
+            _ => continue,
+        };
+        all.extend([(i, false, a), (i, true, z)]);
     }
     // What KiCad would store as the same place.
     let same = |p: XY| p.map(|v| (v * 1e6).round() as i64);
@@ -349,16 +374,19 @@ fn join_ends(pieces: &mut [(Piece, String)], gap: f64) -> (usize, usize) {
         if done.contains(&n) || done.contains(&m) {
             continue;
         }
-        done.extend([n, m]);
-        joined += 1;
-        // A line gives way to an arc or a curve; two alike meet halfway.
+        // Ellipse endpoints are fixed by the axes and parameter angles.
         let (a, b) = (open[n], open[m]);
-        let stiff = |i: usize| !matches!(pieces[i].0.shape, Shape::Bit(Bit::Line(..)));
-        let to = match (stiff(a.0), stiff(b.0)) {
-            (true, false) => a.2,
-            (false, true) => b.2,
+        let to = match (&pieces[a.0].0.shape, &pieces[b.0].0.shape) {
+            (Shape::Ellipse(_), Shape::Ellipse(_)) => continue,
+            (Shape::Ellipse(_), _) => a.2,
+            (_, Shape::Ellipse(_)) => b.2,
+            (Shape::Bit(Bit::Line(..)), Shape::Bit(Bit::Line(..))) => mix(a.2, b.2, 0.5),
+            (Shape::Bit(Bit::Line(..)), _) => b.2,
+            (_, Shape::Bit(Bit::Line(..))) => a.2,
             _ => mix(a.2, b.2, 0.5),
         };
+        done.extend([n, m]);
+        joined += 1;
         for (i, last, _) in [a, b] {
             if let Shape::Bit(bit) = &mut pieces[i].0.shape {
                 bit.set_end(last, to);
@@ -439,6 +467,7 @@ fn write(p: &Piece, layer: &str, how: &Manner, out: &mut Vec<Sexpr>) {
             Bit::Arc(a, m, c) if through(a, m, c).is_none_or(|(_, r)| r > 1000.) => curves(a, m, c).iter().for_each(bit),
             b => bit(&b),
         },
+        Shape::Ellipse(o) if o.part.is_some() => put("gr_ellipse_arc", "ellipse_arc", super::ellipses::nodes(o), false, false),
         Shape::Ellipse(o) => put("gr_ellipse", "ellipse", super::ellipses::nodes(o), true, p.filled),
         Shape::Circle(c, r) if how.board => put("gr_circle", "", vec![xy("center", *c), xy("end", [c[0] + r, c[1]])], true, p.filled),
         Shape::Circle(c, r) => put("", "circle", vec![xy("center", *c), list("radius", [num(*r)])], true, p.filled),

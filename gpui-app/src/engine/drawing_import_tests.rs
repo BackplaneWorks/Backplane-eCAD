@@ -66,9 +66,71 @@ fn blocks_are_put_in_place() {
     let Shape::Circle(c, _) = d.pieces[1].shape else { panic!() };
     near(c, [254., -177.8]);
     // Stretched, it is an ellipse.
-    assert!(d.pieces[2..].iter().all(|p| matches!(p.shape, Shape::Bit(Bit::Curve(_)))));
+    assert_eq!(d.pieces.len(), 3);
+    let Shape::Ellipse(o) = d.pieces[2].shape else { panic!() };
+    near(o.center, [50.8, 0.]);
+    near([o.long, o.short], [50.8, 25.4]);
     assert!(d.pieces.iter().all(|p| p.layer == "drills"));
 }
+const QUARTER: &str = "0 ELLIPSE 10 10 20 5 11 4 21 0 40 0.5 41 0 42 1.5707963267948966";
+
+#[test]
+fn dxf_ellipses_keep_world_axes_and_project_the_minor_axis() {
+    let d = dxf_of("0 ELLIPSE 10 2 20 1 11 3 21 4 40 0.4 0 ELLIPSE 11 5 40 0.5 220 0.6 230 0.8");
+    for board in [true, false] {
+        let out = made(&d, board, 0.);
+        assert_eq!(out.items.len(), 2);
+        assert_eq!(out.items[0].key(), if board { "gr_ellipse" } else { "ellipse" });
+        let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+        near(o.center, [2., -1.]);
+        near([o.long, o.short], [5., 2.]);
+        near(o.at(180.), [5., -5.]);
+        let tilted = crate::engine::ellipses::read(&out.items[1]).unwrap();
+        near([tilted.long, tilted.short], [5., 2.]);
+        assert_eq!(out.loose, 0);
+    }
+}
+
+#[test]
+fn dxf_arc_bounds_and_gap_closure_follow_the_reflected_sweep() {
+    let d = dxf_of(QUARTER);
+    let [x, y, right, bottom] = d.area(|_| true).unwrap();
+    near([x, y], [10., -7.]);
+    near([right, bottom], [14., -5.]);
+    for board in [true, false] {
+        let out = made(&d, board, 0.);
+        assert_eq!(out.loose, 2);
+        assert_eq!(out.items[0].key(), if board { "gr_ellipse_arc" } else { "ellipse_arc" });
+        let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+        let [start, end] = o.ends().unwrap();
+        near(start, [10., -7.]);
+        near(end, [14., -5.]);
+        near(o.part.unwrap(), [270., 0.]);
+    }
+    let other = dxf_of(&format!("{QUARTER} 230 -1 0 LINE 10 14.01 20 5 11 10 21 3"));
+    let out = made(&other, true, 0.02);
+    assert_eq!((out.closed, out.loose), (1, 0));
+    near(out.items[1].xy("start").unwrap(), [14., -5.]);
+    let o = crate::engine::ellipses::read(&out.items[0]).unwrap();
+    near(o.part.unwrap(), [0., 90.]);
+}
+
+#[test]
+fn stretched_block_arc_preserves_midpoint_and_interior_extrema() {
+    let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 half 0 ELLIPSE 11 3 21 4 40 0.5 41 0 42 3.141592653589793 0 ENDBLK 0 ENDSEC \
+        0 SECTION 2 ENTITIES 0 INSERT 2 half 41 2 42 1 0 ENDSEC 0 EOF"
+        .split_whitespace().collect::<Vec<_>>().join("\n");
+    let d = dxf::read(text.as_bytes(), 1.).unwrap();
+    let Shape::Ellipse(o) = d.pieces[0].shape else { panic!() };
+    let [start, end] = o.ends().unwrap();
+    near(start, [-6., 4.]);
+    near(end, [6., -4.]);
+    near(o.at(o.part.unwrap()[0] + 90.), [-4., -1.5]);
+    let [x, y, right, bottom] = d.area(|_| true).unwrap();
+    near([x, y], [-52_f64.sqrt(), -18.25_f64.sqrt()]);
+    near([right, bottom], [6., 4.]);
+}
+
 #[test]
 fn letters_lose_their_codes() {
     let read = |t: &str, s| dxf::letters(t, s);
@@ -281,23 +343,28 @@ fn four_curves_with_ellipse_anchors_but_wrong_handles_stay_an_outline() {
 
 #[test]
 #[ignore = "requires the real Blood library"]
-fn native_svg_ellipse_reaches_board_and_sheet_clipboard_preview() {
+fn native_svg_and_dxf_ellipse_reaches_board_and_sheet_clipboard_preview() {
     use crate::editors::sexpr::{atom, list, quote};
     let d = svg::read(br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
         <ellipse cx="30" cy="20" rx="20" ry="8" fill="none" stroke="black" transform="rotate(25 30 20)"/>
     </svg>"#).unwrap();
-    for board in [true, false] {
-        let items = made(&d, board, 0.).items;
-        assert_eq!(items.len(), 1);
-        assert!(crate::engine::ellipses::read(&items[0]).is_some());
-        let text = if board {
-            let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
-            list("kicad_pcb", [layers].into_iter().chain(items)).to_file()
-        } else {
-            items[0].to_file()
-        };
-        let preview = crate::engine::glimpse(&text, board).unwrap();
-        assert!(!preview.shapes.is_empty(), "board={board}");
+    for drawing in [d, dxf_of(QUARTER), dxf_of("0 ELLIPSE 11 4 40 0.5")] {
+        check_preview(&drawing);
+    }
+    fn check_preview(d: &Drawing) {
+        for board in [true, false] {
+            let items = made(d, board, 0.).items;
+            assert_eq!(items.len(), 1);
+            assert!(crate::engine::ellipses::read(&items[0]).is_some());
+            let text = if board {
+                let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+                list("kicad_pcb", [layers].into_iter().chain(items)).to_file()
+            } else {
+                items[0].to_file()
+            };
+            let preview = crate::engine::glimpse(&text, board).unwrap();
+            assert!(!preview.shapes.is_empty(), "board={board}");
+        }
     }
 }
 

@@ -65,15 +65,8 @@ fn ellipse(bits: &[Bit]) -> Option<Shape> {
     let center = mix(at(0), at(n / 2), 0.5);
     let radius = |i| [at(i)[0] - center[0], at(i)[1] - center[1]];
     let (u, v) = (radius(0), radius(n / 4));
-    // The eigenvalues of [u v] [u v]ᵀ are the squared principal radii.
-    let xx = u[0] * u[0] + v[0] * v[0];
-    let yy = u[1] * u[1] + v[1] * v[1];
-    let twice_xy = 2. * (u[0] * u[1] + v[0] * v[1]);
-    let long = ((xx + yy + (xx - yy).hypot(twice_xy)) * 0.5).sqrt();
-    let short = (u[0] * v[1] - u[1] * v[0]).abs() / long;
-    if !short.is_finite() || short < 1e-6 {
-        return None;
-    }
+    let oval = ellipse_axes(center, u, v)?;
+    let (long, short) = (oval.long, oval.short);
     let step = std::f64::consts::TAU / n as f64;
     let arm = 4. / 3. * (step / 4.).tan();
     let sample = |i: usize, h: f64| {
@@ -91,8 +84,7 @@ fn ellipse(bits: &[Bit]) -> Option<Shape> {
     if long - short <= tolerance {
         return Some(Shape::Circle(center, (long + short) / 2.));
     }
-    let turn = (0.5 * twice_xy.atan2(xx - yy).to_degrees()).rem_euclid(180.);
-    Some(Shape::Ellipse(Oval { center, long, short, turn, part: None }))
+    Some(Shape::Ellipse(oval))
 }
 
 /// A circle that was written as four or more curves.
