@@ -54,12 +54,12 @@ fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
     }
     if low.ends_with(".asc") || low.ends_with(".pcb") {
         if kicad_import.is_pcad(data) { return PcbProbe.Yes }
-        if low.ends_with(".pcb") && (kicad_import.is_geda(data) || kicad_import.is_autotrax(data) || kicad_import.is_binary_pads(data)) { return PcbProbe.Yes }
+        if low.ends_with(".pcb") && (kicad_import.is_geda(data) || kicad_import.is_autotrax(data) || kicad_import.is_binary_pads(data) || kicad_import.is_easypc_pcb(data)) { return PcbProbe.Yes }
         if low.ends_with(".asc") && kicad_import.is_pads(data) { return PcbProbe.Yes }
         return PcbProbe.No
     }
     if low.ends_with(".cpa") { return if kicad_import.is_cadstar(data) { PcbProbe.Yes } else { PcbProbe.No } }
-    if low.ends_with(".pcbdoc") || low.ends_with(".cspcbdoc") || low.ends_with(".cmpcbdoc") {
+    if low.ends_with(".pcbdoc") || low.ends_with(".cspcbdoc") || low.ends_with(".cmpcbdoc") || low.ends_with(".swpcbdoc") {
         return if kicad_import.is_compound(data) { PcbProbe.Yes } else { PcbProbe.Bridge }
     }
     if low.ends_with(".t3001") { return if kicad_import.is_target3001_pcb(data) { PcbProbe.Yes } else { PcbProbe.No } }
