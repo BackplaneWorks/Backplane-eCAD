@@ -27,9 +27,10 @@ fn little(d: [u8], at: u64, n: u64) -> u64 {
     v
 }
 
-pub fn is_compound(d: [u8]) -> bool {
-    d.len() >= 512 && little(d, 0, 8) == 0xE11AB1A1E011CFD0
-}
+pub fn is_compound(d: [u8]) -> bool { d.len() >= 512 && is_compound_head(d) }
+
+/// Whether a file starts as one, however short it is.
+pub fn is_compound_head(d: [u8]) -> bool { d.len() >= 8 && little(d, 0, 8) == 0xE11AB1A1E011CFD0 }
 
 /// Opens the file held in `data`.
 pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {

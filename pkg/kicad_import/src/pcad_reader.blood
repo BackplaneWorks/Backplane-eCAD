@@ -11,12 +11,18 @@ struct PcadTree { all: Vec<PcadNode> }
 
 const PCAD_HEAD: str = "ACCEL_ASCII"
 
-/// Whether the file is a P-CAD text with a board in it; the design's name stands at the start of a line.
-pub fn is_pcad(d: [u8]) -> bool {
+/// Whether the file is a P-CAD text of any kind.
+pub fn is_accel(d: [u8]) -> bool {
     let head = std.bytes.of_str(PCAD_HEAD)
     if d.len() < head.len() { return false }
     for i in 0..head.len() { if d[i] != head[i] { return false } }
-    let i: u64 = head.len()
+    true
+}
+
+/// Whether the file is a P-CAD text with a board in it; the design's name stands at the start of a line.
+pub fn is_pcad(d: [u8]) -> bool {
+    if !is_accel(d) { return false }
+    let i: u64 = PCAD_HEAD.len()
     let fresh = true
     while i < d.len() {
         if fresh && d[i] == '(' {

@@ -151,6 +151,57 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
     if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
+    let code = run_kind(a, path, map)
+    if code != 254 { return code }
+    let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    if a.format == "auto" {
+        if may_be_board(a.file, data) { return 254 }
+        say("No PCB importer recognizes the file format of '${a.file}'\n")
+        return 3
+    }
+    let (kind, wrong) = refusal(a.format, a.file, data) ?? return 254
+    say("Importing '${a.file}' using $kind format...\n")
+    std.sys.Stdio.eprintln("Failed to load board: $wrong")
+    3
+}
+
+fn ends_in(name: str, all: [str]) -> bool { all.any({ e => name.ends_with(e) }) }
+
+/// Whether one of KiCad's readers may take a file, by its ending and how it begins. True when in doubt.
+fn may_be_board(name: str, d: [u8]) -> bool {
+    let low = lower(name)
+    if kicad_import.is_pcad(d) || kicad_import.is_easy_name(name) || low.ends_with(".kicad_pcb") { return true }
+    if ends_in(low, [".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc"]) { return kicad_import.is_compound_head(d) }
+    if ends_in(low, [".brd", ".mdd"]) {
+        return kicad_import.is_allegro(d) || kicad_import.is_legacy(d) || kicad_import.is_binary_eagle(d) || std.text.from_utf8_lossy(d).contains("<eagle")
+    }
+    if ends_in(low, [".pcb", ".asc"]) {
+        return kicad_import.is_compound_head(d) || kicad_import.is_geda(d) || kicad_import.is_autotrax(d) || kicad_import.is_binary_pads(d) || std.text.from_utf8_lossy(d).split("\n")[0].contains("!PADS-")
+    }
+    if ends_in(low, [".txt", ".fab"]) { return kicad_import.is_fabmaster(d) }
+    if low.ends_with(".dip") { return kicad_import.is_diptrace(d) }
+    if ends_in(low, [".lay", ".lay6"]) { return kicad_import.is_sprint(d) }
+    if low.ends_with(".cpa") { return std.text.from_utf8_lossy(d).contains("(CADSTARPCB") }
+    if low.ends_with(".t3001") { return kicad_import.is_target3001_pcb(d) }
+    false
+}
+
+/// What KiCad calls a format that was asked for, and what it says of a file that begins in another way.
+fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
+    // KiCad falls over a file with nothing in it.
+    if d.is_empty() { return .None }
+    let boxed = kicad_import.is_compound(d)
+    match format {
+        "altium" => if boxed { .None } else { .Some(("Altium Designer", "Wrong file format")) },
+        "solidworks" => if boxed { .None } else { .Some(("Solidworks PCB", "Wrong file format")) },
+        "easypc" => if boxed { .None } else { .Some(("Easy-PC", "Not an Easy-PC / DesignSpark file: no compound file signature.")) },
+        "pcad" => if kicad_import.is_accel(d) { .None } else { .Some(("P-Cad", "'$name' is not a P-CAD ASCII file.")) },
+        _ => .None,
+    }
+}
+
+/// A board by what it is. 254 for what only KiCad reads, or nobody.
+fn run_kind(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     if a.format == "fabmaster" || (a.format == "auto" && (lower(a.file).ends_with(".txt") || lower(a.file).ends_with(".fab"))) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
         if kicad_import.is_fabmaster(data) { return run_plain(a, move data, map, Plain.Fab) }
@@ -195,12 +246,12 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     let maker: u64 = 0
     let kind = "Altium Designer"
     let low = lower(a.file)
-    if low.ends_with(".cspcbdoc") { maker = 1; kind = "Altium Circuit Studio" }
+    // A format that is asked for counts whatever the file is called.
+    if a.format == "solidworks" || (a.format == "auto" && low.ends_with(".swpcbdoc")) { maker = 3; kind = "Solidworks PCB" }
+    else if a.format == "altium" {}
+    else if low.ends_with(".cspcbdoc") { maker = 1; kind = "Altium Circuit Studio" }
     else if low.ends_with(".cmpcbdoc") { maker = 2; kind = "Altium Circuit Maker" }
-    else if low.ends_with(".swpcbdoc") || a.format == "solidworks" { maker = 3; kind = "Solidworks PCB" }
     else if !low.ends_with(".pcbdoc") { return 254 }
-    if a.format == "altium" && maker != 0 { return 254 }
-    if a.format == "solidworks" && maker != 3 { return 254 }
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     if !kicad_import.is_compound(data) { return 254 }
     let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { .. } => return 254 }
@@ -442,4 +493,15 @@ test "the file that says where layers go" {
     assert read_map(list, mut map) is .Some(w) && w.starts_with("Layer map file '%FILE%' must be")
     let number = std.json.Value.parse("{\"q\": 1}") catch { _ => std.json.Value.Null }
     assert read_map(number, mut map) is .Some(w) && w == "Layer map entry for 'q' must be a KiCad layer name string"
+}
+
+test "a file that is no board is refused in KiCad's words" {
+    let text = std.bytes.of_str("|RECORD=Board|KIND=Protel_Advanced_PCB\n")
+    // Altium's boards in text are none of KiCad's.
+    for name in ["a.PcbDoc", "a.pcb", "a.brd", "a.txt", "a.lay6", "a.t3001", "a.foo", "a"] { assert !may_be_board(name, text) }
+    assert may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))
+    assert may_be_board("a.asc", std.bytes.of_str("!PADS-POWERPCB")) && !may_be_board("a.asc", std.bytes.of_str("x\n!PADS-POWERPCB"))
+    assert refusal("altium", "a.txt", text) == .Some(("Altium Designer", "Wrong file format"))
+    assert refusal("pcad", "a.txt", text) == .Some(("P-Cad", "'a.txt' is not a P-CAD ASCII file."))
+    assert refusal("altium", "a.txt", []) is .None && refusal("eagle", "a.txt", text) is .None
 }
