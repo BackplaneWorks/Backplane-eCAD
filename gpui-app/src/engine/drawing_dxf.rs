@@ -375,6 +375,10 @@ impl Making<'_, '_> {
                     }
                 }
                 if self.out.pieces.len() == before {
+                    if e.kind == "DIMENSION" && let Some(dim) = measurement(d, &map) {
+                        put(self.out, Shape::Dimension(Box::new(dim)), width);
+                        return;
+                    }
                     *self.out.left_out.entry("dimensions without graphics".into()).or_default() += 1;
                 }
             }
@@ -435,6 +439,57 @@ impl Making<'_, '_> {
             segment(a, b, bulge, map, |bit| put(self.out, Shape::Bit(bit), width));
         }
     }
+}
+
+/// Without a picture, groups 13 and 14 are extension origins and 10 is
+/// on the measurement bar. All three points use world coordinates.
+fn measurement(d: &[Pair], map: &Map) -> Option<dimensions::Dimension> {
+    use dimensions::{Kind, Style};
+    let kind = match number(d, 70)? as i32 & 15 {
+        0 => Kind::Orthogonal,
+        1 => Kind::Aligned,
+        _ => return None,
+    };
+    // A tilted plane, oblique extension lines or a sheared block would
+    // change the measured direction. Leave these in the import report.
+    map.even()?;
+    if [210, 220, 52].iter().any(|&k| number(d, k).unwrap_or(0.) != 0.) {
+        return None;
+    }
+    let point = |k| Some(map.at([number(d, k)?, number(d, k + 10)?]));
+    let (a, b, bar) = (point(13)?, point(14)?, point(10)?);
+    let mut dim = Style::default().start(kind, "", a);
+    dim.end = b;
+    if kind == Kind::Aligned {
+        dim.reach(bar);
+    } else {
+        let (sin, cos) = number(d, 50).unwrap_or(0.).to_radians().sin_cos();
+        let [xx, xy, yx, yy, ..] = map.0;
+        let (dx, dy) = (xx * cos + yx * sin, xy * cos + yy * sin);
+        if dx.abs().min(dy.abs()) > 1e-9 * dx.hypot(dy) {
+            return None;
+        }
+        dim.upright = dy.abs() > dx.abs();
+        let axis = if dim.upright { 0 } else { 1 };
+        dim.height = bar[axis] - a[axis];
+    }
+    if dim.measure() <= 0. {
+        return None;
+    }
+    dim.units = 2;
+    dim.short = true;
+    let label = word(d, 1);
+    if !label.is_empty() && label != "<>" {
+        dim.unit_style = 0;
+        if let Some((pre, post)) = label.split_once("<>") {
+            dim.prefix = letters(pre, false);
+            dim.suffix = letters(post, false);
+        } else {
+            dim.instead = Some(letters(label, false));
+        }
+    }
+    dim.settle();
+    Some(dim)
 }
 
 fn segment(a: XY, b: XY, bulge: f64, map: &Map, mut emit: impl FnMut(Bit)) {

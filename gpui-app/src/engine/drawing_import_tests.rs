@@ -217,7 +217,7 @@ fn dimensions_use_the_saved_picture_not_the_definition_point() {
     let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 arrow 0 SOLID 10 0 20 0 11 1 21 1 12 1 22 -1 13 1 23 -1 0 ENDBLK \
         0 BLOCK 2 *D1 0 POINT 8 Defpoints 10 99 20 99 0 LINE 10 2 20 4 11 14 21 4 \
         0 INSERT 2 arrow 10 2 20 4 0 MTEXT 1 12mm 10 8 20 5 40 1 0 ENDBLK 0 ENDSEC \
-        0 SECTION 2 ENTITIES 0 DIMENSION 8 dims 2 *D1 10 12 20 7 12 1 22 2 50 90 0 ENDSEC 0 EOF"
+        0 SECTION 2 ENTITIES 0 DIMENSION 8 dims 2 *D1 70 33 13 2 23 0 14 14 24 0 10 12 20 7 12 1 22 2 50 90 0 ENDSEC 0 EOF"
         .split_whitespace().collect::<Vec<_>>().join("\n");
     let d = dxf::read(text.as_bytes(), 1.).unwrap();
     assert!(d.left_out.is_empty());
@@ -233,6 +233,53 @@ fn dimensions_use_the_saved_picture_not_the_definition_point() {
     for board in [true, false] {
         assert_eq!(made(&d, board, 0.).items.len(), 3);
     }
+}
+
+const ALIGNED: &str = "0 DIMENSION 70 33 13 1 23 2 14 4 24 6 10 0 20 9 1 L=<>";
+
+#[test]
+fn unpictured_aligned_dimension_measures_again_after_scaling_and_moving() {
+    let d = dxf_of(ALIGNED);
+    assert!(d.left_out.is_empty());
+    let out = d.items(&Manner { board: true, scale: 2., origin: [1., -2.], width: 0.2, layer: &|_| Some("F.Fab".into()), gap: 0., group: None }).unwrap();
+    assert_eq!(out.items.len(), 1);
+    let mut dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    near(dim.start, [0., 0.]);
+    near(dim.end, [6., -8.]);
+    near(dim.bar().1, [-2., -14.]);
+    assert_eq!(dim.words.text, "L=10");
+    dim.end = [0., -8.];
+    dim.settle();
+    assert_eq!(dim.words.text, "L=8");
+    let sheet = made(&d, false, 0.);
+    assert!(sheet.items.iter().any(|n| n.key() == "polyline"));
+    assert!(sheet.items.iter().any(|n| n.key() == "text" && n.arg(0) == "L=5"));
+}
+
+#[test]
+fn unpictured_linear_dimensions_use_the_explicit_axis_even_inside_the_rectangle() {
+    for (angle, length, bar) in [(0, 3., [1., -3.]), (90, 4., [2., -2.])] {
+        let d = dxf_of(&format!("0 DIMENSION 70 32 13 1 23 2 14 4 24 6 10 2 20 3 50 {angle}"));
+        let out = made(&d, true, 0.);
+        let dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+        assert_eq!(dim.measure(), length);
+        near(dim.bar().0, bar);
+    }
+    for extra in ["50 45", "52 30", "210 1", "50 0 220 1"] {
+        let d = dxf_of(&format!("0 DIMENSION 70 32 13 1 23 2 14 4 24 6 10 2 20 3 {extra}"));
+        assert_eq!(d.left_out["dimensions without graphics"], 1);
+    }
+}
+
+#[test]
+fn unpictured_dimension_honors_override_and_checks_bar_position() {
+    let d = dxf_of(&ALIGNED.replace("L=<>", "REF"));
+    let out = made(&d, true, 0.);
+    let dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    assert_eq!(dim.instead.as_deref(), Some("REF"));
+    let far = dxf_of("0 DIMENSION 70 32 13 0 23 0 14 5 24 0 10 5 20 2000");
+    let result = far.items(&Manner { board: true, scale: 1., origin: [0.; 2], width: 0.1, layer: &|_| Some("F.Fab".into()), gap: 0., group: None });
+    assert!(result.unwrap_err().contains("1 m"));
 }
 
 #[test]
@@ -376,4 +423,15 @@ fn opposite_handle_offsets_do_not_turn_a_distorted_svg_loop_into_a_circle() {
     </svg>"#).unwrap();
     let m = made(&d, true, 0.);
     assert_eq!(m.items.iter().map(Sexpr::key).collect::<Vec<_>>(), ["gr_poly", "gr_circle"]);
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn recovered_dxf_dimension_reaches_board_preview() {
+    use crate::editors::sexpr::{atom, list, quote};
+    let items = made(&dxf_of(ALIGNED), true, 0.).items;
+    let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+    let text = list("kicad_pcb", [layers].into_iter().chain(items)).to_file();
+    let preview = crate::engine::glimpse(&text, true).unwrap();
+    assert!(!preview.shapes.is_empty());
 }

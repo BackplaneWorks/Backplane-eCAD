@@ -1,6 +1,7 @@
 //! Drawings of other programs, read from DXF and SVG and written as a board's or a sheet's own
 //! items, in the text of a clipboard: placing them is a paste.
 use crate::canvas::XY;
+use super::dimensions;
 use crate::editors::corners::Oval;
 use crate::editors::library::uuid;
 use crate::editors::sexpr::{Sexpr, atom, list, num, quote};
@@ -40,6 +41,7 @@ pub(crate) enum Shape {
     Bit(Bit),
     Circle(XY, f64),
     Ellipse(Oval),
+    Dimension(Box<dimensions::Dimension>),
     /// Closed outlines and what is inside them, by the even-odd or the winding rule.
     Area(Vec<Vec<Bit>>, bool),
     /// One closed stroke. Preserve its traversal even where it crosses itself.
@@ -268,6 +270,12 @@ impl Drawing {
                 }
                 Shape::Outline(bits) => bits.iter().for_each(|b| b.flat(0.01, &mut points)),
                 Shape::Area(rings, _) => rings.iter().flatten().for_each(|b| b.flat(0.01, &mut points)),
+                Shape::Dimension(d) => {
+                    add(d.start);
+                    add(d.end);
+                    add(d.words.at);
+                    points.extend(d.art().lines.into_iter().flatten());
+                }
                 Shape::Text(w) => add(w.at),
             }
             points.drain(..).for_each(&mut add);
@@ -286,6 +294,17 @@ impl Drawing {
             let mut p = p.clone();
             match &mut p.shape {
                 Shape::Bit(b) => *b = b.map(scaled),
+                Shape::Dimension(d) => {
+                    d.start = scaled(d.start);
+                    d.end = scaled(d.end);
+                    d.height *= how.scale;
+                    d.words.mirror = how.board && layer.starts_with("B.");
+                    d.settle();
+                    let (a, b) = d.bar();
+                    if ![d.start, d.end, a, b, d.words.at].into_iter().flatten().all(|v| v.abs() < 1000.) {
+                        return Err("At this scale it goes further than 1 m".into());
+                    }
+                }
                 Shape::Circle(c, r) => (*c, *r) = (scaled(*c), *r * how.scale),
                 Shape::Ellipse(o) => {
                     o.center = scaled(o.center);
@@ -463,6 +482,24 @@ fn write(p: &Piece, layer: &str, how: &Manner, out: &mut Vec<Sexpr>) {
         }
     };
     match &p.shape {
+        Shape::Dimension(d) if how.board => {
+            let mut dim = d.as_ref().clone();
+            dim.width = p.width.unwrap_or(how.width);
+            out.push(dim.node(layer, list("uuid", [uuid()])));
+        }
+        Shape::Dimension(d) => {
+            // Sheets have no measured dimension item.
+            for [a, b] in d.art().lines {
+                bit(&Bit::Line(a, b));
+            }
+            let w = &d.words;
+            let mut label = p.clone();
+            label.shape = Shape::Text(Words {
+                text: w.text.clone(), at: w.at, angle: w.angle, height: w.size[1],
+                width: w.size[0], across: 0, along: 0,
+            });
+            write(&label, layer, how, out);
+        }
         Shape::Bit(b) => match *b {
             Bit::Arc(a, m, c) if through(a, m, c).is_none_or(|(_, r)| r > 1000.) => curves(a, m, c).iter().for_each(bit),
             b => bit(&b),
