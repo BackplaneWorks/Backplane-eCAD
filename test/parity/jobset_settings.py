@@ -156,7 +156,7 @@ def same(a, b): return alike(a, b) if isinstance(a, tuple) and isinstance(b, tup
 def run(cli, pro, kind, settings):
     with tempfile.TemporaryDirectory(dir=TMP) as tmp:
         work = os.path.join(tmp, "p")
-        shutil.copytree(os.path.dirname(pro), work, ignore=shutil.ignore_patterns(".git", "*-backups", "fp-info-cache"))
+        shutil.copytree(os.path.dirname(pro), work, ignore=shutil.ignore_patterns(".git", "*-backups", "fp-info-cache", "*.lck"))
         os.chmod(work, 0o755)
         job = os.path.join(tmp, "one.kicad_jobset")
         json.dump({"meta": {"version": 1}, "jobs": [{"id": "j1", "type": kind, "description": "", "settings": settings}],

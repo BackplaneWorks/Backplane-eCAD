@@ -79,7 +79,7 @@ if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
   # VRML with its models in a folder, from the command and from a job. Models in STEP need the mesher.
   if [ -x "${BACKPLANE_STEP2GLB:-}" ]; then
     BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" KICAD10_3DMODEL_DIR="${KICAD10_3DMODEL_DIR:-$(dirname "$(dirname "$KICAD_CLI")")/share/kicad/3dmodels}" \
-      python3 "$ROOT/test/parity/vrml_models.py" "$BLOOD_CLI" "$KICAD_SRC/demos/pic_programmer/pic_programmer.kicad_pcb" "$KICAD_SRC/demos/complex_hierarchy/complex_hierarchy.kicad_pcb"
+      python3 "$ROOT/test/parity/vrml_models.py" "$BLOOD_CLI" "$KICAD_SRC/demos/pic_programmer/pic_programmer.kicad_pcb" "$KICAD_SRC/demos/stickhub/StickHub.kicad_pcb"
   else
     echo "SKIP: VRML models, needs BACKPLANE_STEP2GLB"
   fi

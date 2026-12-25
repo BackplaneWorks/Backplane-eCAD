@@ -218,6 +218,12 @@ priv fn pack_vrml(
     pack_vrml_with_models(meshes, [], nodes, unit_scale, z_shift_mm)
 }
 
+/// What takes a part from its height in a STEP file to its height in VRML. STEP parts stand on the outer copper and a
+/// little above it; KiCad's VRML has them right on the faces of a board as thick as its setup says.
+priv fn onto_faces(bottom: bool, thickness_mm: f64, top_z_mm: f64, bottom_z_mm: f64) -> f64 {
+    if bottom { pcbnew.models3d.BOARD_OFFSET_MM - bottom_z_mm } else { thickness_mm - top_z_mm - pcbnew.models3d.BOARD_OFFSET_MM }
+}
+
 pub fn export_vrml_assembly(
     board_prim: Option<GlbPrim>,
     pcb_text: str,
@@ -275,7 +281,9 @@ pub fn export_vrml_assembly(
             mesh_keys.push(cache_key.clone())
             mesh_cache.insert(cache_key, mesh_id)
         }
-        let gmat = kicad_mm_to_gltf_col_major(p.matrix.view_of())
+        let at = p.matrix.clone()
+        if at.len() == 16 { at[11] += onto_faces(p.side == "bottom", -2.0 * z_shift_mm, asm.top_z_mm, asm.bottom_z_mm) }
+        let gmat = kicad_mm_to_gltf_col_major(at.view_of())
         let name = if p.reference.is_empty() { p.fpid.clone() } else { p.reference.clone() }
         nodes.push((name, mesh_id, move gmat))
     }
@@ -548,6 +556,14 @@ test "vrml unit scale, origin parser, and minimal mesh" {
     assert text.contains("IndexedFaceSet")
     assert text.contains("diffuseColor")
     assert text.contains("coordIndex")
+}
+
+test "parts in VRML stand on the faces of the board" {
+    for bottom in [false, true] {
+        let m = pcbnew.models3d.compute_model_matrix(bottom, 0.0, 0.0, 0.0, 1.545, -0.035, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        let z = m[11] + onto_faces(bottom, 1.6, 1.545, -0.035)
+        assert std.f64.abs(z - (if bottom { 0.0 } else { 1.6 })) < 0.000001
+    }
 }
 
 test "a model beside a VRML file keeps its turn and size, and its link the last folder" {
