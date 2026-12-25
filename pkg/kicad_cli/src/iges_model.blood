@@ -207,7 +207,7 @@ priv fn knots_told(list: [f64]) -> (str, str) {
 }
 
 /// The spot of a spline at `t`, of weighted poles.
-priv fn spline_spot(knots: [f64], degree: u64, poles: [[f64; 4]], t: f64) -> [f64; 3] {
+priv fn spline_weighted(knots: [f64], degree: u64, poles: [[f64; 4]], t: f64) -> [f64; 4] {
     let k = degree
     while k + 1 < poles.len() && t >= knots[k + 1] { k += 1 }
     let d: Vec<[f64; 4]> = []
@@ -221,7 +221,12 @@ priv fn spline_spot(knots: [f64], degree: u64, poles: [[f64; 4]], t: f64) -> [f6
             j -= 1
         }
     }
-    [d[degree][0] / d[degree][3], d[degree][1] / d[degree][3], d[degree][2] / d[degree][3]]
+    d[degree]
+}
+
+priv fn spline_spot(knots: [f64], degree: u64, poles: [[f64; 4]], t: f64) -> [f64; 3] {
+    let p = spline_weighted(knots, degree, poles, t)
+    [p[0] / p[3], p[1] / p[3], p[2] / p[3]]
 }
 
 priv fn IgesReader.spline(mut q: IgesReader, knots: [f64], degree: u64, poles: [[f64; 4]], from: f64, to: f64) -> Strand fails { NotIges } {
@@ -625,11 +630,77 @@ priv fn IgesReader.loop_of(mut q: IgesReader, pieces: [Strand], mut own: Alone, 
     q.say("EDGE_LOOP('',(${listed(ring)}))")
 }
 
+/// Evaluate the fixed parameter of a tensor product surface in homogeneous
+/// coordinates. The remaining row is the exact rational curve of the trim.
+priv fn IgesReader.iso_edge(mut q: IgesReader, m: Put, e: Entity, a: [f64; 3], b: [f64; 3]) -> Strand fails { NotIges } {
+    let (nu, nv, du, dv) = (e.count(0) + 1, e.count(1) + 1, e.count(2), e.count(3))
+    let t = 9 + nu + du + 1
+    let w = t + nv + dv + 1
+    if du == 0 || dv == 0 || du >= nu || dv >= nv || e.v.len() < w + 4 * nu * nv {
+        fail NotIges { why: "a trim on a broken spline" }
+    }
+    let along = a[1] == b[1]
+    if along == (a[0] == b[0]) { fail NotIges { why: "a trim that does not follow a surface parameter" } }
+    let (n, count, degree, cross_degree) = if along { (nu, nv, du, dv) } else { (nv, nu, dv, du) }
+    let (start, end, fixed) = if along { (a[0], b[0], a[1]) } else { (a[1], b[1], a[0]) }
+    let knots = if along { e.v[9..t].to_vec() } else { e.v[t..w].to_vec() }
+    let across = if along { e.v[t..w].to_vec() } else { e.v[9..t].to_vec() }
+    if fixed < across[cross_degree] || fixed > across[count] || std.num.min(start, end) < knots[degree] || std.num.max(start, end) > knots[n] {
+        fail NotIges { why: "a trim outside its spline" }
+    }
+    let poles: Vec<[f64; 4]> = []
+    for i in 0..n {
+        let row: Vec<[f64; 4]> = []
+        for j in 0..count {
+            let index = if along { i + j * nu } else { j + i * nu }
+            let p = m.spot(e.three(w + nu * nv + index * 3))
+            row.push([p[0], p[1], p[2], e.v[w + index]])
+        }
+        let p = spline_weighted(across, cross_degree, row, fixed)
+        if p[3] <= 0.0 { fail NotIges { why: "a trim with nonpositive weight" } }
+        poles.push([p[0] / p[3], p[1] / p[3], p[2] / p[3], p[3]])
+    }
+    if far3(spline_spot(knots, degree, poles, start), spline_spot(knots, degree, poles, end)) < 1e-9 {
+        fail NotIges { why: "a closed or collapsed spline trim" }
+    }
+    if start < end { return q.spline(knots, degree, poles, start, end)? }
+    // EDGE_CURVE follows its basis. Reverse the basis as well as the ends.
+    let back: Vec<[f64; 4]> = []
+    let values: Vec<f64> = []
+    for i in 0..n { back.push(poles[n - i - 1]) }
+    for i in 0..knots.len() { values.push(-knots[knots.len() - i - 1]) }
+    q.spline(values, degree, back, -start, -end)?
+}
+
+priv fn IgesReader.uv_edges(mut q: IgesReader, m: Put, e: Entity, uv: Put, pointer: u64, depth: u64) -> Vec<Strand> fails { NotIges } {
+    if depth > 32 { fail NotIges { why: "a curve inside itself" } }
+    let line = q.at(pointer)?
+    let own = q.put(uv, line)?
+    if line.kind == 102 {
+        let out: Vec<Strand> = []
+        for i in 1..line.count(0) + 1 {
+            for edge in q.uv_edges(m, e, own, line.count(i), depth + 1)? { out.push(edge.clone()) }
+        }
+        return out
+    }
+    if line.kind != 110 || line.form != 0 { fail NotIges { why: "a nonlinear parameter trim" } }
+    [q.iso_edge(m, e, own.spot(line.three(0)), own.spot(line.three(3)))?]
+}
+
 /// The curve in space of a curve on a surface.
-priv fn IgesReader.on_surface(mut q: IgesReader, m: Put, pointer: u64) -> Vec<Strand> fails { NotIges } {
+priv fn IgesReader.on_surface(mut q: IgesReader, m: Put, pointer: u64, base: u64) -> Vec<Strand> fails { NotIges } {
     let e = q.at(pointer)?
     if e.kind != 142 { return q.strands(m, pointer)? }
-    if e.count(3) == 0 { fail NotIges { why: "an outline that is only told on its surface" } }
+    if e.count(3) == 0 {
+        let surface = q.at(base)?
+        if surface.kind != 128 || e.count(1) != base || e.count(2) == 0 || e.place != 0 {
+            fail NotIges { why: "an outline that is only told on its surface" }
+        }
+        // The parameters are unitless. Only the resulting 3D poles scale.
+        let uv = Put { x: [1.0, 0.0, 0.0, 0.0], y: [0.0, 1.0, 0.0, 0.0], z: [0.0, 0.0, 1.0, 0.0] }
+        let placement = q.put(m, surface)?
+        return q.uv_edges(placement, surface, uv, e.count(2), 0)?
+    }
     let own = q.put(m, e)?
     q.strands(own, e.count(3))?
 }
@@ -647,7 +718,19 @@ priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity, pointer: u64
         surface = id
         flipped = other
         let natural = bare || e.count(1) == 0
-        if natural {
+        if natural && q.at(base)?.kind == 128 {
+            let spline = q.at(base)?
+            let placement = q.put(parent, spline)?
+            let (nu, nv) = (spline.count(0) + 1, spline.count(1) + 1)
+            let at = 11 + nu + nv + spline.count(2) + spline.count(3) + 4 * nu * nv
+            if spline.v.len() < at + 4 { fail NotIges { why: "missing spline bounds" } }
+            let (u, end_u, v, end_v) = (spline.num(at), spline.num(at + 1), spline.num(at + 2), spline.num(at + 3))
+            let corners = [[u, v, 0.0], [end_u, v, 0.0], [end_u, end_v, 0.0], [u, end_v, 0.0]]
+            let edges: Vec<Strand> = []
+            for i in 0..4 { edges.push(q.iso_edge(placement, spline, corners[i], corners[(i + 1) % 4])?) }
+            let ring = q.loop_of(edges, mut kept)?
+            bounds.push(q.say("FACE_OUTER_BOUND('',#$ring,.T.)"))
+        } else if natural {
             let ruled = q.at(base)?
             if ruled.kind != 118 { fail NotIges { why: "a surface without an outline" } }
             let placement = q.put(parent, ruled)?
@@ -683,7 +766,7 @@ priv fn IgesReader.face_alone(mut q: IgesReader, m: Put, e: Entity, pointer: u64
         let first: u64 = if natural { 1 } else { 0 }
         let holes: u64 = if bare { 0 } else { e.count(2) }
         for i in first..holes + 1 {
-            let line = q.on_surface(own, e.count(3 + i))?
+            let line = q.on_surface(own, e.count(3 + i), base)?
             let ring = q.loop_of(line, mut kept)?
             bounds.push(q.say("${if i == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$ring,.T.)"))
         }
@@ -1116,4 +1199,35 @@ test "IGES trim uses the ruled cylinder once and mismatched arcs are refused" {
     let bad = told_iges([(118, 0, "118,3,5,0,0;"), (100, 0, "100,0.,0.,0.,1.,0.,0.,1.;"), (100, 0, "100,2.,0.,0.,1.,0.,-1.,0.;")])
     let error = iges_step(bad, "bad") catch { NotIges { why } => why }
     assert error == "ruled arcs of different sweeps"
+}
+
+test "IGES natural and parameter-only rectangular trims give the same weighted spline face" {
+    let patch = "128,1,1,1,1,0,0,0,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,2.,1.,2.,0.,0.,0.,1.,0.,0.,0.,1.,0.,1.,1.,1.,0.,1.,0.,1.;"
+    let natural = told_iges([(144, 0, "144,3,0,0,0;"), (128, 0, patch.clone())])
+    let by_uv = told_iges([
+        (144, 0, "144,3,1,0,5;"), (128, 0, patch), (142, 0, "142,0,3,7,0,1;")
+        (102, 0, "102,4,9,11,13,15;"), (110, 0, "110,0.,0.,0.,1.,0.,0.;"), (110, 0, "110,1.,0.,0.,1.,1.,0.;")
+        (110, 0, "110,1.,1.,0.,0.,1.,0.;"), (110, 0, "110,0.,1.,0.,0.,0.,0.;")
+    ])
+    let a = iges_step(natural, "patch") catch { NotIges { why } => { assert why == ""; "" } }
+    let b = iges_step(by_uv, "patch") catch { NotIges { why } => { assert why == ""; "" } }
+    assert a == b && a.contains("RATIONAL_B_SPLINE_CURVE")
+    let brep = step_brep(a) catch { NotDrawn { why } => { assert why == ""; "" } }
+    assert brep.contains("\nSurfaces 1\n") && brep.contains("\nCurves 4\n")
+}
+
+test "interior IGES trims interpolate weights before division and keep direction" {
+    // At u=1/2 the second column has twice the weight of the first,
+    // so x=2/3 and z=2v/3. The trim runs downwards along v.
+    let text = told_iges([(128, 0, "128,1,1,1,1,0,0,0,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,2.,1.,2.,0.,0.,0.,1.,0.,0.,0.,1.,0.,1.,1.,1.,0.,1.,0.,1.;")])
+    let q = iges_reader(text) catch { NotIges { why } => { assert why == ""; return } }
+    let m = Put { x: [3.0, 0.0, 0.0, 1.0], y: [0.0, 3.0, 0.0, 0.0], z: [0.0, 0.0, 3.0, 0.0] }
+    let patch = q.all[0].clone()
+    let edge = q.iso_edge(m, patch, [0.5, 0.75, 0.0], [0.5, 0.25, 0.0]) catch { NotIges { why } => { assert why == ""; return } }
+    assert far3(edge.a, [3.0, 2.25, 1.5]) < 1e-9
+    assert far3(edge.b, [3.0, 0.75, 0.5]) < 1e-9
+    assert far3(edge.mid, [3.0, 1.5, 1.0]) < 1e-9
+    let rejected = false
+    let _ = q.iso_edge(m, patch, [0.0, 0.0, 0.0], [1.0, 1.0, 0.0]) catch { NotIges { why } => { rejected = why == "a trim that does not follow a surface parameter"; edge } }
+    assert rejected
 }
