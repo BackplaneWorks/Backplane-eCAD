@@ -28,6 +28,7 @@ pub(crate) fn root_sheet(path: &Path, text: &str) -> Result<PathBuf, String> {
 pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, shown: Option<(String, String)>, project_dir: Option<&Path>) -> Result<PathBuf, String> {
     let id = tree.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
     let mut next_best = None;
+    let mut registered = HashMap::new();
     let mut roots: HashMap<PathBuf, Option<(String, HashSet<String>)>> = HashMap::new();
     let mut seen = HashSet::new();
     let mut any = false;
@@ -46,7 +47,10 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
                 return Ok(path.to_owned());
             }
             next_best.get_or_insert_with(|| path.to_owned());
-            continue;
+            // A secondary top sheet may use its own screen UUID as well.
+            if root_id.is_empty() {
+                continue;
+            }
         }
         if project.is_empty() || project.contains(['/', '\\']) {
             continue;
@@ -62,6 +66,23 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
                 let raw = fs::read_to_string(&root).map_err(|e| e.to_string())?;
                 let word = |n: &crate::editors::sexpr::Sexpr| n.get("uuid").map(|u| u.arg(0));
                 roots.insert(root.clone(), parse(&raw).ok().and_then(|n| Some((word(&n)?, n.all("sheet").filter_map(word).collect()))));
+            }
+            // A registered top sheet can have a different instance UUID from
+            // its screen. Verify both the full instance path and actual file,
+            // since old projects can leave their instances in the same file.
+            if roots[&root].as_ref().is_some_and(|r| r.0 != root_id || inside.is_empty()) {
+                let hierarchy = registered.entry(root.clone()).or_insert_with(|| {
+                    let settings = fs::read(root.with_extension("kicad_pro")).ok()?;
+                    let settings: serde_json::Value = serde_json::from_slice(&settings).ok()?;
+                    settings["schematic"]["top_level_sheets"].as_array()?.first()?;
+                    crate::editors::schematic_hierarchy::HierarchyTree::from_root(&root).ok()
+                });
+                if let Some(h) = hierarchy
+                    && h.nodes.iter().any(|n| h.kicad_instance_path(n) == place
+                        && (n.file == path || n.file.canonicalize().is_ok_and(|f| Some(f) == path.canonicalize().ok())))
+                {
+                    return Ok(root);
+                }
             }
             if let Some((_, sheets)) = roots[&root].as_ref().filter(|r| r.0 == root_id) {
                 if sheets.contains(&inside) {
@@ -188,41 +209,52 @@ fn sheets(
             .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
             .ok_or("Missing sheet filename")?;
         let name = field.arg(1);
-        let name = Path::new(&name);
-        if name
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
-            || name.extension().is_none_or(|e| e != "kicad_sch")
-        {
-            return Err(format!("Cannot snapshot external sheet {}", name.display()));
-        }
-        let source = src.join(name);
-        let target = snapshot_path(scratch, &source)?;
-        // Keep the logical directory for nested links, but match the live buffer
-        // by canonical path. Never silently omit an alias at another location.
-        let actual = super::agents::canonical_path(&source)
-            .map_err(|e| format!("{}: {e}", source.display()))?;
-        if !seen.insert(actual.clone()) {
-            if !target.is_file() {
-                return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
-            }
-            continue;
-        }
-        let child = if actual == live.0 {
-            live.1.to_owned()
-        } else {
-            fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
-        };
-        fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-        persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
-        sheets(
-            live,
-            source.parent().unwrap(),
-            scratch,
-            &child,
-            seen,
-        )?;
+        snapshot_sheet(live, src, scratch, &name, seen)?;
     }
+    Ok(())
+}
+
+fn snapshot_sheet(
+    live: (&Path, &str),
+    src: &Path,
+    scratch: &Path,
+    name: &str,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    let name = Path::new(name);
+    if name
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+        || name.extension().is_none_or(|e| e != "kicad_sch")
+    {
+        return Err(format!("Cannot snapshot external sheet {}", name.display()));
+    }
+    let source = src.join(name);
+    let target = snapshot_path(scratch, &source)?;
+    // Keep the logical directory for nested links, but match the live buffer
+    // by canonical path. Never silently omit an alias at another location.
+    let actual = super::agents::canonical_path(&source)
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+    if !seen.insert(actual.clone()) {
+        if !target.is_file() {
+            return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
+        }
+        return Ok(());
+    }
+    let child = if actual == live.0 {
+        live.1.to_owned()
+    } else {
+        fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
+    };
+    fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+    persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
+    sheets(
+        live,
+        source.parent().unwrap(),
+        scratch,
+        &child,
+        seen,
+    )?;
     Ok(())
 }
 
@@ -785,6 +817,18 @@ fn run(check: Check) -> Result<Report, String> {
     if args[0] == "sch" {
         let mut seen = HashSet::from([root.clone()]);
         sheets((&live, &text), base, &scratch, source, &mut seen)?;
+        // Only the primary project's settings supply additional top sheets.
+        // Reuse the child walker so shared descendants and live edits survive.
+        if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
+            && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+        {
+            for top in tops {
+                if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
+                    snapshot_sheet((&live, &text), base, &scratch, name, &mut seen)?;
+                }
+            }
+        }
         if !seen.contains(&live) {
             return Err("Root does not reference the live sheet".into());
         }
@@ -1150,4 +1194,31 @@ fn home_for_discovers_macos_and_windows_kicad_folders() {
     .expect("Windows home_for should resolve APPDATA and highest ProgramFiles KiCad");
     assert_eq!(cfg, win_cfg_new);
     assert_eq!(data, win_data_new);
+}
+
+#[test]
+#[ignore = "KICAD_TEST_FILE pointing to KiCad issue23403.kicad_sch and KiCad CLI"]
+fn secondary_top_opens_its_project() {
+    let root = PathBuf::from(std::env::var_os("KICAD_TEST_FILE").unwrap());
+    let path = root.with_file_name("top_level_sheet_1.kicad_sch");
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(root_sheet(&path, &text).unwrap(), root);
+    // An obsolete instance from a different file must not confer membership.
+    assert!(root_sheet(&root.with_file_name("unrelated.kicad_sch"), &text).is_err());
+    let mut nav = crate::editors::schematic_hierarchy::HierarchyNavState::default();
+    nav.load_root(&root).unwrap();
+    nav.sync_open_file(&path);
+    assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
+    assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
+    let report = Check { text, path, revision: 0, shown: nav.active_instance(),
+        project_dir: root.parent().map(Path::to_owned) }.run().unwrap();
+    assert!(!report.root);
+    let sheets = report.data["sheets"].as_array().unwrap();
+    let counts: Vec<_> = sheets.iter().map(|s| (
+        s["path"].as_str().unwrap(), s["violations"].as_array().unwrap().len(),
+    )).collect();
+    assert_eq!(counts, [
+        ("/Root/", 1), ("/Root/shared1/", 2),
+        ("/top_level_sheet_1/", 0), ("/top_level_sheet_1/shared1/", 0),
+    ]);
 }
