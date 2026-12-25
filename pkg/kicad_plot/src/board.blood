@@ -1264,10 +1264,17 @@ fn BoardPlot.is_cut_out(b: BoardPlot, i: u64) -> bool { if is_text_box(b.d.name(
 fn BoardPlot.is_hidden(b: BoardPlot, i: u64) -> bool { b.d.flag(i, "hide") || b.d.flag(b.d.kid(i, "effects"), "hide") }
 
 fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fails { Unsupported } {
+    let has_ref = false
+    let has_val = false
     for x in 0..b.parts[k].texts.len() {
         let t = b.parts[k].texts[x]
-        if !t.on.has(layer) { continue }
         let kind = b.d.name(t.node)
+        let role = if kind == "dimension" { "" } else { b.d.word(t.node, 0) }
+        let is_ref = role == "Reference" || role == "reference"
+        let is_value = role == "Value" || role == "value"
+        if is_ref { has_ref = true }
+        if is_value { has_val = true }
+        if !t.on.has(layer) { continue }
         if kind == "dimension" {
             let words = b.d.kid(t.node, "gr_text")
             if words == NOWHERE || layer == EDGE_CUTS || b.parts[k].own.has(layer) || b.parts[k].dnp && is_fab(layer) && b.o.hide_dnp { continue }
@@ -1275,11 +1282,8 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
             b.draw_text(mut c, words, b.dimension_text(t.node), NOWHERE, layer)?
             continue
         }
-        let role = b.d.word(t.node, 0)
         let field = kind == "property" || role == "reference" || role == "value"
         if field && b.is_hidden(t.node) { continue }
-        let is_ref = role == "Reference" || role == "reference"
-        let is_value = role == "Value" || role == "value"
         if !is_ref && !is_value && (layer == EDGE_CUTS || b.parts[k].own.has(layer)) { continue }
         let raw = b.d.said(t.node, 1)
         let spare = b.parts[k].dnp && is_fab(layer)
@@ -1289,6 +1293,10 @@ fn BoardPlot.part_texts(mut b: BoardPlot, mut c: Canvas, k: u64, layer: u64) fai
         b.draw_text(mut c, t.node, raw, k, layer)?
         if spare && b.o.cross_dnp && (is_ref || !is_value && raw == "$${REFERENCE}") { b.strike(mut c, t.node, raw, k, layer)? }
     }
+    // Footprints saved without explicit Reference/Value properties still carry default visible
+    // Reference (silk) and Value (fab) fields in KiCad, so plotting those layers marks the part drawn.
+    if !has_ref && b.o.refs && layer == (if b.parts[k].back { B_SILK } else { F_SILK }) { b.drew[k] = true }
+    if !has_val && b.o.values && layer == (if b.parts[k].back { B_FAB } else { F_FAB }) && !(b.parts[k].dnp && b.o.hide_dnp) { b.drew[k] = true }
 }
 
 // Whether a pad is on every copper layer there could be.
