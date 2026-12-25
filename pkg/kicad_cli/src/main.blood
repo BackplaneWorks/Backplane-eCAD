@@ -204,6 +204,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         std.sys.Stdio.eprintln("Plotting to HPGL is no longer supported as of KiCad 10.0.")
         return 1
     }
+    match kicad_cli.unreadable.verdict(args) {
+        .Go => {}
+        .Stop(rc) => return rc
+        .Leave(why) => return bridge_reason(args, why)
+    }
     if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "drc" {
         let rc = kicad_cli.drc.run(args[2..args.len()])
