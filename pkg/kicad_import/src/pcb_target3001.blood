@@ -446,9 +446,13 @@ struct T3001PcbBuilder {
     contour_zero_clr: bool = false
     sig_clearances: Map<u16, Map<i64, u64>>
     has_zones: bool = false
+    has_pour_areas: bool = false
+    has_poly_pours: bool = false
     has_unsupported: bool = false
-    poly_edge_clrs: Set<i64>
-    poly_auras: Set<i64>
+    aura_values: Map<i64, bool>
+    no_aura_layers: Map<i64, bool>
+    poly_edge_clrs: Map<i64, bool>
+    poly_auras: Map<i64, bool>
 }
 
 fn t3001_ki_pt(x: i32, y: i32) -> kicad_plot.P { pt(x.to_i64(), -y.to_i64()) }
@@ -796,9 +800,10 @@ fn T3001PcbBuilder.add_via(mut tb: T3001PcbBuilder, e: T3001PcbElem) {
     }
 }
 
-fn T3001PcbBuilder.aura_props(tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> Vec<(str, str)> {
+fn T3001PcbBuilder.aura_props(mut tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = [("TARGET3001_AURA", "${aura}")]
     if aura <= 0 { return out }
+    tb.aura_values.insert(aura.to_i64(), true)
     if t3001_pcb_find_prop(b, "NO_AURA") is .Some(list) {
         let layers = ""
         for tok in list.split(",") {
@@ -811,6 +816,7 @@ fn T3001PcbBuilder.aura_props(tb: T3001PcbBuilder, b: T3001Base, aura: i32) -> V
             if cu >= 0 {
                 if layers.is_empty() { layers.push(",") }
                 layers.push("${layer_text(cu)},")
+                tb.no_aura_layers.insert(cu, true)
             }
         }
         if !layers.is_empty() { out.push(("TARGET3001_NO_AURA", layers)) }
@@ -1095,6 +1101,7 @@ fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
                         custom_props: [("TARGET3001_AREA", "1")],
                     })
                     tb.has_zones = true
+                    tb.has_pour_areas = true
                 } else if !is_area {
                     tb.b.zones.push(Zone { layers: layers_of([pour_l]), rings, clear: 0, rule: true, no_pour: true })
                 }
@@ -1170,11 +1177,11 @@ fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
             let cprops: Vec<(str, str)> = []
             if poly.edge_clearance > 0 {
                 cprops.push(("TARGET3001_EDGE_CLEARANCE", "${poly.edge_clearance}"))
-                tb.poly_edge_clrs.insert(poly.edge_clearance)
+                tb.poly_edge_clrs.insert(poly.edge_clearance, true)
             }
             if poly.aura > 0 {
                 cprops.push(("TARGET3001_POLYGON_AURA", "${poly.aura}"))
-                tb.poly_auras.insert(poly.aura)
+                tb.poly_auras.insert(poly.aura, true)
             }
             let z = Zone {
                 layers: layers_of([l]),
@@ -1190,6 +1197,7 @@ fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
             }
             tb.b.zones.push(move z)
             tb.has_zones = true
+            tb.has_poly_pours = true
         }
     }
 }
@@ -1279,6 +1287,114 @@ fn t3001_shift_board(mut b: Board) {
     }
 }
 
+fn t3001_rule_mm(v: i64) -> str { "${kicad_scene.millimetres(v)}mm" }
+
+fn t3001_rule_literal(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '\\' { out.push("\\\\") }
+        else if ch == '\'' { out.push("\\\\'") }
+        else if ch == '"' { out.push("\\\"") }
+        else { out.push(s[i..i + 1]) }
+    }
+    out.push("'")
+    out
+}
+
+fn t3001_most_common(counts: Map<i64, u64>) -> i64 {
+    let keys: Vec<i64> = []
+    for k in counts.keys() { keys.push(k) }
+    keys.sort()
+    let best_k: i64 = 0
+    let best_n: u64 = 0
+    for k in keys {
+        let n = counts.lookup(k) ?? 0
+        if n > best_n { best_n = n; best_k = k }
+    }
+    best_k
+}
+
+fn t3001_sorted_set(s: Map<i64, bool>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in s.keys() { out.push(k) }
+    out.sort()
+    out
+}
+
+fn T3001PcbBuilder.build_design_rules(mut tb: T3001PcbBuilder) {
+    let dru = ""
+    // 1. Area clearance rules
+    if tb.has_pour_areas || tb.has_poly_pours {
+        let board_counts: Map<i64, u64> = Map.new()
+        let nets_by_clr: Map<i64, Vec<str>> = Map.new()
+        let sig_keys: Vec<u16> = []
+        for sk in tb.sig_clearances.keys() { sig_keys.push(sk) }
+        sig_keys.sort()
+        for sig in sig_keys {
+            let net_code = tb.net_of(sig)
+            if net_code == 0 || net_code >= tb.b.nets.len() { continue }
+            let counts = tb.sig_clearances.lookup(sig) ?? continue
+            if counts.is_empty() { continue }
+            let mc = t3001_most_common(counts)
+            let list = nets_by_clr.remove(mc) ?? []
+            list.push(tb.b.nets[net_code].clone())
+            nets_by_clr.insert(mc, move list)
+            for ck in counts.keys() {
+                let c = counts.lookup(ck) ?? 0
+                let prev = board_counts.lookup(ck) ?? 0
+                board_counts.insert(ck, prev + c)
+            }
+        }
+        if !board_counts.is_empty() {
+            let base = t3001_most_common(board_counts)
+            dru = "(version 1)\n"
+            dru.push("\n(rule \"TARGET 3001! copper areas\"\n    (constraint clearance (min ${t3001_rule_mm(base)}))\n    (condition \"A.Type == 'Zone'\"))\n")
+            let clr_keys: Vec<i64> = []
+            for ck in nets_by_clr.keys() { clr_keys.push(ck) }
+            clr_keys.sort()
+            for clr in clr_keys {
+                if clr == base { continue }
+                let nets = nets_by_clr.lookup(clr) ?? continue
+                let cond = ""
+                for nm in nets {
+                    if !cond.is_empty() { cond.push(" || ") }
+                    cond.push("B.NetName == ${t3001_rule_literal(nm)}")
+                }
+                let rmm = t3001_rule_mm(clr)
+                dru.push("\n(rule \"TARGET 3001! copper areas to ${rmm} signals\"\n    (constraint clearance (min ${rmm}))\n    (condition \"A.Type == 'Zone' && (${cond})\"))\n")
+            }
+        }
+    }
+    // 2. Aura rules
+    if tb.has_pour_areas {
+        if dru.is_empty() { dru = "(version 1)\n" }
+        dru.push("\n(rule \"TARGET 3001! areas join own pads and vias\"\n    (condition \"A.hasCustomProperty('TARGET3001_AURA') && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection solid))\n")
+        dru.push("\n(rule \"TARGET 3001! area spokes\"\n    (condition \"B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint min_resolved_spokes 1))\n")
+        for aura in t3001_sorted_set(tb.aura_values) {
+            let rmm = t3001_rule_mm(aura)
+            dru.push("\n(rule \"TARGET 3001! aura ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_AURA') == '${aura}' && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection none)\n    (constraint physical_clearance (min ${rmm})))\n")
+        }
+        for cu in t3001_sorted_set(tb.no_aura_layers) {
+            let lname = layer_text(cu)
+            dru.push("\n(rule \"TARGET 3001! no aura on ${lname}\"\n    (layer \"${lname}\")\n    (condition \"A.customProperty('TARGET3001_NO_AURA') == '*,${lname},*' && B.hasCustomProperty('TARGET3001_AREA')\")\n    (constraint zone_connection solid)\n    (constraint physical_clearance (min 0mm)))\n")
+        }
+    }
+    // 3. Polygon pour rules
+    if !tb.poly_edge_clrs.is_empty() || !tb.poly_auras.is_empty() {
+        if dru.is_empty() { dru = "(version 1)\n" }
+        for clr in t3001_sorted_set(tb.poly_edge_clrs) {
+            let rmm = t3001_rule_mm(clr)
+            dru.push("\n(rule \"TARGET 3001! polygon contour distance ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_EDGE_CLEARANCE') == '${clr}'\")\n    (constraint edge_clearance (min ${rmm})))\n")
+        }
+        for aura in t3001_sorted_set(tb.poly_auras) {
+            let rmm = t3001_rule_mm(aura)
+            dru.push("\n(rule \"TARGET 3001! polygon aura ${rmm}\"\n    (condition \"A.customProperty('TARGET3001_POLYGON_AURA') == '${aura}' && B.Type == 'Zone'\")\n    (constraint clearance (min ${rmm})))\n")
+        }
+    }
+    tb.b.dru = dru
+}
+
 pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { Broken } {
     if !is_target3001_pcb(data) { fail broken("") }
     let proj = t3001_pcb_parse_project(path, move data)?
@@ -1289,8 +1405,10 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
         copper_stack: [],
         net_by_sig: Map.new(),
         sig_clearances: Map.new(),
-        poly_edge_clrs: Set.new(),
-        poly_auras: Set.new(),
+        aura_values: Map.new(),
+        no_aura_layers: Map.new(),
+        poly_edge_clrs: Map.new(),
+        poly_auras: Map.new(),
     }
     tb.b.thick = 1600000
     tb.build_layer_map()?
@@ -1298,6 +1416,7 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
     tb.build_components()
     tb.build_signal_copper()
     tb.build_free_items()
+    tb.build_design_rules()
     if tb.has_unsupported { fail broken("") }
     t3001_shift_board(mut tb.b)
     move tb.b
