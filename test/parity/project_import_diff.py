@@ -3,12 +3,17 @@
 
 import json
 import os
+import random
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 KICAD_DEFAULT = shutil.which("kicad-cli") or "kicad-cli"
@@ -211,6 +216,40 @@ def main():
                 print(f"  {df}")
         else:
             print("SAME    t3001_combined")
+
+    # SolidWorks PCB (.SWPcbDoc) project import
+    alt_pcb = os.path.join(qa, "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc")
+    if os.path.isfile(alt_pcb):
+        import solidworks_pcb_import
+        total += 1
+        with tempfile.TemporaryDirectory(prefix="proj_imp_sw_") as td:
+            sw_path = os.path.join(td, "issue24847_PCB1.SWPcbDoc")
+            solidworks_pcb_import.convert_to_swpcbdoc(alt_pcb, sw_path)
+            sdiffs = compare_case("swpcbdoc_pcb", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "sw"), sw_path])
+            if sdiffs:
+                failed += 1
+                print("DIFFERS swpcbdoc_pcb:")
+                for df in sdiffs:
+                    print(f"  {df}")
+            else:
+                print("SAME    swpcbdoc_pcb")
+
+    # Easy-PC / DesignSpark (.pcb) project import
+    import easypc_pcb_import
+    total += 1
+    with tempfile.TemporaryDirectory(prefix="proj_imp_epc_") as td:
+        epc_path = os.path.join(td, "board.pcb")
+        raw_epc, _ = easypc_pcb_import.board(random.Random(1), "epc")
+        with open(epc_path, "wb") as f:
+            f.write(raw_epc)
+        ediffs = compare_case("easypc_pcb", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "epc"), epc_path])
+        if ediffs:
+            failed += 1
+            print("DIFFERS easypc_pcb:")
+            for df in ediffs:
+                print(f"  {df}")
+        else:
+            print("SAME    easypc_pcb")
 
     print(f"{total - failed} same, {failed} differ of {total}")
     return 1 if failed else 0
