@@ -387,6 +387,18 @@ impl<'a> Actor<'a> {
     }
 }
 
+/// An item as its file has it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filed {
+    /// "segment", "global_label", …, "line" for a sheet's polyline of two points, and the type of a dimension.
+    pub key: String,
+    pub sort: String,
+    /// Its layers as written, "*.Cu" among them. None on a sheet.
+    pub layers: Vec<String>,
+    /// Where KiCad says it is: the origin of a part, the start of a line, the centre of an arc.
+    pub at: XY,
+}
+
 trait Session {
     fn route_start(&mut self, path: &Path, at: XY, grid: Option<XY>, layer: &str, reach: f64) -> Result<Start, String>;
     fn hold_track(&mut self, ids: &[u64], at: XY, free: bool, alone: bool) -> Result<Option<Held>, String>;
@@ -411,6 +423,7 @@ trait Session {
     fn child(&mut self, address: &str) -> Result<Child, String>;
     fn review(&mut self, focus: &ReviewFocus) -> Result<Review, String>;
     fn uuid(&self, id: u64) -> Result<String, String>;
+    fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
@@ -807,6 +820,10 @@ impl Document {
     pub fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         let _turn = agents::person();
         self.engine.sheet_choices(id, key, now)
+    }
+    /// What the file has an item as, for a pad, pin or text of a part too.
+    pub fn filed(&self, id: u64) -> Result<Filed, String> {
+        self.engine.filed(id)
     }
     pub fn uuid(&self, id: u64) -> Result<String, String> {
         self.engine.uuid(id)

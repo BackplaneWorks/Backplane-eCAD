@@ -12,14 +12,18 @@ use serde::Serialize;
 pub const COMMENT_KEY_INDEX: u32 = 63;
 /// KiCad's `EMBED_COMMENT::MAX_ITEMS`.
 const MOST: usize = 500;
+/// Pixels on the long side of a picture, and how many pictures are kept.
+const SIDE: f64 = 800.;
+const KEPT: usize = 32;
 
-/// What a comment is about, as in KiCad's `CommentSelection{capture_only}` but for the picture.
+/// What a comment is about, as in KiCad's `CommentSelection{capture_only}`, which `nng::comment`
+/// answers with this and a picture.
 /// Lengths are millimetres in the document, y down.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct CommentKey {
     pub index: u32,
     pub document: PathBuf,
-    /// The names of the sheets down to the one on screen, "/Power/"; empty on a board.
+    /// The names of the sheets down to the one on screen, "main/Power/"; empty on a board.
     pub sheet_path: String,
     pub references: Vec<String>,
     /// "U3.4"
@@ -35,17 +39,18 @@ pub struct CommentKey {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct CommentItem {
-    /// "footprint", "pad", "track", "symbol", "wire", …
+    /// KiCad's class name: "FOOTPRINT", "PCB_TRACK", "SCH_LINE", …
     pub kind: String,
     pub id: String,
     /// Of the part, also for its pads, pins and fields.
     pub reference: String,
     pub pin: String,
     pub net: String,
-    /// The first copper layer of a pad, via or zone. Empty on a sheet and for a footprint, whose
-    /// side is not told.
+    /// The first copper layer of a pad, via or zone, by the board's own name for it. Empty on a sheet.
     pub layer: String,
     pub value: String,
+    /// The origin of a part, the start of a track, the centre of an arc.
+    pub at: XY,
     pub bounds: Option<Rect>,
 }
 
@@ -57,35 +62,109 @@ fn once(list: &mut Vec<String>, name: &str) {
     }
 }
 
-fn first_layer(named: Option<String>) -> String {
-    let named = named.unwrap_or_default();
-    let all: Vec<&str> = named.split(", ").collect();
-    let first = all.iter().find(|l| l.ends_with(".Cu")).or(all.first()).copied().unwrap_or_default();
+fn first_layer(all: &[String]) -> String {
+    let first = all.iter().find(|l| l.ends_with(".Cu")).or(all.first()).map(String::as_str).unwrap_or_default();
     if matches!(first, "*.Cu" | "F&B.Cu") { "F.Cu".into() } else { first.to_owned() }
 }
 
-fn item(sheet: &mut Sheet, id: u64) -> Result<CommentItem, String> {
+/// KiCad's `GetClass()` for what a file calls `key`.
+fn class(key: &str, sort: &str, board: bool) -> &'static str {
+    if board {
+        match key {
+            "footprint" => "FOOTPRINT",
+            "pad" => "PAD",
+            "segment" => "PCB_TRACK",
+            "arc" => "PCB_ARC",
+            "via" => "PCB_VIA",
+            "zone" => "ZONE",
+            "group" => "PCB_GROUP",
+            "property" => "PCB_FIELD",
+            "gr_text" | "fp_text" => "PCB_TEXT",
+            "gr_text_box" | "fp_text_box" => "PCB_TEXTBOX",
+            "table" => "PCB_TABLE",
+            "image" => "PCB_REFERENCE_IMAGE",
+            "barcode" => "BARCODE",
+            "point" => "PCB_POINT",
+            "target" => "PCB_TARGET",
+            "dimension" => match sort {
+                "orthogonal" => "PCB_DIM_ORTHOGONAL",
+                "leader" => "PCB_DIM_LEADER",
+                "center" => "PCB_DIM_CENTER",
+                "radial" => "PCB_DIM_RADIAL",
+                _ => "PCB_DIM_ALIGNED",
+            },
+            _ => "PCB_SHAPE",
+        }
+    } else {
+        match key {
+            "symbol" => "SCH_SYMBOL",
+            "pin" => "SCH_PIN",
+            "wire" | "bus" | "line" => "SCH_LINE",
+            "junction" => "SCH_JUNCTION",
+            "no_connect" => "SCH_NO_CONNECT",
+            "bus_entry" => "SCH_BUS_WIRE_ENTRY",
+            "label" => "SCH_LABEL",
+            "global_label" => "SCH_GLOBALLABEL",
+            "hierarchical_label" => "SCH_HIERLABEL",
+            "netclass_flag" | "directive_label" => "SCH_DIRECTIVE_LABEL",
+            "sheet" => "SCH_SHEET",
+            "property" => "SCH_FIELD",
+            "text" => "SCH_TEXT",
+            "text_box" => "SCH_TEXTBOX",
+            "table" => "SCH_TABLE",
+            "image" => "SCH_BITMAP",
+            "group" => "SCH_GROUP",
+            _ => "SCH_SHAPE",
+        }
+    }
+}
+
+fn item(sheet: &mut Sheet, id: u64, board: bool) -> Result<CommentItem, String> {
     let doc = &mut sheet.doc;
     let (kind, owner) = (doc.kind(id)?.0, doc.owner(id)?);
-    let own = doc.properties(id)?;
+    let filed = doc.filed(id).unwrap_or_default();
     let of = |list: &[(String, String, bool)], name: &str| {
         list.iter().find(|p| p.0 == name).map(|p| p.1.clone()).unwrap_or_default()
     };
     let part = matches!(kind.as_str(), "footprint" | "symbol");
-    let reference = if part { of(&own, "Reference") } else if owner != id { of(&doc.properties(owner)?, "Reference") } else { String::new() };
-    let pin = if is_pad(id) || owner != id && kind == "pin" { format!("{reference}.{}", doc.pin_name(id)?) } else { String::new() };
+    let names = if part || owner != id { doc.properties(owner)? } else { vec![] };
+    let reference = of(&names, "Reference");
+    let is_pin = is_pad(id) || owner != id && kind == "pin";
+    let class = match kind.as_str() {
+        "pad" => "PAD",
+        "pin" => "SCH_PIN",
+        "sheet_pin" => "SCH_SHEET_PIN",
+        _ => class(&filed.key, &filed.sort, board),
+    };
+    let bounds = if kind == "footprint" {
+        // KiCad leaves a part's texts out here.
+        let only = HashSet::from([id]);
+        let own = sheet.scene.among(&only).filter(|(_, i)| !i.shape.is_text()).map(|(i, _)| sheet.scene.boxes()[i]);
+        own.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    } else { None };
     Ok(CommentItem {
+        kind: class.into(),
         id: doc.uuid(id).unwrap_or_default(),
+        pin: if is_pin { format!("{reference}.{}", doc.pin_name(id)?) } else { String::new() },
         net: if part { String::new() } else { doc.class_net(id).ok().flatten().unwrap_or_default() },
-        layer: first_layer(["Layer", "From layer", "Layers"].map(|name| of(&own, name)).into_iter().find(|l| !l.is_empty())),
-        value: if part { of(&own, "Value") } else { String::new() },
-        bounds: sheet.scene.bounds_of(&[id]),
-        kind, reference, pin,
+        layer: if board { first_layer(&filed.layers) } else { String::new() },
+        value: if part { of(&names, "Value") } else { String::new() },
+        at: filed.at,
+        bounds: bounds.or_else(|| sheet.scene.bounds_of(&[id])),
+        reference,
     })
+}
+
+/// The layers a board has names of its own for.
+fn titles(sheet: &Sheet) -> HashMap<String, String> {
+    let layers = sheet.doc.section("layers");
+    layers.iter().flat_map(|l| l.items().iter().skip(1)).filter(|l| l.items().len() > 3).map(|l| (l.arg(0), l.arg(2))).collect()
 }
 
 fn collect(sheet: &mut Sheet) -> CommentKey {
     let chosen = sheet.tools.ordered();
+    let board = sheet.doc.path().extension().is_some_and(|e| e == "kicad_pcb");
+    let titles = if board && !chosen.is_empty() { titles(sheet) } else { HashMap::new() };
     let mut key = CommentKey {
         index: COMMENT_KEY_INDEX,
         document: sheet.doc.path().to_owned(),
@@ -95,8 +174,14 @@ fn collect(sheet: &mut Sheet) -> CommentKey {
     };
     for id in chosen {
         // One that an agent just took away is nothing to comment on.
-        let Ok(item) = item(sheet, id) else { continue };
-        if matches!(item.kind.as_str(), "footprint" | "symbol") {
+        let Ok(mut item) = item(sheet, id, board) else { continue };
+        if let Some(title) = titles.get(&item.layer) { item.layer.clone_from(title) }
+        if item.kind == "SCH_NO_CONNECT" && item.net.is_empty() {
+            // Its net is that of the pin under it.
+            let pin = sheet.doc.swappable().ok().and_then(|pins| pins.iter().find(|p| (p.at[0] - item.at[0]).hypot(p.at[1] - item.at[1]) < 1e-4)?.id);
+            item.net = pin.and_then(|pin| sheet.doc.class_net(pin).ok().flatten()).unwrap_or_default();
+        }
+        if matches!(item.kind.as_str(), "FOOTPRINT" | "SCH_SYMBOL") {
             once(&mut key.references, &item.reference);
         }
         once(&mut key.pins, &item.pin);
@@ -111,22 +196,96 @@ fn collect(sheet: &mut Sheet) -> CommentKey {
     key
 }
 
-/// "/" for a root, "/Power/Buck/" below it.
-fn sheet_path(nav: &HierarchyNavState) -> String {
-    let (Some(tree), Some(node)) = (&nav.tree, nav.active_node()) else { return "/".into() };
-    let mut above: Vec<_> = tree.nodes.iter()
-        .filter(|n| n.depth > 0 && node.instance_path.strip_prefix(&n.instance_path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+/// What a picture of `key` shows, and its size: a tenth more than what is chosen, at least 2 mm.
+fn framed(key: &CommentKey) -> Option<(Rect, u32, u32)> {
+    let [x, y, r, b] = key.bounds?;
+    let more = if key.empty_selection { 0. } else { ((r - x).max(b - y) * 0.1).max(2.) };
+    let [x, y, r, b] = [x - more, y - more, r + more, b + more];
+    let scale = SIDE / (r - x).max(b - y);
+    let side = |mm: f64| (mm * scale).round().clamp(1., SIDE) as u32;
+    scale.is_finite().then(|| ([x, y, r, b], side(r - x), side(b - y)))
+}
+
+/// A new file beside the socket, as KiCad names them. The oldest go when there are more than `KEPT`.
+fn new_picture(socket: &Path) -> std::io::Result<PathBuf> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::path::absolute(socket)?.with_file_name("backplane-comments");
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&dir)?;
+    let ours = |name: &str| name.starts_with("comment-") && name.ends_with(".png");
+    let mut had: Vec<_> = std::fs::read_dir(&dir)?.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(ours) && e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
-    above.sort_by_key(|n| n.depth);
-    above.iter().fold("/".to_owned(), |path, n| format!("{path}{}/", n.name))
+    had.sort_by(|a, b| b.cmp(a));
+    for (_, old) in had.iter().skip(KEPT - 1) {
+        let _ = std::fs::remove_file(old);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    Ok(dir.join(format!("comment-{}-{now}-{n}.png", std::process::id())))
+}
+
+/// "main/Power/Buck/": the file of the root, and the names of the sheets below it.
+fn sheet_path(nav: &HierarchyNavState) -> String {
+    let (Some(tree), Some(node)) = (&nav.tree, nav.active_node()) else { return String::new() };
+    let above = |n: &&crate::editors::schematic_hierarchy::SheetNode| node.instance_path.strip_prefix(&n.instance_path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let mut chain: Vec<_> = tree.nodes.iter().filter(|n| n.depth > 0 || n.instance_path != "/").filter(above).collect();
+    chain.sort_by_key(|n| n.depth);
+    let root = chain.first().filter(|n| n.depth == 0).map_or(&tree.root_file, |n| &n.file);
+    let root = root.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    chain.iter().filter(|n| n.depth > 0).fold(root + "/", |path, n| path + &n.name + "/")
 }
 
 impl KicadBloodPane {
+    fn comment(&mut self, mode: EditorMode) -> Result<CommentKey, String> {
+        let path = if mode == EditorMode::Schematic { sheet_path(&self.hierarchy) } else { String::new() };
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+        Ok(CommentKey { sheet_path: path, ..collect(sheet) })
+    }
+
+    /// `CommentSelection{capture_only}`. `Ok({"status": …})` is a refusal by KiCad's `ApiStatusCode`.
+    pub(super) fn route_comment(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let mode = if params["kind"] == 2 { EditorMode::Schematic } else { EditorMode::Pcb };
+        // The main pane has the socket.
+        let socket = if self.group.main.entity_id() == self.id() { self.ipc.socket_path().map(Path::to_owned) }
+            else { self.group.main.upgrade().and_then(|p| p.read(cx).ipc.socket_path().map(Path::to_owned)) };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(None) => self.answer_comment(request, mode, socket, cx),
+            Some(Some(peer)) => window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.answer_comment(request, mode, socket, cx))),
+        }
+    }
+
+    fn answer_comment(&mut self, request: IpcEnvelope, mode: EditorMode, socket: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.overlaid() {
+            return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
+        }
+        let key = match self.comment(mode) {
+            Ok(key) => key,
+            Err(e) => return request.reply_err(e),
+        };
+        let scene = self.sheets[&mode].scene.clone();
+        cx.background_executor().spawn(async move {
+            // As in KiCad a comment without a picture is still one.
+            let picture = socket.zip(framed(&key)).and_then(|(socket, (area, w, h))| {
+                let camera = ([(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.], f64::from(w.max(h)) / (area[2] - area[0]).max(area[3] - area[1]));
+                let png = canvas::capture_png(&scene, camera, w, h).ok()?;
+                let path = new_picture(&socket).ok()?;
+                std::fs::write(&path, png).ok()?;
+                Some(json!({"path": path, "area": area, "width": w, "height": h}))
+            });
+            request.reply_ok(json!({"status": 0, "comment": key, "picture": picture}));
+        }).detach();
+    }
+
     /// The key itself, on the board or a sheet.
     pub(super) fn comment_key(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let mode = self.mode();
-        let path = if mode == EditorMode::Schematic { sheet_path(&self.hierarchy) } else { String::new() };
-        let key = CommentKey { sheet_path: path, ..collect(self.sheet()?) };
+        let key = self.comment(self.mode())?;
         // The host knows only the pane it made. That one may be drawing this one now.
         let main = self.group.main.clone();
         cx.defer(move |cx| {
@@ -150,14 +309,52 @@ mod tests {
 
     #[test]
     fn an_item_on_many_layers_goes_by_its_first_copper() {
-        for (named, first) in [("F.Mask, B.Cu", "B.Cu"), ("*.Cu, *.Mask", "F.Cu"), ("Edge.Cuts", "Edge.Cuts"), ("", "")] {
-            assert_eq!(first_layer(Some(named.into())), first);
+        for (named, first) in [(&["F.Mask", "B.Cu"][..], "B.Cu"), (&["*.Cu", "*.Mask"], "F.Cu"), (&["Edge.Cuts"], "Edge.Cuts"), (&[], "")] {
+            assert_eq!(first_layer(&named.iter().map(|l| l.to_string()).collect::<Vec<_>>()), first);
         }
     }
 
     #[test]
+    fn a_picture_shows_a_little_more_than_what_is_chosen() {
+        let key = |bounds, empty_selection| CommentKey { bounds: Some(bounds), empty_selection, ..Default::default() };
+        assert_eq!(framed(&key([10., 10., 110., 60.], false)), Some(([0., 0., 120., 70.], 800, 467)));
+        assert_eq!(framed(&key([5., 5., 5., 5.], false)), Some(([3., 3., 7., 7.], 800, 800)));
+        assert_eq!(framed(&key([0., 0., 40., 80.], true)), Some(([0., 0., 40., 80.], 400, 800)));
+        assert_eq!(framed(&key([0.; 4], true)), None);
+        assert_eq!(framed(&CommentKey::default()), None);
+    }
+
+    #[test]
+    fn the_newest_pictures_are_kept_and_other_files_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("api.sock");
+        let dir = tmp.path().join("backplane-comments");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("notes.png"), "").unwrap();
+        let made: Vec<_> = (0..40).map(|i| {
+            let path = new_picture(&socket).unwrap();
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(i)).unwrap();
+            path
+        }).collect();
+        assert_eq!(made.iter().filter(|p| p.exists()).count(), KEPT);
+        assert!(made[8..].iter().all(|p| p.exists()) && dir.join("notes.png").exists());
+    }
+
+    #[test]
     fn a_sheet_goes_by_the_names_above_it() {
-        assert_eq!(sheet_path(&HierarchyNavState::default()), "/");
+        assert_eq!(sheet_path(&HierarchyNavState::default()), "");
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet = |id: u32, name: &str, file: &str| format!(r#"(sheet (at 10 10) (size 10 10) (uuid "00000000-0000-0000-0000-00000000000{id}") (property "Sheetname" "{name}" (at 0 0 0)) (property "Sheetfile" "{file}" (at 0 0 0)))"#);
+        let write = |name: &str, id: u32, inside: String| std::fs::write(tmp.path().join(name), format!(r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-0000-0000-0000000000{id}") {inside})"#)).unwrap();
+        write("main.kicad_sch", 10, sheet(1, "Power", "power.kicad_sch"));
+        write("power.kicad_sch", 11, sheet(2, "Buck", "buck.kicad_sch"));
+        write("buck.kicad_sch", 12, String::new());
+        let mut nav = HierarchyNavState::default();
+        nav.load_root(&tmp.path().join("main.kicad_sch")).unwrap();
+        assert_eq!(sheet_path(&nav), "main/");
+        nav.sync_open_file(&tmp.path().join("buck.kicad_sch"));
+        assert_eq!(sheet_path(&nav), "main/Power/Buck/");
     }
 
     #[test]
@@ -176,9 +373,60 @@ mod tests {
         assert_eq!(key.pins, [format!("{}.{}", key.references[0], pcb.doc.pin_name(pad).unwrap())]);
         assert_eq!(key.nets, [pcb.doc.class_net(pad).unwrap().unwrap()]);
         assert!(key.bounds.is_some());
-        let part = key.items.iter().find(|i| i.kind == "footprint").unwrap();
-        assert!(part.net.is_empty() && part.id.len() == 36);
-        assert!(key.items.iter().any(|i| i.kind == "pad" && i.layer.ends_with(".Cu")));
+        let part = key.items.iter().find(|i| i.kind == "FOOTPRINT").unwrap();
+        assert!(part.net.is_empty() && part.id.len() == 36 && matches!(part.layer.as_str(), "F.Cu" | "B.Cu"));
+        assert!(key.items.iter().any(|i| i.kind == "PAD" && i.layer.ends_with(".Cu")), "{:?}", key.items);
         assert!(key.items.iter().all(|i| i.reference == key.references[0]));
+    }
+
+    /// Against KiCad 17.4's own answer for what was chosen there, as `MessageToDict` writes it.
+    #[test]
+    #[ignore = "KICAD_COMMENT=answer.json KICAD_COMMENT_FILE=the board or sheet, and KICAD_BLOOD_LIB"]
+    fn what_is_chosen_is_told_as_kicad_tells_it() {
+        let env = |name: &str| std::env::var(name).unwrap();
+        let told: Value = serde_json::from_str(&std::fs::read_to_string(env("KICAD_COMMENT")).unwrap()).unwrap();
+        let mut sheet = Sheet::new(Sheet::load(Path::new(&env("KICAD_COMMENT_FILE")), None).unwrap());
+        if env("KICAD_COMMENT_FILE").ends_with("_sch") {
+            let mut nav = HierarchyNavState::default();
+            nav.load_root(Path::new(&env("KICAD_COMMENT_FILE"))).unwrap();
+            let project = nav.tree.as_ref().unwrap().root_file.file_stem().unwrap().to_string_lossy().into_owned();
+            sheet.doc.show_copy(&project, &nav.active_node().unwrap().instance_path.clone()).unwrap();
+        }
+        let items = told["comment"]["items"].as_array().unwrap();
+        let asked: HashSet<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+        let mut pick: HashSet<u64> = sheet.scene.items().iter().map(|i| i.id).chain(sheet.scene.pieces.iter().map(|p| p.1)).collect();
+        pick.retain(|id| sheet.doc.uuid(*id).is_ok_and(|u| asked.contains(u.as_str())));
+        sheet.tools.selection.extend(pick);
+        let ours = collect(&mut sheet);
+        let ours: HashMap<&str, &CommentItem> = ours.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        let (mut off, mut same, mut missing) = (HashMap::<String, Vec<String>>::new(), 0, vec![]);
+        for item in items {
+            let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+            let Some(own) = ours.get(text("id").as_str()) else { missing.push(format!("{} {} {}", text("kind"), text("pin"), text("id"))); continue };
+            let mut fine = true;
+            for (key, now) in [("kind", &own.kind), ("reference", &own.reference), ("pin", &own.pin), ("net", &own.net), ("layer", &own.layer), ("value", &own.value)] {
+                if text(key) != *now {
+                    fine = false;
+                    off.entry(format!("{} {key}", text("kind"))).or_default().push(format!("{:?} for {:?}", now, text(key)));
+                }
+            }
+            let at = ["x_mm", "y_mm"].map(|k| item[k].as_f64().unwrap_or(0.));
+            if at.iter().zip(own.at).any(|(a, b)| (a - b).abs() > 1e-3) {
+                fine = false;
+                off.entry(format!("{} at", text("kind"))).or_default().push(format!("{:?} for {at:?}", own.at));
+            }
+            let area = ["x_min", "y_min", "x_max", "y_max"].map(|k| item["bbox"][k].as_f64().unwrap_or(0.));
+            let far = own.bounds.map_or(f64::INFINITY, |b| b.iter().zip(area).map(|(a, b)| (a - b).abs()).fold(0., f64::max));
+            if far > 0.3 {
+                off.entry(format!("{} area", text("kind"))).or_default().push(format!("{far:.3} mm: {:?} for {area:?}", own.bounds));
+            }
+            same += usize::from(fine);
+        }
+        let mut off: Vec<_> = off.into_iter().collect();
+        off.sort();
+        for (what, all) in &off { println!("{what}: {} off, {}", all.len(), all[0]) }
+        // KiCad's API also picks pins of units that are elsewhere and pins that are not drawn.
+        println!("{same} the same, {} not picked here: {missing:?}", missing.len());
+        assert!(missing.iter().all(|m| m.starts_with("SCH_PIN")) && off.iter().all(|(what, _)| what.ends_with(" area")));
     }
 }

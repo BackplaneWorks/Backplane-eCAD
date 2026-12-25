@@ -1366,6 +1366,13 @@ fn json_result(call: impl FnMut(*mut u8, usize, *mut u64) -> i32) -> R<Value> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Blood event data: {e}"))
 }
 
+/// Of the circle through three points.
+fn centre([ax, ay]: XY, [bx, by]: XY, [cx, cy]: XY) -> Option<XY> {
+    let (bx, by, cx, cy) = (bx - ax, by - ay, cx - ax, cy - ay);
+    let d = 2. * (bx * cy - by * cx);
+    let (b, c) = (bx * bx + by * by, cx * cx + cy * cy);
+    (d.abs() > 1e-12).then(|| [ax + (cy * b - by * c) / d, ay + (bx * c - cx * b) / d])
+}
 fn uuid_text(hi: u64, lo: u64) -> String {
     let d = format!("{hi:016x}{lo:016x}");
     format!("{}-{}-{}-{}-{}", &d[..8], &d[8..12], &d[12..16], &d[16..20], &d[20..])
@@ -1492,6 +1499,37 @@ impl Session for Doc {
     }
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String> {
         Doc::choices(self, id, key, now)
+    }
+    fn filed(&self, id: u64) -> R<super::Filed> {
+        let t = self.raw(id)?;
+        let n = if pieces::is_pad(id) {
+            let (_, at, part) = self.pad_in_file(self.piece_at(id)?)?;
+            part.all("pad").nth(at).cloned().ok_or("The pad is not in its footprint")?
+        } else if matches!(t.kind, KB_ITEM_PIN | KB_ITEM_SHEET_PIN) {
+            // On the sheet these are where the symbol has them, which their own nodes do not say.
+            return Ok(super::Filed { key: "pin".into(), at: [mm(t.at_x), mm(t.at_y)], ..Default::default() });
+        } else {
+            self.node_of(id)?
+        };
+        // `node_of` gives a part's field as a text on the board.
+        let field = pieces::is_piece(id) && !pieces::is_pad(id) && self.kind != KB_DOC_SCHEMATIC && {
+            let part = self.expression(self.get(self.owner(id)?)?)?;
+            part.items()[self.place_in(&part, id)?].key() == "property"
+        };
+        let layers = n.get("layers").or(n.get("layer")).map(|l| l.items()[1..].iter().map(|l| l.text()).collect()).unwrap_or_default();
+        let round = matches!(n.key(), "gr_arc" | "fp_arc") || self.kind == KB_DOC_SCHEMATIC && n.key() == "arc";
+        let bow = || Some([n.xy("start")?, n.xy("mid")?, n.xy("end")?]).and_then(|[a, b, c]| centre(a, b, c));
+        let first = || n.get("pts").or_else(|| n.at(&["polygon", "pts"]))?.xy("xy");
+        let at = if pieces::is_piece(id) { None } else {
+            n.xy("at").or_else(|| if round { bow() } else { None }).or_else(|| n.xy("center")).or_else(|| n.xy("start")).or_else(first)
+        };
+        Ok(super::Filed {
+            // KiCad reads a sheet's polyline of two points as a plain line.
+            key: if n.key() == "polyline" && n.get("pts").is_some_and(|p| p.items().len() == 3) { "line" } else if field { "property" } else { n.key() }.to_owned(),
+            sort: n.get("type").map(|s| s.arg(0)).unwrap_or_default(),
+            layers,
+            at: at.unwrap_or([mm(t.at_x), mm(t.at_y)]),
+        })
     }
     fn uuid(&self, id: u64) -> R<String> {
         let t = self.raw(id)?;

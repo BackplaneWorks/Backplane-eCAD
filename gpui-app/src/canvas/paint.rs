@@ -103,7 +103,12 @@ impl Batch {
     pub(super) fn rect(&mut self, color: u32, [x, y, r, b]: Rect) {
         self.convex(color, &[[x, y], [r, y], [r, b], [x, b]]);
     }
+    /// A picture has no soft edges, so a thinner stroke would fall between its pixels.
+    fn pen(&self, width: f64) -> f64 {
+        if self.capture.is_some() { width.max(1.) } else { width }
+    }
     pub(super) fn line(&mut self, color: u32, [x, y]: XY, [r, b]: XY, width: f64) {
+        let width = self.pen(width);
         let (dx, dy) = (r - x, b - y);
         let len = dx.hypot(dy);
         if len < 1e-8 {
@@ -968,6 +973,7 @@ impl Batch {
         self.stroke(color, last, end, width);
     }
     pub(super) fn arc(&mut self, color: u32, [x, y]: XY, r: f64, start: f64, sweep: f64, width: f64) {
+        let width = self.pen(width);
         let n = ((segments(r) as f64 * sweep.abs() / 360.).ceil() as usize).clamp(1, 2048);
         let inner = (r - width * 0.5).max(0.);
         let outer = r + width * 0.5;
@@ -1404,6 +1410,22 @@ fn snapshot_tracks_camera_visibility_highlights_and_markers() {
     });
     assert_eq!(capture(&scene).get_pixel(40, 30).0, [255, 0, 0]);
     assert!(capture_png(&scene, ([0., 0.], 1.), u32::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn a_picture_shows_strokes_thinner_than_its_pixels() {
+    // Wherever each lies between two pixels.
+    for i in 0..10 {
+        let x = 3. + i as f64 * 0.01;
+        let shapes = [Shape::Line([x, 1.], [x, 5.], 0.01), Shape::Line([1., x], [5., x], 0.01), Shape::Arc([3., 3.], x - 2., 0., 360., 0.01)];
+        for (n, shape) in shapes.into_iter().enumerate() {
+            let scene = Scene::new(vec![super::Item { id: 1, layer: 0, color: 0xff00ffff, shape }]);
+            let shot = image::load_from_memory(&capture_png(&scene, ([3., 3.], 10.), 60, 60).unwrap()).unwrap().to_rgb8();
+            let lit = |x, y| shot.get_pixel(x, y).0 == [255, 0, 255];
+            let hits = if n == 1 { (0..60).filter(|&y| lit(20, y)).count() } else { (0..60).filter(|&x| lit(x, 30)).count() };
+            assert_eq!(hits, if n == 2 { 2 } else { 1 }, "{n} at {x}");
+        }
+    }
 }
 
 #[test]

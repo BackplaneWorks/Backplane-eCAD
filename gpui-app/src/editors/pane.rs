@@ -60,7 +60,6 @@ mod symbol_fields;
 mod print;
 #[path = "pane/side_panels.rs"]
 mod side_panels;
-use side_panels::NARROW as INSPECTOR_WIDTH;
 #[path = "pane/statistics.rs"]
 mod statistics;
 #[path = "pane/sync_pins.rs"]
@@ -4219,6 +4218,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "action.run") {
             return self.route_action(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "comment.capture") {
+            return self.route_comment(request, window, cx);
         }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)

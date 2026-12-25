@@ -16,20 +16,22 @@ fn parse(request: &[u8]) -> Option<(String, u64)> {
     Some((action?, frame))
 }
 
+/// A reply with KiCad's `ApiStatusCode`, under the header of `probe`.
+pub(super) fn refusal(probe: &[u8], status: u8, why: &str) -> Vec<u8> {
+    let mut error = vec![8, status];
+    if !why.is_empty() {
+        error.extend(field(2, why.as_bytes()));
+    }
+    [field(1, part(probe, 1).unwrap_or_default()), field(2, &error)].concat()
+}
+
 /// `probe` is the engine's answer to a harmless question by the same client: its refusal stands.
 pub(super) fn run(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u8> {
     if plan::documents(&probe).is_none() {
         return probe;
     }
-    let refuse = |status: u8, why: &str| {
-        let mut error = vec![8, status];
-        if !why.is_empty() {
-            error.extend(field(2, why.as_bytes()));
-        }
-        [field(1, part(&probe, 1).unwrap_or_default()), field(2, &error)].concat()
-    };
     let Some((action, frame)) = parse(request) else {
-        return refuse(3, "Malformed RunAction");
+        return refusal(&probe, 3, "Malformed RunAction");
     };
     let raw = IpcCommand::Raw {
         cmd: "action.run".into(),
@@ -38,10 +40,10 @@ pub(super) fn run(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u8>
     match client.call_with(raw, IpcContext::default(), Duration::from_secs(10)) {
         Ok(answer) => match answer["status"].as_u64() {
             Some(0) => plan::response(&probe, "kiapi.common.commands.RunActionResponse", &[8, 1]),
-            Some(status) => refuse(status as u8, answer["error"].as_str().unwrap_or_default()),
-            None => refuse(3, "No answer from the editor"),
+            Some(status) => refusal(&probe, status as u8, answer["error"].as_str().unwrap_or_default()),
+            None => refusal(&probe, 3, "No answer from the editor"),
         },
-        Err(why) => refuse(3, &why),
+        Err(why) => refusal(&probe, 3, &why),
     }
 }
 

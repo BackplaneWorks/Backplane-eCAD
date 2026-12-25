@@ -48,6 +48,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "embed-autopanels", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
+            (6, comment::COMMENT, true),
         ] {
             if wanted && !has(n, name) {
                 data.extend(field(n, name.as_bytes()));
@@ -245,7 +246,8 @@ mod tests {
                 field(5, b"runaction-frame"),
                 field(5, b"comment-key-63"),
                 field(5, b"embed-autopanels"),
-                field(6, action::RUN.as_bytes())
+                field(6, action::RUN.as_bytes()),
+                field(6, comment::COMMENT.as_bytes())
             ]
             .concat()
         );

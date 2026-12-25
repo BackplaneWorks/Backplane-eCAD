@@ -9,6 +9,7 @@ use super::*;
 const BAD_REQUEST: u8 = 3;
 const UNHANDLED: u8 = 5;
 const BUSY: u8 = 7;
+pub(super) const OCCUPIED: &str = "KiCad is busy and cannot respond to API requests right now";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Does {
@@ -346,24 +347,28 @@ fn answer(request: IpcEnvelope, result: Result<(), Refusal>) {
 }
 
 impl KicadBloodPane {
+    /// The pane that has this editor, `Some(None)` for this one: one that shows it first, and
+    /// among those the one the person is in.
+    pub(super) fn pane_with(&self, mode: EditorMode, cx: &App) -> Option<Option<Entity<Self>>> {
+        let active = self.group.active.get();
+        let rank = |pane: &Self, id: EntityId| pane.sheets.contains_key(&mode).then(|| (pane.mode() == mode, id == active));
+        let own = rank(self, self.id());
+        let best = self.other_panes().into_iter().filter_map(|p| Some((rank(p.read(cx), p.entity_id())?, p))).max_by_key(|(r, _)| *r);
+        match best {
+            Some((theirs, peer)) if Some(theirs) > own => Some(Some(peer)),
+            _ => own.map(|_| None),
+        }
+    }
+
     pub(super) fn route_action(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let (action, frame) = (params["action"].as_str().unwrap_or_default(), params["frame"].as_u64().unwrap_or(0));
-        let peers = self.other_panes();
-        let open = |mode| self.sheets.contains_key(&mode) || peers.iter().any(|p| p.read(cx).sheets.contains_key(&mode));
+        let open = |mode| self.pane_with(mode, cx).is_some();
         let (mode, does) = match choose(action, frame, open) {
             Ok(found) => found,
             Err(why) => return answer(request, Err(why)),
         };
-        // The pane the person is in comes first, then one that shows this editor, then one that has it.
-        let active = self.group.active.get();
-        let rank = |pane: &Self, id: EntityId| {
-            pane.sheets.contains_key(&mode).then(|| (pane.mode() == mode, id == active))
-        };
-        let own = rank(self, self.id());
-        let best = peers.iter().filter_map(|p| Some((rank(p.read(cx), p.entity_id())?, p))).max_by_key(|(r, _)| *r);
-        if let Some((theirs, peer)) = best && Some(theirs) > own {
-            let peer = peer.clone();
+        if let Some(Some(peer)) = self.pane_with(mode, cx) {
             return window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.answer_action(request, mode, does, window, cx)));
         }
         self.answer_action(request, mode, does, window, cx);
@@ -374,7 +379,7 @@ impl KicadBloodPane {
         let busy = self.overlaid() || self.plan_hand.is_some() || self.filling
             || self.sheets.get(&mode).is_none_or(|s| s.tools.busy() || s.tools.turning().is_some());
         if busy {
-            return answer(request, Err(Refusal(BUSY, "KiCad is busy and cannot respond to API requests right now".into())));
+            return answer(request, Err(Refusal(BUSY, OCCUPIED.into())));
         }
         let pages = matches!(does, Does::Run(Command::Page(_)));
         if self.mode() != mode && !pages {

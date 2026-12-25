@@ -26,6 +26,8 @@ pub(super) struct SheetNets {
     pub(super) entries: Vec<(u64, String)>,
     /// The nets of each sheet pin, by UUID as it is no item of its own, and whether it is on a bus.
     pub(super) sheet_pins: HashMap<(u64, u64), (Vec<String>, bool)>,
+    /// The net of each pin of the project, by its part and number.
+    of_pins: HashMap<(String, String), String>,
     /// The classes that labels on this sheet give to nets.
     pub(super) flags: Vec<(String, String)>,
 }
@@ -315,7 +317,8 @@ fn one_each<'a>(sheet: &'a SheetConnectivity, project: Option<&Project>) -> Hash
         by_part(&all).or_else(|| {
             // A label of this sheet comes before the pins of the sheets inside it.
             let (pins, labels): (Vec<&str>, Vec<&str>) = all.iter().partition(|n| n.starts_with('/'));
-            labels.iter().chain(&pins).find_map(|n| project.meant(n))
+            // The project writes a "/" within a label's name as "{slash}".
+            labels.iter().find_map(|n| project.meant(n).or_else(|| project.meant(&n.replace('/', "{slash}")))).or_else(|| pins.iter().find_map(|n| project.meant(n)))
         })
     };
     names.into_iter().filter_map(|(uuid, all)| Some((uuid, one(all)?))).collect()
@@ -344,6 +347,11 @@ impl Doc {
             let sheet = SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())?;
             let mut found = SheetNets { key, ..Default::default() };
             if let Some(nets) = netlist.as_ref().and_then(|n| n.get("nets")) {
+                for net in nets.all("net") {
+                    let Some(name) = net.get("name").map(|n| n.arg(0)) else { continue };
+                    let word = |n: &Sexpr, key: &str| n.get(key).map(|n| n.arg(0)).unwrap_or_default();
+                    found.of_pins.extend(net.all("node").map(|n| ((word(n, "ref"), word(n, "pin")), name.clone())));
+                }
                 found.all = nets.all("net").filter_map(|n| n.get("name")).map(|n| n.arg(0)).filter(|n| !n.is_empty()).collect();
             }
             let ones = one_each(&sheet, known.as_ref());
@@ -364,13 +372,22 @@ impl Doc {
         Ok(&self.sheet_nets)
     }
     pub(super) fn class_net(&mut self, id: u64) -> R<Option<String>> {
-        let t = if pieces::is_pad(id) { self.raw(id)? } else { self.get(id)? };
+        let t = if pieces::is_piece(id) { self.raw(id)? } else { self.get(id)? };
         if self.kind != KB_DOC_SCHEMATIC {
             let net = matches!(t.kind, KB_ITEM_PAD | KB_ITEM_TRACK | KB_ITEM_VIA | KB_ITEM_ZONE | KB_ITEM_GRAPHIC).then(|| self.text_at(t.net_off, t.net_len)).transpose()?;
             return Ok(net.filter(|n| !n.is_empty()).map(str::to_owned));
         }
         if matches!(t.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET) {
             return Ok(None);
+        }
+        if t.kind == KB_ITEM_PIN {
+            let (number, owner) = (self.text_at(t.name_off, t.name_len)?.to_owned(), self.owner(id)?);
+            let symbol = self.node_of(owner)?;
+            let part = self.unit_here(&symbol).0.unwrap_or_else(|| update_pcb::said(&symbol, "Reference"));
+            let nets = self.sheet_nets()?;
+            // The netlist leaves out power symbols, which have one pin.
+            let power = || nets.of.get(&owner).filter(|_| part.starts_with('#')).cloned();
+            return Ok(nets.of_pins.get(&(part.clone(), number)).cloned().or_else(power));
         }
         let nets = self.sheet_nets()?;
         if let Some(i) = nets.buses.iter().position(|b| b.0.contains(&id)) {

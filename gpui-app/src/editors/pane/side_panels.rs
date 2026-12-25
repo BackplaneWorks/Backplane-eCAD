@@ -14,8 +14,6 @@ fn share(width: f32) -> f32 {
 const LEAST: f32 = 360.;
 /// Panes beside each other leave this much more room to their drawings.
 const BESIDE: f32 = 200.;
-/// Below this no panel can be docked, whoever opened it.
-pub(super) const NARROW: f32 = RAIL + LEAST + INSPECTOR;
 
 /// The hierarchy and the column with layers, properties and the filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 mod action;
+mod comment;
 mod plan;
 
 const MAX_FRAME: u64 = 1 << 30;
@@ -84,8 +85,9 @@ pub fn converse(
         // the pane. Leave all engine turns before waiting for the GPUI thread.
         let select = kind(&request) == Some(plan::SELECT);
         let run = kind(&request) == Some(action::RUN);
+        let comment = kind(&request) == Some(comment::COMMENT);
         let probe =
-            (review_cmd.is_some() || select || run || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -127,6 +129,8 @@ pub fn converse(
                 plan::select(&request, reply, &client)
             } else if run {
                 action::run(&request, reply, &client)
+            } else if comment {
+                comment::select(&request, reply, &client)
             } else {
                 plan::capabilities(&request, reply)
             }
