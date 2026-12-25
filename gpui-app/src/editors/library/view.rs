@@ -256,11 +256,11 @@ impl LibraryEditor {
                 let (cell, unit, kept) = resolve_reloaded_part(&self.doc, prev_part);
                 self.current = cell;
                 self.unit = unit;
-                if kept {
-                    self.refresh(cx);
-                } else {
-                    self.selected.clear();
-                    self.refresh(cx);
+                // Child indices shift when the peer adds or deletes drawings, so clear selection
+                // unconditionally to avoid silently retargeting a different item.
+                self.selected.clear();
+                self.refresh(cx);
+                if !kept {
                     self.view.fit(self.scene.bounds());
                 }
                 self.message = Some("Updated from another pane".into());
@@ -2231,9 +2231,15 @@ impl Render for LibraryEditor {
 }
 
 fn resolve_reloaded_part(doc: &LibDoc, prev: Option<(String, Unit)>) -> (usize, Unit, bool) {
-    if let Some((name, unit)) = prev
+    if let Some((name, mut unit)) = prev
         && let Some((cell, _)) = doc.parts().into_iter().find(|(_, n)| *n == name)
     {
+        let max_units = doc.cell(cell).filter(|_| doc.symbols).map_or(1, |c| symbol_editor::units(doc, c));
+        let max_styles = doc.cell(cell).filter(|_| doc.symbols).map_or(1, |c| {
+            symbol_editor::style_count(doc.base(c).as_ref().unwrap_or(c))
+        });
+        unit.number = unit.number.clamp(1, max_units.max(1));
+        unit.style = unit.style.clamp(1, max_styles.max(1));
         return (cell, unit, true);
     }
     let first = doc.parts().first().map_or(0, |p| p.0);
@@ -2281,15 +2287,36 @@ mod peer_sync_tests {
         // Pane B immediately sees the peer save on disk.
         assert!(pane_b.written_elsewhere());
 
-        // Clean reload preserves Pane B's selected part ("D", unit 2) and reads the updated R.
+        // Clean reload preserves Pane B's selected part ("D") and clamps unit/style to what exists
+        // on disk (D has only unit 1, style 1, so unit 2 / style 2 clamps to 1 / 1).
         let fresh = LibDoc::open(&sym_path).unwrap();
-        let (cell, unit, kept) = resolve_reloaded_part(&fresh, Some(("D".into(), Unit { number: 2, style: 1 })));
+        let (cell, unit, kept) = resolve_reloaded_part(&fresh, Some(("D".into(), Unit { number: 2, style: 2 })));
         assert!(kept);
         assert_eq!(fresh.cell(cell).unwrap().arg(0), "D");
-        assert_eq!(unit, Unit { number: 2, style: 1 });
+        assert_eq!(unit, Unit { number: 1, style: 1 });
         let r_after = fresh.parts().into_iter().find(|(_, n)| n == "R").unwrap().0;
         let r_val = fresh.cell(r_after).unwrap().items().iter().find(|n| n.key() == "property" && n.arg(0) == "Value").unwrap().arg(1);
         assert_eq!(r_val, "R_UPDATED");
+
+        // When a multi-unit symbol still has unit 2 after reload, unit 2 is preserved.
+        let multi_path = tmp.path().join("MultiUnit.kicad_sym");
+        std::fs::write(
+            &multi_path,
+            r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")
+  (symbol "U" (in_bom yes) (on_board yes)
+    (property "Reference" "U" (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "U" (at 0 -2 0) (effects (font (size 1.27 1.27))))
+    (symbol "U_1_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0.254) (type default)) (fill (type none))))
+    (symbol "U_2_1" (rectangle (start -1 -1) (end 1 1) (stroke (width 0.254) (type default)) (fill (type none))))
+  )
+)
+"#,
+        )
+        .unwrap();
+        let multi_doc = LibDoc::open(&multi_path).unwrap();
+        let (_, u2, kept_u2) = resolve_reloaded_part(&multi_doc, Some(("U".into(), Unit { number: 2, style: 1 })));
+        assert!(kept_u2);
+        assert_eq!(u2, Unit { number: 2, style: 1 });
 
         // If the previously selected part was deleted in Pane A, reload falls back to first part + unit 1.
         let (fallback_cell, fallback_unit, kept_missing) = resolve_reloaded_part(&fresh, Some(("Deleted".into(), Unit { number: 3, style: 2 })));
