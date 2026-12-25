@@ -253,6 +253,9 @@ impl LibraryEditor {
                 self.doc = fresh;
                 self.conflict = None;
                 self.menu = None;
+                // LibDoc::open starts at state 0, so reset the pin/pad table cache and Shift-click
+                // anchor unconditionally so stale row indices, counts, and duplicates are never reused.
+                self.table = Default::default();
                 let (cell, unit, kept) = resolve_reloaded_part(&self.doc, prev_part);
                 self.current = cell;
                 self.unit = unit;
