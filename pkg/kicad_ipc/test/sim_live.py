@@ -226,7 +226,9 @@ def assign_models(call, project):
         ld(5, ld(1, "R") + ld(2, "3k")),
         number(6, 1),
     ):
-        for op, payload in (("AssignSimulationModel", ref + args), ("GetSimulationModels", ref)):
+        # Compare all symbols to catch collateral changes. KiCad 17.4's filter
+        # starts returning unrelated symbols once its wanted set becomes empty.
+        for op, payload in (("AssignSimulationModel", ref + args), ("GetSimulationModels", b"")):
             ty, data = call(op, payload)
             answers.append(decode(ty, data).replace(project, "PROJECT"))
         assert source.read_bytes() == before
@@ -271,6 +273,8 @@ def compare(server, sheet, run_solver):
             for i, (a, b) in enumerate(zip(assignments, assign_models(*fresh[:2]), strict=True)):
                 assert a == b, f"assignment {i // 2}, readback {i % 2}\n" + "\n".join(
                     difflib.unified_diff(a.splitlines(), b.splitlines()))[:1000]
+            _, filtered = fresh[0]("GetSimulationModels", ld(2, "R1"))
+            assert [one(v, 1) for n, _, v in fields(filtered) if n == 1] == [b"R1"]
             print("Simulation assignments and unsaved readback match kicad-cli")
 
 
