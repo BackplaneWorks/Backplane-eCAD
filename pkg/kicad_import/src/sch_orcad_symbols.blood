@@ -362,7 +362,6 @@ struct OraLibEntry {
     power_net: str = ""
     ref_prefix: str = "U"
     footprint: str = ""
-    emitted: bool = false
 }
 
 fn ora_get_sym_def(syms: Map<str, OraSymDef>, name: str, variant: i64) -> (bool, OraSymDef) {
@@ -570,6 +569,49 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
     }
 }
 
+/// The box around drawn shapes with their lines, in KiCad's units with y down.
+fn ora_drawn_box(items: [str]) -> OraBBox fails { Broken } {
+    let b = OraBBox {}
+    for text in items {
+        let t = kicad_sexpr.tree(text) catch { _ => fail broken("") }
+        let at: Vec<kicad_plot.P> = []
+        let marks = t.items()
+        if t.find("pts") is .Some(l) { for q in l.items() { marks.push(q.clone()) } }
+        for q in marks { if q.is("xy") || q.is("start") || q.is("end") { at.push(ora_iu_point(q)?) } }
+        if t.is("bezier") && at.len() == 4 {
+            let c = move at
+            at = []
+            for k in 0..65u64 {
+                let u = k.to_f64() / 64.0
+                let v = 1.0 - u
+                let (a, p, q, z) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u)
+                at.push(pt(nearest(a * c[0].x.to_f64() + p * c[1].x.to_f64() + q * c[2].x.to_f64() + z * c[3].x.to_f64()), nearest(a * c[0].y.to_f64() + p * c[1].y.to_f64() + q * c[2].y.to_f64() + z * c[3].y.to_f64())))
+            }
+        }
+        if t.find("center") is .Some(c) {
+            let (m, r) = (ora_iu_point(c)?, ora_mm_iu(t.value("radius", 0))?)
+            at = [pt(m.x - r, m.y - r), pt(m.x + r, m.y + r)]
+        }
+        let wide = if t.find("stroke") is .Some(s) { ora_mm_iu(s.value("width", 0))? } else { 0 }
+        if wide < 0 { wide = 0 }
+        for p in at {
+            let (l, r, u, d) = (p.x - wide / 2, p.x + wide / 2, p.y - wide / 2, p.y + wide / 2)
+            if !b.valid { b = OraBBox { x1: l, y1: u, x2: r, y2: d, valid: true } }
+            b.x1 = std.num.min(b.x1, l); b.y1 = std.num.min(b.y1, u); b.x2 = std.num.max(b.x2, r); b.y2 = std.num.max(b.y2, d)
+        }
+    }
+    b
+}
+
+test "OrCAD symbol bodies have the box KiCad draws" {
+    let b = ora_drawn_box(["(polyline (pts (xy 0 -5.08) (xy 2.54 0)) (stroke (width 0.254) (type solid)) (fill (type none)))", "(circle (center 5.08 0) (radius 1.27) (stroke (width 0) (type solid)) (fill (type none)))"]) catch { _ => OraBBox {} }
+    assert b.valid && b.x1 == -1270 && b.y1 == -12700 && b.x2 == 63500 && b.y2 == 52070
+}
+
+fn ora_mm_iu(s: str) -> i64 fails { Broken } { nearest((std.num.parse_f64(s) ?? fail broken("")) * 10000.0) }
+
+fn ora_iu_point(t: kicad_sexpr.Tree) -> kicad_plot.P fails { Broken } { pt(ora_mm_iu(t.arg(0))?, -ora_mm_iu(t.arg(1))?) }
+
 fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraLibEntry) -> kicad_sexpr.Tree fails { Broken } {
     let sym_name = ora_fix_lib_id(entry.name)
     let def_show_names = true
@@ -636,7 +678,7 @@ fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraL
             ora_build_sym_prim_sexprs(lib, p, sdef.color, 0, 0, mut items)
         }
         // Pins
-        let ubb = sdef.bbox
+        let ubb = if sdef.pins.any({ q => q.start_x == q.hotpt_x && q.start_y == q.hotpt_y }) { ora_drawn_box(items)? } else { OraBBox {} }
         for pi in 0..sdef.pins.len() {
             let sp = sdef.pins[pi].clone()
             let pos = sp.position
@@ -650,10 +692,8 @@ fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraL
             let plen = nearest(std.f64.sqrt((dx * dx + dy * dy).to_f64())) * ORA_IU_PER_DBU
             let hidden_pwr = plen == 0 && (sp.shape_bits & 0x80) != 0
             if dx == 0 && dy == 0 {
-                let d_l = if sp.hotpt_x < ubb.x1 { ubb.x1 - sp.hotpt_x } else { sp.hotpt_x - ubb.x1 }
-                let d_r = if sp.hotpt_x < ubb.x2 { ubb.x2 - sp.hotpt_x } else { sp.hotpt_x - ubb.x2 }
-                let d_t = if sp.hotpt_y < ubb.y1 { ubb.y1 - sp.hotpt_y } else { sp.hotpt_y - ubb.y1 }
-                let d_b = if sp.hotpt_y < ubb.y2 { ubb.y2 - sp.hotpt_y } else { sp.hotpt_y - ubb.y2 }
+                let (hx, hy) = (sp.hotpt_x * ORA_IU_PER_DBU, sp.hotpt_y * ORA_IU_PER_DBU)
+                let (d_l, d_r, d_t, d_b) = (ora_abs(hx - ubb.x1), ora_abs(hx - ubb.x2), ora_abs(hy - ubb.y1), ora_abs(hy - ubb.y2))
                 if d_l <= d_r && d_l <= d_t && d_l <= d_b { dx = 1 }
                 else if d_r <= d_t && d_r <= d_b { dx = -1 }
                 else if d_t <= d_b { dy = 1 }

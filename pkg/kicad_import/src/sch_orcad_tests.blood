@@ -222,3 +222,38 @@ test "orcad wires on a bus do not take its name, and its label does" {
     let called = if g.worn(label) is .Some(t) { t.short() } else { "" }
     assert called == "D[0..3]"
 }
+
+fn ora_test_unit(letter: str, netted: [bool]) -> OraUnitInfo {
+    OraUnitInfo { letter: letter.clone(), sym_name: "DUAL.Normal", sym_variant: -1, pin_numbers: ["1", "8"], pin_num_visible: [true, true], pin_ignore: [false, false], pin_steps: [0, 0], pin_netted: netted.to_vec() }
+}
+
+test "OrCAD units with supplies by name get one symbol" {
+    let none = OraLib { intro: "", ver_major: 3, ver_minor: 0, create_ts: 0, modify_ts: 0, fonts: [], template_fonts: [], pin_name_font: 0, pin_number_font: 0, part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "" }
+    let st = OraState { lib: none, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {} }
+    let plain: Vec<OraUnitInfo> = [ora_test_unit("A", [true, true]), ora_test_unit("B", [true, true])]
+    st.entries.insert("DUAL", OraLibEntry { name: "DUAL", units: plain.clone() })
+    st.entry_order.push("DUAL")
+    st.prepared_units.insert("DUAL", plain.clone())
+    st.prepared.insert("L\nDUAL\nDUALA\n0\nA", ("DUAL", 1))
+    st.prepared.insert("L\nDUAL\nDUALB\n0\nB", ("DUAL", 2))
+    st.supplied.insert("L\nDUAL")
+    let d = SchDesign.new()
+    let part = kicad_sexpr.tree("(symbol (lib_id \"orcad_import:DUAL\") (at 0 0 0) (unit 1))") catch { _ => .List([]) }
+    d.sheets.push(SchSheet { file: "", items: [part.clone(), part.clone(), part.clone()] })
+    let a = ora_test_unit("A", [true, false])
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 0, scope: "room 0", reference: "U1", key: "L\nDUAL\nDUALA\n0\nA", family: "L\nDUAL", unit: a.clone() })
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 1, scope: "room 0", reference: "U1", key: "L\nDUAL\nDUALB\n0\nB", family: "L\nDUAL", unit: plain[1].clone() })
+    st.placed_units.push(OraPlacedUnit { sheet: 0, item: 2, scope: "room 0", reference: "U?", key: "L\nDUAL\nDUALA\n0\nA", family: "L\nDUAL", unit: a.clone() })
+    st.join_units(mut d)
+    assert d.sheets[0].items[0].value("lib_id", 0) == "orcad_import:DUAL_pins2" && d.sheets[0].items[0].value("unit", 0) == "1"
+    assert d.sheets[0].items[1].value("lib_id", 0) == "orcad_import:DUAL_pins2" && d.sheets[0].items[1].value("unit", 0) == "2"
+    assert d.sheets[0].items[2].value("lib_id", 0) == "orcad_import:DUAL" && st.warnings.len() == 1 && st.placed_units.is_empty()
+}
+
+test "OrCAD sheets number looks of one name" {
+    let k = OraKeep {}
+    let (one, two) = ([ora_test_unit("A", [true, true])], [ora_test_unit("A", [true, false])])
+    assert k.add("X", one) == "" && k.add("X", two) == "X_1" && k.add("X", two) == "X_2" && k.add("X", one) == ""
+    k.drop("X", "X_1")
+    assert k.add("X", two) == "X_1"
+}

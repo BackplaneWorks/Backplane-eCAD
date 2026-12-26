@@ -284,6 +284,8 @@ fn OraState.prepare(mut st: OraState, pages: Vec<OraPage>) fails { Broken } {
     }
     let none: Set<u64> = Set.new()
     for p in pages { for u in p.instances { let _ = st.lib_for_instance(u, OraOccScope {}, none, false)? } }
+    for k in st.pkg_to_lib.keys() { if st.pkg_to_lib.lookup(k) is .Some(v) { st.prepared.insert(k.clone(), v) } }
+    for n in st.entry_order { if st.entries.lookup(n) is .Some(e) { st.prepared_units.insert(n.clone(), e.units.clone()) } }
 }
 
 fn OraPackage.fits(p: OraPackage, u: OraPlacedInst) -> bool {
@@ -447,10 +449,10 @@ fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOc
     }
     let unit = OraUnitInfo { letter: letter.clone(), sym_name, sym_variant: variant, pin_numbers, pin_num_visible, pin_ignore, pin_steps, pin_netted }
     let key = "$family\n${inst.pkg_name}\n$vi\n$letter"
+    if placing { st.origin = st.prepared_key(key, "$family\n${inst.pkg_name}\n$vi\n", unit); st.family = family.clone() }
     if st.pkg_to_lib.lookup(key) is .Some(had) {
         if st.entries.lookup(had.0) is .Some(e) {
             if had.1 > 0 && had.1 <= e.units.len() && e.units[had.1 - 1].same_pins(unit) {
-                if placing && !e.emitted { let on_sheet = e.clone(); on_sheet.emitted = true; st.entries.insert(had.0.clone(), move on_sheet) }
                 return had
             }
         }
@@ -477,8 +479,6 @@ fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOc
     let number: u64 = 0
     for i in 0..entry.units.len() { if entry.units[i].letter == letter { number = i + 1; break } }
     if number == 0 {
-        // Parts already on a sheet would keep the symbol without this unit.
-        if entry.emitted { fail broken("") }
         let at = entry.units.len()
         while at > 0 && eeschema.erc.natural_cmp(entry.units[at - 1].letter, letter) is .Greater { at -= 1 }
         entry.units.insert(at, move unit) catch { _ => fail broken("") }
@@ -488,10 +488,206 @@ fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOc
         for k in stale { st.pkg_to_lib.remove(k) }
         for i in 0..entry.units.len() { st.pkg_to_lib.insert("$family\n$package${entry.units[i].letter}.Normal\n$vi\n${entry.units[i].letter}", (name.clone(), i + 1)) }
     }
-    if placing { entry.emitted = true }
     st.entries.insert(name.clone(), move entry)
     st.pkg_to_lib.insert(key, (name.clone(), number))
     (name, number)
+}
+
+fn OraUnitInfo.same(a: OraUnitInfo, b: OraUnitInfo) -> bool {
+    a.letter == b.letter && a.sym_name == b.sym_name && a.sym_variant == b.sym_variant && a.same_pins(b)
+}
+
+fn ora_same_units(a: [OraUnitInfo], b: [OraUnitInfo]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same(b[i]) { return false } }
+    true
+}
+
+/// The unit made before any part was placed that a part is: the one of its letter, or else the only one of its package
+/// (`before`, the key up to the letter) with its drawing and pin numbers. Empty if there is none.
+fn OraState.prepared_key(st: OraState, key: str, before: str, unit: OraUnitInfo) -> str {
+    if st.prepared.contains(key) { return key.clone() }
+    let hit = ""
+    for k in st.prepared.keys() {
+        if !k.starts_with(before) || k[before.len()..k.len()].contains("\n") { continue }
+        let (lib, number) = st.prepared.lookup(k) ?? continue
+        let units = st.prepared_units.lookup(lib) ?? continue
+        let u = units[number - 1]
+        if u.sym_name != unit.sym_name || u.sym_variant != unit.sym_variant || u.pin_numbers != unit.pin_numbers { continue }
+        if !hit.is_empty() { return "" }
+        hit = k.clone()
+    }
+    hit
+}
+
+/// A unit of a part of several, on sheet `sheet` as its item `item`. `scope` is where its reference holds.
+struct OraPlacedUnit { sheet: u64, item: u64, scope: str, reference: str, key: str, family: str, unit: OraUnitInfo }
+
+/// Gives all units of a part one library symbol, if a part of its package has a supply pin that only its name connects.
+fn OraState.join_units(mut st: OraState, mut d: SchDesign) {
+    let groups: Vec<Vec<OraPlacedUnit>> = []
+    let at: Map<str, u64> = Map.new()
+    for u in st.placed_units {
+        let id = "${u.scope}\n${u.reference}"
+        if at.lookup(id) is .Some(k) { groups[k].push(u.clone()) } else { at.insert(id, groups.len()); groups.push([u.clone()]) }
+    }
+    st.placed_units = []
+    for g in groups {
+        let first = g[0].clone()
+        if !st.supplied.contains(first.family) { continue }
+        let (plain, _) = st.prepared.lookup(first.key) ?? continue
+        let units = st.prepared_units.lookup(plain) ?? continue
+        let fits = !first.reference.is_empty() && !first.reference.ends_with("?")
+        let numbers: Vec<u64> = []
+        for u in g {
+            let (lib, number) = st.prepared.lookup(u.key) ?? ("", 0)
+            if lib != plain || u.family != first.family || number == 0 || number > units.len() || numbers.contains(number) { fits = false; break }
+            units[number - 1] = u.unit.clone()
+            numbers.push(number)
+        }
+        let letters: Set<str> = Set.new()
+        for u in units { if !letters.insert(u.letter.clone()) { fits = false } }
+        if !fits {
+            st.warnings.push("Native power units for '${first.reference}' have ambiguous package identity; their symbol definitions were kept separate.")
+            continue
+        }
+        let name = plain.clone()
+        let turn: u64 = 2
+        while st.entries.lookup(name) is .Some(e) {
+            if ora_same_units(e.units, units) { break }
+            name = "${plain}_pins$turn"
+            turn += 1
+        }
+        if !st.entries.contains(name) {
+            let from = st.entries.lookup(plain) ?? continue
+            st.entry_order.push(name.clone())
+            st.entries.insert(name.clone(), OraLibEntry { name: name.clone(), units: units.clone(), ref_prefix: from.ref_prefix.clone(), footprint: from.footprint.clone() })
+        }
+        let look = "orcad_import:${ora_fix_lib_id(name)}"
+        for i in 0..g.len() {
+            let t = d.sheets[g[i].sheet].items[g[i].item]
+            d.sheets[g[i].sheet].items[g[i].item] = t.with("lib_id", kicad_sexpr.strings("lib_id", [look.clone()])).with("unit", kicad_sexpr.atoms("unit", ["${numbers[i]}"]))
+            let spot = "${g[i].sheet}/${g[i].item}"
+            if st.seen_with.lookup(spot) is .Some(had) { st.joined.insert(spot.clone(), had.units.clone()); st.put_back.push(spot) }
+            st.see(g[i].sheet, g[i].item, name, units)
+        }
+    }
+}
+
+/// The looks a sheet keeps while symbols come and go: the units under each name, and how many symbols go by it.
+struct OraKeep { looks: Map<str, Vec<OraUnitInfo>> = Map.new(), users: Map<str, u64> = Map.new() }
+
+/// Takes in a symbol of library symbol `lib` with these units; the name it goes by there, empty when that is its own.
+fn OraKeep.add(mut k: OraKeep, lib: str, units: [OraUnitInfo]) -> str {
+    let id = ":$lib"
+    let name = id.clone()
+    if k.looks.lookup(id) is .Some(had) {
+        if !ora_same_units(had, units) {
+            // KiCad never finds a numbered look to be the same, as its name is another.
+            let count: u64 = 1
+            while k.looks.contains("${lib}_$count") { count += 1 }
+            name = "${lib}_$count"
+        }
+    }
+    if !k.looks.contains(name) { k.looks.insert(name.clone(), units.to_vec()) }
+    k.users.insert(name.clone(), (k.users.lookup(name) ?? 0) + 1)
+    if name == id { "" } else { name }
+}
+
+/// Takes off a symbol that `add` gave `name`.
+fn OraKeep.drop(mut k: OraKeep, lib: str, name: str) {
+    let key = if name.is_empty() { ":$lib" } else { name.clone() }
+    let left = k.users.lookup(key) ?? 0
+    if left > 1 { k.users.insert(key, left - 1) } else { let _ = k.users.remove(key); let _ = k.looks.remove(key) }
+}
+
+/// The library symbol of a symbol on a sheet with the units it had then, and the name the sheet has for that.
+struct OraSeen { lib: str, units: Vec<OraUnitInfo>, name: str }
+
+fn OraState.see(mut st: OraState, sheet: u64, item: u64, lib: str, units: [OraUnitInfo]) {
+    let keep = st.keeps.remove(sheet) ?? OraKeep {}
+    let spot = "$sheet/$item"
+    if st.seen_with.lookup(spot) is .Some(had) { keep.drop(ora_fix_lib_id(had.lib), had.name) }
+    let name = keep.add(ora_fix_lib_id(lib), units)
+    st.seen_with.insert(move spot, OraSeen { lib: lib.clone(), units: units.to_vec(), name })
+    st.keeps.insert(sheet, move keep)
+}
+
+/// Gives symbols whose library symbol got other units after them the look they had, and tells what the sheets call it.
+fn OraState.keep_looks(st: OraState, mut d: SchDesign) fails { Broken } {
+    let old: Map<str, Vec<Vec<OraUnitInfo>>> = Map.new()
+    for s in 0..d.sheets.len() {
+        let n: u64 = 0
+        for i in 0..d.sheets[s].items.len() {
+            let t = d.sheets[s].items[i]
+            if !t.is("symbol") { continue }
+            n += 1
+            let seen = st.seen_with.lookup("$s/$i") ?? continue
+            if !seen.name.is_empty() { d.sheets[s].kept_names.insert(n - 1, seen.name.clone()) }
+            let e = st.entries.lookup(seen.lib) ?? continue
+            if ora_same_units(e.units, seen.units) { continue }
+            let known = old.lookup(seen.lib) ?? []
+            let k: u64 = 0
+            while k < known.len() && !ora_same_units(known[k], seen.units) { k += 1 }
+            let key = "orcad_import:${ora_fix_lib_id(seen.lib)}##$k"
+            if k == known.len() {
+                known.push(seen.units.clone())
+                old.insert(seen.lib.clone(), move known)
+                let was = OraLibEntry { name: seen.lib.clone(), units: seen.units.clone(), is_power: e.is_power, power_net: e.power_net.clone(), ref_prefix: e.ref_prefix.clone(), footprint: e.footprint.clone() }
+                d.looks.insert(key.clone(), ora_build_lib_symbol_tree(st.lib, st.syms, was)?)
+            }
+            let items = t.items().clone()
+            items.push(kicad_sexpr.strings("lib_name", [key]))
+            d.sheets[s].items[i] = .List(move items)
+        }
+    }
+}
+
+/// Where a sheet has different looks of one library symbol, the library keeps that of the symbol KiCad comes to first. It
+/// goes by the tree of the sheet's items, so by the order they were put there; joined symbols were taken off and put back.
+fn OraState.order_symbols(st: OraState, mut d: SchDesign) {
+    let ruler = SchMeasure.new()
+    for s in 0..d.sheets.len() {
+        let met: Map<str, str> = Map.new()
+        let mixed = false
+        let steps: Vec<(u64, u64)> = []
+        let number: Map<u64, u64> = Map.new()
+        for i in 0..d.sheets[s].items.len() {
+            let t = d.sheets[s].items[i]
+            if !sch_drawn(t) && !t.is("no_connect") && !t.is("bus_entry") { continue }
+            let step: u64 = match t.head() { "junction" => 1, "bus_entry" => 2, "wire" | "bus" => 3, "label" | "global_label" | "hierarchical_label" => 4, _ => 5 }
+            if t.is("symbol") {
+                number.insert(i, number.len())
+                let (id, key) = (t.value("lib_id", 0), ora_look_key(t))
+                if (met.lookup(id) ?? key.clone()) != key { mixed = true }
+                met.insert(move id, move key)
+                if st.joined.contains("$s/$i") { step = 6 }
+            }
+            steps.push((step, i))
+        }
+        if !mixed { continue }
+        steps.sort_by() { a, b => if std.num.min(a.0, 5) == std.num.min(b.0, 5) { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        let o = kicad_plot.ItemOrder.new()
+        let late: Map<str, (i64, SchBox, u64)> = Map.new()
+        for (step, i) in steps {
+            let t = d.sheets[s].items[i]
+            let key = ora_look_key(t)
+            let (kind, e) = ruler.leaf(t, d.looks.lookup(key) ?? .List([]), key)
+            if t.is("polyline") {
+                // Shapes here, not lines as other readers make them.
+                let pen = if t.find("stroke") is .Some(k) { sch_units(k.value("width", 0)) } else { 0 }
+                kind = 1
+                e = ruler.item(t).grown(if pen > 0 { pen } else { 1524 })
+            }
+            if !e.set { continue }
+            o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i)
+            if step == 6 { late.insert("$s/$i", (kind, e, i)) }
+        }
+        for spot in st.put_back { if late.lookup(spot) is .Some((kind, e, i)) { let _ = o.remove(i); o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i) } }
+        let out: Vec<u64> = []
+        for i in o.items() { if number.lookup(i) is .Some(k) { out.push(k) } }
+        d.sheets[s].library_order = move out
+    }
 }
 
 /// KiCad finds each pin of the file again by its number and place; tells which it cannot.

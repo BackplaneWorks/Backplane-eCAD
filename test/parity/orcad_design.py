@@ -298,3 +298,37 @@ def rename_pin(r, number, name):
                 struct.pack_into("<I", out, i + 1, n + by)
     struct.pack_into("<H", out, m.start(1), len(name))
     return bytes(out[:at]) + name + bytes(out[at + old:])
+
+
+def cache_items(b):
+    """The four lists of the design's own library, each group as its name and its (source, stamp, record)."""
+    u16 = lambda at: struct.unpack_from("<H", b, at)[0]
+    q, out = 2, []
+    for _ in range(4):
+        n, q, groups = u16(q), q + 2, []
+        for _ in range(n):
+            name, q = b[q + 2:q + 2 + u16(q)], q + 3 + u16(q)
+            n2, q, rows = u16(q), q + 2, []
+            for _ in range(n2):
+                source, q = b[q + 2:q + 2 + u16(q)], q + 3 + u16(q)
+                end = body_at(b, q + 10)[1]
+                rows.append((source, b[q:q + 8], b[q + 10:end]))
+                q = end
+            groups.append((name, rows))
+        out.append(groups)
+    return out
+
+
+def cache_data(lists):
+    out = b"\0\0"
+    for groups in lists:
+        out += struct.pack("<H", len(groups))
+        for name, rows in groups:
+            out += word(name) + struct.pack("<H", len(rows)) + b"".join(word(s) + t + bytes([r[0], 0]) + r for s, t, r in rows)
+    return out
+
+
+def stops(r):
+    """The places in the body that the record's lengths point to, but for the body's start."""
+    a = body_at(r, 0)[0]
+    return a, [struct.unpack_from("<I", r, 1 + 9 * i)[0] + 9 * (i + 1) - a for i in range(LONG.get(r[0], 2) - 1)]

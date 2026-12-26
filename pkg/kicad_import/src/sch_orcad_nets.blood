@@ -1047,7 +1047,7 @@ fn SchDesign.ora_leads(d: SchDesign, s: u64, source: str, mut every: Set<(i64, i
         if !t.is("symbol") { continue }
         let id = ora_id(source, "page:$page:item:$ORA_SYMBOL:$n")
         n += 1
-        let .Some(look) = d.looks.lookup(t.value("lib_id", 0)) else { continue }
+        let .Some(look) = d.looks.lookup(ora_look_key(t)) else { continue }
         let pose = sch_pose(t)
         let unit = t.value("unit", 0)
         let (part, value) = ("", "")

@@ -325,8 +325,10 @@ fn SchDesign.ora_count_renames(mut d: SchDesign, laid: [OraLaid], g: OraGraph, d
     }
 }
 
-/// Gives the items the ids that KiCad gives them, and lists the pins of placed parts in the order of their ids.
-fn SchDesign.ora_name_items(mut d: SchDesign, source: str) {
+/// Gives the items the ids that KiCad gives them, and lists the pins of placed parts in the order of their ids. `joined` are
+/// the symbols ("sheet/item") that got a common library symbol after their page was done, with how they looked before: if
+/// that brought them pins, all are named anew, else they keep those they had.
+fn SchDesign.ora_name_items(mut d: SchDesign, source: str, joined: Map<str, kicad_sexpr.Tree>) {
     for s in 0..d.sheets.len() {
         let page = d.sheets[s].order
         let counts: Map<u64, u64> = Map.new()
@@ -343,12 +345,39 @@ fn SchDesign.ora_name_items(mut d: SchDesign, source: str) {
             counts.insert(kind, k + 1)
             let role = "page:$page:item:$kind"
             let items = t.items().clone()
-            if kind == ORA_SYMBOL { if d.looks.lookup(t.value("lib_id", 0)) is .Some(look) { for p in ora_pins(t, look, source, "$role:$k") { items.push(p.clone()) } } }
+            if kind == ORA_SYMBOL { if d.looks.lookup(ora_look_key(t)) is .Some(look) {
+                let pins = ora_pins(t, look, source, "$role:$k")
+                if joined.lookup("$s/$i") is .Some(before) {
+                    pins = ora_kept_pins(ora_pins(t, before, source, "$role:$k"), pins) ?? ora_pins(t, look, source, "post-pin:${ora_id(source, "$role:$k")}")
+                }
+                for p in pins { items.push(p.clone()) }
+            } }
             items.push(kicad_sexpr.strings("uuid", [ora_id(source, "$role:$k")]))
             d.sheets[s].items[i] = .List(move items)
         }
         d.sheets[s].items.push(kicad_sexpr.strings("uuid", [ora_screen_id(source, s)]))
     }
+}
+
+/// The key among the design's looks of placed symbol `t`.
+fn ora_look_key(t: kicad_sexpr.Tree) -> str {
+    let own = t.value("lib_name", 0)
+    if own.is_empty() { t.value("lib_id", 0) } else { own }
+}
+
+/// Those of the pins `had` that a symbol with the pins `now` keeps, the first of each number; none if it needs more.
+fn ora_kept_pins(had: [kicad_sexpr.Tree], now: [kicad_sexpr.Tree]) -> Option<Vec<kicad_sexpr.Tree>> {
+    let need: Map<str, u64> = Map.new()
+    for p in now { let n = p.arg(0); need.insert(n.clone(), (need.lookup(n) ?? 0) + 1) }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for p in had {
+        let n = p.arg(0)
+        let left = need.lookup(n) ?? 0
+        if left == 0 { continue }
+        need.insert(n.clone(), left - 1)
+        out.push(p.clone())
+    }
+    if out.len() == now.len() { .Some(out) } else { .None }
 }
 
 /// The pins of placed symbol `t`, by id.

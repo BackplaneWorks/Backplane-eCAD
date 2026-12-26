@@ -33,6 +33,9 @@ pub struct SchSheet {
     /// The numbers of its symbols, the first in `items` being 0, in the order KiCad comes to them when it makes the library:
     /// that takes the first of those that look different. Empty where it is the order of `items`.
     pub library_order: Vec<u64> = []
+    /// The names under which the sheet kept the looks of its symbols while it was read, by their numbers as above, where
+    /// that was not their `lib_id`. For readers that take symbols off a sheet and put them back.
+    pub kept_names: Map<u64, str> = Map.new()
 }
 
 /// A symbol of the design's own libraries: `(symbol "name" ...)`.

@@ -11,7 +11,7 @@ import concurrent.futures, os, random, re, struct, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
-from orcad_design import MARK, Occurrences, Page, block, block_spots, body_at, compound, empty_scope, record, rename_pin, streams, word
+from orcad_design import MARK, Occurrences, Page, block, block_spots, body_at, cache_data, cache_items, compound, empty_scope, record, rename_pin, stops, streams, word
 from sch_orcad_cases import KICAD, compare, run
 
 ROOT = ("Views", "SCHEMATIC1")
@@ -166,6 +166,79 @@ def bus_pins(page, rng, done):
         done.append(f"pin {inner.decode()} of {block(r)[1].decode()} at {outer.decode()} {made}")
 
 
+SUPPLIES = [(b"VCC", 10, 0, b"8"), (b"GND", 10, 20, b"4")]
+
+
+def package(tree, rng, name, letters, supplied, visible):
+    """Adds a package of several units to the library. The units in `supplied` have supply pins without length."""
+    lists = cache_items(tree[("Cache",)])
+    row = lambda n, key: next(rows[0] for k, rows in lists[n] if k == key)
+    source, stamp, look = row(1, b"LED.Normal")
+    a, (end, more, pins, head, *_) = stops(look)
+    body = look[a:]
+    first = body_at(look, a + pins + 2)[1] - a
+    after = body_at(look, a + first)[1] - a
+    drawn = []
+    for i, letter in enumerate(letters):
+        full = name + letter + b".Normal"
+        rows, n = body[pins + 2:after], 2
+        if letter in supplied:
+            for called, x, y, _ in SUPPLIES:
+                rows += record(26, word(called) + struct.pack("<4iHHI", x, y, x, y, 0x81 if not visible else 1, 0, 7) + b"\x1a" + bytes(5))
+                n += 1
+        cut = 3 + struct.unpack_from("<H", body, 0)[0]
+        by, wide = 2 + len(full) + 1 - cut, len(rows) - (after - pins - 2)
+        new = word(full) + body[cut:pins] + struct.pack("<H", n) + rows + body[after:]
+        lists[1].append((full, [(source, stamp, record(24, new, more=[more + by + wide, pins + by, head + by]))]))
+        numbers = [b"%d" % (2 * i + 1 + (2 * i + 1 >= 4) + (2 * i + 2 >= 8)), b"%d" % (2 * i + 2 + (2 * i + 2 >= 4) + (2 * i + 2 >= 8))] + ([n for *_, n in SUPPLIES] if letter in supplied else [])
+        drawn.append(record(32, word(letter) + word(name) + struct.pack("<H", len(numbers)) + b"".join(word(n) + b"\x7f" for n in numbers)))
+    top = word(name) + word(source)
+    lists[2].append((name, [(source, stamp, record(6, top + struct.pack("<H", len(letters)) + b"".join(word(name + l + b".Normal") for l in letters), more=[len(top)]))]))
+    lists[3].append((name, [(source, stamp, record(31, top + word(b"U") + word(b"") + word(b"DIP8") + struct.pack("<H", len(letters)) + b"".join(drawn), more=[len(top)]))]))
+    tree[("Cache",)] = cache_data(lists)
+
+
+def unit(page, strings, name, letter, index, reference, x, y, number, supplies):
+    """Places one unit; every supply is "name" (connected by its name only), "wire" (a wire too) or "open"."""
+    ids = {n: i for n, i in page.nets}
+    value = strings.of(name)
+    lib = strings.of(b"E:\\GIT\\CLAY\\CADENCE\\CIS_DATABASE\\SYMBOLLIBRARIES\\SYMLIB.OLB")
+    body = struct.pack("<2I", 0, lib) + word(name + letter + b".Normal") + struct.pack("<I4h2h", number, y - 5, x - 10, y + 25, x + 40, x, y) + b"\x30\0\0\0" + b"\0\0" + b"\0"
+    body += word(reference) + struct.pack("<I", value) + bytes(10)
+    head = len(body)
+    spots = [(-10, 10, 0), (40, 10, 0)]
+    for k, how in enumerate(supplies or []):
+        called, px, py, _ = SUPPLIES[k]
+        net = ids[called] if how != "open" else 0
+        spots.append((px, py, net))
+        if how == "wire":
+            page.wires.append(drawn_wire(number + 10 + k, net, x + px, y + py, x + px, y + (-20 if k == 0 else 50)))
+    rows = [record(16, struct.pack("<3h2I", k + 1, x + px, y + py, 0, net) + bytes(4)) for k, (px, py, net) in enumerate(spots)]
+    body += struct.pack("<H", len(rows)) + b"".join(rows)
+    pins = len(body)
+    page.parts.append(record(13, body + word(name) + struct.pack("<H", index), more=[pins, head]))
+
+
+def units(tree, page, strings, rng, done):
+    """Packages of several units, whose supplies some designs only name."""
+    for k in range(rng.randint(1, 2)):
+        name = b"DUAL%d" % k
+        letters = rng.choice([b"AB", b"AB", b"ABC"])
+        letters = [letters[i:i + 1] for i in range(len(letters))]
+        supplied = rng.choice([letters[:1], letters[:1], letters[-1:], letters])
+        package(tree, rng, name, letters, supplied, rng.random() < .15)
+        for n in range(rng.randint(1, 3)):
+            reference = rng.choice([b"U%d" % (90 + 3 * k + n)] * 5 + [b"U90", b"U?"])
+            some = [i for i in range(len(letters)) if rng.random() < .85]
+            if rng.random() < .15:
+                some.append(rng.randrange(len(letters)))
+            rng.shuffle(some)
+            for at, i in enumerate(some):
+                how = [rng.choice(["name", "name", "wire", "open"]) for _ in SUPPLIES] if letters[i] in supplied else None
+                unit(page, strings, name, letters[i], i, reference, 1750 + 80 * at, 100 + 400 * k + 110 * n, 700000 + 1000 * k + 200 * n + 20 * at, how)
+                done.append(f"{reference.decode()} {name.decode()}{letters[i].decode()} {'/'.join(how or [])}")
+
+
 def without(page, rng, part):
     """The page with only some of its things."""
     for name in ("wires", "parts", "globals", "graphics"):
@@ -255,7 +328,12 @@ def build(data, seed, only):
     strings = Strings(tree[("Library",)])
     source = tree[ROOT + ("Pages", "PAGE1")]
     page = Page(source)
-    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part", "bus", "busblock"], rng.choice([1, 1, 2]))
+    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part", "bus", "busblock", "units"], rng.choice([1, 1, 2]))
+    if "units" in kinds:
+        units(tree, page, strings, rng, done)
+        source = page.data()
+        if rng.random() < .5:
+            kinds.append(rng.choice(["block", "block", "pages", "spare"]))
     if "busblock" in kinds:
         # Buses that go into blocks.
         bus_pins(page, rng, done)

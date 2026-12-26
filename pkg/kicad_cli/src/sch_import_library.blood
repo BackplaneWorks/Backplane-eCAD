@@ -182,7 +182,7 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
                 made.insert(key.clone(), (one, compared(one)))
             }
             let (look, text) = made.lookup(key) ?? continue
-            let name = kept.add(look, text, id, "")
+            let name = kept.add(look, text, id, d.sheets[s].kept_names.lookup(placed.len() - before) ?? "")
             placed.push(Placed { sheet: s, item: i, id: id, look, text, own: name })
         }
         let order = d.sheets[s].library_order

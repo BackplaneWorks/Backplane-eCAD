@@ -95,6 +95,21 @@ struct OraState {
     /// The pages that are on sheets, as they were named there, and the sheet of each.
     done: Vec<(OraPage, OraScope, u64)> = []
     source_id: str = ""
+    /// The units of the library symbols before any part was placed.
+    prepared: Map<str, (str, u64)> = Map.new()
+    prepared_units: Map<str, Vec<OraUnitInfo>> = Map.new()
+    /// Which of them the part being placed is, and its package.
+    origin: str = ""
+    family: str = ""
+    placed_units: Vec<OraPlacedUnit> = []
+    /// Packages with supply pins that only their names connect.
+    supplied: Set<str> = Set.new()
+    /// The symbols on sheets that `join_units` gave another library symbol, with the units of the one before.
+    joined: Map<str, Vec<OraUnitInfo>> = Map.new()
+    put_back: Vec<str> = []
+    /// The library symbol of each symbol on a sheet and the units it had then.
+    seen_with: Map<str, OraSeen> = Map.new()
+    keeps: Map<u64, OraKeep> = Map.new()
 }
 
 fn ora_split_dot(s: str) -> (str, str) {
@@ -499,7 +514,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
     }
 }
 
-fn OraState.place_instance(mut st: OraState, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, mut sh: SchSheet) fails { Broken } {
+fn OraState.place_instance(mut st: OraState, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, at: u64, room: str, mut sh: SchSheet) fails { Broken } {
     let (libname, unit_no) = st.lib_for_instance(inst, scope, implied, true)?
     let entry = st.entries.lookup(libname) ?? fail broken("")
     let uinfo = entry.units[unit_no - 1]
@@ -655,6 +670,15 @@ fn OraState.place_instance(mut st: OraState, page: str, inst: OraPlacedInst, sco
         }
     }
     s.push(")")
+    st.see(at, sh.items.len(), libname, entry.units)
+    if !st.origin.is_empty() {
+        let (from, _) = st.prepared.lookup(st.origin) ?? ("", 0)
+        let of = st.prepared_units.lookup(from) ?? []
+        if of.len() > 1 {
+            st.placed_units.push(OraPlacedUnit { sheet: at, item: sh.items.len(), scope: room.clone(), reference: ref_s.clone(), key: st.origin.clone(), family: st.family.clone(), unit: uinfo.clone() })
+            if !implied.is_empty() { st.supplied.insert(st.family.clone()) }
+        }
+    }
     sh.ora_add(s)?
     for q in inst.pins { if q.is_no_connect() && q.word_a == 0 && q.word_b == 0 { sh.ora_add("(no_connect (at ${ora_xy(q.x, q.y)}))")? } }
 }
@@ -761,10 +785,11 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
     }
 
     // Placed instances
+    let room = if s.known { "room ${s.room}" } else { "sheet $at" }
     for i in 0..page.instances.len() {
         let implied: Set<u64> = Set.new()
         for q in wiring.implied { if q.0 == i { implied.insert(q.1) } }
-        st.place_instance(page.name, page.instances[i], scope, implied, mut sh)?
+        st.place_instance(page.name, page.instances[i], scope, implied, at, room, mut sh)?
     }
 
     // Power symbols (globals)
@@ -1074,6 +1099,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
         }
         if row.len() > 1 { top_file = ora_page_file(1, jobs[row[0].1].page.name) }
     }
+    st.join_units(mut design)
     // Those that nothing links to.
     walk.native = true
     let tops: u64 = 0
@@ -1091,6 +1117,8 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
         for k in 0..design.sheets[at].items.len() { let t = design.sheets[at].items[k]; if t.is("symbol") { design.sheets[at].items[k] = t.with("on_board", kicad_sexpr.atoms("on_board", ["no"])) } }
     }
 
+    st.join_units(mut design)
+
     for t in st.warnings { design.warnings.push(t.clone()) }
     for t in st.unmapped { design.warnings.push(t.clone()) }
 
@@ -1102,11 +1130,16 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
         }
     }
 
+    st.keep_looks(mut design)?
+
     for t in design.warnings { told.push(t.clone()) }
     st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
     let names: Vec<str> = []
     for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
     design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
-    design.ora_name_items(st.source_id)
+    let before: Map<str, kicad_sexpr.Tree> = Map.new()
+    for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
+    design.ora_name_items(st.source_id, before)
+    st.order_symbols(mut design)
     move design
 }

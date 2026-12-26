@@ -18,6 +18,7 @@ struct OraRoom {
 /// How the nets of a page are named: which use of its folder it is, and where its sheet lies.
 struct OraScope {
     known: bool = false
+    room: u64 = 0
     occ: OraOccScope = OraOccScope {}
     suffix: str = ""
     named: bool = false
@@ -123,7 +124,7 @@ fn OraTree.look_over(mut t: OraTree, mut names: OraNames) {
 }
 
 fn OraTree.scope_of(t: OraTree, room: u64) -> OraScope {
-    let s = OraScope { known: true, occ: t.rooms[room].scope.clone(), renamed: t.slashed.clone() }
+    let s = OraScope { known: true, room, occ: t.rooms[room].scope.clone(), renamed: t.slashed.clone() }
     let own = t.rooms[room].renamed
     for k in own.keys() { if !s.renamed.contains(k) { s.renamed.insert(k.clone(), own.lookup(k) ?? "") } }
     s

@@ -41,9 +41,9 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
         for t in h.items {
             if t.is("symbol") {
                 let role = "page:${h.order}:item:$ORA_SYMBOL:$n"
-                let own = t.without(["uuid", "lib_name", "pin"]).items()
+                let own = t.without(["uuid", "pin"]).items()
                 n += 1
-                let name = t.value("lib_id", 0)
+                let name = ora_look_key(t)
                 if d.looks.lookup(name) is .Some(look) {
                     for p in ora_pins(t, look, source, role) { own.push(p.clone()) }
                     if known.insert(name.clone()) {
