@@ -720,3 +720,65 @@ test "only board previews supply curve indices" {
     assert dispatch(std.json.encode(r)) == "null"
     assert plan_delta("curve",0,std.json.encode(r),pcbnew.coedit.LeaseRegistry.new()).is_none()
 }
+
+// A half of a pair on F.Cu with a via at its end.
+priv fn half_of(line: [Point]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for i in 1..line.len() { out.push(Segment { a:line[i-1],b:line[i],trace:Trace { net:1,width:150000,layers:1 } }) }
+    let end = line[line.len()-1]
+    out.push(Segment { a:end,b:end,trace:Trace { net:1,width:500000,layers:5 } })
+    move out
+}
+
+// The +5V track and the pair /U5D of KiCad's StickHub as the 17.4 editor lays
+// it in its mode "Shove", and what it makes of the track, to the nanometre.
+test "a pair pushes a track with rounded corners as the editor does" {
+    let source = r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "+5V") (net 2 "P") (net 3 "N")
+        (segment (start 147.783554 107.903554) (end 145.92 106.04) (width 0.5) (layer "F.Cu") (net 1) (uuid "a0"))
+        (via (at 145.92 106.04) (size 0.6) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "a1"))
+        (segment (start 145.92 106.04) (end 145.92 104.648528) (width 0.5) (layer "F.Cu") (net 1) (uuid "a2"))
+        (arc (start 146.095736 104.224264) (mid 145.965672 104.418918) (end 145.92 104.648528) (width 0.5) (layer "F.Cu") (net 1) (uuid "a3"))
+        (segment (start 146.095736 104.224264) (end 146.224264 104.095736) (width 0.5) (layer "F.Cu") (net 1) (uuid "a4"))
+        (arc (start 146.224264 104.095736) (mid 146.418918 103.965672) (end 146.648528 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a5"))
+        (segment (start 146.664496 103.92) (end 146.648528 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a6"))
+        (arc (start 147.08876 103.744264) (mid 146.894106 103.874328) (end 146.664496 103.92) (width 0.5) (layer "F.Cu") (net 1) (uuid "a7"))
+        (segment (start 147.583024 103.25) (end 147.08876 103.744264) (width 0.5) (layer "F.Cu") (net 1) (uuid "a8"))
+        (segment (start 148.15 103.25) (end 147.583024 103.25) (width 0.5) (layer "F.Cu") (net 1) (uuid "a9"))
+        (segment (start 149.6 105.3) (end 150.2 105.3) (width 0.15) (layer "F.Cu") (net 2) (uuid "b0"))
+        (segment (start 149.6 104.2) (end 150.2 104.2) (width 0.15) (layer "F.Cu") (net 3) (uuid "b1")))"#
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.net = "P"
+    q.path = half_of([pt(149600000,105300000),pt(149149999,105300000),pt(148749999,104900000),pt(146986338,104900000),pt(146955402,104930936),pt(146955402,105178423)])
+    q.mate_net = "N"
+    q.mate_path = half_of([pt(149600000,104200000),pt(149149999,104200000),pt(148749999,104600000),pt(146862072,104600000),pt(146743269,104718803),pt(146495782,104718803)])
+    q.mate_gap = 0
+    q.copper = 0
+    q.edge = 0
+    q.hole = 0
+    q.project = r#"{"board":{"design_settings":{"rules":{"min_clearance":0.15,"min_hole_clearance":0.0,"min_copper_edge_clearance":0.0}}},"net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.15}]}}"#
+    q.drill = 300000
+    // Only for callers that take changed curves.
+    q.curves = false
+    assert snapshot_preview(mut snap,false,std.json.encode(q))?.is_none()
+    q.curves = true
+    for _ in 0..2u64 {
+        let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+        assert plan.path.len() == 12 && plan.ids_required == 17
+        plan.replaced.sort()
+        assert plan.replaced == ["a2","a3","a4"]
+        // The other corner keeps its id and is shorter.
+        assert plan.reshaped.len() == 1
+        let c = plan.reshaped[0]
+        assert c.uuid == "a5" && ends(c.a,c.b) == "146252715,104068803 146648528,103920000" && c.mid == .Some(pt(146437062,103958280))
+        let now: Vec<str> = []
+        for x in plan.displaced { now.push(ends(x.a,x.b)) }
+        now.sort()
+        assert now == ["145845782,104449564 145845782,104988042","145845782,104449564 146226543,104068803","145845782,104988042 145920000,105062260",
+            "145920000,105062260 145920000,106040000","146226543,104068803 146252715,104068803"]
+        assert plan.names.len() == 1 && plan.names[0].name == "+5V"
+    }
+    // Fixed copper stays where it is, and then the pair does not fit.
+    let held = snapshot(pcbnew.board.parse(source.replace("(uuid \"a4\")","(locked yes) (uuid \"a4\")"))?)
+    assert snapshot_preview(mut held,false,std.json.encode(q))?.is_none()
+}

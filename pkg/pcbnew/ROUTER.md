@@ -344,6 +344,15 @@ the arc and both adjoining tracks in the same undo step as the new path.
 It checks leases across both old and new copper. The `moving` list
 remains preview-only.
 
+Where this search finds no room for a pair (`mate_path`), the preview tries
+once more with KiCad's own shove, the one that drags use: each half on one
+layer, with a through via at its end or none, and no `mates`, `moving` or
+`keepouts`. The halves stay as they were sent. In the reply an arc that was
+cut is in `reshaped`, shorter and with its UUID; one that is gone is in
+`replaced`. `plan_board_shove` does not do this and refuses. KiCad's StickHub
+is the case it was made for: `/U5D` on F.Cu pushes a +5V track with rounded
+corners, and all 6 new pieces are the same as in the editor to the nanometre.
+
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
 

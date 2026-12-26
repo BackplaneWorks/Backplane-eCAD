@@ -60,6 +60,9 @@ priv struct Push {
     /// Set where lines bring their rounded corners along: to the net of the
     /// dragged via, or to `ANY_NET`. The result can then have arcs.
     bent: u64 = pcbnew.board.NONE,
+    /// The nets of a pair that is laid. Nothing that is pushed takes notice of
+    /// them (the collision filter of DIFF_PAIR_PLACER::rhShoveOnly).
+    pair: Vec<u64> = [],
 }
 
 const ANY_NET: u64 = pcbnew.board.NONE-1
@@ -1200,12 +1203,12 @@ priv fn via_hits(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,only: Option
 }
 
 // NODE::NearestObstacleByPriority: pads and the like first, then vias, tracks and holes. Arcs are left out.
-priv fn meets(mut walks: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,r: Rope) -> Option<Met> {
+priv fn meets(mut walks: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,r: Rope,apart: Vec<u64>) -> Option<Met> {
     let hits: Vec<(u64,i64)> = []
     for s in as_line(r.line,r.trace) {
         for hit in query_blockers(mut b,idx,s,false,DRC_EPSILON+1,false) ?? [] {
             let e = idx.entries[hit.0]
-            if of_net(b,e,r.trace.net) { continue }
+            if of_net(b,e,r.trace.net) || apart.contains(b.items[e.item].net) { continue }
             let known = false
             for x in hits { if x.0 == hit.0 { known = true } }
             if known { continue }
@@ -1213,7 +1216,7 @@ priv fn meets(mut walks: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,r: Rope
             else { hits.push(hit) }
         }
     }
-    if r.via != pcbnew.board.NONE { for hit in via_hits(mut b,idx,r.via,.None) { hits.push(hit) } }
+    if r.via != pcbnew.board.NONE { for hit in via_hits(mut b,idx,r.via,.None) { if !apart.contains(b.items[idx.entries[hit.0].item].net) { hits.push(hit) } } }
     let first = PASSED
     for hit in hits { first = std.num.min(first,met_class(b,part(walks,idx,hit.0))) }
     if first == PASSED { return .None }
@@ -1274,7 +1277,7 @@ priv fn take_via(mut b: pcbnew.board.Board,idx: BoardIndex,mut r: Rope) {
 priv fn push_on(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex) -> Pushed {
     let now = p.stack[p.stack.len()-1].clone()
     let walks = Walks {}
-    let .Some(met) = meets(mut walks,mut b,idx,now) else { let _ = try p.stack.pop(); return .Done }
+    let .Some(met) = meets(mut walks,mut b,idx,now,p.pair) else { let _ = try p.stack.pop(); return .Done }
     let k = met.entry.item
     if met.class == TRACK { unwind(mut p,b,k) }
     let (theirs,ours) = (if met.class == HOLE { -1 } else { p.ranks.lookup(k) ?? -1 },rope_rank(p,now))
@@ -1554,5 +1557,127 @@ priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLin
     }
     out.tracks.changed = move fresh
     if out.tracks.changed.is_empty() && out.vias.is_empty() && out.tracks.arcs.is_empty() && out.tracks.removed.is_empty() { return .None }
+    .Some(move out)
+}
+
+/// One half of a pair that is about to be laid: a line on one layer, and the
+/// via at its end if it has one.
+priv struct PairHalf { net: u64, line: Vec<Point>, trace: Trace, via: i64 = 0, drill: i64 = 0 }
+
+// The path of a query as the line of a lane. None where it changes layers
+// on the way, or its width.
+priv fn lane_of(net: u64,path: Vec<Segment>,drill: i64) -> Option<PairHalf> {
+    if path.is_empty() || path[0].a == path[0].b { return .None }
+    let out = PairHalf { net,line:[path[0].a],trace:path[0].trace,drill }
+    out.trace.net = net.to_i64()
+    for i in 0..path.len() {
+        let s = path[i]
+        if s.a != out.line[out.line.len()-1] { return .None }
+        if s.a == s.b {
+            if i+1 != path.len() || drill <= 0 { return .None }
+            out.via = s.trace.width
+            continue
+        }
+        if s.trace.width != out.trace.width || s.trace.layers != out.trace.layers { return .None }
+        out.line.push(s.b)
+    }
+    .Some(move out)
+}
+
+// An item of a net that the board has none of yet, for `put_track` to take after.
+priv fn sample(mut b: pcbnew.board.Board,l: PairHalf) -> u64 {
+    let at = plane(l.line[0])
+    let id = b.geo.seg(at,at,l.trace.width/2)
+    b.items.push(pcbnew.board.Item { kind:.Track,uuid:"",net:l.net,layers:l.trace.layers,at,end:at,mid:at,width:l.trace.width,bb:b.geo.prims[id].bb,
+        shapes:[],ha:at,hb:at,hole:pcbnew.geom.Span {} })
+    b.items.len()-1
+}
+
+// The via at the end of a lane, through the whole board.
+priv fn put_end_via(mut p: Push,mut b: pcbnew.board.Board,l: PairHalf) -> u64 {
+    let at = plane(l.line[l.line.len()-1])
+    let id = b.geo.seg(at,at,l.via/2)
+    let bore = b.geo.seg(at,at,l.drill/2)
+    let layers = b.enabled & pcbnew.board.ALL_CU
+    b.vias.push(pcbnew.board.Via { kind:.Through,drill:l.drill })
+    b.items.push(pcbnew.board.Item { kind:.Via,uuid:"",net:l.net,layers,at,end:at,mid:at,width:l.via,bb:b.geo.prims[id].bb,
+        shapes:[pcbnew.board.LayerShape { mask:layers,span:pcbnew.geom.Span { first:id,len:1 },size:l.via }],
+        ha:at,hb:at,hr:l.drill/2,hole:pcbnew.geom.Span { first:bore,len:1 },sub:b.vias.len()-1 })
+    p.added.push(b.items.len()-1)
+    b.items.len()-1
+}
+
+// DIFF_PAIR_PLACER::rhShoveOnly from SHOVE::Run on: both halves are laid as
+// they are, one after the other, and what is in the way moves aside. None
+// where they do not fit, or only if they gave way themselves. The board and
+// the index are as before afterwards.
+priv fn push_for_pair(mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<PairHalf>) -> Option<ShoveChanges> {
+    let sizes = sizes_of(b)
+    let tail: Vec<Obstacle> = []
+    for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
+    let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone(),bent:ANY_NET }
+    for l in lanes { p.pair.push(l.net) }
+    let out = pushing_pair(mut p,mut b,mut idx,lanes)
+    go_to(mut p,mut idx,b,[],[])
+    b.geo.prims.truncate(sizes[0])
+    b.geo.pts.truncate(sizes[1])
+    b.geo.grids.truncate(sizes[2])
+    b.items.truncate(sizes[3])
+    b.vias.truncate(sizes[4])
+    move out
+}
+
+priv fn pushing_pair(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<PairHalf>) -> Option<ShoveChanges> {
+    let steps: u64 = 0
+    for l in lanes {
+        let like = sample(mut b,l)
+        let head = Rope { line:l.line.clone(),trace:l.trace,like }
+        p.ranks = Map.new()
+        for i in 1..l.line.len() {
+            if l.line[i-1] == l.line[i] { continue }
+            let k = put_track(mut p,mut b,like,l.line[i-1],l.line[i],l.trace)
+            head.links.push(k)
+            p.roots.insert(k,true)
+        }
+        if head.links.is_empty() { return .None }
+        if l.via > 0 {
+            let via = put_end_via(mut p,mut b,l)
+            p.roots.insert(via,true)
+            end_at_via(mut head,b,via,true)
+        }
+        set_rank(mut p,mut head,HEAD_RANK)
+        reindex(p,mut idx,b)
+        if !stack_up(mut p,b,head) { return .None }
+        while !p.stack.is_empty() {
+            steps += 1
+            if steps >= PUSH_STEPS || push_on(mut p,mut b,mut idx) != .Done { return .None }
+        }
+    }
+    tidy_pushed(mut p,mut b,mut idx)
+    // The halves stay where the caller has them.
+    for l in lanes {
+        for i in 1..l.line.len() {
+            let there = l.line[i-1] == l.line[i]
+            for k in p.added {
+                let it = b.items[k]
+                let (s,e) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
+                if it.kind == .Track && it.net == l.net && ((s == l.line[i-1] && e == l.line[i]) || (e == l.line[i-1] && s == l.line[i])) { there = true; break }
+            }
+            if !there { return .None }
+        }
+    }
+    let kept: Vec<u64> = []
+    let laid: Vec<u64> = []
+    for k in p.added { if p.pair.contains(b.items[k].net) { laid.push(k) } else { kept.push(k) } }
+    p.added = move kept
+    // What was pushed is looked at with the pair in the index, and the pair without itself.
+    let none = OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 }
+    let .Some(out) = result_of(p,mut b,idx,none,[]) else { return .None }
+    for k in laid { if b.items[k].kind == .Via && !via_hits(mut b,idx,k,.None).is_empty() { return .None } }
+    reindex(p,mut idx,b)
+    for l in lanes {
+        let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+        if !points_clear(mut b,idx,l.line,l.trace,mut around) { return .None }
+    }
     .Some(move out)
 }

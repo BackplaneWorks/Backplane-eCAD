@@ -533,8 +533,9 @@ pub fn snapshot_preview(mut snap: Snapshot, walk_mode: bool, input: str) -> Opti
     if !valid_query(q) { return .None }
     if q.shove {
         if walk_mode { return .None }
-        let .Some(req) = snapshot_shove(mut snap,q) else { return .None }
-        return .Some(std.json.encode(describe_shove(req)))
+        if snapshot_shove(mut snap,q) is .Some(req) { return .Some(std.json.encode(describe_shove(req))) }
+        let .Some(pushed) = snapshot_pair_push(mut snap,q) else { return .None }
+        return .Some(std.json.encode(pushed))
     }
     if configured(q) && !snap.configured.is_empty() && matches_query(snap.configured[0],q) {
         return configured_preview(mut snap.configured[0],walk_mode,move q)
@@ -629,8 +630,10 @@ priv fn valid_query(q: BoardQuery) -> bool {
 priv fn query_shape(mut b: pcbnew.board.Board, mut idx: BoardIndex, walk_mode: bool, move q: BoardQuery) -> Option<str> {
     if q.shove {
         if walk_mode { return .None }
-        let .Some(req) = shove_past(mut b,mut idx,q) else { return .None }
-        return .Some(std.json.encode(describe_shove(req)))
+        if shove_past(mut b,mut idx,q) is .Some(req) { return .Some(std.json.encode(describe_shove(req))) }
+        if !pair_may_push(q) { return .None }
+        let .Some(pushed) = describe_pair_push(mut b,mut idx,q) else { return .None }
+        return .Some(std.json.encode(pushed))
     }
     let net = if q.net.is_empty() { 0u64 } else {
         let .Some(id) = b.net_ids.lookup(q.net) else { return .None }

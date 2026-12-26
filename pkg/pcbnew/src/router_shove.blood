@@ -37,6 +37,62 @@ priv fn describe_shove(r: Request) -> Option<BoardShove> {
                        names:r.names.clone(),reshaped:move reshaped })
 }
 
+// The answer where `shove_past` has none: a pair of tracks pushes as in the
+// editor. An arc that is cut stays the same item with another shape, so one
+// that falls apart in two is refused.
+priv fn describe_pair_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuery) -> Option<BoardShove> {
+    let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,drill:q.drill }
+    if q.net == q.mate_net || !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) || !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
+    if !lane_fits(mut b,idx,r.path,q.path.len(),[q.mate_gap],[q.path.len()]) { return .None }
+    let lanes: Vec<PairHalf> = []
+    for one in [(q.net.clone(),q.path.clone()),(q.mate_net.clone(),q.mate_path.clone())] {
+        let .Some(net) = b.net_ids.lookup(one.0) else { return .None }
+        let .Some(l) = lane_of(net,one.1,q.drill) else { return .None }
+        lanes.push(l)
+    }
+    let .Some(s) = push_for_pair(mut b,mut idx,lanes) else { return .None }
+    let out = BoardShove { replaced:[],path:r.path.clone(),displaced:s.tracks.changed.clone(),ids_required:r.path.len()+s.tracks.changed.len() }
+    let same: Set<str> = Set.new()
+    for c in s.tracks.arcs {
+        let from: Option<str> = .None
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind != .Arc || it.net.to_i64() != c.trace.net || !s.tracks.removed.contains(it.uuid) { continue }
+            let (at,end) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
+            if at == c.a || at == c.b || end == c.a || end == c.b { from = .Some(it.uuid.clone()); break }
+        }
+        let .Some(id) = from else { return .None }
+        if !same.insert(id.clone()) { return .None }
+        out.reshaped.push(Reshaped { uuid:move id,a:c.a,mid:.Some(c.mid),b:c.b,trace:c.trace })
+    }
+    for id in s.tracks.removed { if !same.contains(id) { out.replaced.push(id.clone()) } }
+    for v in s.vias {
+        out.replaced.push(v.id.clone())
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind == .Via && it.uuid == v.id { out.displaced.push(Segment { a:v.to,b:v.to,trace:Trace { net:v.net,width:it.width,layers:it.layers & pcbnew.board.ALL_CU } }) }
+        }
+    }
+    let named: Set<i64> = Set.new()
+    for x in out.displaced { if named.insert(x.trace.net) { out.names.push(Names { net:x.trace.net,name:b.nets[x.trace.net.to_u64()].name.clone() }) } }
+    .Some(move out)
+}
+
+priv fn pair_may_push(q: BoardQuery) -> bool {
+    !q.mate_path.is_empty() && q.curves && q.mates.is_empty() && q.moving.is_empty() && q.keepouts.is_empty() && q.via_kind == "through"
+}
+
+priv fn snapshot_pair_push(mut snap: Snapshot,q: BoardQuery) -> Option<BoardShove> {
+    if !pair_may_push(q) || !prepare_snapshot(mut snap,q) { return .None }
+    if configured(q) { return configured_pair_push(mut snap.configured[0],q) }
+    describe_pair_push(mut snap.board,mut snap.index,q)
+}
+
+priv fn configured_pair_push(mut state: RuleBoard,q: BoardQuery) -> Option<BoardShove> {
+    set_candidate_via(mut state.index,q)
+    describe_pair_push(mut state.board,mut state.index,q)
+}
+
 // Both preview and commit omit the collision proxies. Their copper stays
 // in the original three document items, with new coordinates.
 priv fn split_bends(r: Request,change: Displacement,mut kept: Set<u64>,mut chords: Set<u64>) -> Vec<Reshaped> {
