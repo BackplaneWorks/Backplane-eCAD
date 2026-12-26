@@ -1308,6 +1308,8 @@ pub struct Stage {
     /// A large solid fill is worked on in squares; `copper` is empty then.
     priv grid: Grid = Grid {}
     priv squares: Vec<Tile> = []
+    /// A smaller solid fill, worked on as KiCad does with a single square. `strip` keeps clear of the holes already.
+    priv one: bool = false
 }
 
 /// The gap already includes the arc error. Use the same rounded Clipper joins as
@@ -1455,18 +1457,21 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         }
         for path in clr { reliefs.push(path.clone()) }
     }
-    let uncut: Vec<Vec<Point>> = []
-    let start: Vec<Vec<Point>> = if squared { joined(copper, reliefs, .Difference, true) } else { [] }
+    // KiCad takes the reliefs out, puts the spokes in and then takes all clearances out as one. Where sides cross is
+    // rounded each time, so the order counts.
+    let exact = z.max_error > 0
+    let start: Vec<Vec<Point>> = if exact { joined(copper, reliefs, .Difference, true) } else { [] }
     if !webs.is_empty() {
         // The rings go in before the clearances come out.
         webs = boolean(boolean(webs, [], .Union), copper, .Intersection)
         copper = boolean(boolean(copper, reliefs, .Difference), webs, .Union)
+        if exact { start = copper.clone() }
         if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
     } else {
         let all = cuts.clone()
         for path in reliefs { all.push(path.clone()) }
-        // Tiles take their own cuts, and only spokes ask before that where the copper is.
-        if squared && spokes.is_empty() { uncut = move all } else if !all.is_empty() { copper = joined(copper, all, .Difference, true) }
+        // Only spokes ask before that where the copper is.
+        if !(exact && spokes.is_empty()) && !all.is_empty() { copper = joined(copper, all, .Difference, true) }
     }
     // KiCad zone_filler.cpp keeps a 1 um tolerance on either side.
     let radius = z.minimum / 2 - 1000
@@ -1508,7 +1513,7 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
             copper = move merged
         }
     }
-    let grid = if refused.is_empty() && !start.is_empty() {
+    let grid = if squared && refused.is_empty() && !start.is_empty() {
         grid_over(start, std.num.clamp((points + count_points(start)) / 1500, 1, 512), 3 * z.minimum)
     } else { Grid {} }
     if grid.side > 0 {
@@ -1520,14 +1525,19 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
             holes: move holes, max_apron: move max_apron, max_extents: move max_extents, grid, squares: move squares }
     }
+    if exact && z.worst > 0 && radius > 1000 && !hatched && z.thieving == 0 && refused.is_empty() {
+        copper = lay_whole(start, cuts, drills, max_extents, z.minimum, z.max_error)
+        if copper.is_empty() { return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), nothing: true } }
+        for path in drills { cuts.push(path.clone()) }
+        let strip = joined(max_apron, max_extents, .Difference, true)
+        if !strip.is_empty() { strip = joined(strip, cuts, .Difference, true) }
+        return Stage { early: early_obstacles(z), thermals: z.thermals.clone(), strip: .Some(move strip), bare: move bare, spokes: move spokes, kept: move kept,
+            copper: move copper, max_apron: move max_apron, max_extents: move max_extents, one: true }
+    }
     // A fill that isn't tiled has its clearances put together first: the corners in play decide where nearly parallel
     // sides cross.
     if z.max_error > 0 && cuts.len() > 1 { cuts = joined(cuts, [], .Union, true) }
-    if !uncut.is_empty() {
-        if reliefs.is_empty() { copper = joined(copper, cuts, .Difference, true) } else { copper = joined(copper, uncut, .Difference, true) }
-    }
-    // The reliefs come out before the spokes go in, and the clearances after.
-    if !start.is_empty() && !refused.is_empty() { copper = joined(start, cuts, .Difference, true) }
+    if exact { copper = joined(start, cuts, .Difference, true) }
     let solid: Vec<Vec<Point>> = if hatched { copper.clone() } else { [] }
     if radius > 1000 && z.max_error > 0 && !hatched && z.thieving == 0 {
         copper = prune_first(copper, z.minimum, z.max_error)
@@ -1580,6 +1590,14 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         let copper = finish_squares(s.grid, s.squares, higher, s.strip ?? [], z.minimum, z.max_error)
         if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
         return Poured { copper: without_specks(copper, z.max_error) }
+    }
+    if s.one {
+        let higher: Vec<Obstacle> = []
+        for o in z.obstacles { if o.late { higher.push(o.clone()) } }
+        for o in z.beside { higher.push(o.clone()) }
+        let copper = finish_whole(s.copper, higher, s.strip ?? [], z.minimum, z.max_error)
+        if !z.reservations.is_empty() { copper = joined(copper, z.reservations, .Difference, true) }
+        return Poured { copper: finish_single(copper, z) }
     }
     let again: Vec<Vec<Point>> = []
     let landed = landings(s.refused, s.copper, pours, z)
