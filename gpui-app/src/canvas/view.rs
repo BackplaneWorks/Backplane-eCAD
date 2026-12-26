@@ -335,16 +335,23 @@ impl Viewport {
         self.scale = scale;
         true
     }
-    /// Fit a dragged world rectangle into the viewport (`common.Control.zoomTool`), recording zoom history.
+    /// Zoom in (left drag, `zoom_out = false`: `scale / ratio`) or zoom out (right drag, `zoom_out = true`: `scale * ratio`)
+    /// around a dragged world rectangle (`common.Control.zoomTool`, matching KiCad `ZOOM_TOOL::selectRegion`), recording zoom history.
     /// Returns `false` for zero-area rectangles or before layout has measured the viewport.
-    pub fn zoom_to_rect(&mut self, rect: Rect) -> bool {
+    pub fn zoom_to_rect(&mut self, rect: Rect, zoom_out: bool) -> bool {
         let [l, u, r, d] = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
         let (bw, bh) = (r - l, d - u);
         if !bw.is_finite() || !bh.is_finite() || bw <= 1e-6 || bh <= 1e-6 {
             return false;
         }
         let Some([w, h]) = self.size_px() else { return false };
-        let scale = (w / bw).min(h / bh).clamp(0.001, 100000.);
+        let (_, cur_scale) = self.camera();
+        let (sw, sh) = (w / cur_scale, h / cur_scale);
+        let ratio = (bw / sw).max(bh / sh);
+        if !ratio.is_finite() || ratio <= 0. {
+            return false;
+        }
+        let scale = if zoom_out { cur_scale * ratio } else { cur_scale / ratio }.clamp(0.001, 100000.);
         self.record_zoom();
         self.auto_fit = None;
         self.center = [(l + r) * 0.5, (u + d) * 0.5];
@@ -545,8 +552,8 @@ mod tests {
         assert_eq!(v.camera(), ([25., 35.], 20.));
         assert!(!v.redo_zoom());
         // Zoom to dragged rectangle: zero-area ignored, valid rect fits and records history.
-        assert!(!v.zoom_to_rect([10., 10., 10., 20.]));
-        assert!(v.zoom_to_rect([0., 0., 40., 20.]));
+        assert!(!v.zoom_to_rect([10., 10., 10., 20.], false));
+        assert!(v.zoom_to_rect([0., 0., 40., 20.], false));
         assert_eq!(v.camera(), ([20., 10.], 20.));
         assert!(v.undo_zoom());
         assert_eq!(v.camera(), ([25., 35.], 20.));
@@ -584,4 +591,22 @@ fn presentation_skips_superseded_and_incomplete_draws() {
     stats.record_present(4, t + dt * 2);
     assert_eq!(stats.first_complete, Some(t + dt));
     assert_eq!(stats.presented_frame, 4);
+}
+
+#[test]
+fn zoom_to_rect_doubles_on_left_and_halves_on_right() {
+    let mut view = Viewport::default();
+    view.measure([0., 0., 200., 100.]);
+    assert!(view.set_camera([0., 0.], 2.0));
+    // Viewport world size is 100 x 50 mm; half-width x half-height drag is 50 x 25 mm centered at (15, 10).
+    assert!(view.zoom_to_rect([-10., -2.5, 40., 22.5], false));
+    let (c, s) = view.camera();
+    assert!((c[0] - 15.).abs() < 1e-9 && (c[1] - 10.).abs() < 1e-9);
+    assert!((s - 4.0).abs() < 1e-9, "left half-size drag should double scale, got {s}");
+    // Reset to scale 2.0 and right-drag the same half-size rectangle: should halve scale and center on rect.
+    assert!(view.set_camera([0., 0.], 2.0));
+    assert!(view.zoom_to_rect([-10., -2.5, 40., 22.5], true));
+    let (c, s) = view.camera();
+    assert!((c[0] - 15.).abs() < 1e-9 && (c[1] - 10.).abs() < 1e-9);
+    assert!((s - 1.0).abs() < 1e-9, "right half-size drag should halve scale, got {s}");
 }

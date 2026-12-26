@@ -812,7 +812,7 @@ pub(super) enum Phase {
     Marquee { from: XY, to: XY, mods: Mods },
     Lasso { points: Vec<XY>, mods: Mods },
     /// Drag-to-zoom-area box (`common.Control.zoomTool`).
-    ZoomBox { from: XY, to: XY },
+    ZoomBox { from: XY, to: XY, zoom_out: bool },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
     /// A corner or a side of the selected zone or drawing.
@@ -931,8 +931,8 @@ pub struct Tools {
     each: Option<Each>,
     /// The selection in the order in which it was chosen, as of the last press.
     chosen_in: Vec<u64>,
-    /// Completed drag rectangle from `Mode::ZoomArea`, consumed by the pane.
-    zoom_rect: Option<Rect>,
+    /// Completed drag rectangle from `Mode::ZoomArea` (`(rect, zoom_out)`), consumed by the pane.
+    zoom_rect: Option<(Rect, bool)>,
 }
 
 /// Things that are carried one after another, each with its position and its name.
@@ -1200,9 +1200,24 @@ impl Tools {
         matches!(self.mode, Mode::Measure | Mode::ZoomArea)
             || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. } | Phase::Lasso { .. } | Phase::ZoomBox { .. })
     }
-    /// Take the world rectangle completed by `Mode::ZoomArea`, if any.
-    pub fn take_zoom_rect(&mut self) -> Option<Rect> {
+    /// Take the world rectangle and direction (`zoom_out`) completed by `Mode::ZoomArea`, if any.
+    pub fn take_zoom_rect(&mut self) -> Option<(Rect, bool)> {
         self.zoom_rect.take()
+    }
+    /// Begin a right-button zoom-out rectangle drag when `Mode::ZoomArea` is active.
+    pub fn start_zoom_out(&mut self, raw: XY) -> bool {
+        if self.mode == Mode::ZoomArea {
+            self.phase = Phase::ZoomBox { from: raw, to: raw, zoom_out: true };
+            true
+        } else {
+            false
+        }
+    }
+    /// Update the active `ZoomBox` corner with the release pointer position before `up()`.
+    pub fn set_zoom_end(&mut self, raw: XY) {
+        if let Phase::ZoomBox { to, .. } = &mut self.phase {
+            *to = raw;
+        }
     }
     /// New lines and texts get the sizes that the board has for their layer, until the person
     /// chooses others.
@@ -2444,7 +2459,7 @@ impl Tools {
                 vec![]
             }
             Mode::ZoomArea => {
-                self.phase = Phase::ZoomBox { from: raw, to: raw };
+                self.phase = Phase::ZoomBox { from: raw, to: raw, zoom_out: false };
                 vec![]
             }
             Mode::Delete => {
@@ -2539,12 +2554,11 @@ impl Tools {
                 self.select(with, mods);
                 vec![]
             }
-            Phase::ZoomBox { from, to } => {
+            Phase::ZoomBox { from, to, zoom_out } => {
                 self.phase = Phase::Idle;
                 let area = normal(from, to);
                 if (area[2] - area[0]) > 1e-6 && (area[3] - area[1]) > 1e-6 {
-                    self.zoom_rect = Some(area);
-                    self.mode = Mode::Select;
+                    self.zoom_rect = Some((area, zoom_out));
                 }
                 vec![]
             }
@@ -3000,7 +3014,7 @@ impl Tools {
                 out.extend(self.handles(to.map(|to| (*grip, to)), 5. * hair));
                 out
             }
-            Phase::ZoomBox { from, to } => boxed(normal(*from, *to), HINT),
+            Phase::ZoomBox { from, to, .. } => boxed(normal(*from, *to), HINT),
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if (to[0] < from[0]) ^ self.flipped { 0x81c995ff } else { HINT })
             }
@@ -4413,11 +4427,20 @@ mod tests {
         t.up([5., 5.], &mut Fake);
         assert_eq!(t.take_zoom_rect(), None);
         assert_eq!(*t.mode(), Mode::ZoomArea);
-        // Non-zero drag captures normalized rect and exits to Mode::Select.
+        // Left-button drag zooms in and stays in ZoomArea until Esc (KiCad zoom_tool.cpp:76-83).
         t.down([20., 15.], [20., 15.], 1, Mods::default(), &mut Fake);
         t.moved_to([10., 5.], [10., 5.], 0.1);
         t.up([10., 5.], &mut Fake);
-        assert_eq!(t.take_zoom_rect(), Some([10., 5., 20., 15.]));
+        assert_eq!(t.take_zoom_rect(), Some(([10., 5., 20., 15.], false)));
+        assert_eq!(*t.mode(), Mode::ZoomArea);
+        // Right-button drag zooms out and stays in ZoomArea.
+        assert!(t.start_zoom_out([0., 0.]));
+        t.moved_to([10., 10.], [10., 10.], 0.1);
+        t.up([10., 10.], &mut Fake);
+        assert_eq!(t.take_zoom_rect(), Some(([0., 0., 10., 10.], true)));
+        assert_eq!(*t.mode(), Mode::ZoomArea);
+        // Esc exits ZoomArea back to Select.
+        t.cancel();
         assert_eq!(*t.mode(), Mode::Select);
     }
 }

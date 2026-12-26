@@ -146,6 +146,7 @@ impl Doc {
                             let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id, *pad_id));
                             e.0 |= bit;
                             if e.2 == 0 && *pad_id != 0 {
+                                e.1 = *item_id;
                                 e.2 = *pad_id;
                             }
                         }
@@ -439,5 +440,28 @@ mod meta_tests {
             seen_owners.insert(ob);
         }
         assert_eq!(seen_owners, HashSet::from([101, 202, 303]));
+    }
+
+    #[test]
+    fn track_before_pad_updates_owner_with_pad() {
+        let track_item = Item { id: 50, layer: 0, color: 0, shape: Shape::Line([-2., 0.], [0., 0.], 0.25) };
+        let pad_item = Item { id: 1, layer: 0, color: 0, shape: Shape::Circle([0., 0.], 0.5, 0.) };
+        let entries = vec![
+            (Copper::new(&track_item, 0, KB_ITEM_TRACK), 50u64, 0u64, 0i32),
+            (Copper::new(&pad_item, 1, KB_ITEM_PAD), 1u64, 1001u64, 0i32),
+        ];
+        let mut map: HashMap<[u64; 2], (u64, u64, u64)> = HashMap::new();
+        for (c, item_id, pad_id, layer) in &entries {
+            let bit = 1u64 << *layer;
+            for pt in c.ends() {
+                let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id, *pad_id));
+                e.0 |= bit;
+                if e.2 == 0 && *pad_id != 0 {
+                    e.1 = *item_id;
+                    e.2 = *pad_id;
+                }
+            }
+        }
+        assert_eq!(map[&[0.0f64, 0.0].map(f64::to_bits)], (1u64, 1u64, 1001u64));
     }
 }

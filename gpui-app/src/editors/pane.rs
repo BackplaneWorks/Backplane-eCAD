@@ -6055,20 +6055,47 @@ impl KicadBloodPane {
                         self.message = Some("Select items to toggle local ratsnest".into());
                     }
                 } else {
-                    // Keep exact selected IDs so a pad click (piece ID) toggles only that pad's
-                    // ratsnest while a footprint body click toggles all pads of the footprint.
-                    let targets: Vec<u64> = sheet.tools.selection.iter().copied().collect();
-                    let all_toggled = targets.iter().all(|id| sheet.scene.local_ratsnest_ids.contains(id));
-                    if all_toggled {
-                        for id in &targets {
-                            sheet.scene.local_ratsnest_ids.remove(id);
+                    // Match KiCad `BOARD_INSPECTION_TOOL::LocalRatsnestTool`: store strictly per-pad
+                    // flags in `local_ratsnest_ids`, expanding a footprint body click to all of its
+                    // pads ordered by file index (`Document::pad_place`) and setting every pad to
+                    // the inverse of pad 0.
+                    let selection: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                    let mut changed = false;
+                    for id in selection {
+                        if crate::engine::is_pad(id) {
+                            if !sheet.scene.local_ratsnest_ids.remove(&id) {
+                                sheet.scene.local_ratsnest_ids.insert(id);
+                            }
+                            changed = true;
+                        } else {
+                            let items = sheet.scene.items();
+                            let mut pads: Vec<(usize, u64)> = Vec::new();
+                            let mut seen = HashSet::new();
+                            for &(shape_idx, piece_id) in sheet.scene.pieces.iter() {
+                                if !crate::engine::is_pad(piece_id) || !seen.insert(piece_id) {
+                                    continue;
+                                }
+                                if items.get(shape_idx as usize).is_some_and(|it| it.id == id) {
+                                    let file_idx = sheet.doc.pad_place(piece_id).map(|(_, idx)| idx).unwrap_or(usize::MAX);
+                                    pads.push((file_idx, piece_id));
+                                }
+                            }
+                            pads.sort_by_key(|&(file_idx, pid)| (file_idx, pid));
+                            if let Some(&(_, first_pad)) = pads.first() {
+                                let enable = !sheet.scene.local_ratsnest_ids.contains(&first_pad);
+                                for &(_, pid) in &pads {
+                                    if enable {
+                                        sheet.scene.local_ratsnest_ids.insert(pid);
+                                    } else {
+                                        sheet.scene.local_ratsnest_ids.remove(&pid);
+                                    }
+                                }
+                                changed = true;
+                            }
                         }
-                        self.message = Some("Local ratsnest: toggled off for selection".into());
-                    } else {
-                        for id in targets {
-                            sheet.scene.local_ratsnest_ids.insert(id);
-                        }
-                        self.message = Some("Local ratsnest: toggled on for selection".into());
+                    }
+                    if changed {
+                        self.message = Some("Local ratsnest: toggled for selection".into());
                     }
                 }
             }
@@ -6659,9 +6686,17 @@ impl KicadBloodPane {
         self.focus.focus(window);
         cx.notify();
         if e.button != MouseButton::Left {
-            if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
-                sheet.tools.cancel();
-                return self.sync();
+            if e.button == MouseButton::Right && let Ok(sheet) = self.sheet() {
+                if sheet.tools.turning().is_some() {
+                    sheet.tools.cancel();
+                    return self.sync();
+                }
+                if *sheet.tools.mode() == Mode::ZoomArea {
+                    let raw = sheet.view.pointer(e.position);
+                    sheet.tools.start_zoom_out(raw);
+                    self.canvas_down = true;
+                    return self.sync();
+                }
             }
             self.panning = Some(e.position);
             return;
@@ -6717,7 +6752,9 @@ impl KicadBloodPane {
         if e.pressed_button.is_some() {
             self.note_canvas_input();
         }
-        let from = if matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
+        let zoom_right = e.pressed_button == Some(MouseButton::Right)
+            && self.sheets.get(&self.mode()).is_some_and(|s| *s.tools.mode() == Mode::ZoomArea);
+        let from = if !zoom_right && matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
             self.panning.replace(e.position)
         } else {
             self.panning = None;
@@ -6794,11 +6831,12 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
+        tools.set_zoom_end(raw);
         let edits = tools.up(at, &mut pick);
         let zoom_rect = tools.take_zoom_rect();
         let err = pick.error;
-        if let Some(rect) = zoom_rect {
-            sheet.view.zoom_to_rect(rect);
+        if let Some((rect, zoom_out)) = zoom_rect {
+            sheet.view.zoom_to_rect(rect, zoom_out);
         }
         if err.is_some() {
             self.message = err;
@@ -6813,11 +6851,17 @@ impl KicadBloodPane {
             self.mouse_up(e, window, cx);
         }
     }
-    fn pan_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn pan_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right && self.canvas_down {
+            return self.mouse_up(e, window, cx);
+        }
         self.panning = None;
         self.note_canvas_input();
     }
-    fn pan_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn pan_up_out(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right && self.canvas_down {
+            return self.mouse_up(e, window, cx);
+        }
         if self.panning.take().is_some() {
             self.note_canvas_input();
         }

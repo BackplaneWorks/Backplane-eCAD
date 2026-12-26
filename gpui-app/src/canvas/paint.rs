@@ -903,8 +903,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                     let visible_ok = !visible_only
                         || (meta.layers[0] & vis_mask != 0 && meta.layers[1] & vis_mask != 0);
                     let toggled = has_local
-                        && (meta.pads.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id))
-                            || meta.owners.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id)));
+                        && meta.pads.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id));
                     if visible_ok && (show_global ^ toggled) {
                         wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
                     }
@@ -2173,16 +2172,17 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     assert_eq!(count_wires(&scene), 1); // R1.2 still shown!
     scene.local_ratsnest_ids.insert(1002);
     assert_eq!(count_wires(&scene), 0); // Both hidden!
-    // Toggling footprint body R1 (1) hides BOTH R1.1 and R1.2 at once.
-    scene.local_ratsnest_ids.clear();
-    scene.local_ratsnest_ids.insert(1);
-    assert_eq!(count_wires(&scene), 0);
-    // When global ratsnest is veiled (off), toggling pad R1.1 (1001) shows ONLY R1.1's edge.
+    // Toggling footprint body R1 expands to its pads [1001, 1002], then toggling R1.1 (1001) leaves R1.2 visible alone.
     scene.veiled |= class::RATSNEST;
     scene.local_ratsnest_ids.clear();
     assert_eq!(count_wires(&scene), 0);
     scene.local_ratsnest_ids.insert(1001);
-    assert_eq!(count_wires(&scene), 1);
+    scene.local_ratsnest_ids.insert(1002);
+    assert_eq!(count_wires(&scene), 1); // Both R1.1 and R1.2 shown.
+    scene.local_ratsnest_ids.remove(&1001);
+    assert_eq!(count_wires(&scene), 1); // R1.2 stays visible alone!
+    scene.local_ratsnest_ids.remove(&1002);
+    assert_eq!(count_wires(&scene), 0); // Both off again.
     // Visibility gate applies after XOR (p1798298310): toggling pad 1001 with B.Cu hidden in Visible
     // must NOT draw the hidden F.Cu->B.Cu edge whether global ratsnest is on or off.
     scene.ratsnest_mode = RatsnestMode::Visible;
