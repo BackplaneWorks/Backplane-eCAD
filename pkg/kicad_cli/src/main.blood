@@ -616,8 +616,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             i += 2
         } else if fmt == "ipc2581" && a == "--precision" && i+1 < args.len() {
             let digits = std.num.parse_i64(args[i+1]) catch { _ => return 1 }
-            if digits < 0 || digits > 15 { return bridge_reason(args, "--precision value") }
-            ipc_precision = digits.to_u64()
+            ipc_precision = if digits < 0 { 0u64 } else if digits > 15 { 15u64 } else { digits.to_u64() }
             i += 2
         } else if fmt == "ipc2581" && a == "--version" && i+1 < args.len() {
             if args[i+1] != "B" && args[i+1] != "C" { return 1 }

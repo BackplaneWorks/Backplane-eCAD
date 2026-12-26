@@ -147,10 +147,22 @@ priv fn build_synthetic_sch(sym: SymEntry, unit: u64, style: u64) -> str {
 // case KiCad loads the folder, but an unfiltered export still draws only
 // symbols from the requested file.
 priv fn svg_symbols(input: str, filter: str) -> Option<(Vec<eeschema.symbol_format.Entry>, Vec<u64>)> needs { std.sys.Fs } {
-    let syms = eeschema.library.load_symbols(input) catch { _ => return .None }
-    let selected: Vec<u64> = []
     let resolved = std.sys.Fs.resolve(input) catch { _ => return .None }
     let info = std.sys.Fs.stat(resolved) catch { _ => return .None }
+    let syms = eeschema.library.load_symbols(input) catch { _ => {
+        // Like KiCad's SCH_IO_KICAD_SEXPR_LIB_CACHE fallback in JobSymExportSvg:
+        // when a single file cannot load as a symbol library, retry its enclosing folder
+        // and restrict to symbols from the requested file (none, since it did not load).
+        if info.kind != std.sys.FileKind.Dir {
+            let dir = kicad_cli.paths.parent(input)
+            let _ = eeschema.library.load_symbols(if dir.is_empty() { "." } else { dir }) catch { _ => return .None }
+            let empty_syms: Vec<eeschema.symbol_format.Entry> = []
+            let empty_sel: Vec<u64> = []
+            return .Some((move empty_syms, move empty_sel))
+        }
+        return .None
+    } }
+    let selected: Vec<u64> = []
     if info.kind != std.sys.FileKind.Dir && syms.any({ e => !e.parent.is_empty() && eeschema.symbol_format.find(syms, e.parent).is_none() }) {
         let dir = kicad_cli.paths.parent(input)
         let folder = eeschema.library.load_symbols(if dir.is_empty() { "." } else { dir }) catch { _ => return .None }
@@ -182,6 +194,23 @@ test "sym export svg splits a long option only at the first equals sign" {
     assert key == "--symbol" && (value ?? "") == "R=A"
     assert option_parts("lib=A.kicad_sym").1.is_none()
     assert option_parts("-s=R").1.is_none()
+}
+
+// KiCad uses wxFileName::Mkdir(dir) without wxPATH_MKDIR_FULL: creates one directory level only.
+priv fn ensure_single_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return true }
+    let trimmed = dir.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    if (try std.sys.Fs.stat(trimmed)) is .Ok(st) {
+        return st.kind == std.sys.FileKind.Dir
+    }
+    let parent = kicad_cli.paths.parent(trimmed)
+    if !parent.is_empty() {
+        let .Ok(pst) = (try std.sys.Fs.stat(parent)) else { return false }
+        if pst.kind != std.sys.FileKind.Dir { return false }
+    }
+    std.sys.Fs.make_dir_all(trimmed) catch { _ => return false }
+    true
 }
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
@@ -243,20 +272,17 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let order: Vec<(str, u64)> = []
     for i in selected { order.push((syms[i].name.clone(), i)) }
     order.sort_by { a, b => a.0.cmp(b.0) }
-    if selected.is_empty() {
-        // A library without symbols has nothing to draw, which is no error.
-        if filter_sym.is_empty() { return 0 }
+    if selected.is_empty() && !filter_sym.is_empty() {
         std.sys.Stdio.eprintln("There is no symbol selected to save.")
         return 1
     }
 
     let dir = out_dir
-    if !dir.is_empty() {
-        std.sys.Fs.make_dir_all(dir) catch { _ => {
-            std.sys.Stdio.eprintln("Unable to create output directory '$dir'.")
-            return 2
-        } }
+    if !ensure_single_dir(dir) {
+        std.sys.Stdio.eprintln("Unable to create output directory '$dir'.")
+        return 2
     }
+    if selected.is_empty() { return 0 }
     let tmp_base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let seed = std.sys.Fs.temp_seed("symsvg")
     let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
@@ -390,5 +416,22 @@ test "sym export svg hidden fields enlarge the viewport without adding ink" {
         let page = kicad_plot.SvgPage { name: "", creator: "", date: "", view: after }
         let svg = kicad_plot.write_svg(shown[0].canvas, page, mut font).into_str_lossy()
         assert svg.contains("Block") && !svg.contains("Invisible")
+    }
+}
+
+test "sym export svg creates only one output directory level and falls back on non-library files" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/blocked", "file")?
+        std.sys.write_text("/w/table", "(sym_lib_table (version 7))")?
+        assert ensure_single_dir("/w/out")
+        assert ensure_single_dir("/w/out")
+        assert !ensure_single_dir("/w/new/deep/x")
+        assert !ensure_single_dir("/w/blocked")
+        assert !ensure_single_dir("/w/blocked/x")
+        let .Some((_, sel)) = svg_symbols("/w/table", "") else { assert false; return }
+        assert sel.is_empty()
+        std.sys.write_text("/w/bad.kicad_sym", "not a library")?
+        assert svg_symbols("/w/bad.kicad_sym", "").is_none()
     }
 }
