@@ -239,8 +239,9 @@ fn sibling_snapshot_uses_the_live_copy() {
     let root = r#"(kicad_sch (sheet (property "Sheetfile" "../daughter/daughter.kicad_sch")))"#;
     let mut seen = HashSet::new();
     let mut disk_stamps = HashMap::new();
+    let mut link_deps = HashSet::new();
     let text = fs::read_to_string(&live).unwrap() + "\n";
-    sheets((&live, &text), &HashMap::new(), &mut disk_stamps, &base, temp.path(), root, &mut seen).unwrap();
+    sheets((&live, &text), &HashMap::new(), &mut disk_stamps, &mut link_deps, &base, temp.path(), root, &mut seen).unwrap();
     assert!(seen.contains(&live));
     let staged = snapshot_path(temp.path(), &live).unwrap();
     assert_eq!(fs::read_to_string(staged).unwrap(), text);
@@ -267,10 +268,7 @@ fn erc_on_a_shared_project() {
     eprintln!("ERC findings by sheet: {:?}", sheets.iter().map(|s| (s["path"].as_str(), s["violations"].as_array().unwrap().len())).collect::<Vec<_>>());
 }
 
-fn normalize_sheet_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = super::agents::canonical_path(path) {
-        return canon;
-    }
+fn lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -284,10 +282,28 @@ fn normalize_sheet_path(path: &Path) -> PathBuf {
     super::agents::strip_verbatim_prefix(out)
 }
 
+fn normalize_sheet_path(path: &Path) -> PathBuf {
+    super::agents::canonical_path(path).unwrap_or_else(|_| lexical_path(path))
+}
+
+fn record_link_dep(
+    logical: &Path,
+    actual: &Path,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
+) {
+    let lex = lexical_path(logical);
+    if lex != actual {
+        disk_stamps.insert(lex.clone(), Stamp::of(&lex));
+        link_deps.insert(lex);
+    }
+}
+
 fn sheets(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
     disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
     src: &Path,
     scratch: &Path,
     text: &str,
@@ -300,7 +316,7 @@ fn sheets(
             .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
             .ok_or("Missing sheet filename")?;
         let name = field.arg(1);
-        snapshot_sheet(live, open_sheets, disk_stamps, src, scratch, &name, seen)?;
+        snapshot_sheet(live, open_sheets, disk_stamps, link_deps, src, scratch, &name, seen)?;
     }
     Ok(())
 }
@@ -309,6 +325,7 @@ fn snapshot_sheet(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
     disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
     src: &Path,
     scratch: &Path,
     name: &str,
@@ -327,6 +344,7 @@ fn snapshot_sheet(
     // Keep the logical directory for nested links, but match live buffers
     // by canonical (or normalized, for unsaved new sheets) path.
     let actual = normalize_sheet_path(&source);
+    record_link_dep(&source, &actual, disk_stamps, link_deps);
     if !seen.insert(actual.clone()) {
         if !target.is_file() {
             return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
@@ -347,6 +365,7 @@ fn snapshot_sheet(
         live,
         open_sheets,
         disk_stamps,
+        link_deps,
         source.parent().unwrap(),
         scratch,
         &child,
@@ -366,10 +385,11 @@ fn collect_hierarchy_paths(
     root_text: &str,
     open_sheets: &HashMap<PathBuf, String>,
     disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
     seen: &mut HashSet<PathBuf>,
 ) {
     let Some(base) = root_path.parent() else { return };
-    collect_sheet_paths(base, root_text, open_sheets, disk_stamps, seen);
+    collect_sheet_paths(base, root_text, open_sheets, disk_stamps, link_deps, seen);
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
         && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
@@ -385,6 +405,7 @@ fn collect_hierarchy_paths(
                 }
                 let source = base.join(p);
                 let actual = normalize_sheet_path(&source);
+                record_link_dep(&source, &actual, disk_stamps, link_deps);
                 if seen.insert(actual.clone()) {
                     let child = if let Some(open) = open_sheets.get(&actual) {
                         Some(open.clone())
@@ -393,7 +414,7 @@ fn collect_hierarchy_paths(
                         fs::read_to_string(&source).ok()
                     };
                     if let Some(child) = child {
-                        collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, disk_stamps, seen);
+                        collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, disk_stamps, link_deps, seen);
                     }
                 }
             }
@@ -406,6 +427,7 @@ fn collect_sheet_paths(
     text: &str,
     open_sheets: &HashMap<PathBuf, String>,
     disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
+    link_deps: &mut HashSet<PathBuf>,
     seen: &mut HashSet<PathBuf>,
 ) {
     let Ok(tree) = parse(text) else { return };
@@ -427,6 +449,7 @@ fn collect_sheet_paths(
         }
         let source = src.join(name);
         let actual = normalize_sheet_path(&source);
+        record_link_dep(&source, &actual, disk_stamps, link_deps);
         if !seen.insert(actual.clone()) {
             continue;
         }
@@ -437,7 +460,7 @@ fn collect_sheet_paths(
             fs::read_to_string(&source).ok()
         };
         if let Some(child) = child {
-            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, disk_stamps, seen);
+            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, disk_stamps, link_deps, seen);
         }
     }
 }
@@ -1163,11 +1186,13 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         project_deps.insert(dru_path);
     }
     let exclusions = ProjectExclusions::load_for(path);
+    let mut link_deps = HashSet::new();
     if schematic && root == live {
         let mut seen = project_deps.clone();
         seen.insert(root.clone());
-        collect_hierarchy_paths(path, &text, &open_sheets, &mut disk_stamps, &mut seen);
+        collect_hierarchy_paths(path, &text, &open_sheets, &mut disk_stamps, &mut link_deps, &mut seen);
         if let Some(data) = blood_erc(path, &text, &open_sheets) {
+            seen.extend(link_deps);
             let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &seen);
             return Ok(Report {
                 data,
@@ -1228,6 +1253,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if args[0] == "pcb" && parity {
         let sch = path.with_extension("kicad_sch");
         let sch_canon = normalize_sheet_path(&sch);
+        record_link_dep(&sch, &sch_canon, &mut disk_stamps, &mut link_deps);
         if open_sheets.contains_key(&sch_canon) || sch.is_file() {
             let sch_text = if let Some(open) = open_sheets.get(&sch_canon) {
                 open.clone()
@@ -1237,14 +1263,14 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             };
             persist(&input.with_extension("kicad_sch"), sch_text.as_bytes()).map_err(|e| e.to_string())?;
             let mut seen = HashSet::from([sch_canon.clone()]);
-            sheets((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, base, &scratch, &sch_text, &mut seen)?;
+            sheets((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, &mut link_deps, base, &scratch, &sch_text, &mut seen)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
                 && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
             {
                 for top in tops {
                     if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, base, &scratch, name, &mut seen)?;
+                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, &mut link_deps, base, &scratch, name, &mut seen)?;
                     }
                 }
             }
@@ -1268,7 +1294,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     }
     if args[0] == "sch" {
         let mut seen = HashSet::from([root.clone()]);
-        sheets((&live, &text), &open_sheets, &mut disk_stamps, base, &scratch, source, &mut seen)?;
+        sheets((&live, &text), &open_sheets, &mut disk_stamps, &mut link_deps, base, &scratch, source, &mut seen)?;
         // Only the primary project's settings supply additional top sheets.
         // Reuse the child walker so shared descendants and live edits survive.
         if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
@@ -1277,7 +1303,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         {
             for top in tops {
                 if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                    snapshot_sheet((&live, &text), &open_sheets, &mut disk_stamps, base, &scratch, name, &mut seen)?;
+                    snapshot_sheet((&live, &text), &open_sheets, &mut disk_stamps, &mut link_deps, base, &scratch, name, &mut seen)?;
                 }
             }
         }
@@ -1289,6 +1315,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             let mut child_open = open_sheets.clone();
             child_open.insert(live.clone(), text.clone());
             if let Some(data) = blood_erc(path, source, &child_open) {
+                consumed_seen.extend(link_deps);
                 let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &consumed_seen);
                 return Ok(Report {
                     data,
@@ -1340,6 +1367,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
+    consumed_seen.extend(link_deps);
     let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &consumed_seen);
     Ok(Report {
         data,
@@ -1904,7 +1932,8 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
     let root_canon = normalize_sheet_path(&root_path);
     let mut seen = HashSet::from([root_canon.clone()]);
     let mut disk_stamps = HashMap::new();
-    sheets((&root_canon, root_text), &open_sheets, &mut disk_stamps, &base, &scratch, root_text, &mut seen).unwrap();
+    let mut link_deps = HashSet::new();
+    sheets((&root_canon, root_text), &open_sheets, &mut disk_stamps, &mut link_deps, &base, &scratch, root_text, &mut seen).unwrap();
 
     let staged_child = snapshot_path(&scratch, &child_path).unwrap();
     let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
@@ -1950,7 +1979,8 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     ]);
     let mut seen = HashSet::from([root_key.clone()]);
     let mut disk_stamps = HashMap::new();
-    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut disk_stamps, &mut seen);
+    let mut link_deps = HashSet::new();
+    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut disk_stamps, &mut link_deps, &mut seen);
     let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &disk_stamps, &seen);
     let disk_stamp = Stamp::of(&disk_child_a);
     assert!(disk_stamp.is_some());
@@ -2030,5 +2060,24 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         fs::remove_file(&link_dru).unwrap();
         std::os::unix::fs::symlink(&rules_b, &link_dru).unwrap();
         assert!(deps_outdated(&link_deps));
+
+        // Repointing a symlinked sibling/child .kicad_sch also outdates without touching target A.
+        let sch_a = proj_a.join("target-a.kicad_sch");
+        let sch_b = proj_a.join("target-b.kicad_sch");
+        let link_sch = proj_a.join("linked_child.kicad_sch");
+        fs::write(&sch_a, "(kicad_sch (a))").unwrap();
+        fs::write(&sch_b, "(kicad_sch (b))").unwrap();
+        std::os::unix::fs::symlink(&sch_a, &link_sch).unwrap();
+        let mut sch_stamps = HashMap::new();
+        let mut sch_links = HashSet::new();
+        let sch_actual = normalize_sheet_path(&link_sch);
+        record_link_dep(&link_sch, &sch_actual, &mut sch_stamps, &mut sch_links);
+        let mut sch_seen = HashSet::from([sch_actual]);
+        sch_seen.extend(sch_links);
+        let sch_deps = consumed_sheet_stamps(&root_key, &HashMap::new(), &sch_stamps, &sch_seen);
+        assert!(!deps_outdated(&sch_deps));
+        fs::remove_file(&link_sch).unwrap();
+        std::os::unix::fs::symlink(&sch_b, &link_sch).unwrap();
+        assert!(deps_outdated(&sch_deps));
     }
 }
