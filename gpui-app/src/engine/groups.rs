@@ -155,8 +155,57 @@ impl Groups {
         out
     }
 
+    pub(super) fn is_group(&self, id: u64) -> bool {
+        self.count.contains_key(&id)
+    }
+
     pub(super) fn contains_member(&self, id: u64) -> bool {
         self.parent.contains_key(&id)
+    }
+
+    /// The highest group containing `id` strictly below `entered` (whose direct parent is
+    /// `entered`), or `None` if `id` is a direct member of `entered` or not inside `entered`.
+    /// Matches KiCad's `PCB_GROUP::TopLevelGroup(item, m_enteredGroup)`.
+    pub(super) fn child_group_in(&self, id: u64, entered: u64) -> Option<u64> {
+        let mut cur = id;
+        let mut last_group = None;
+        for _ in 0..self.count.len() {
+            let Some(&p) = self.parent.get(&cur) else {
+                return None;
+            };
+            if p == entered {
+                return last_group;
+            }
+            last_group = Some(p);
+            cur = p;
+        }
+        None
+    }
+
+    /// Promote selected items inside `entered` to their highest sub-group strictly below
+    /// `entered`, expanding each promoted sub-group to its leaf items while leaving direct
+    /// members of `entered` as-is.
+    pub(super) fn promote_in_group(
+        &self,
+        ids: &[u64],
+        entered: u64,
+        owner: impl Fn(u64) -> Option<u64>,
+    ) -> Vec<u64> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &id in ids {
+            let check = owner(id).unwrap_or(id);
+            if let Some(sub) = self.child_group_in(check, entered) {
+                for leaf in self.leaves(&[sub]) {
+                    if seen.insert(leaf) {
+                        out.push(leaf);
+                    }
+                }
+            } else if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
     }
 
     fn locked_parent(&self, mut id: u64, locked: impl Fn(u64) -> bool) -> Option<u64> {
@@ -312,6 +361,39 @@ mod tests {
         assert_eq!(g.locked_parent(1, |_| true), Some(2));
         g.parent.insert(3, 2);
         assert_eq!(g.locked_parent(1, |_| false), None);
+    }
+
+    #[test]
+    fn nested_group_promotion_respects_entered_group_and_owner() {
+        // Outer(20) = { Inner(10) = { A(1), B(2) }, D(3) }, loose C(4)
+        let mut g = Groups {
+            parent: HashMap::from([(1, 10), (2, 10), (10, 20), (3, 20)]),
+            count: HashMap::from([(10, 2), (20, 2)]),
+            ..Default::default()
+        };
+        assert!(g.is_group(10));
+        assert!(g.is_group(20));
+        assert!(!g.is_group(1));
+        assert!(!g.is_group(99));
+
+        // Inside Outer(20): clicking A(1) promotes to Inner(10) -> [1, 2]; clicking D(3) stays [3].
+        assert_eq!(g.child_group_in(1, 20), Some(10));
+        assert_eq!(g.child_group_in(3, 20), None);
+        assert_eq!(g.child_group_in(4, 20), None);
+        assert_eq!(g.promote_in_group(&[1], 20, |_| None), vec![1, 2]);
+        assert_eq!(g.promote_in_group(&[3], 20, |_| None), vec![3]);
+        // Pad 101 owned by A(1) inside Outer(20) also promotes to Inner(10) -> [1, 2].
+        assert_eq!(
+            g.promote_in_group(&[101], 20, |id| (id == 101).then_some(1)),
+            vec![1, 2]
+        );
+        // Inside Inner(10): clicking A(1) stays [1].
+        assert_eq!(g.child_group_in(1, 10), None);
+        assert_eq!(g.promote_in_group(&[1], 10, |_| None), vec![1]);
+
+        // Cyclic group does not hang.
+        g.parent.insert(20, 10);
+        assert_eq!(g.child_group_in(1, 999), None);
     }
 
     #[test]

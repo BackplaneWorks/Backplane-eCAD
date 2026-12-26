@@ -396,6 +396,10 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveSelection.GrabUnconnected", Run(GrabUnconnected)),
         ("InteractiveSelection.SelectConnection", Run(SelectConnection)),
         ("InteractiveSelection.SelectNet", Run(SelectNet)),
+        ("InteractiveSelection.SelectNetChain", Id("select.net_chain")),
+        ("InteractiveSelection.SelectSameSheet", Id("select.same_sheet")),
+        ("InteractiveSelection.SelectOnSheet", Id("select.on_sheet")),
+        ("InteractiveSelection.FilterSelection", Id("select.filter")),
         ("InteractiveSelection.SelectUnconnected", Run(SelectUnconnected)),
         ("InteractiveSelection.unrouteSelected", Run(Unroute)),
         ("LengthTuner.TuneSingleTrack", Run(TuneLength)),
@@ -847,6 +851,10 @@ mod tests {
         assert_eq!(find("common.Control.cursorSmallCrosshairs"), Ok(Does::Run(Command::CursorSmall)));
         assert_eq!(find("common.Control.cursorFullCrosshairs"), Ok(Does::Run(Command::CursorFull)));
         assert_eq!(find("common.Control.cursor45Crosshairs"), Ok(Does::Run(Command::Cursor45)));
+        assert_eq!(find("pcbnew.InteractiveSelection.SelectSameSheet"), Ok(Does::Id("select.same_sheet")));
+        assert_eq!(find("pcbnew.InteractiveSelection.SelectOnSheet"), Ok(Does::Id("select.on_sheet")));
+        assert_eq!(find("pcbnew.InteractiveSelection.SelectNetChain"), Ok(Does::Id("select.net_chain")));
+        assert_eq!(find("pcbnew.InteractiveSelection.FilterSelection"), Ok(Does::Id("select.filter")));
     }
 
     #[test]

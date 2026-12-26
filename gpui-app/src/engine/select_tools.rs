@@ -357,13 +357,89 @@ pub(crate) fn select_same_sheet(
 /// Select all tracks & vias belonging to every net in the same net chain(s) as the selected
 /// connected items; falls back to single-net selection when a net has no chain
 /// (`PCB_SELECTION_TOOL::selectNetChain`).
+/// Parse top-level `(net <code> "<name>")` declarations from a `.kicad_pcb` root S-expression.
+pub(crate) fn parse_board_nets(root: &Sexpr) -> HashMap<i32, String> {
+    let mut out = HashMap::new();
+    for net in root.all("net") {
+        let code = net.arg(0);
+        let name = net.arg(1);
+        if let Ok(c) = code.parse::<i32>()
+            && !name.is_empty()
+        {
+            out.insert(c, name);
+        }
+    }
+    out
+}
+
+/// Parse KiCad 17.4 `(net_chains (net_chain (name "...") (members ...)))` from a `.kicad_pcb`
+/// root S-expression. Supports both `(net "<name>")` / `(net <code>)` and legacy
+/// `(member (net ...))` entries (`pcb_io_kicad_sexpr_parser.cpp:3654`).
+pub(crate) fn parse_board_net_chains(
+    root: &Sexpr,
+    net_names: &HashMap<i32, String>,
+) -> HashMap<String, Vec<String>> {
+    let mut chains: HashMap<String, Vec<String>> = HashMap::new();
+    let resolve_net = |n: &Sexpr| -> Option<String> {
+        let raw = n.arg(0);
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(code) = raw.parse::<i32>() {
+            if let Some(mapped) = net_names.get(&code) {
+                return Some(mapped.clone());
+            }
+        }
+        Some(raw)
+    };
+    for block in root.all("net_chains") {
+        for chain in block.all("net_chain") {
+            let Some(name_node) = chain.get("name") else { continue };
+            let name = name_node.arg(0);
+            if name.is_empty() {
+                continue;
+            }
+            let Some(members) = chain.get("members") else { continue };
+            let mut nets = Vec::new();
+            for item in members.items().iter().skip(1) {
+                match item.key() {
+                    "net" => {
+                        if let Some(n) = resolve_net(item) {
+                            nets.push(n);
+                        }
+                    }
+                    "member" => {
+                        if let Some(net_node) = item.get("net")
+                            && let Some(n) = resolve_net(net_node)
+                        {
+                            nets.push(n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !nets.is_empty() {
+                chains.entry(name).or_default().extend(nets);
+            }
+        }
+    }
+    chains
+}
+
+/// `pcbnew.InteractiveSelection.SelectNetChain`:
+/// Given selected items (plus any extra nets resolved from selected pads) and the board's
+/// `net_chains`, select all copper tracks/arcs/vias/shapes (`PCB_TRACE_T`, `PCB_ARC_T`,
+/// `PCB_VIA_T`, `PCB_SHAPE_T`) belonging to any net in the same net chain(s). If a selected
+/// net is not in any chain, falls back to selecting all items on that single net (matching
+/// KiCad `pcb_selection_tool.cpp:3125`).
 pub(crate) fn select_net_chain(
     all_items: &[(u64, Sexpr)],
     selected: &[u64],
+    extra_selected_nets: &[String],
     net_names: &HashMap<i32, String>,
     net_chains: &HashMap<String, Vec<String>>,
 ) -> R<Vec<u64>> {
-    if selected.is_empty() {
+    if selected.is_empty() && extra_selected_nets.is_empty() {
         return Err("Select Net Chain: select a track, via, or pad first".into());
     }
     let by_id: HashMap<u64, &Sexpr> = all_items.iter().map(|(id, n)| (*id, n)).collect();
@@ -376,9 +452,7 @@ pub(crate) fn select_net_chain(
     }
 
     let mut target_nets: HashSet<String> = HashSet::new();
-    for &id in selected {
-        let Some(&node) = by_id.get(&id) else { continue };
-        let Some(net) = item_net_key(node, net_names) else { continue };
+    let mut add_net = |net: String| {
         if let Some(&chain) = chain_of_net.get(net.as_str())
             && let Some(members) = net_chains.get(chain)
         {
@@ -388,6 +462,17 @@ pub(crate) fn select_net_chain(
         } else {
             target_nets.insert(net);
         }
+    };
+    for &id in selected {
+        let Some(&node) = by_id.get(&id) else { continue };
+        if let Some(net) = item_net_key(node, net_names) {
+            add_net(net);
+        }
+    }
+    for net in extra_selected_nets {
+        if !net.is_empty() {
+            add_net(net.clone());
+        }
     }
     if target_nets.is_empty() {
         return Err("Select Net Chain: no connected net in selection".into());
@@ -395,12 +480,28 @@ pub(crate) fn select_net_chain(
     let out: Vec<u64> = all_items
         .iter()
         .filter(|(_, n)| {
-            matches!(n.key(), "segment" | "arc" | "via")
-                && item_net_key(n, net_names).is_some_and(|name| target_nets.contains(&name))
+            matches!(
+                n.key(),
+                "segment" | "arc" | "via" | "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve"
+            ) && item_net_key(n, net_names).is_some_and(|name| target_nets.contains(&name))
         })
         .map(|(id, _)| *id)
         .collect();
     Ok(out)
+}
+
+/// Board-level selection operation executed by `Document::board_select`.
+#[derive(Clone, Debug)]
+pub(crate) enum BoardSelectOp {
+    SameSheet(Vec<u64>),
+    OnSheet(String),
+    NetChain(Vec<u64>),
+    Filter {
+        selected: Vec<u64>,
+        kinds: HashSet<String>,
+        keep_locked: bool,
+        keep_unlocked: bool,
+    },
 }
 
 /// Filter criteria for `pcbnew.InteractiveSelection.FilterSelection`.
@@ -573,17 +674,42 @@ mod tests {
     }
 
     #[test]
-    fn select_net_chain_expands_named_and_numeric_nets_and_falls_back() {
+    fn select_net_chain_expands_named_and_numeric_nets_shapes_and_falls_back() {
+        let board = parse(
+            r#"(kicad_pcb
+                (net 1 "TX_P_PRE")
+                (net 2 "TX_P_POST")
+                (net 3 "UNRELATED")
+                (net_chains
+                    (net_chain
+                        (name "TX_CHAIN")
+                        (members (net "TX_P_PRE") (member (net 2)))
+                    )
+                )
+            )"#,
+        )
+        .unwrap();
+        let net_names = parse_board_nets(&board);
+        let chains = parse_board_net_chains(&board, &net_names);
+        assert_eq!(
+            chains.get("TX_CHAIN"),
+            Some(&vec!["TX_P_PRE".to_string(), "TX_P_POST".to_string()])
+        );
+
         let items = vec![
             (1, parse(r#"(segment (start 0 0) (end 1 0) (net "TX_P_PRE"))"#).unwrap()),
             (2, parse(r#"(via (at 1 0) (net 2))"#).unwrap()),
+            (4, parse(r#"(gr_line (start 1 0) (end 2 0) (layer "F.Cu") (net "TX_P_POST"))"#).unwrap()),
             (3, parse(r#"(segment (start 2 0) (end 3 0) (net "UNRELATED"))"#).unwrap()),
         ];
-        let net_names = HashMap::from([(2, "TX_P_POST".into())]);
-        let chains = HashMap::from([("TX_CHAIN".into(), vec!["TX_P_PRE".into(), "TX_P_POST".into()])]);
 
-        assert_eq!(select_net_chain(&items, &[1], &net_names, &chains).unwrap(), vec![1, 2]);
-        assert_eq!(select_net_chain(&items, &[3], &net_names, &chains).unwrap(), vec![3]);
+        assert_eq!(select_net_chain(&items, &[1], &[], &net_names, &chains).unwrap(), vec![1, 2, 4]);
+        // Selecting a pad on TX_P_PRE (passed via extra_selected_nets) also selects the whole chain.
+        assert_eq!(
+            select_net_chain(&items, &[], &["TX_P_PRE".into()], &net_names, &chains).unwrap(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(select_net_chain(&items, &[3], &[], &net_names, &chains).unwrap(), vec![3]);
     }
 
     #[test]

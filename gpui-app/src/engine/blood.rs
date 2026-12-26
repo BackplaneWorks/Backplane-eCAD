@@ -116,6 +116,7 @@ mod group_edits;
 #[path = "select_tools.rs"]
 pub(crate) mod select_tools;
 pub(crate) use group_edits::GroupOp;
+pub(crate) use select_tools::BoardSelectOp;
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
 #[path = "clipboard.rs"]
@@ -2157,8 +2158,14 @@ impl Session for Doc {
     fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
         self.groups.enclosing(ids, expand)
     }
+    fn is_group(&self, id: u64) -> bool {
+        self.groups.is_group(id)
+    }
     fn group_leaves(&self, ids: &[u64]) -> Vec<u64> {
         self.groups.leaves(ids)
+    }
+    fn promote_in_group(&self, ids: &[u64], entered: u64) -> Vec<u64> {
+        self.groups.promote_in_group(ids, entered, |id| self.owner(id).ok())
     }
     fn group_op(&mut self, actor: &str, op: &GroupOp) -> R<Vec<u64>> {
         let (label, batch) = match op {
@@ -2168,6 +2175,78 @@ impl Session for Doc {
             GroupOp::Remove(ids) => ("Remove items from group", self.remove_from_group(ids)?),
         };
         self.commit_batch(actor, label, batch)
+    }
+    fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
+        let mut all_items = Vec::new();
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent == KB_NONE {
+                all_items.push((self.ids[i], self.expression(t)?));
+            }
+        }
+        Ok(select_tools::board_sheet_paths(&all_items))
+    }
+    fn board_select(&mut self, op: &BoardSelectOp) -> R<Vec<u64>> {
+        let mut all_items = Vec::new();
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent == KB_NONE {
+                all_items.push((self.ids[i], self.expression(t)?));
+            }
+        }
+        let parse_root = |doc: &mut Doc| -> R<sexpr::Sexpr> {
+            let bytes = doc.written_out()?;
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            sexpr::parse(&text).map_err(|e| e.to_string())
+        };
+        match op {
+            BoardSelectOp::SameSheet(selected) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                let norm: Vec<u64> = selected
+                    .iter()
+                    .map(|&id| if is_pad(id) { self.owner(id).unwrap_or(id) } else { id })
+                    .collect();
+                select_tools::select_same_sheet(&all_items, &norm, &net_names)
+            }
+            BoardSelectOp::OnSheet(sheet_path) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                Ok(select_tools::select_on_sheet(&all_items, sheet_path, &net_names))
+            }
+            BoardSelectOp::NetChain(selected) => {
+                let root = parse_root(self)?;
+                let net_names = select_tools::parse_board_nets(&root);
+                let chains = select_tools::parse_board_net_chains(&root, &net_names);
+                let mut extra_nets = Vec::new();
+                for &id in selected {
+                    if is_pad(id)
+                        && let Ok(props) = self.properties(id)
+                        && let Some(net) = props.iter().find(|p| p.0 == "Net").map(|p| p.1.clone())
+                        && !net.is_empty()
+                    {
+                        extra_nets.push(net);
+                    }
+                }
+                select_tools::select_net_chain(&all_items, selected, &extra_nets, &net_names, &chains)
+            }
+            BoardSelectOp::Filter { selected, kinds, keep_locked, keep_unlocked } => {
+                let filter = select_tools::SelectionFilter {
+                    kinds: kinds.clone(),
+                    keep_locked: *keep_locked,
+                    keep_unlocked: *keep_unlocked,
+                };
+                let mut out = select_tools::filter_selection(&all_items, selected, &filter);
+                // Also handle selected pads (which are child items, not top-level).
+                for &id in selected {
+                    if is_pad(id) && kinds.contains("pad") {
+                        let locked = self.kind(id).is_ok_and(|(_, l)| l);
+                        if (locked && *keep_locked) || (!locked && *keep_unlocked) {
+                            out.push(id);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)

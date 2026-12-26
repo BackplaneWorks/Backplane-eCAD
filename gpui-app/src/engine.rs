@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::GroupOp;
+pub(crate) use blood::{BoardSelectOp, GroupOp};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -671,11 +671,23 @@ trait Session {
     fn said(&mut self, ids: &[u64]) -> Result<String, String>;
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
+    fn is_group(&self, _id: u64) -> bool {
+        false
+    }
     fn group_leaves(&self, _ids: &[u64]) -> Vec<u64> {
         vec![]
     }
+    fn promote_in_group(&self, ids: &[u64], _entered: u64) -> Vec<u64> {
+        ids.to_vec()
+    }
     fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
         Err("Group operations are not supported by this engine".into())
+    }
+    fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
+        Ok(vec![])
+    }
+    fn board_select(&mut self, _op: &BoardSelectOp) -> Result<Vec<u64>, String> {
+        Err("Board selection operations are not supported by this engine".into())
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
@@ -1932,15 +1944,31 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.parent_group(ids, expand)
     }
+    pub fn is_group(&mut self, id: u64) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.is_group(id))
+    }
     pub fn group_leaves(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         Ok(self.engine.group_leaves(ids))
+    }
+    pub fn promote_in_group(&mut self, ids: &[u64], entered: u64) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.promote_in_group(ids, entered))
     }
     pub fn group_op(&mut self, op: GroupOp) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.group_op(actor, &op)
         })
+    }
+    pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _turn = self.turn()?;
+        self.engine.board_sheet_paths()
+    }
+    pub(crate) fn board_select(&mut self, op: BoardSelectOp) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.engine.board_select(&op)
     }
     /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
     /// something, or exactly `reach` far.

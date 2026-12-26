@@ -238,6 +238,8 @@ struct Pick<'a> {
     scene: &'a Scene,
     filter: &'a ui::SelectionFilterState,
     tolerance: f64,
+    entered_group: Option<u64>,
+    entered_members: Option<std::collections::HashSet<u64>>,
     error: Option<String>,
 }
 fn keep_first_error(slot: &mut Option<String>, msg: impl FnOnce() -> String) {
@@ -251,7 +253,17 @@ impl Pick<'_> {
             T::default()
         })
     }
+    fn in_entered_scope(&mut self, id: u64) -> bool {
+        let Some(members) = &self.entered_members else {
+            return true;
+        };
+        let check = self.doc.owner(id).unwrap_or(id);
+        members.contains(&check)
+    }
     fn allowed(&mut self, id: u64) -> bool {
+        if !self.in_entered_scope(id) {
+            return false;
+        }
         let kind = self.doc.kind(id);
         let (kind, locked) = self.ok(kind);
         // Teardrops are made with the pours: they have no name, and nothing to edit.
@@ -298,8 +310,11 @@ impl Picker for Pick<'_> {
         // What the filter keeps out does not hide what lies under it.
         let found = self.doc.hits_seen(at, self.tolerance, self.scene);
         // As in KiCad a click takes the pad of a locked footprint, which stays where it is.
+        // Scope check runs before the pad exception so an outside footprint's pad cannot hide a member underneath.
         let pads = self.filter.allows_kind("pad", false);
-        self.ok(found).into_iter().find(|&id| pads && is_pad(id) || self.allowed(id))
+        self.ok(found)
+            .into_iter()
+            .find(|&id| self.in_entered_scope(id) && (pads && is_pad(id) || self.allowed(id)))
     }
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64> {
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
@@ -383,13 +398,20 @@ impl Picker for Pick<'_> {
         self.ok(fits)
     }
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
-        match self.doc.whole_stacks(&ids) {
+        let mut all = match self.doc.whole_stacks(&ids) {
             Ok(all) => all,
             Err(e) => {
                 self.error = Some(e);
                 ids
             }
+        };
+        if let Some(entered) = self.entered_group {
+            match self.doc.promote_in_group(&all, entered) {
+                Ok(promoted) => all = promoted,
+                Err(e) => keep_first_error(&mut self.error, || e),
+            }
         }
+        all
     }
     fn reach(&self) -> f64 {
         self.tolerance
@@ -515,6 +537,11 @@ impl Sheet {
         self.free_ends = None;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
         self.tools.selection.retain(|id| live.contains(id));
+        if let Some(gid) = self.entered_group
+            && !self.doc.is_group(gid).unwrap_or(false)
+        {
+            self.entered_group = None;
+        }
         let doc = &mut self.doc;
         self.children = self.children.drain(..).filter_map(|c| doc.child(&c.address).ok()).collect();
         self.refresh_review_focus()
@@ -734,7 +761,16 @@ impl Sheet {
     }
     fn picking<'a>(&'a mut self, filter: &'a ui::SelectionFilterState) -> (&'a mut Tools, Pick<'a>) {
         let tolerance = 5. / self.view.px_per_mm();
-        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, error: None })
+        let entered_group = self
+            .entered_group
+            .filter(|&gid| self.doc.is_group(gid).unwrap_or(false));
+        let entered_members = entered_group.and_then(|gid| {
+            self.doc
+                .group_leaves(&[gid])
+                .ok()
+                .map(|v| v.into_iter().collect())
+        });
+        (&mut self.tools, Pick { free_ends: &mut self.free_ends, aim: self.aim.as_ref(), doc: &mut self.doc, scene: &self.scene, filter, tolerance, entered_group, entered_members, error: None })
     }
     /// What these turn about, or mirror at.
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Option<XY>, String> {
@@ -915,6 +951,10 @@ enum Ask {
     Stack { routed: Option<(XY, XY)> },
     /// How near counts, or how far around.
     Mend(super::tools::Mend),
+    /// Pick a hierarchical sheet to select on the board.
+    SelectOnSheet(Vec<(String, String)>),
+    /// Filter current PCB selection by item category or lock state.
+    FilterSelection,
 }
 struct Prompt {
     ask: Ask,
@@ -2841,10 +2881,196 @@ impl KicadBloodPane {
             self.message = Some("Not inside a group".into());
             return Ok(());
         };
+        if !sheet.doc.is_group(gid)? {
+            self.sync();
+            self.message = Some("Left group".into());
+            return Ok(());
+        }
         let leaves = sheet.doc.group_leaves(&[gid])?;
         sheet.tools.selection = leaves.into_iter().collect();
         self.sync();
         self.message = Some("Left group".into());
+        Ok(())
+    }
+
+    fn run_board_select(&mut self, action: SelectAction) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("This selection command is available on boards only".into());
+        }
+        let sheet = self.sheet()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        match action {
+            SelectAction::SameSheet => {
+                let ids = sheet.tools.ordered();
+                let found = sheet.doc.board_select(crate::engine::BoardSelectOp::SameSheet(ids))?;
+                let n = found.len();
+                sheet.tools.selection = found.into_iter().collect();
+                self.sync();
+                self.message = Some(format!("Selected {n} item{} on same sheet", if n == 1 { "" } else { "s" }));
+            }
+            SelectAction::OnSheet => {
+                let sheets = sheet.doc.board_sheet_paths()?;
+                if sheets.is_empty() {
+                    return Err("Select on Sheet: no schematic sheet paths found on board".into());
+                }
+                if sheets.len() == 1 {
+                    let path = sheets[0].0.clone();
+                    let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(path.clone()))?;
+                    let n = found.len();
+                    sheet.tools.selection = found.into_iter().collect();
+                    self.sync();
+                    self.message = Some(format!("Selected {n} item{} on sheet {path}", if n == 1 { "" } else { "s" }));
+                } else {
+                    let choices: Vec<String> = sheets
+                        .iter()
+                        .map(|(p, name)| {
+                            if name.is_empty() || name == p {
+                                p.clone()
+                            } else {
+                                format!("{p}  ({name})")
+                            }
+                        })
+                        .collect();
+                    self.prompt = Some(Prompt {
+                        ask: Ask::SelectOnSheet(sheets),
+                        value: String::new(),
+                        choices,
+                        typed: false,
+                        at: Some(0),
+                    });
+                }
+            }
+            SelectAction::NetChain => {
+                let ids = sheet.tools.ordered();
+                let found = sheet.doc.board_select(crate::engine::BoardSelectOp::NetChain(ids))?;
+                let n = found.len();
+                sheet.tools.selection = found.into_iter().collect();
+                self.sync();
+                self.message = Some(format!("Selected {n} item{} in net chain", if n == 1 { "" } else { "s" }));
+            }
+            SelectAction::Filter => {
+                if sheet.tools.selection.is_empty() {
+                    return Err("Filter Selected Items: select items first".into());
+                }
+                let choices = vec![
+                    "Apply Selection Filter Panel".into(),
+                    "Footprints".into(),
+                    "Tracks & Vias".into(),
+                    "Pads".into(),
+                    "Zones".into(),
+                    "Graphics & Text".into(),
+                    "Unlocked Only".into(),
+                    "Locked Only".into(),
+                ];
+                self.prompt = Some(Prompt {
+                    ask: Ask::FilterSelection,
+                    value: String::new(),
+                    choices,
+                    typed: false,
+                    at: Some(0),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn select_on_sheet_answer(&mut self, sheets: &[(String, String)], answer: &str) -> Result<(), String> {
+        let trimmed = answer.trim();
+        let chosen_path = sheets
+            .iter()
+            .find(|(p, name)| {
+                let label = if name.is_empty() || name == p {
+                    p.clone()
+                } else {
+                    format!("{p}  ({name})")
+                };
+                trimmed == label || trimmed == p || trimmed == name
+            })
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| trimmed.split("  (").next().unwrap_or(trimmed).to_owned());
+        let sheet = self.sheet()?;
+        let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(chosen_path.clone()))?;
+        let n = found.len();
+        sheet.tools.selection = found.into_iter().collect();
+        self.sync();
+        self.message = Some(format!("Selected {n} item{} on sheet {chosen_path}", if n == 1 { "" } else { "s" }));
+        Ok(())
+    }
+
+    fn filter_selection_answer(&mut self, answer: &str) -> Result<(), String> {
+        let choice = answer.trim();
+        let (sheet, filter_state) = self.picked()?;
+        let ids = sheet.tools.ordered();
+        let kept = if choice.eq_ignore_ascii_case("Apply Selection Filter Panel") {
+            let mut out = Vec::new();
+            for id in ids {
+                if let Ok((kind, locked)) = sheet.doc.kind(id)
+                    && filter_state.allows_kind(&kind, locked)
+                {
+                    out.push(id);
+                }
+            }
+            out
+        } else {
+            let all_kinds = |list: &[&str]| -> std::collections::HashSet<String> {
+                list.iter().map(|s| (*s).to_owned()).collect()
+            };
+            let (kinds, keep_locked, keep_unlocked) = match choice {
+                "Footprints" => (all_kinds(&["footprint"]), true, true),
+                "Tracks & Vias" => (all_kinds(&["segment", "arc", "via"]), true, true),
+                "Pads" => (all_kinds(&["pad"]), true, true),
+                "Zones" => (all_kinds(&["zone"]), true, true),
+                "Graphics & Text" => (
+                    all_kinds(&[
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension",
+                    ]),
+                    true,
+                    true,
+                ),
+                "Unlocked Only" => (
+                    all_kinds(&[
+                        "footprint", "segment", "arc", "via", "pad", "zone",
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension", "group",
+                    ]),
+                    false,
+                    true,
+                ),
+                "Locked Only" => (
+                    all_kinds(&[
+                        "footprint", "segment", "arc", "via", "pad", "zone",
+                        "gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly", "gr_curve",
+                        "gr_text", "gr_text_box", "dimension", "group",
+                    ]),
+                    true,
+                    false,
+                ),
+                other => {
+                    let parsed: std::collections::HashSet<String> = other
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parsed.is_empty() {
+                        return Err("Filter Selected Items: choose a filter".into());
+                    }
+                    (parsed, true, true)
+                }
+            };
+            sheet.doc.board_select(crate::engine::BoardSelectOp::Filter {
+                selected: ids,
+                kinds,
+                keep_locked,
+                keep_unlocked,
+            })?
+        };
+        let n = kept.len();
+        sheet.tools.selection = kept.into_iter().collect();
+        self.sync();
+        self.message = Some(format!("Filtered selection to {n} item{}", if n == 1 { "" } else { "s" }));
         Ok(())
     }
 
@@ -4534,6 +4760,14 @@ impl KicadBloodPane {
                 let result = self.mend_answer(how, &value);
                 return self.say(result);
             }
+            Ask::SelectOnSheet(sheets) => {
+                let result = self.select_on_sheet_answer(&sheets, &value);
+                return self.say(result);
+            }
+            Ask::FilterSelection => {
+                let result = self.filter_selection_answer(&value);
+                return self.say(result);
+            }
             Ask::ViaTo { sort, raw, at } => {
                 let result = self.via_answer(sort, raw, at, &value);
                 return self.say(result);
@@ -5486,6 +5720,13 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::Select(action)) => {
+                        let done = self.run_board_select(action);
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Align(op)) => {
                         self.align_selection(op);
                         cx.notify();
@@ -5758,6 +5999,23 @@ impl KicadBloodPane {
         }
         self.emit_marker_click_at(raw, cx);
         let Ok((sheet, filter)) = self.picked() else { return };
+        if let Some(gid) = sheet.entered_group
+            && !sheet.tools.busy()
+        {
+            let tol = 5. / sheet.view.px_per_mm();
+            let inside = sheet.doc.is_group(gid).unwrap_or(false)
+                && sheet
+                    .doc
+                    .group_leaves(&[gid])
+                    .ok()
+                    .and_then(|leaves| sheet.scene.bounds_of(&leaves))
+                    .is_some_and(|[x0, y0, x1, y1]| {
+                        raw[0] >= x0 - tol && raw[0] <= x1 + tol && raw[1] >= y0 - tol && raw[1] <= y1 + tol
+                    });
+            if !inside {
+                sheet.entered_group = None;
+            }
+        }
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
         let error = pick.error;
@@ -6612,9 +6870,17 @@ enum Entry {
     /// Put an origin with the next click, or back in the corner.
     Origin(origins::Origin, bool),
     Unfill,
+    Select(SelectAction),
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
+}
+#[derive(Clone, Copy)]
+enum SelectAction {
+    SameSheet,
+    OnSheet,
+    NetChain,
+    Filter,
 }
 /// The command palette's ids.
 fn palette(id: &str) -> Option<Entry> {
@@ -6848,6 +7114,10 @@ fn palette(id: &str) -> Option<Entry> {
         "select.connection" => Command::SelectConnection,
         "select.net" => Command::SelectNet,
         "select.not_net" => Command::DeselectNet,
+        "select.same_sheet" => return Some(Entry::Select(SelectAction::SameSheet)),
+        "select.on_sheet" => return Some(Entry::Select(SelectAction::OnSheet)),
+        "select.net_chain" => return Some(Entry::Select(SelectAction::NetChain)),
+        "select.filter" => return Some(Entry::Select(SelectAction::Filter)),
         "route.unroute" => Command::Unroute,
         "route.delete_full" => Command::DeleteFull,
         "edit.toggle_lock" => Command::ToggleLock,
@@ -7462,6 +7732,8 @@ impl KicadBloodPane {
                 Ask::Stack { .. } => "Microvia stack".to_string(),
                 Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
+                Ask::SelectOnSheet(_) => "Select items on schematic sheet".to_string(),
+                Ask::FilterSelection => "Filter selected items".to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
                 Ask::Comment(draft) => format!("Comment to Backplane · {}. Enter sends, Shift+Enter starts a new line", draft.about()),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
@@ -9283,5 +9555,92 @@ mod run_checks_idle_tests {
         assert_eq!(super::find_host_marker(&sets, "review", "m-child").map(|m| m.id.as_str()), Some("m-child"));
         assert!(super::find_host_marker(&sets, "review", "missing").is_none());
         assert!(super::find_host_marker(&sets, "other", "m-child").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs libkicad_blood"]
+    fn entered_group_scopes_pick_box_pad_overlap_nested_promotion_and_refresh() {
+        use crate::editors::tools::Picker;
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("groups.kicad_pcb");
+        // Outer = { Inner = { A(at 10 10), B(at 30 10) }, D(at 20 30) }
+        // Loose C(at 20 10) sits inside Outer's & Inner's box, with a pad overlapping A at (10, 10).
+        let text = r#"(kicad_pcb
+            (version 20241229)
+            (generator "pcbnew")
+            (generator_version "9.0")
+            (general (thickness 1.6))
+            (paper "A4")
+            (layers
+                (0 "F.Cu" signal)
+                (31 "B.Cu" signal)
+                (44 "Edge.Cuts" user)
+            )
+            (setup (pad_to_mask_clearance 0))
+            (net 0 "")
+            (footprint "R" (layer "F.Cu") (uuid "11111111-1111-4111-8111-111111111111") (at 10 10)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "11111111-1111-4111-8111-111111111112"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "22222222-2222-4222-8222-222222222222") (at 30 10)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "22222222-2222-4222-8222-222222222223"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "33333333-3333-4333-8333-333333333333") (at 20 10)
+                (pad "1" smd rect (at -10 0) (size 3 3) (layers "F.Cu") (uuid "33333333-3333-4333-8333-333333333334"))
+            )
+            (footprint "R" (layer "F.Cu") (uuid "44444444-4444-4444-8444-444444444444") (at 20 30)
+                (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "44444444-4444-4444-8444-444444444445"))
+            )
+            (group "Inner" (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                (members "11111111-1111-4111-8111-111111111111" "22222222-2222-4222-8222-222222222222")
+            )
+            (group "Outer" (uuid "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+                (members "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" "44444444-4444-4444-8444-444444444444")
+            )
+        )"#;
+        std::fs::write(&board, text).unwrap();
+
+        let mut sheet = super::Sheet::new(super::Sheet::load(&board, None).unwrap());
+        let id_a = sheet.doc.find("11111111-1111-4111-8111-111111111111").unwrap();
+        let id_b = sheet.doc.find("22222222-2222-4222-8222-222222222222").unwrap();
+        let id_c = sheet.doc.find("33333333-3333-4333-8333-333333333333").unwrap();
+        let id_d = sheet.doc.find("44444444-4444-4444-8444-444444444444").unwrap();
+        let gid_inner = sheet.doc.find("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+        let gid_outer = sheet.doc.find("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+
+        let filter = crate::ui::SelectionFilterState::default();
+
+        // 1. Enter Inner = {A, B}: box-select covering A, B, and loose C excludes C.
+        sheet.entered_group = Some(gid_inner);
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut boxed = pick.within([0.0, 0.0, 40.0, 20.0], true);
+            boxed.sort_unstable();
+            assert!(boxed.contains(&id_a) && boxed.contains(&id_b));
+            assert!(!boxed.contains(&id_c), "loose C inside G's box must be excluded while entered");
+
+            // 2. Loose C's pad overlaps A at (10, 10): Pick::hit skips C's pad and hits A (or A's pad).
+            let hit = pick.hit([10.0, 10.0]).expect("A must remain hittable underneath loose C's pad");
+            let owner = pick.doc.owner(hit).unwrap_or(hit);
+            assert_eq!(owner, id_a, "must not hit loose C or C's overlapping pad");
+        }
+
+        // 3. Enter Outer = {Inner={A, B}, D}: clicking A promotes to Inner ({A, B}), while D stays {D}.
+        sheet.entered_group = Some(gid_outer);
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut promoted_a = pick.whole(vec![id_a]);
+            promoted_a.sort_unstable();
+            let mut want_inner = vec![id_a, id_b];
+            want_inner.sort_unstable();
+            assert_eq!(promoted_a, want_inner);
+            assert_eq!(pick.whole(vec![id_d]), vec![id_d]);
+        }
+
+        // 4. Removing both members of Inner while entered clears entered_group on refresh.
+        sheet.entered_group = Some(gid_inner);
+        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b])).unwrap();
+        sheet.refresh().unwrap();
+        assert_eq!(sheet.entered_group, None, "deleted entered group must be cleared on refresh");
+        assert!(!sheet.doc.is_group(gid_inner).unwrap());
     }
 }
