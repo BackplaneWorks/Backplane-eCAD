@@ -13,9 +13,13 @@ struct GsComp {
     attrs: Vec<GsAttr>
     embedded: bool = false
     sym_rows: Vec<GsRow>
+    /// How high the sheet was, and how many rows were on it, when KiCad put it there.
+    top: i64 = 0
+    after: u64 = 0
 }
-struct GsRow { k: str, n: Vec<i64>, text: str = "", extra: str = "", ptype: str = "passive" }
-struct GsLine { a: kicad_plot.P, b: kicad_plot.P, dir: i64 = 0, pin: i64 = 0 }
+struct GsRow { k: str, n: Vec<i64>, text: str = "", extra: str = "", ptype: str = "passive", top: i64 = 0, data: Vec<u8> = [] }
+@derive(Copy)
+struct GsLine { a: kicad_plot.P, b: kicad_plot.P, dir: i64 = 0, at: u64 = 0 }
 
 @derive(Copy)
 struct GsPinInfo {
@@ -77,26 +81,90 @@ struct GsStep { kind: i64, from: (i64, i64), one: (i64, i64), two: (i64, i64), t
 /// The value of an attribute, without quotes around it.
 fn gs_bare(v: str) -> str { if v.len() > 1 && v.starts_with("\"") && v.ends_with("\"") { "${v[1..v.len() - 1]}" } else { "$v" } }
 
-fn gs_long(w: str) -> Option<i64> {
-    let from: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
-    if w.len() == from || w.len() > 9 { return .None }
-    for k in from..w.len() { if w.byte(k) < '0' || w.byte(k) > '9' { return .None } }
-    .Some(lead_int(w))
+/// What wxString::ToLong makes of a word: the number it starts with, and whether that is all of it.
+fn gs_long(w: str) -> (Option<i64>, bool) {
+    let i: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
+    let from = i
+    let n: i64 = 0
+    while i < w.len() && w.byte(i) >= '0' && w.byte(i) <= '9' {
+        if n > 900000000000000000 { return (.None, false) }
+        n = n * 10 + (w.byte(i) - '0').to_i64()
+        i += 1
+    }
+    if i == from { return (.None, false) }
+    (.Some(if w.starts_with("-") { -n } else { n }), i == w.len())
 }
 
-/// The lines of a path as one text; `i` stands behind them.
-fn gs_path_lines(lines: [str], mut i: u64, count: i64) -> str {
-    let out = ""
-    let k: i64 = 0
-    while k < count && i < lines.len() { out.push("${lines[i].replace(",", " ")} "); i += 1; k += 1 }
+/// The number in a word, or `other`. KiCad's lengths go round in a circle beyond some millions of mils: those are left to it.
+fn gs_num(w: str, other: i64) -> i64 fails { Broken } {
+    let v = gs_long(w).0 ?? other
+    if v < -8000000 || v > 8000000 { fail broken("") }
+    v
+}
+
+fn gs_whole(w: str) -> Option<i64> { let (v, all) = gs_long(w); if all { v } else { .None } }
+
+/// The numbers behind the letter of a record, from place 1 on: 0 for those that are missing, are none, or come after `count`.
+fn gs_numbers(line: str, count: u64) -> Vec<i64> fails { Broken } {
+    let a = trax_words(line)
+    let n: Vec<i64> = Vec.filled(17, 0i64)
+    for j in 1..=count { if j < a.len() { n[j] = gs_num(a[j], 0)? } }
+    n
+}
+
+/// How many lines of text a `T` record has, by the word at `place`.
+fn gs_count(line: str, place: u64) -> i64 fails { Broken } {
+    let a = trax_words(line)
+    if place < a.len() { gs_num(a[place], 1)? } else { 1 }
+}
+
+fn gs_right(s: str) -> str {
+    let z = s.len()
+    while z > 0 && (s.byte(z - 1) == ' ' || (s.byte(z - 1) >= 9 && s.byte(z - 1) <= 13)) { z -= 1 }
+    s[0..z].clone()
+}
+
+/// The letters of a file as wxTextFile takes them: UTF-8, or else a letter a byte.
+fn gs_text(data: [u8]) -> str fails { Broken } {
+    if data.any({ c => c == 0 }) || (data.len() > 1 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff))) { fail broken("") }
+    let from: u64 = if data.len() > 2 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    if (try std.text.from_utf8_slice(data[from..data.len()])).ok() is .Some(t) { t.clone() } else { narrow(data) }
+}
+
+/// Its lines, which end as on Unix, Windows or old Macs. An empty one at the very end is none.
+fn gs_lines(s: str) -> Vec<str> {
+    let out = s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
     out
 }
 
-/// Small letters count from the point before. Words that belong to nothing are passed over.
-fn gs_path(text: str) -> Vec<GsStep> fails { Broken } {
+fn gs_letter(line: str) -> u8 { if line.is_empty() { 0 } else { line.byte(0) } }
+
+/// `count` lines as one text; `i` stands behind them.
+fn gs_said(lines: [str], mut i: u64, count: i64) -> str {
+    let out = ""
+    let k: i64 = 0
+    while k < count && i < lines.len() { if k > 0 { out.push("\n") }; out.push(lines[i]); i += 1; k += 1 }
+    out
+}
+
+/// The words of a path. Two gaps in a row have an empty word between them, which is no number.
+fn gs_path_words(lines: [str], mut i: u64, count: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let k: i64 = 0
+    while k < count && i < lines.len() {
+        for w in gs_right(lines[i]).replace(",", " ").replace("\t", " ").split(" ") { out.push(w.clone()) }
+        i += 1
+        k += 1
+    }
+    while !out.is_empty() && out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Small letters count from the point before. Words that belong to nothing are passed over. Without a start it goes from `corner`.
+fn gs_path(words: [str], corner: (i64, i64)) -> Vec<GsStep> fails { Broken } {
     let out: Vec<GsStep> = []
-    let words = trax_words(text)
-    let (at, start): ((i64, i64), (i64, i64)) = ((0, 0), (0, 0))
+    let (at, start) = (corner, corner)
     let i: u64 = 0
     while i < words.len() {
         let op = words[i].clone()
@@ -109,14 +177,13 @@ fn gs_path(text: str) -> Vec<GsStep> fails { Broken } {
         if need == 0 { continue }
         let v: Vec<i64> = []
         while v.len() < need && i < words.len() {
-            let w = gs_long(words[i])
+            let w = gs_whole(words[i])
             i += 1
             let .Some(n) = w else { break }
+            if n < -8000000 || n > 8000000 { fail broken("") }
             v.push(n)
         }
         if v.len() < need { continue }
-        // Without a start KiCad draws from the corner of its own page.
-        if out.is_empty() && op != "M" { fail broken("") }
         let (dx, dy): (i64, i64) = if op.byte(0) >= 'a' { at } else { (0, 0) }
         let to = (v[need - 2] + dx, v[need - 1] + dy)
         if need == 6 { out.push(GsStep { kind: 2, from: at, one: (v[0] + dx, v[1] + dy), two: (v[2] + dx, v[3] + dy), to }) }
@@ -134,200 +201,221 @@ fn gs_poly(line: [(i64, i64)], n: [i64]) -> GsRow {
     GsRow { k: "poly", text, n: [0, 0, 0, 0, 0, 0, n[2], 0, n[4], 0, 0, n[7], 0, 0] }
 }
 
-fn gs_parse_sym_lines(lines: [str], mut i: u64, rev: i64, stop_bracket: bool) -> (Vec<GsRow>, str, str) fails { Broken } {
+/// The attributes in the block that starts at `i`, if one does.
+fn gs_attrs(lines: [str], mut i: u64) -> Vec<GsAttr> fails { Broken } {
+    let out: Vec<GsAttr> = []
+    if i >= lines.len() || gs_right(lines[i]) != "{" { return out }
+    i += 1
+    while i < lines.len() {
+        let line = gs_right(lines[i])
+        i += 1
+        if line == "}" { break }
+        if !line.starts_with("T ") { continue }
+        let n = gs_numbers(line, 8)?
+        let text = gs_said(lines, mut i, gs_count(line, 9)?)
+        if (try text.find("=")).ok() is .Some(eq) {
+            out.push(GsAttr { name: text[0..eq].clone(), val: gs_bare(text[eq + 1..text.len()]), x: n[1], y: n[2], size: n[4], vis: n[5] == 1 })
+        }
+    }
+    out
+}
+
+/// The value of the first attribute of that name, empty without one.
+fn gs_value(attrs: [GsAttr], name: str) -> str { for a in attrs { if a.name == name { return a.val.clone() } }; "" }
+
+/// Passes over the rest of a block.
+fn gs_skip_block(lines: [str], mut i: u64) { while i < lines.len() { i += 1; if gs_right(lines[i - 1]) == "}" { return } } }
+
+/// What a symbol is drawn of, with its `symversion` and `net`. One `inside` a sheet ends with a bracket, has neither of
+/// those, and KiCad takes the wrong number for how many lines its texts have.
+fn gs_parse_sym_lines(lines: [str], mut i: u64, inside: bool) -> (Vec<GsRow>, str, str) fails { Broken } {
     let rows: Vec<GsRow> = []
     let symver = ""
     let net_attr = ""
-    let attr = false
     while i < lines.len() {
-        let trimmed = lines[i].trim()
-        if stop_bracket && trimmed == "]" { i += 1; break }
-        let a = trax_words(lines[i])
+        let line = if inside { gs_right(lines[i]) } else { lines[i].clone() }
         i += 1
-        if a.is_empty() || a[0].starts_with("#") { continue }
-        let k = a[0]
-        if k == "{" && !attr { attr = true; continue }
-        if k == "}" && attr { attr = false; continue }
-        if k == "v" { continue }
-        if attr && k != "T" { continue }
-        if k == "T" {
-            let count = if rev >= 1 && a.len() > 9 { lead_int(a[9]) } else { 1 }
-            if count < 1 || i + count.to_u64() > lines.len() { fail broken("") }
-            let text = ""
-            for j in 0..count.to_u64() {
-                if j > 0 { text.push("\n") }
-                let tl = lines[i]
-                if !attr {
-                    if tl.starts_with("symversion=") { symver = tl[11..tl.len()].clone() }
-                    if tl.starts_with("net=") { net_attr = tl[4..tl.len()].clone() }
-                }
-                text.push(tl)
+        if inside && line == "]" { break }
+        let c = gs_letter(line)
+        if c == '{' { gs_skip_block(lines, mut i); continue }
+        if c == 'P' {
+            let row = GsRow { k: "P", n: gs_numbers(line, 7)? }
+            let attrs = gs_attrs(lines, mut i)?
+            row.extra = gs_value(attrs, "pinnumber")
+            row.text = gs_value(attrs, "pinlabel")
+            row.ptype = gs_pin_type(gs_value(attrs, "pintype"))
+            rows.push(row)
+            continue
+        }
+        if c == 'T' {
+            let count = gs_count(line, if inside { 8 } else { 9 })?
+            let k: i64 = 0
+            while k < count && i < lines.len() {
+                if !inside && lines[i].starts_with("symversion=") { symver = lines[i][11..lines[i].len()].clone() }
+                if !inside && lines[i].starts_with("net=") { net_attr = lines[i][4..lines[i].len()].clone() }
                 i += 1
+                k += 1
             }
-            if attr && !rows.is_empty() && rows[rows.len() - 1].k == "P" {
-                let last = rows.len() - 1
-                if text.starts_with("pinnumber=") { rows[last].extra = gs_bare(text[10..text.len()]) }
-                else if text.starts_with("pinlabel=") { rows[last].text = gs_bare(text[9..text.len()]) }
-                else if text.starts_with("pintype=") { rows[last].ptype = gs_pin_type(gs_bare(text[8..text.len()])) }
-            }
+            let _ = gs_attrs(lines, mut i)?
             continue
         }
-        let min: u64 = match k {
-            "L" | "B" | "P" => 6, "H" => 14, "A" => 7, "V" => 5, _ => continue,
-        }
-        if a.len() < min { fail broken("") }
-        let n: Vec<i64> = [0]
-        for j in 1..a.len() {
-            let v = lead_int(a[j])
-            if v < -8000000 || v > 8000000 { fail broken("") }
-            n.push(v)
-        }
-        while n.len() < 14 { n.push(0) }
-        if k == "H" {
+        if c == 'L' { rows.push(GsRow { k: "L", n: gs_numbers(line, 10)? }) }
+        else if c == 'B' { rows.push(GsRow { k: "B", n: gs_numbers(line, 11)? }) }
+        else if c == 'V' { rows.push(GsRow { k: "V", n: gs_numbers(line, 10)? }) }
+        else if c == 'A' { rows.push(GsRow { k: "A", n: gs_numbers(line, 7)? }) }
+        else if c == 'H' {
+            let n = gs_numbers(line, 13)?
             // KiCad draws a path as one shape, and starts anew after a curve; what comes before a curve of its own stays.
-            let line: Vec<(i64, i64)> = []
-            let done: Vec<GsRow> = []
-            for c in gs_path(gs_path_lines(lines, mut i, n[13]))? {
-                if c.kind == 0 { if line.is_empty() { line.push(c.to) }; continue }
-                if c.kind == 1 { line.push(c.to); continue }
-                if line.len() > 1 { done.push(gs_poly(line, n)); line = [] }
-                done.push(GsRow { k: "curve", text: if n[7] == 1 { "outline" } else { "none" }, n: [0, c.from.0, c.from.1, c.one.0, c.one.1, 0, n[2], 0, n[4], 0, c.two.0, c.two.1, c.to.0, c.to.1] })
-                line.push(c.to)
+            let turn: Vec<(i64, i64)> = []
+            for s in gs_path(gs_path_words(lines, mut i, n[13]), (0, 0))? {
+                if s.kind == 0 { if turn.is_empty() { turn.push(s.to) }; continue }
+                if s.kind == 1 { turn.push(s.to); continue }
+                if turn.len() > 1 { rows.push(gs_poly(turn, n)); turn = [] }
+                rows.push(GsRow { k: "curve", text: gs_fill(n[7]), n: [0, s.from.0, s.from.1, s.one.0, s.one.1, 0, n[2], 0, n[4], 0, s.two.0, s.two.1, s.to.0, s.to.1] })
+                turn.push(s.to)
             }
-            if line.len() > 1 { done.push(gs_poly(line, n)) }
-            for r in done { rows.push(r.clone()) }
-            continue
-        }
-        rows.push(GsRow { k: k.clone(), n })
+            if turn.len() > 1 { rows.push(gs_poly(turn, n)) }
+        } else { continue }
+        let _ = gs_attrs(lines, mut i)?
     }
     (rows, symver, net_attr)
 }
 
-fn gs_rows(s: str) -> (Vec<GsRow>, Vec<GsComp>, i64) fails { Broken } {
-    let lines = s.replace("\r\n", "\n").split("\n")
+/// How a shape is filled. Lines have a color of their own, which gEDA does not know.
+fn gs_fill(v: i64) -> str { match v { 1 => "(fill (type outline))", 2 => "(fill (type cross_hatch) (color 0 0 0 0))", 3 => "(fill (type hatch) (color 0 0 0 0))", _ => "(fill (type none))" } }
+
+/// The highest point KiCad finds before it reads a sheet. It takes what follows a text by another count than later.
+fn gs_top(lines: [str]) -> i64 fails { Broken } {
     let top: i64 = 0
-    let rev: i64 = 0
-    let date: i64 = 0
-    let rows: Vec<GsRow> = []
-    let comps: Vec<GsComp> = []
-    let attr = false
-    let attr_on_comp = false
     let i: u64 = 0
     while i < lines.len() {
-        let a = trax_words(lines[i])
+        let line = lines[i]
+        let c = gs_letter(line)
         i += 1
-        if a.is_empty() || a[0].starts_with("#") { continue }
-        let k = a[0]
-        if k == "{" && !attr && (!rows.is_empty() || !comps.is_empty()) { attr = true; continue }
-        if k == "}" && attr { attr = false; continue }
-        if k == "[" && !attr && !comps.is_empty() && attr_on_comp {
-            let (sym_rows, _, _) = gs_parse_sym_lines(lines, mut i, rev, true)?
+        if c == '[' { while i < lines.len() { i += 1; if gs_right(lines[i - 1]) == "]" { break } }; continue }
+        if c == 'H' {
+            let n = gs_numbers(line, 13)?
+            let k: i64 = 0
+            while k < n[13] && i < lines.len() {
+                let up = false
+                for w in lines[i].replace(",", " ").replace("\t", " ").split(" ") {
+                    if w.len() == 1 && ((w.byte(0) >= 'a' && w.byte(0) <= 'z') || (w.byte(0) >= 'A' && w.byte(0) <= 'Z')) { up = false; continue }
+                    let .Some(v) = gs_whole(w) else { continue }
+                    if v > 8000000 { fail broken("") }
+                    if up { top = std.num.max(top, v) }
+                    up = !up
+                }
+                i += 1
+                k += 1
+            }
+            continue
+        }
+        if !(c == 'C' || c == 'N' || c == 'U' || c == 'T' || c == 'L' || c == 'B' || c == 'V' || c == 'A' || c == 'P' || c == 'G') { continue }
+        let n = gs_numbers(line, 4)?
+        top = std.num.max(top, n[2])
+        if c == 'N' || c == 'U' || c == 'L' || c == 'P' { top = std.num.max(top, n[4]) }
+        if c == 'B' { top = std.num.max(top, n[2] + n[4]) }
+        if c == 'V' || c == 'A' { top = std.num.max(top, n[2] + n[3]) }
+        if c == 'T' {
+            let count = gs_count(line, 9)?
+            if count < 0 {
+                // KiCad goes back so far and reads the same for ever, or looks before the first line and stops there.
+                if i.to_i64() + count >= 0 { fail broken("") }
+                break
+            }
+            i += count.to_u64()
+        }
+    }
+    top + 1000
+}
+
+/// What is on a sheet. Each thing knows how high the sheet was for KiCad when it came to it: a tall picture changes that.
+fn gs_rows(path: str, lines: [str]) -> (Vec<GsRow>, Vec<GsComp>, i64) needs { std.sys.Fs } fails { Broken } {
+    let top = gs_top(lines)?
+    let first = trax_words(lines[0])
+    let date = gs_long(first[1]).0 ?? 0
+    let rev = if first.len() > 2 { gs_long(first[2]).0 ?? 0 } else { 0 }
+    let (styled, newer) = (date > 20000704, date > 20020825)
+    let rows: Vec<GsRow> = []
+    let comps: Vec<GsComp> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i]
+        let c = gs_letter(line)
+        i += 1
+        if c == '{' { gs_skip_block(lines, mut i); continue }
+        if c == '[' {
+            if comps.is_empty() { continue }
+            let (sym_rows, _, _) = gs_parse_sym_lines(lines, mut i, true)?
             let ci = comps.len() - 1
             comps[ci].embedded = true
             comps[ci].sym_rows = move sym_rows
+            // Its attributes stand here in files that gEDA wrote. KiCad drops them, the reference of the part among them.
+            for own in gs_attrs(lines, mut i)? { comps[ci].attrs.push(own.clone()) }
             continue
         }
-        if k == "v" && a.len() >= 2 { date = lead_int(a[1]); if a.len() > 2 { rev = lead_int(a[2]) }; continue }
-        if date == 0 || (attr && k != "T") { fail broken("") }
-        if k == "C" {
-            if a.len() < 7 { fail broken("") }
-            let cx = lead_int(a[1])
-            let cy = lead_int(a[2])
-            let cang = lead_int(a[4])
-            let cmir = lead_int(a[5]) != 0
-            let bname = a[6].clone()
-            if bname.starts_with("EMBEDDED") { bname = bname[8..bname.len()].clone() }
-            top = std.num.max(top, cy)
-            comps.push(GsComp { x: cx, y: cy, angle: cang, mirror: cmir, basename: bname, attrs: [], sym_rows: [] })
-            attr_on_comp = true
+        if c == 'C' {
+            // Only now KiCad puts the part before it on the sheet.
+            if !comps.is_empty() { comps[comps.len() - 1].top = top; comps[comps.len() - 1].after = rows.len() }
+            let a = trax_words(line)
+            let n = gs_numbers(line, 5)?
+            let name = if a.len() > 6 { a[6].clone() } else { "" }
+            if name.starts_with("EMBEDDED") { name = name[8..name.len()].clone() }
+            comps.push(GsComp { x: n[1], y: n[2], angle: n[4], mirror: n[5] != 0, basename: name, attrs: gs_attrs(lines, mut i)?, sym_rows: [] })
             continue
         }
-        if k == "G" {
-            if a.len() < 8 { fail broken("") }
-            let gx = lead_int(a[1])
-            let gy = lead_int(a[2])
-            let gw = lead_int(a[3])
-            let gh = lead_int(a[4])
-            let gang = lead_int(a[5])
-            let gmir = lead_int(a[6])
-            let gemb = lead_int(a[7])
-            let fname = if i < lines.len() { let f = lines[i].trim().clone(); i += 1; f } else { "" }
-            let b64 = ""
-            if gemb != 0 {
+        if c == 'G' {
+            let n = gs_numbers(line, 7)?
+            let name = if i < lines.len() { i += 1; lines[i - 1].trim().clone() } else { "" }
+            let code = ""
+            if n[7] != 0 {
                 while i < lines.len() {
-                    let dl = lines[i].trim()
+                    let part = gs_right(lines[i])
                     i += 1
-                    if dl == "." { break }
-                    b64.push(dl)
+                    if part == "." { break }
+                    code.push(part)
                 }
             }
-            top = std.num.max(top, gy + gh)
-            rows.push(GsRow { k: "G", n: [0, gx, gy, gw, gh, gang, gmir, gemb], text: fname, extra: b64 })
-            attr_on_comp = false
+            let raw: Vec<u8> = if !code.is_empty() {
+                std.enc.base64_decode_vec(code, std.enc.Base64.Standard) catch { _ => continue }
+            } else if !name.is_empty() && !path.is_empty() {
+                std.sys.Fs.read(if name.starts_with("/") { name } else { gs_path_join(gs_path_parent(path), name) }) catch { _ => continue }
+            } else { continue }
+            if raw.is_empty() { continue }
+            // Whether it is a picture at all is KiCad's to say, and what one of another kind looks like.
+            let _ = pb_facts(raw) ?? fail broken("")
+            let high = n[2] + n[4]
+            rows.push(GsRow { k: "G", n, data: raw, top })
+            top = std.num.max(top, high)
             continue
         }
-        if !attr { attr_on_comp = false }
-        let min: u64 = match k {
-            "N" | "L" | "B" | "P" | "U" => 6, "T" => 8, "H" => 14, "A" => 7, "V" => 5, _ => fail broken(""),
+        if c == 'T' {
+            let n = gs_numbers(line, if rev >= 1 || date >= 20000220 { 8 } else { 7 })?
+            let text = gs_said(lines, mut i, if rev >= 1 { gs_count(line, 9)? } else { 1 })
+            rows.push(GsRow { k: "T", n, text, top })
+        } else if c == 'N' || c == 'P' {
+            let row = GsRow { k: if c == 'N' { "N" } else { "P" }, n: gs_numbers(line, if c == 'N' { 4 } else if newer { 7 } else { 5 })?, top }
+            row.text = gs_value(gs_attrs(lines, mut i)?, if c == 'N' { "netname" } else { "pinlabel" })
+            rows.push(row)
+            continue
         }
-        if a.len() < min { fail broken("") }
-        let n: Vec<i64> = [0]
-        for j in 1..a.len() {
-            let v = lead_int(a[j])
-            if v < -8000000 || v > 8000000 { fail broken("") }
-            n.push(v)
-        }
-        while n.len() < 14 { n.push(0) }
-        if k == "H" {
-            let text = gs_path_lines(lines, mut i, n[13])
-            // Every second number between letters counts for the height of the drawing, also those that are not absolute.
-            let up = false
-            for w in trax_words(text) {
-                if w.len() == 1 && ((w.byte(0) >= 'a' && w.byte(0) <= 'z') || (w.byte(0) >= 'A' && w.byte(0) <= 'Z')) { up = false; continue }
-                let .Some(v) = gs_long(w) else { continue }
-                if up { top = std.num.max(top, v) }
-                up = !up
-            }
+        else if c == 'U' { rows.push(GsRow { k: "U", n: gs_numbers(line, if newer { 6 } else { 5 })?, top }) }
+        else if c == 'L' { rows.push(GsRow { k: "L", n: gs_numbers(line, if styled { 10 } else { 5 })?, top }) }
+        else if c == 'B' { rows.push(GsRow { k: "B", n: gs_numbers(line, if styled { 16 } else { 5 })?, top }) }
+        else if c == 'V' { rows.push(GsRow { k: "V", n: gs_numbers(line, if styled { 15 } else { 4 })?, top }) }
+        else if c == 'A' { rows.push(GsRow { k: "A", n: gs_numbers(line, if styled { 11 } else { 6 })?, top }) }
+        else if c == 'H' {
+            let n = gs_numbers(line, 13)?
             // On a sheet its fill is not looked at.
-            for c in gs_path(text)? {
-                if c.kind == 0 { continue }
-                rows.push(GsRow { k: if c.kind == 2 { "curve" } else { "L" }, n: if c.kind == 2 { [0, c.from.0, c.from.1, c.one.0, c.one.1, 0, n[2], 0, n[4], 0, c.two.0, c.two.1, c.to.0, c.to.1] } else { [0, c.from.0, c.from.1, c.to.0, c.to.1, 0, n[2], 0, n[4], 0, 0, 0, 0, 0] } })
+            for s in gs_path(gs_path_words(lines, mut i, n[13]), (0, top))? {
+                if s.kind == 0 { continue }
+                rows.push(GsRow { k: if s.kind == 2 { "curve" } else { "L" }, top, n: if s.kind == 2 { [0, s.from.0, s.from.1, s.one.0, s.one.1, 0, n[2], 0, n[4], 0, s.two.0, s.two.1, s.to.0, s.to.1] } else { [0, s.from.0, s.from.1, s.to.0, s.to.1, 0, n[2], 0, n[4], 0, 0, 0, 0, 0] } })
             }
-            continue
-        }
-        top = std.num.max(top, n[2])
-        if k == "N" || k == "U" || k == "P" || k == "L" { top = std.num.max(top, n[4]) }
-        if k == "B" { top = std.num.max(top, n[2] + n[4]) }
-        if k == "V" || k == "A" { top = std.num.max(top, n[2] + n[3]) }
-        let text = ""
-        if k == "T" {
-            if rev == 0 && date < 20000220 { n[8] = 0 }
-            let count = if rev >= 1 && a.len() > 9 { n[9] } else { 1 }
-            if count < 1 || i + count.to_u64() > lines.len() { fail broken("") }
-            for j in 0..count.to_u64() {
-                if j > 0 { text.push("\n") }
-                text.push(lines[i])
-                i += 1
-            }
-            if attr {
-                if attr_on_comp && !comps.is_empty() {
-                    if (try text.find("=")).ok() is .Some(eq) {
-                        let an = text[0..eq].clone()
-                        let av = text[eq + 1..text.len()].clone()
-                        comps[comps.len() - 1].attrs.push(GsAttr { name: an, val: gs_bare(av), x: n[1], y: n[2], size: n[4], vis: n[5] == 1 })
-                    }
-                    continue
-                }
-                let last = rows.len() - 1
-                if rows[last].k == "P" && text.starts_with("pinlabel=") { rows[last].text = gs_bare(text[9..text.len()]) }
-                if rows[last].k == "N" && text.starts_with("netname=") { rows[last].text = gs_bare(text[8..text.len()]) }
-                continue
-            }
-        }
-        rows.push(GsRow { k: k.clone(), n, text })
+        } else { continue }
+        let _ = gs_attrs(lines, mut i)?
     }
-    if date == 0 || attr { fail broken("") }
-    (rows, comps, top + 1000)
+    if !comps.is_empty() { comps[comps.len() - 1].top = top; comps[comps.len() - 1].after = rows.len() }
+    (rows, comps, top)
 }
 
 fn gs_shift(t: kicad_sexpr.Tree, delta: kicad_plot.P) -> kicad_sexpr.Tree {
@@ -345,7 +433,6 @@ fn gs_shift(t: kicad_sexpr.Tree, delta: kicad_plot.P) -> kicad_sexpr.Tree {
     .List(parts)
 }
 
-// KiCad fits A4 or grows each axis independently, snapping translation to 100 mils.
 /// The symbol with its whole reference: at this time KiCad has not yet taken the number off.
 fn gs_with_number(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let whole = ""
@@ -368,59 +455,21 @@ fn gs_without(t: kicad_sexpr.Tree, head: str) -> kicad_sexpr.Tree {
     .List(out)
 }
 
-fn gs_fit(mut items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, img_boxes: [SchBox]) fails { Broken } {
-    let ruler = SchMeasure.new()
-    let box = SchBox {}
-    for ib in img_boxes { box.merge(ib) }
-    for t in items {
-        if t.is("symbol") {
-            let lid = t.value("lib_name", 0)
-            if lid.is_empty() { lid = t.value("lib_id", 0) }
-            let one = gs_with_number(t)
-            if looks.lookup(lid) is .Some(lk) { box.merge(ruler.item(one, lk, lid)) }
-            else { box.merge(ruler.item(one)) }
-        } else if t.is("label") {
-            box.merge(ruler.label(t, true))
-        } else if t.is("polyline") {
-            // A drawn line is as wide as a wire where it says nothing itself.
-            let all = t.items()
-            all[0] = kicad_sexpr.atom("wire")
-            box.merge(ruler.item(.List(move all)))
-        } else {
-            box.merge(ruler.item(t))
-        }
-    }
-    let w = std.num.max(11693, (box.wide() + 127) / 254 + 1500) * 254
-    let h = std.num.max(8268, (box.tall() + 127) / 254 + 1500) * 254
-    let delta = minus(pt(w / 2, h / 2), box.middle())
-    delta = pt(delta.x / 25400 * 25400, delta.y / 25400 * 25400)
-    if box.wide() > 0 && box.tall() > 0 {
-        for i in 0..items.len() { items[i] = gs_shift(items[i], delta) }
-    }
-    let paper = if w > 11693 * 254 || h > 8268 * 254 { "(paper \"User\" ${sch_mm(w)} ${sch_mm(h)})" } else { "(paper \"A4\")" }
-    items.push(gs_tree(paper)?)
-}
+fn gs_same(p: kicad_plot.P, q: kicad_plot.P) -> bool { p.x == q.x && p.y == q.y }
 
 fn gs_on(p: kicad_plot.P, l: GsLine) -> bool {
     (l.a.x == l.b.x && p.x == l.a.x && p.y >= std.num.min(l.a.y, l.b.y) && p.y <= std.num.max(l.a.y, l.b.y)) ||
     (l.a.y == l.b.y && p.y == l.a.y && p.x >= std.num.min(l.a.x, l.b.x) && p.x <= std.num.max(l.a.x, l.b.x))
 }
 
-fn gs_tip(p: kicad_plot.P, other: kicad_plot.P, buses: [GsLine], mut items: Vec<kicad_sexpr.Tree>) -> kicad_plot.P fails { Broken } {
-    for b in buses {
-        if !gs_on(p, b) { continue }
-        let dx: i64 = if other.x < p.x { -25400 } else { 25400 }
-        let dy: i64 = if other.y < p.y { -25400 } else { 25400 }
-        if b.a.y == b.b.y {
-            dx = 25400 * (if b.dir != 0 { b.dir } else if p.x <= (b.a.x + b.b.x) / 2 { 1 } else { -1 })
-        } else {
-            dy = 25400 * (if b.dir != 0 { b.dir } else if p.y <= (b.a.y + b.b.y) / 2 { 1 } else { -1 })
-        }
-        let v = pt(dx, dy)
-        items.push(gs_tree("(bus_entry (at ${gs_xy(p)}) (size ${gs_xy(v)}))")?)
-        return plus(p, v)
+/// A drawing of a sheet as a symbol has it, where up is more.
+fn gs_flip_y(shape: str) -> str fails { Broken } {
+    let out = ""
+    for x in gs_tree("($shape)")?.items() {
+        if !out.is_empty() { out.push(" ") }
+        out.push(if x.is("start") || x.is("mid") || x.is("end") { "(${x.head()} ${x.arg(0)} ${sch_mm(-sch_units(x.arg(1)))})" } else { x.pretty() })
     }
-    p
+    out
 }
 
 fn gs_build_sym(name: str, sym_rows: [GsRow]) -> (kicad_sexpr.Tree, Vec<(str, GsPinInfo)>) fails { Broken } {
@@ -433,7 +482,7 @@ fn gs_build_sym(name: str, sym_rows: [GsRow]) -> (kicad_sexpr.Tree, Vec<(str, Gs
             let (cx, cy, ox, oy) = if n[7] == 0 { (n[1], n[2], n[3], n[4]) } else { (n[3], n[4], n[1], n[2]) }
             let (dx, dy) = (ox - cx, oy - cy)
             let len = t3001_round(std.f64.sqrt((dx * dx + dy * dy).to_f64())) * 254
-            let deg: i64 = if dx > 0 { 0 } else if dx < 0 { 180 } else if dy > 0 { 90 } else { 270 }
+            let deg: i64 = if dx > 0 { 0 } else if dx < 0 { 180 } else if dy > 0 { 90 } else if dy < 0 { 270 } else { 0 }
             let pnum = if r.extra.is_empty() { "?" } else { r.extra.clone() }
             let pname = if r.text.is_empty() { pnum.clone() } else { r.text.clone() }
             pins.push((pnum.clone(), GsPinInfo { x_mils: cx, y_mils: cy, deg }))
@@ -441,26 +490,19 @@ fn gs_build_sym(name: str, sym_rows: [GsRow]) -> (kicad_sexpr.Tree, Vec<(str, Gs
             continue
         }
         let j: u64 = if k == "V" { 5 } else if k == "A" { 7 } else { 6 }
-        let style = match n[j + 2] { 1 => "dot", 2 => "dash", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "default" }
-        let stroke = "(stroke (width ${sch_mm(n[j] * 254)}) (type $style))"
+        // The dashes of an arc in a symbol are not read.
+        let stroke = gs_stroke(n[j], if k == "A" { 0 } else { n[j + 2] })
         if k == "curve" {
-            sub.push(gs_tree("(bezier (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)}) (xy ${sch_mm(n[10] * 254)} ${sch_mm(n[11] * 254)}) (xy ${sch_mm(n[12] * 254)} ${sch_mm(n[13] * 254)})) $stroke (fill (type ${if r.text == "outline" { r.text.clone() } else { "none" }})))")?)
+            sub.push(gs_tree("(bezier (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)}) (xy ${sch_mm(n[10] * 254)} ${sch_mm(n[11] * 254)}) (xy ${sch_mm(n[12] * 254)} ${sch_mm(n[13] * 254)})) $stroke ${r.text})")?)
             continue
         }
-        let fill = match n[j + 5] { 0 => "none", 1 => "outline", _ => "none" }
+        let fill = gs_fill(n[j + 5])
         let body = match k {
-            "poly" => "polyline (pts ${r.text}) (fill (type $fill))",
+            "poly" => "polyline (pts ${r.text}) $fill",
             "L" => "polyline (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)})) (fill (type none))",
-            "B" => "rectangle (start ${sch_mm(n[1] * 254)} ${sch_mm((n[2] + n[4]) * 254)}) (end ${sch_mm((n[1] + n[3]) * 254)} ${sch_mm(n[2] * 254)}) (fill (type $fill))",
-            "V" => "circle (center ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (radius ${sch_mm(n[3] * 254)}) (fill (type $fill))",
-            "A" => {
-                let c = pt(n[1] * 254, n[2] * 254)
-                let base = pt((n[1] + n[3]) * 254, n[2] * 254)
-                let s0 = kicad_plot.spin_about(base, c, -(n[4] + n[5]).to_f64())
-                let sm = kicad_plot.spin_about(base, c, -(n[4].to_f64() + n[5].to_f64() / 2.0))
-                let s1 = kicad_plot.spin_about(base, c, -n[4].to_f64())
-                "arc (start ${gs_xy(s0)}) (mid ${gs_xy(sm)}) (end ${gs_xy(s1)}) (fill (type none))"
-            }
+            "B" => "rectangle (start ${sch_mm(n[1] * 254)} ${sch_mm((n[2] + n[4]) * 254)}) (end ${sch_mm((n[1] + n[3]) * 254)} ${sch_mm(n[2] * 254)}) $fill",
+            "V" => "circle (center ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (radius ${sch_mm(gs_radius(n[3]))}) $fill",
+            "A" => gs_flip_y(gs_arc(pt(n[1] * 254, -n[2] * 254), n))?,
             _ => continue,
         }
         sub.push(gs_tree("($body $stroke)")?)
@@ -506,14 +548,12 @@ fn gs_fallback_sym(name: str) -> GsLoadedSym fails { Broken } {
 }
 
 fn gs_load_sym_text(sym_name: str, text: str) -> Option<GsLoadedSym> fails { Broken } {
-    let lines = text.replace("\r\n", "\n").split("\n")
+    let lines = gs_lines(text)
     if lines.is_empty() || !lines[0].trim().starts_with("v ") { return .None }
-    let va = trax_words(lines[0])
-    let rev = if va.len() > 2 { lead_int(va[2]) } else { 1 }
-    let idx: u64 = 1
-    let (srows, symver, net_attr) = gs_parse_sym_lines(lines, mut idx, rev, false)?
-    let (tree, pins) = gs_build_sym(sym_name, srows)?
-    .Some(GsLoadedSym { name: sym_name.clone(), tree, symversion: symver, net_attr, pins })
+    let i: u64 = 1
+    let (rows, symversion, net_attr) = gs_parse_sym_lines(lines, mut i, false)?
+    let (tree, pins) = gs_build_sym(sym_name, rows)?
+    .Some(GsLoadedSym { name: sym_name.clone(), tree, symversion, net_attr, pins })
 }
 
 fn gs_strip_sym_ext(basename: str) -> str {
@@ -560,6 +600,23 @@ fn gs_make_power_tree(base: kicad_sexpr.Tree, net_name: str) -> kicad_sexpr.Tree
     .List(move out)
 }
 
+/// The pins as KiCad keeps them, by number and then place, which is how a slot names them: where each is in the file.
+fn gs_pin_order(pins: [(str, GsPinInfo)]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..pins.len() {
+        let at = out.len()
+        while at > 0 && gs_pin_before(pins[i], pins[out[at - 1]]) { at -= 1 }
+        out.insert(at, i) ?? out.push(i)
+    }
+    out
+}
+
+fn gs_pin_before(a: (str, GsPinInfo), b: (str, GsPinInfo)) -> bool {
+    if a.0 != b.0 { return eeschema.erc.natural_cmp(a.0, b.0) is .Less }
+    if a.1.x_mils != b.1.x_mils { return a.1.x_mils < b.1.x_mils }
+    a.1.y_mils > b.1.y_mils
+}
+
 fn gs_remap_slot_pins(base: kicad_sexpr.Tree, slot_pins: [str]) -> kicad_sexpr.Tree {
     let items = base.items()
     let pin_idx: u64 = 0
@@ -573,7 +630,7 @@ fn gs_remap_slot_pins(base: kicad_sexpr.Tree, slot_pins: [str]) -> kicad_sexpr.T
                 for k in 3..pp.len() {
                     if pp[k].is("number") {
                         let np = pp[k].items()
-                        if np.len() >= 2 { np[1] = kicad_sexpr.quoted(slot_pins[pin_idx].trim().clone()) }
+                        if np.len() >= 2 { np[1] = kicad_sexpr.quoted(slot_pins[pin_idx].clone()) }
                         pp[k] = .List(move np)
                     }
                 }
@@ -608,574 +665,465 @@ fn gs_find_attr(attrs: [GsAttr], name: str) -> Option<GsAttr> {
     .None
 }
 
-fn gs_get_or_load(
-    basename: str,
-    sym_paths: Map<str, str>,
-    mut cache: Map<str, GsLoadedSym>,
-    mut warnings: Vec<str>,
-) -> GsLoadedSym needs { std.sys.Fs } fails { Broken } {
-    if cache.lookup(basename) is .Some(found) { return found.clone() }
-    if sym_paths.lookup(basename) is .Some(fpath) {
-        if (try std.sys.Fs.read(fpath)).ok() is .Some(raw) {
-            if (try std.text.from_utf8_slice(raw[0..raw.len()])).ok() is .Some(txt) {
-                if gs_load_sym_text(gs_strip_sym_ext(basename), txt)? is .Some(loaded) {
-                    if loaded.net_attr.is_empty() {
-                        if gs_builtin_symbol(basename) is .Some(btxt) {
-                            if (try btxt.find("\nnet=")).ok() is .Some(pos) {
-                                let rest = btxt[pos + 5..btxt.len()]
-                                let eol = (try rest.find("\n")).ok() ?? rest.len()
-                                loaded.net_attr = rest[0..eol].trim().clone()
-                            }
-                        }
-                    }
-                    cache.insert(basename.clone(), loaded.clone())
-                    return loaded
-                }
+/// The symbols a sheet knows: files by name, those read so far, and `symversion` and `net` of the ones that came from a library.
+struct GsShelf { paths: Map<str, str>, read: Map<str, GsLoadedSym>, facts: Map<str, (str, str)> }
+
+/// The `net` of a built-in symbol, for one of the project's own that has none.
+fn gs_builtin_net(name: str) -> str {
+    let text = gs_builtin_symbol(name) ?? return ""
+    let at = (try text.find("\nnet=")).ok() ?? return ""
+    let rest = text[at + 5..text.len()]
+    rest[0..(try rest.find("\n")).ok() ?? rest.len()].trim().clone()
+}
+
+fn GsShelf.load(mut g: GsShelf, basename: str, mut d: SchDesign) -> GsLoadedSym needs { std.sys.Fs } fails { Broken } {
+    if g.read.lookup(basename) is .Some(found) { return found.clone() }
+    if g.paths.lookup(basename) is .Some(from) {
+        if from.is_empty() {
+            // KiCad remembers a built-in one without a file, and then looks for that.
+            d.said.push("Error: can't open file '' (error 2: No such file or directory)")
+        } else {
+            let files = from.split("\n")
+            let raw = std.sys.Fs.read(files[0]) catch { _ => fail broken("") }
+            // Different symbols of one name, and nothing says which KiCad takes.
+            for other in files { if (std.sys.Fs.read(other) catch { _ => fail broken("") }) != raw { fail broken("") } }
+            if gs_load_sym_text(gs_strip_sym_ext(basename), gs_text(raw)?)? is .Some(loaded) {
+                if loaded.net_attr.is_empty() { loaded.net_attr = gs_builtin_net(basename) }
+                g.facts.insert(basename.clone(), (loaded.symversion.clone(), loaded.net_attr.clone()))
+                g.read.insert(basename.clone(), loaded.clone())
+                return loaded
             }
         }
     }
-    if gs_builtin_symbol(basename) is .Some(btxt) {
-        if gs_load_sym_text(gs_strip_sym_ext(basename), btxt)? is .Some(loaded) {
-            cache.insert(basename.clone(), loaded.clone())
+    if gs_builtin_symbol(basename) is .Some(text) {
+        if gs_load_sym_text(gs_strip_sym_ext(basename), text)? is .Some(loaded) {
+            if !loaded.net_attr.is_empty() {
+                g.facts.insert(basename.clone(), ("", loaded.net_attr.clone()))
+                if !g.paths.contains(basename) { g.paths.insert(basename.clone(), "") }
+            }
+            g.read.insert(basename.clone(), loaded.clone())
             return loaded
         }
     }
-    // Fallback placeholder + fuzzy suggestion warning
-    let best_name = ""
-    let best_dist: i64 = 4
-    let all_names = sym_paths.keys()
-    all_names.sort()
-    for nm in all_names {
-        let d = gs_edit_distance(basename, nm)
-        if d < best_dist { best_dist = d; best_name = nm.clone() }
-    }
-    for nm in gs_builtin_names() {
-        let d = gs_edit_distance(basename, nm)
-        if d < best_dist { best_dist = d; best_name = nm.clone() }
-    }
-    let msg = "Symbol '$basename' not found in gEDA libraries."
-    if !best_name.is_empty() { msg.push(" Did you mean '$best_name'?") }
-    warnings.push(msg)
-    let fb = gs_fallback_sym(gs_strip_sym_ext(basename))?
-    cache.insert(basename.clone(), fb.clone())
-    fb
+    let best = ""
+    let least: i64 = 4
+    let known = g.paths.keys()
+    known.sort()
+    for name in known { let n = gs_edit_distance(basename, name); if n < least { least = n; best = name.clone() } }
+    for name in gs_builtin_names() { let n = gs_edit_distance(basename, name); if n < least { least = n; best = name.clone() } }
+    d.warnings.push(if best.is_empty() { "Symbol '$basename' not found in gEDA libraries." } else { "Symbol '$basename' not found in gEDA libraries. Did you mean '$best'?" })
+    let plain = gs_fallback_sym(gs_strip_sym_ext(basename))?
+    g.read.insert(basename.clone(), plain.clone())
+    plain
 }
 
-fn gs_read_sheet(
-    path: str,
-    s: str,
-    sym_paths: Map<str, str>,
-    mut sym_cache: Map<str, GsLoadedSym>,
-    mut d: SchDesign,
-    mut power_counter: i64,
-    mut slot_counter: i64,
-    mut import_stack: Set<str>,
-    sheet_file: str,
-) needs { std.sys.Fs } fails { Broken } {
-    let (rows, comps, top) = gs_rows(s)?
-    let items: Vec<kicad_sexpr.Tree> = []
-    let wires: Vec<GsLine> = []
-    let buses: Vec<GsLine> = []
-    let pin_pts: Vec<kicad_plot.P> = []
-    let img_boxes: Vec<SchBox> = []
-    let deferred: Vec<(str, str)> = [] // (source_attr, full_path)
+/// A letter height as KiCad keeps it, from gEDA's points of ten mils.
+fn gs_size(v: i64) -> str { sch_mm(std.num.max(10i64, std.num.min(2500000i64, v * 2540))) }
 
-    for c in comps {
-        if c.basename.starts_with("title-") { continue }
-        let nc_val = match gs_find_attr(c.attrs, "value") { .Some(a) => a.val, .None => "" }
-        if c.basename.starts_with("nc-") && nc_val == "NoConnection" {
-            let nc_sym = gs_get_or_load(c.basename, sym_paths, mut sym_cache, mut d.warnings)?
-            let (plx, ply) = if !nc_sym.pins.is_empty() { (nc_sym.pins[0].1.x_mils, nc_sym.pins[0].1.y_mils) } else { (0i64, 0i64) }
-            let (rx, ry) = gs_transform_mils(plx, ply, c.angle, c.mirror)
-            let p = pt((c.x + rx) * 254, (top - (c.y + ry)) * 254)
-            items.push(gs_tree("(no_connect (at ${gs_xy(p)}))")?)
-            continue
-        }
-        if gs_find_attr(c.attrs, "source") is .Some(sa) && sa.val.ends_with(".sch") {
-            let full = if sa.val.starts_with("/") { sa.val.clone() } else { gs_path_join(gs_path_parent(path), sa.val) }
-            if import_stack.contains(full) {
-                d.warnings.push("Circular hierarchy detected for '${sa.val}', skipping.")
-                continue
-            }
-            let exists = (try std.sys.Fs.stat(full)).ok().is_some()
-            if !exists { d.warnings.push("Hierarchical source '${sa.val}' not found, creating empty sheet.") }
-            let pos = pt(c.x * 254, (top - c.y) * 254)
-            let sname = match gs_find_attr(c.attrs, "refdes") { .Some(ra) => if !ra.val.is_empty() { ra.val } else { bare_stem(sa.val) }, .None => bare_stem(sa.val) }
-            let sfile = if sa.val.ends_with(".sch") { "${sa.val[0..sa.val.len() - 4]}.kicad_sch" } else { sa.val.clone() }
-            items.push(gs_tree("(sheet (at ${gs_xy(pos)}) (size 50.8 38.1) (fields_autoplaced yes) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (property \"Sheetname\" ${kicad_sexpr.quote(sname)} (at ${gs_xy(pt(pos.x, pos.y - 7116))} 0) (effects (font (size 1.27 1.27)) (justify left bottom))) (property \"Sheetfile\" ${kicad_sexpr.quote(sfile)} (at ${gs_xy(pt(pos.x, pos.y + 381000 + 5846))} 0) (effects (font (size 1.27 1.27)) (justify left top))))")?)
-            if exists { deferred.push((sfile, full)) }
-            continue
-        }
+fn gs_on_circle(c: kicad_plot.P, r: f64, deg: i64) -> kicad_plot.P {
+    let a = deg.to_f64() * std.f64.PI / 180.0
+    pt(c.x + nearest(r * std.f64.cos(a)), c.y - nearest(r * std.f64.sin(a)))
+}
 
-        let loaded = if c.embedded {
-            let (stree, spins) = gs_build_sym(c.basename, c.sym_rows)?
-            GsLoadedSym { name: c.basename.clone(), tree: stree, pins: spins }
-        } else {
-            if path.is_empty() { fail broken("") }
-            gs_get_or_load(c.basename, sym_paths, mut sym_cache, mut d.warnings)?
-        }
+/// An arc from where it ends to where it starts, since KiCad's go round the other way.
+fn gs_arc(center: kicad_plot.P, n: [i64]) -> str {
+    let r = (n[3] * 254).to_f64()
+    let (a, b) = (gs_on_circle(center, r, n[4] + n[5]), gs_on_circle(center, r, n[4]))
+    let mid = kicad_plot.spin_about(a, center, -sweep_of(a, b, center) / 2.0)
+    "arc (start ${gs_xy(a)}) (mid ${gs_xy(mid)}) (end ${gs_xy(b)}) (fill (type none))"
+}
 
-        // symversion check
-        if gs_find_attr(c.attrs, "symversion") is .Some(sv) && !sv.val.is_empty() && !loaded.symversion.is_empty() {
-            let cmaj = lead_int(sv.val)
-            let smaj = lead_int(loaded.symversion)
-            if cmaj != smaj {
-                let rlbl = match gs_find_attr(c.attrs, "refdes") { .Some(ra) => if !ra.val.is_empty() { ra.val } else { c.basename.clone() }, .None => c.basename.clone() }
-                d.warnings.push("Symbol version mismatch for '$rlbl' (${c.basename}): schematic has symversion ${sv.val}, library symbol has symversion ${loaded.symversion}.")
-            }
-        }
+fn gs_stroke(width: i64, style: i64) -> str {
+    let how = match style { 1 => "dot", 2 => "dash", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "default" }
+    "(stroke (width ${sch_mm(width * 254)}) (type $how))"
+}
 
-        let base_lid = "geda:${loaded.name}"
-        let is_power = !loaded.net_attr.is_empty()
-        let power_net = ""
-        let own_lid = ""
-        let eff_tree = loaded.tree.clone()
-        if is_power {
-            let sch_net = match gs_find_attr(c.attrs, "net") { .Some(na) => na.val, .None => "" }
-            let eff_net = if sch_net.is_empty() { loaded.net_attr.clone() } else { sch_net }
-            let colon = (try eff_net.find(":")).ok() ?? eff_net.len()
-            power_net = eff_net[0..colon].clone()
-            eff_tree = gs_make_power_tree(loaded.tree, power_net)
-            if d.looks.contains(base_lid) {
-                own_lid = "${base_lid}##pwr_$power_net"
-                if !d.looks.contains(own_lid) { d.looks.insert(own_lid.clone(), eff_tree.clone()) }
-            }
-        }
-        if !d.looks.contains(base_lid) {
-            d.looks.insert(base_lid.clone(), eff_tree.clone())
-            d.parts.push(SchPart { library: "geda", name: loaded.name.clone(), tree: eff_tree.clone() })
-        } else if is_power {
-            for pi in 0..d.parts.len() {
-                if d.parts[pi].name == loaded.name { d.parts[pi].tree = eff_tree.clone(); break }
-            }
-        }
+/// A sheet on its way: its items in the order KiCad puts them there, what the boxes of its pictures are, and how items looked before they were shortened.
+struct GsSheet {
+    items: Vec<kicad_sexpr.Tree> = []
+    boxes: Map<u64, SchBox>
+    before: Map<u64, kicad_sexpr.Tree>
+    /// Wires with their place among the items.
+    wires: Vec<GsLine> = []
+    buses: Vec<GsLine> = []
+    /// How many ends meet at a point, which counts in mils from below.
+    ends: Map<str, i64>
+    points: Vec<(i64, i64)> = []
+    /// Labels for the pins that a part ties to a net by an attribute.
+    ties: Vec<kicad_sexpr.Tree> = []
+    powers: i64 = 0
+    slots: i64 = 0
+    /// Sheets below: file, where it is.
+    below: Vec<(str, str)> = []
+}
 
-        // Multi-slot pin remapping
-        if gs_find_attr(c.attrs, "slot") is .Some(sl) {
-            let snum = lead_int(sl.val)
-            if snum > 0 {
-                for a in c.attrs {
-                    if a.name != "slotdef" { continue }
-                    if (try a.val.find(":")).ok() is .Some(col) {
-                        if lead_int(a.val[0..col]) == snum {
-                            let raw_spins = a.val[col + 1..a.val.len()].clone()
-                            let spins = raw_spins.split(",")
-                            eff_tree = gs_remap_slot_pins(eff_tree, spins)
-                            slot_counter += 1
-                            own_lid = "${base_lid}##slot_$slot_counter"
-                            d.looks.insert(own_lid.clone(), eff_tree.clone())
-                            break
-                        }
-                    }
-                }
-            }
-        }
+fn GsSheet.add(mut s: GsSheet, text: str) fails { Broken } { s.items.push(gs_tree(text)?) }
 
-        let pos = pt(c.x * 254, (top - c.y) * 254)
-        let ang = match c.angle { 90 => 90i64, 180 => 180i64, 270 => 270i64, _ => 0i64 }
-        let (out_ang, out_mirror) = if c.mirror {
-            match ang {
-                90 => (270i64, "x"),
-                180 => (0i64, "x"),
-                270 => (90i64, "x"),
-                _ => (0i64, "y"),
-            }
-        } else {
-            (ang, "")
-        }
-        let graphical = match gs_find_attr(c.attrs, "graphical") { .Some(a) => a.val == "1", .None => false }
+fn GsSheet.meet(mut s: GsSheet, x: i64, y: i64) {
+    let key = "$x $y"
+    let had = s.ends.lookup(key) ?? 0
+    if had == 0 { s.points.push((x, y)) }
+    s.ends.insert(key, had + 1)
+}
 
-        let sym_items: Vec<kicad_sexpr.Tree> = [
-            kicad_sexpr.atom("symbol"),
-            kicad_sexpr.strings("lib_id", [base_lid]),
-        ]
-        if !own_lid.is_empty() { sym_items.push(kicad_sexpr.strings("lib_name", [own_lid])) }
-        sym_items.push(kicad_sexpr.atoms("at", [sch_mm(pos.x), sch_mm(pos.y), "$out_ang"]))
-        if !out_mirror.is_empty() { sym_items.push(kicad_sexpr.atoms("mirror", [out_mirror])) }
-        sym_items.push(kicad_sexpr.atoms("unit", ["1"]))
-        sym_items.push(kicad_sexpr.atoms("body_style", ["0"]))
-        sym_items.push(kicad_sexpr.atoms("exclude_from_sim", [if graphical { "yes" } else { "no" }]))
-        sym_items.push(kicad_sexpr.atoms("in_bom", [if graphical { "no" } else { "yes" }]))
-        sym_items.push(kicad_sexpr.atoms("on_board", [if graphical { "no" } else { "yes" }]))
-        sym_items.push(kicad_sexpr.atoms("dnp", ["no"]))
-
-        let inst_ref = ""
-        if is_power {
-            power_counter += 1
-            let pnum = if power_counter < 10 { "000$power_counter" } else if power_counter < 100 { "00$power_counter" } else if power_counter < 1000 { "0$power_counter" } else { "$power_counter" }
-            inst_ref = "#PWR$pnum"
-            sym_items.push(gs_tree("(property \"Reference\" \"#PWR\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-            sym_items.push(gs_tree("(property \"Value\" ${kicad_sexpr.quote(power_net)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
-        } else {
-            if gs_find_attr(c.attrs, "refdes") is .Some(ra) {
-                inst_ref = ra.val.clone()
-                let rp = pt(ra.x * 254, (top - ra.y) * 254)
-                let sz = sch_mm(std.num.max(ra.size, 1) * 2540)
-                let hide = if ra.vis { "" } else { " (hide yes)" }
-                sym_items.push(gs_tree("(property \"Reference\" ${kicad_sexpr.quote(gs_ref_prefix(ra.val))} (at ${gs_xy(rp)} 0) (effects (font (size $sz $sz))$hide))")?)
-            } else {
-                inst_ref = "?"
-                sym_items.push(gs_tree("(property \"Reference\" \"U\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
-            }
-            if gs_find_attr(c.attrs, "value") is .Some(va) {
-                let vp = pt(va.x * 254, (top - va.y) * 254)
-                let sz = sch_mm(std.num.max(va.size, 1) * 2540)
-                let hide = if va.vis { "" } else { " (hide yes)" }
-                sym_items.push(gs_tree("(property \"Value\" ${kicad_sexpr.quote(va.val)} (at ${gs_xy(vp)} 0) (effects (font (size $sz $sz))$hide))")?)
-            } else {
-                sym_items.push(gs_tree("(property \"Value\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
-            }
-        }
-        let fp = match gs_find_attr(c.attrs, "footprint") { .Some(a) => a.val, .None => "" }
-        sym_items.push(gs_tree("(property \"Footprint\" ${kicad_sexpr.quote(fp)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        let ds = match gs_find_attr(c.attrs, "documentation") { .Some(a) => a.val, .None => "" }
-        sym_items.push(gs_tree("(property \"Datasheet\" ${kicad_sexpr.quote(ds)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        if gs_find_attr(c.attrs, "description") is .Some(da) && !da.val.is_empty() {
-            let dp = if da.vis { pt(da.x * 254, (top - da.y) * 254) } else { pos }
-            let sz = if da.vis { sch_mm(std.num.max(da.size, 1) * 2540) } else { "1.27" }
-            let hide = if da.vis { "" } else { " (hide yes)" }
-            sym_items.push(gs_tree("(property \"Description\" ${kicad_sexpr.quote(da.val)} (at ${gs_xy(dp)} 0) (effects (font (size $sz $sz))$hide))")?)
-        } else {
-            sym_items.push(gs_tree("(property \"Description\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        }
-        // Custom user fields
-        for a in c.attrs {
-            if a.name == "refdes" || a.name == "value" || a.name == "footprint" || a.name == "net"
-                || a.name == "device" || a.name == "symversion" || a.name == "documentation"
-                || a.name == "description" || a.name == "graphical"
-                || a.name == "slot" || a.name == "numslots" || a.name == "slotdef" {
-                continue
-            }
-            let hide = if a.vis { "" } else { " (hide yes)" }
-            sym_items.push(gs_tree("(property ${kicad_sexpr.quote(a.name)} ${kicad_sexpr.quote(a.val)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))$hide))")?)
-        }
-        if !inst_ref.is_empty() {
-            sym_items.push(gs_tree("(instances (project \"\" (path \"/root\" (reference ${kicad_sexpr.quote(inst_ref)}) (unit 1))))")?)
-        }
-        items.push(.List(move sym_items))
-
-        // Track pin endpoints & emit net=NAME:PIN global labels
-        for (pnum, pinfo) in loaded.pins {
-            let (rx, ry) = gs_transform_mils(pinfo.x_mils, pinfo.y_mils, c.angle, c.mirror)
-            let wpt = pt((c.x + rx) * 254, (top - (c.y + ry)) * 254)
-            pin_pts.push(wpt)
-            if !is_power {
-                for a in c.attrs {
-                    if a.name != "net" { continue }
-                    if (try a.val.find(":")).ok() is .Some(col) {
-                        let netname = a.val[0..col].clone()
-                        let target_pin = a.val[col + 1..a.val.len()].clone()
-                        if target_pin == pnum {
-                            let pdir = (pinfo.deg + ang) % 360
-                            if c.mirror { pdir = match pdir { 0 => 180, 180 => 0, _ => pdir } }
-                            let ldeg = match pdir { 0 => 180i64, 180 => 0i64, 90 => 270i64, _ => 90i64 }
-                            items.push(gs_tree("(global_label ${kicad_sexpr.quote(netname)} (shape bidirectional) (at ${gs_xy(wpt)} $ldeg) (effects (font (size 0.635 0.635)) (justify ${if ldeg == 180 || ldeg == 270 { "right" } else { "left" }})))")?)
-                        }
-                    }
-                }
-            }
-        }
+/// Puts a part of the gEDA sheet on KiCad's.
+fn GsSheet.place(mut s: GsSheet, c: GsComp, path: str, stack: Set<str>, mut g: GsShelf, mut d: SchDesign, nick: str) needs { std.sys.Fs } fails { Broken } {
+    if c.basename.starts_with("title-") { return }
+    let top = c.top
+    let pos = pt(c.x * 254, (top - c.y) * 254)
+    if c.basename.starts_with("nc-") && gs_value(c.attrs, "value") == "NoConnection" {
+        let nc = g.load(c.basename, mut d)?
+        let (px, py) = if nc.pins.is_empty() { (0i64, 0i64) } else { (nc.pins[0].1.x_mils, nc.pins[0].1.y_mils) }
+        let (rx, ry) = gs_transform_mils(px, py, c.angle, c.mirror)
+        s.add("(no_connect (at ${gs_xy(pt((c.x + rx) * 254, (top - (c.y + ry)) * 254))}))")?
+        return
+    }
+    let source = gs_value(c.attrs, "source")
+    if source.ends_with(".sch") {
+        // Only the name counts: KiCad looks for it next to this sheet, whatever folder is said.
+        let from = source.len()
+        while from > 0 && source.byte(from - 1) != '/' { from -= 1 }
+        let leaf = source[from..source.len()].clone()
+        let full = if source.starts_with("/") { source.clone() } else { gs_path_join(gs_path_parent(path), leaf) }
+        let there = if (try std.sys.Fs.stat(full)).ok() is .Some(st) { st.kind != std.sys.FileKind.Dir } else { false }
+        if !there { d.warnings.push("Hierarchical source '$source' not found, creating empty sheet.") }
+        if stack.contains(full) { d.warnings.push("Circular hierarchy detected for '$source', skipping."); return }
+        let name = gs_value(c.attrs, "refdes")
+        if name.is_empty() { name = leaf[0..leaf.len() - 4].clone() }
+        let file = if there { "${leaf[0..leaf.len() - 4]}.kicad_sch" } else { "${source[0..source.len() - 4]}.kicad_sch" }
+        s.add("(sheet (at ${gs_xy(pos)}) (size 50.8 38.1) (fields_autoplaced yes) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (property \"Sheetname\" ${kicad_sexpr.quote(name)} (at ${gs_xy(pt(pos.x, pos.y - 7116))} 0) (effects (font (size 1.27 1.27)) (justify left bottom))) (property \"Sheetfile\" ${kicad_sexpr.quote(file)} (at ${gs_xy(pt(pos.x, pos.y + 381000 + 5846))} 0) (effects (font (size 1.27 1.27)) (justify left top))))")?
+        if there { s.below.push((file, full)) }
+        return
     }
 
-    for row in rows {
-        let n = row.n
-        let a = pt(n[1] * 254, (top - n[2]) * 254)
-        let b = pt(n[3] * 254, (top - n[4]) * 254)
-        let k = row.k
-        if k == "G" {
-            if n[5] != 0 || n[6] != 0 { fail broken("") }
-            let raw: Vec<u8> = if n[7] != 0 && !row.extra.is_empty() {
-                std.enc.base64_decode_vec(row.extra, std.enc.Base64.Standard) catch { _ => continue }
-            } else if !row.text.is_empty() && !path.is_empty() {
-                let fp = if row.text.starts_with("/") { row.text.clone() } else { gs_path_join(gs_path_parent(path), row.text) }
-                std.sys.Fs.read(fp) catch { _ => continue }
-            } else { continue }
-            if raw.is_empty() { continue }
-            let f = pb_facts(raw) ?? fail broken("")
-            if f.0 <= 0 || f.1 <= 0 { continue }
-            let own_w = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
-            let own_h = nearest(f.1.to_f64() * (254000.0 / f.2.to_f64()))
-            if own_w <= 0 { continue }
-            let scale_f = (n[3] * 254).to_f64() / own_w.to_f64()
-            let scale_s = sch_mm(nearest(scale_f * 10000.0))
-            let center = pt((n[1] + n[3] / 2) * 254, (top - (n[2] + n[4] / 2)) * 254)
-            let hw = nearest(own_w.to_f64() * scale_f / 2.0)
-            let hh = nearest(own_h.to_f64() * scale_f / 2.0)
-            img_boxes.push(SchBox { set: true, x0: center.x - hw, y0: center.y - hh, x1: center.x + hw, y1: center.y + hh })
-            let out = std.bytes.Bytes.new()
-            out.push_str("(image (at ${gs_xy(center)})")
-            if scale_s != "1" { out.push_str(" (scale $scale_s)") }
-            out.push_str(" (data")
-            let code = pcbnew.embedded_codec.base64(raw.view_of())
-            let from: u64 = 0
-            while from < code.len() {
-                let end = std.num.min(from + 76, code.len())
-                out.push_str(" \"${code[from..end]}\"")
-                from = end
-            }
-            out.push_str("))")
-            items.push(gs_tree(out.into_str_lossy())?)
-            continue
-        }
-        if k == "P" || k == "N" {
-            let pin: i64 = if k == "N" { 0 } else if n[7] == 0 { 1 } else { 2 }
-            wires.push(GsLine { a, b, pin })
-            let at = if pin == 2 { b } else { a }
-            if !row.text.is_empty() { items.push(gs_tree("(label ${kicad_sexpr.quote(row.text)} (at ${gs_xy(at)} 0) (effects (font (size 0.635 0.635))))")?) }
-            continue
-        }
-        if k == "U" {
-            buses.push(GsLine { a, b, dir: n[6] })
-            items.push(gs_tree("(bus (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
-            continue
-        }
-        if k == "T" {
-            if n[5] == 0 { continue }
-            let text = gs_bars(row.text)
-            let j = (try text.find("=")).ok() ?? text.len()
-            if j < text.len() {
-                if n[6] == 1 { text = text[j + 1..text.len()].clone() } else if n[6] == 2 { text = text[0..j].clone() }
-            }
-            let angle = ((n[7] % 360 + 405) % 360) / 90 * 90
-            let size = sch_mm(std.num.max(n[4], 1) * 2540)
-            let h = match n[8] / 3 { 1 => "", 2 => "right", _ => "left" }
-            let v = match n[8] % 3 { 1 => "", 2 => "top", _ => "bottom" }
-            let just = if h == "" && v == "" { "" } else { "(justify $h $v)" }
-            items.push(gs_tree("(text ${kicad_sexpr.quote(text)} (at ${gs_xy(a)} $angle) (effects (font (size $size $size)) $just))")?)
-            continue
-        }
-        let j: u64 = if k == "V" { 5 } else if k == "A" { 7 } else { 6 }
-        let style = match n[j + 2] { 1 => "dot", 2 => "dash", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "default" }
-        let stroke = "(stroke (width ${sch_mm(n[j] * 254)}) (type $style))"
-        if k == "curve" {
-            let c = pt(n[10] * 254, (top - n[11]) * 254)
-            let end = pt(n[12] * 254, (top - n[13]) * 254)
-            items.push(gs_tree("(bezier (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}) (xy ${gs_xy(c)}) (xy ${gs_xy(end)})) $stroke (fill (type none)))")?)
-            continue
-        }
-        let fill = match n[j + 5] { 0 => "none", 1 => "outline", _ => fail broken("") }
-        let body = match k {
-            "L" => "polyline (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}))",
-            "B" => "rectangle (start ${gs_xy(pt(a.x, a.y - n[4] * 254))}) (end ${gs_xy(pt(a.x + n[3] * 254, a.y))}) (fill (type $fill))",
-            "V" => "circle (center ${gs_xy(a)}) (radius ${sch_mm(n[3] * 254)}) (fill (type $fill))",
-            "A" => {
-                let base = pt(a.x + n[3] * 254, a.y)
-                let start = kicad_plot.spin_about(base, a, (n[4] + n[5]).to_f64())
-                let mid = kicad_plot.spin_about(base, a, n[4].to_f64() + n[5].to_f64() / 2.0)
-                let end = kicad_plot.spin_about(base, a, n[4].to_f64())
-                "arc (start ${gs_xy(start)}) (mid ${gs_xy(mid)}) (end ${gs_xy(end)}) (fill (type none))"
-            }
-            _ => fail broken(""),
-        }
-        items.push(gs_tree("($body $stroke)")?)
+    let sym = if c.embedded {
+        let (tree, pins) = gs_build_sym(c.basename, c.sym_rows)?
+        let own = GsLoadedSym { name: c.basename.clone(), tree, pins }
+        g.read.insert(c.basename.clone(), own.clone())
+        own
+    } else {
+        if path.is_empty() { fail broken("") }
+        g.load(c.basename, mut d)?
+    }
+    let (version, net) = g.facts.lookup(c.basename) ?? ("", "")
+    let refdes = gs_value(c.attrs, "refdes")
+    let asked = gs_value(c.attrs, "symversion")
+    if !asked.is_empty() && !version.is_empty() && gs_major(asked) != gs_major(version) {
+        d.warnings.push("Symbol version mismatch for '${if refdes.is_empty() { c.basename.clone() } else { refdes.clone() }}' (${c.basename}): schematic has symversion $asked, library symbol has symversion $version.")
     }
 
-    let seen: Set<str> = Set.new()
-    let cands: Vec<kicad_plot.P> = []
-    for l in wires {
-        for side in 1..3 {
-            if l.pin != 0 && l.pin != side.to_i64() { continue }
-            cands.push(if side == 1 { l.a } else { l.b })
+    let id = "$nick:${sym.name}"
+    let look = sym.tree.clone()
+    let key = id.clone()
+    let is_power = !net.is_empty()
+    let power = ""
+    if is_power {
+        let own = gs_value(c.attrs, "net")
+        if own.is_empty() { own = net }
+        power = own[0..(try own.find(":")).ok() ?? own.len()].clone()
+        look = gs_make_power_tree(look, power)
+    }
+    // Pins get the numbers of their slot.
+    let numbers: Vec<str> = []
+    for p in sym.pins { numbers.push(p.0.clone()) }
+    let slot = gs_whole(gs_value(c.attrs, "slot")) ?? 0
+    if slot > 0 {
+        for a in c.attrs.clone() {
+            if a.name != "slotdef" { continue }
+            let at = (try a.val.find(":")).ok() ?? continue
+            if gs_whole(a.val[0..at]) != .Some(slot) { continue }
+            let pins: Vec<str> = []
+            let list = a.val[at + 1..a.val.len()].clone()
+            for p in list.split(",") { pins.push(p.clone()) }
+            while !pins.is_empty() && pins[pins.len() - 1].is_empty() { pins.truncate(pins.len() - 1) }
+            if pins.is_empty() { break }
+            let order = gs_pin_order(sym.pins)
+            for k in 0..std.num.min(pins.len(), order.len()) { numbers[order[k]] = gs_right(pins[k]) }
+            look = gs_remap_slot_pins(look, numbers)
+            break
         }
     }
-    for pp in pin_pts { cands.push(pp) }
-    for p in cands {
-        if !seen.insert(gs_xy(p)) { continue }
-        let count: u64 = 0
-        for w in wires {
-            let first = w.a.x == p.x && w.a.y == p.y
-            let last = w.b.x == p.x && w.b.y == p.y
-            if first && w.pin != 2 { count += 1 }
-            if last && w.pin != 1 { count += 1 }
-            if !first && !last && gs_on(p, w) { count += 2 }
-            if count >= 3 { break }
-        }
-        if count < 3 {
-            for pp in pin_pts {
-                if pp.x == p.x && pp.y == p.y { count += 1; if count >= 3 { break } }
-            }
-        }
-        if count >= 3 { items.push(gs_tree("(junction (at ${gs_xy(p)}))")?) }
-    }
-    for l in wires {
-        let a = gs_tip(l.a, l.b, buses, mut items)?
-        let b = gs_tip(l.b, l.a, buses, mut items)?
-        items.push(gs_tree("(wire (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
-    }
+    // A look of its own where another part of that name has a different one.
+    let text = look.pretty()
+    let n: u64 = 0
+    while d.looks.lookup(key) is .Some(had) { if had.pretty() == text { break }; n += 1; key = "$id##$n" }
+    if !d.looks.contains(key) { d.looks.insert(key.clone(), look) }
 
-    gs_fit(mut items, d.looks, img_boxes)?
-    // The way to a sheet below is not known here: every place of it gets the reference that the part has.
-    if !sheet_file.is_empty() { for i in 0..items.len() { if items[i].is("symbol") { items[i] = gs_without(gs_with_number(items[i]), "instances") } } }
-    if sheet_file.is_empty() && !comps.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
-    d.sheets.push(SchSheet { file: sheet_file.clone(), items })
+    let ang = match c.angle { 90 => 90i64, 180 => 180i64, 270 => 270i64, _ => 0i64 }
+    let (turn, flip) = if c.mirror { match ang { 90 => (270i64, "x"), 180 => (0i64, "x"), 270 => (90i64, "x"), _ => (0i64, "y") } } else { (ang, "") }
+    let drawn = gs_value(c.attrs, "graphical") == "1"
+    let t: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.strings("lib_id", [id.clone()])]
+    if key != id { t.push(kicad_sexpr.strings("lib_name", [key])) }
+    t.push(kicad_sexpr.atoms("at", [sch_mm(pos.x), sch_mm(pos.y), "$turn"]))
+    if !flip.is_empty() { t.push(kicad_sexpr.atoms("mirror", [flip])) }
+    t.push(kicad_sexpr.atoms("unit", ["1"]))
+    t.push(kicad_sexpr.atoms("body_style", ["0"]))
+    t.push(kicad_sexpr.atoms("exclude_from_sim", [if drawn { "yes" } else { "no" }]))
+    t.push(kicad_sexpr.atoms("in_bom", [if drawn { "no" } else { "yes" }]))
+    t.push(kicad_sexpr.atoms("on_board", [if drawn { "no" } else { "yes" }]))
+    t.push(kicad_sexpr.atoms("dnp", ["no"]))
 
-    // Load deferred hierarchical subsheets
-    for (sfile, full_path) in deferred {
-        if (try std.sys.Fs.read(full_path)).ok() is .Some(raw) {
-            if (try std.text.from_utf8_slice(raw[0..raw.len()])).ok() is .Some(sub_txt) {
-                import_stack.insert(full_path.clone())
-                gs_read_sheet(full_path, sub_txt, sym_paths, mut sym_cache, mut d, mut power_counter, mut slot_counter, mut import_stack, sfile)?
-            }
+    let whole = "?"
+    if is_power {
+        s.powers += 1
+        let digits = "${s.powers}"
+        while digits.len() < 4 { digits = "0$digits" }
+        whole = "#PWR$digits"
+        t.push(gs_tree("(property \"Reference\" \"#PWR\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
+        t.push(gs_tree("(property \"Value\" ${kicad_sexpr.quote(power)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
+    } else {
+        if gs_find_attr(c.attrs, "refdes") is .Some(a) && !refdes.is_empty() {
+            whole = refdes.clone()
+            t.push(gs_tree("(property \"Reference\" ${kicad_sexpr.quote(gs_ref_prefix(refdes))} ${gs_at(a, top)}")?)
+        } else { t.push(gs_tree("(property \"Reference\" \"U\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?) }
+        if gs_find_attr(c.attrs, "value") is .Some(a) && !a.val.is_empty() { t.push(gs_tree("(property \"Value\" ${kicad_sexpr.quote(a.val)} ${gs_at(a, top)}")?) }
+        else { t.push(gs_tree("(property \"Value\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?) }
+    }
+    for (name, of) in [("Footprint", "footprint"), ("Datasheet", "documentation")] {
+        t.push(gs_tree("(property \"$name\" ${kicad_sexpr.quote(gs_value(c.attrs, of))} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
+    }
+    let said = false
+    if gs_find_attr(c.attrs, "description") is .Some(a) && !a.val.is_empty() {
+        said = true
+        t.push(if a.vis { gs_tree("(property \"Description\" ${kicad_sexpr.quote(a.val)} ${gs_at(a, top)}")? } else { gs_tree("(property \"Description\" ${kicad_sexpr.quote(a.val)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")? })
+    }
+    if !said { t.push(gs_tree("(property \"Description\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?) }
+    for a in c.attrs {
+        if a.name is "refdes" | "value" | "footprint" | "net" | "device" | "symversion" | "documentation" | "description" | "graphical" | "slot" | "numslots" | "slotdef" { continue }
+        t.push(gs_tree("(property ${kicad_sexpr.quote(a.name)} ${kicad_sexpr.quote(a.val)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))${if a.vis { "" } else { " (hide yes)" }}))")?)
+    }
+    t.push(gs_tree("(instances (project \"\" (path \"/root\" (reference ${kicad_sexpr.quote(whole)}) (unit 1))))")?)
+    s.items.push(.List(move t))
+
+    let spots: Vec<(i64, i64)> = []
+    for (_, p) in sym.pins {
+        let (rx, ry) = gs_transform_mils(p.x_mils, p.y_mils, c.angle, c.mirror)
+        spots.push((c.x + rx, c.y + ry))
+        s.meet(c.x + rx, c.y + ry)
+    }
+    if is_power { return }
+    let slotted: Vec<(str, GsPinInfo)> = []
+    for k in 0..numbers.len() { slotted.push((numbers[k].clone(), sym.pins[k].1.clone())) }
+    for a in c.attrs {
+        if a.name != "net" { continue }
+        let at = (try a.val.find(":")).ok() ?? continue
+        let pin = a.val[at + 1..a.val.len()].clone()
+        // Of two pins with this number the first counts, by place.
+        for k in gs_pin_order(slotted) {
+            if numbers[k] != pin { continue }
+            let way = (sym.pins[k].1.deg + ang) % 360
+            if c.mirror { way = match way { 0 => 180, 180 => 0, _ => way } }
+            let to = match way { 0 => 180i64, 180 => 0i64, 90 => 270i64, _ => 90i64 }
+            s.ties.push(gs_tree("(global_label ${kicad_sexpr.quote(a.val[0..at])} (shape bidirectional) (at ${gs_xy(pt(spots[k].0 * 254, (top - spots[k].1) * 254))} $to) (effects (font (size 0.635 0.635)) (justify ${if to == 180 || to == 270 { "right" } else { "left" }})))")?)
+            break
         }
     }
 }
 
-pub fn read_sch_geda_file(path: str, data: [u8]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
-    let s = std.text.from_utf8_slice(data) ?? fail broken("")
-    let sym_paths = gs_init_sym_lib(path)
-    let sym_cache: Map<str, GsLoadedSym> = Map.new()
+/// The number before the point of a version.
+fn gs_major(v: str) -> i64 { gs_long(v[0..(try v.find(".")).ok() ?? v.len()]).0 ?? 0 }
+
+/// Where the text of an attribute stands and how it looks, with the bracket that ends its field.
+fn gs_at(a: GsAttr, top: i64) -> str { "(at ${gs_xy(pt(a.x * 254, (top - a.y) * 254))} 0) (effects (font (size ${gs_size(a.size)} ${gs_size(a.size)}))${if a.vis { "" } else { " (hide yes)" }}))" }
+
+fn GsSheet.draw(mut s: GsSheet, row: GsRow) fails { Broken } {
+    let (n, k, top) = (row.n.clone(), row.k.clone(), row.top)
+    let a = pt(n[1] * 254, (top - n[2]) * 254)
+    let b = pt(n[3] * 254, (top - n[4]) * 254)
+    if k == "G" {
+        let raw = row.data.clone()
+        let f = pb_facts(raw) ?? fail broken("")
+        if f.0 <= 0 || f.1 <= 0 { fail broken("") }
+        if n[6] != 0 { raw = kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(raw) ?? fail broken(""), true, false)) }
+        let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
+        let tall = nearest(f.1.to_f64() * (254000.0 / f.2.to_f64()))
+        let by = (n[3] * 254).to_f64() / wide.to_f64()
+        if by <= 0.0 { by = 1.0 }
+        let center = pt((n[1] + n[3] / 2) * 254, (top - (n[2] + n[4] / 2)) * 254)
+        let quarters: u64 = if n[5] > 0 { ((n[5] + 89) / 90).to_u64() % 4 } else { 0 }
+        let (x, y) = (nearest(wide.to_f64() * by / 2.0), nearest(tall.to_f64() * by / 2.0))
+        if quarters % 2 == 1 { let had = x; x = y; y = had }
+        s.boxes.insert(s.items.len(), SchBox { set: true, x0: center.x - x, y0: center.y - y, x1: center.x + x, y1: center.y + y })
+        s.add(image_item(center, by, raw, (360 - quarters * 90) % 360))?
+        return
+    }
+    if k == "P" || k == "N" {
+        s.wires.push(GsLine { a, b, at: s.items.len() })
+        s.add("(wire (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?
+        let far = k == "P" && n[7] != 0
+        if k == "N" { s.meet(n[1], n[2]); s.meet(n[3], n[4]) } else if far { s.meet(n[3], n[4]) } else { s.meet(n[1], n[2]) }
+        if !row.text.is_empty() { s.add("(label ${kicad_sexpr.quote(row.text)} (at ${gs_xy(if far { b } else { a })} 0) (effects (font (size 0.635 0.635))))")? }
+        return
+    }
+    if k == "U" {
+        s.buses.push(GsLine { a, b, dir: n[6] })
+        s.add("(bus (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?
+        return
+    }
+    if k == "T" {
+        if n[5] == 0 { return }
+        let text = gs_bars(row.text)
+        let j = (try text.find("=")).ok() ?? text.len()
+        if j < text.len() { if n[6] == 1 { text = text[j + 1..text.len()].clone() } else if n[6] == 2 { text = text[0..j].clone() } }
+        let angle = ((n[7] % 360 + 405) % 360) / 90 * 90
+        let size = gs_size(std.num.max(n[4], 1))
+        let h = match n[8] / 3 { 1 => "", 2 => "right", _ => "left" }
+        let v = match n[8] % 3 { 1 => "", 2 => "top", _ => "bottom" }
+        s.add("(text ${kicad_sexpr.quote(text)} (at ${gs_xy(a)} $angle) (effects (font (size $size $size)) ${if h == "" && v == "" { "" } else { "(justify $h $v)" }}))")?
+        return
+    }
+    let j: u64 = if k == "V" { 5 } else if k == "A" { 7 } else { 6 }
+    let stroke = gs_stroke(n[j], n[j + 2])
+    let body = match k {
+        "curve" => "bezier (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}) (xy ${gs_xy(pt(n[10] * 254, (top - n[11]) * 254))}) (xy ${gs_xy(pt(n[12] * 254, (top - n[13]) * 254))})) (fill (type none))",
+        "L" => "polyline (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}))",
+        "B" => "rectangle (start ${gs_xy(pt(a.x, a.y - n[4] * 254))}) (end ${gs_xy(pt(a.x + n[3] * 254, a.y))}) ${gs_fill(n[11])}",
+        "V" => "circle (center ${gs_xy(a)}) (radius ${sch_mm(gs_radius(n[3]))}) ${gs_fill(n[10])}",
+        "A" => gs_arc(a, n),
+        _ => return,
+    }
+    s.add("($body $stroke)")?
+}
+
+/// KiCad has no circle without a width.
+fn gs_radius(v: i64) -> i64 { std.num.max(1i64, (if v < 0 { -v } else { v }) * 254) }
+
+/// Bus entries where a wire ends on a bus. KiCad looks where the ends were at first, but changes the wire as it is by then.
+fn GsSheet.enter_buses(mut s: GsSheet) fails { Broken } {
+    let ends: Vec<(kicad_plot.P, u64)> = []
+    for i in 0..s.wires.len() { ends.push((s.wires[i].a, i)); ends.push((s.wires[i].b, i)) }
+    for b in s.buses.clone() {
+        if b.a.x != b.b.x && b.a.y != b.b.y { continue }
+        let flat = b.a.y == b.b.y
+        for (p, i) in ends {
+            if !gs_on(p, GsLine { a: b.a, b: if flat { pt(b.b.x, b.a.y) } else { b.b } }) { continue }
+            let w = s.wires[i]
+            let other = if gs_same(w.a, p) { w.b } else { w.a }
+            let dx: i64 = if other.x < p.x { -25400 } else { 25400 }
+            let dy: i64 = if other.y < p.y { -25400 } else { 25400 }
+            if flat { dx = 25400 * (if b.dir != 0 { b.dir } else if p.x <= (b.a.x + b.b.x) / 2 { 1 } else { -1 }) }
+            else { dy = 25400 * (if b.dir != 0 { b.dir } else if p.y <= (b.a.y + b.b.y) / 2 { 1 } else { -1 }) }
+            let tip = pt(p.x + dx, p.y + dy)
+            if gs_same(w.a, p) { s.wires[i].a = tip } else { s.wires[i].b = tip }
+            if !s.before.contains(w.at) { s.before.insert(w.at, s.items[w.at].clone()) }
+            s.items[w.at] = gs_tree("(wire (pts (xy ${gs_xy(s.wires[i].a)}) (xy ${gs_xy(s.wires[i].b)})))")?
+            s.add("(bus_entry (at ${gs_xy(p)}) (size ${gs_xy(pt(dx, dy))}))")?
+        }
+    }
+}
+
+/// Junctions where three ends meet, or one lies on a wire.
+fn GsSheet.join(mut s: GsSheet, top: i64) fails { Broken } {
+    s.points.sort_by() { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let all = s.points.clone()
+    for (x, y) in all {
+        let p = pt(x * 254, (top - y) * 254)
+        let hit = (s.ends.lookup("$x $y") ?? 0) >= 3
+        if !hit { for w in s.wires { if !gs_same(p, w.a) && !gs_same(p, w.b) && gs_on(p, w) { hit = true; break } } }
+        if hit { s.add("(junction (at ${gs_xy(p)}))")? }
+    }
+}
+
+/// Makes the page large enough and moves everything to its middle. Then KiCad comes to the symbols in this order.
+fn GsSheet.fit(mut s: GsSheet, looks: Map<str, kicad_sexpr.Tree>) -> Vec<u64> fails { Broken } {
+    let ruler = SchMeasure.new()
+    let box = SchBox {}
+    let tree = kicad_plot.ItemOrder.new()
+    let rooms: Vec<(i64, SchBox)> = []
+    let symbols: Map<u64, u64> = Map.new()
+    for i in 0..s.items.len() {
+        let t = if s.items[i].is("symbol") { gs_with_number(s.items[i]) } else { s.items[i].clone() }
+        if t.is("symbol") { symbols.insert(i, symbols.len()) }
+        let key = t.value("lib_name", 0)
+        if key.is_empty() { key = t.value("lib_id", 0) }
+        let look: kicad_sexpr.Tree = if t.is("symbol") { looks.lookup(key) ?? .List([]) } else { .List([]) }
+        let (kind, room) = (12i64, SchBox {})
+        if s.boxes.lookup(i) is .Some(b) { box.merge(b); room = b }
+        else {
+            let own = ruler.leaf(t, look, key)
+            kind = own.0
+            room = own.1
+            if t.is("label") { box.merge(ruler.label(t, true)) }
+            else if t.is("polyline") {
+                // A drawn line is as wide as a wire where it says nothing itself.
+                let all = t.items()
+                all[0] = kicad_sexpr.atom("wire")
+                box.merge(ruler.item(.List(move all)))
+            } else { box.merge(ruler.item(t, look, key)) }
+        }
+        let was = if s.before.lookup(i) is .Some(b) { ruler.leaf(b, .List([]), "").1 } else { room }
+        if was.set { tree.add(kind, pt(was.x0, was.y0), pt(was.x1, was.y1), i) }
+        rooms.push((kind, room))
+    }
+    let w = std.num.max(11693, (box.wide() + 127) / 254 + 1500) * 254
+    let h = std.num.max(8268, (box.tall() + 127) / 254 + 1500) * 254
+    if box.wide() <= 0 || box.tall() <= 0 { s.add("(paper \"A4\")")?; return [] }
+    let delta = minus(pt(w / 2, h / 2), box.middle())
+    delta = pt(delta.x / 25400 * 25400, delta.y / 25400 * 25400)
+    for i in 0..s.items.len() { s.items[i] = gs_shift(s.items[i], delta) }
+    // KiCad takes each item out of its tree and puts it back where it is now.
+    for i in tree.items() {
+        let _ = tree.remove(i)
+        let (kind, e) = rooms[i]
+        tree.add(kind, pt(e.x0 + delta.x, e.y0 + delta.y), pt(e.x1 + delta.x, e.y1 + delta.y), i)
+    }
+    let out: Vec<u64> = []
+    for i in tree.items() { if symbols.lookup(i) is .Some(k) { out.push(k) } }
+    s.add(if w > 11693 * 254 || h > 8268 * 254 { "(paper \"User\" ${sch_mm(w)} ${sch_mm(h)})" } else { "(paper \"A4\")" })?
+    out
+}
+
+/// Reads the sheet at `path` and those below it. `paths` are the symbols the sheet above knew of.
+fn gs_read_sheet(path: str, lines: [str], paths: Map<str, str>, stack: Set<str>, file: str, nick: str, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
+    let (rows, comps, top) = gs_rows(path, lines)?
+    let g = GsShelf { paths: paths.clone(), read: Map.new(), facts: Map.new() }
+    let s = GsSheet { boxes: Map.new(), before: Map.new(), ends: Map.new() }
+    let next: u64 = 0
+    for i in 0..rows.len() + 1 {
+        while next < comps.len() && comps[next].after <= i { s.place(comps[next], path, stack, mut g, mut d, nick)?; next += 1 }
+        if i < rows.len() { s.draw(rows[i])? }
+    }
+    for t in s.ties { s.items.push(t.clone()) }
+    s.enter_buses()?
+    s.join(top)?
+    let order = s.fit(d.looks)?
+    let items = s.items.clone()
+    if file.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
+    else {
+        // The way to a sheet below is not known here: every place of it gets the reference that the part has.
+        for i in 0..items.len() { if items[i].is("symbol") { items[i] = gs_without(gs_with_number(items[i]), "instances") } }
+    }
+    if !d.sheets.any({ x => x.file == file }) { d.sheets.push(SchSheet { file: file.clone(), items, library_order: order }) }
+
+    let up = stack.clone()
+    up.insert(path.clone())
+    for (name, full) in s.below {
+        let raw = std.sys.Fs.read(full) catch { _ => fail broken("") }
+        let below = gs_lines(gs_text(raw)?)
+        let why = ""
+        if below.is_empty() { why = "File '$full' is empty." }
+        else {
+            // It looks for the highest point first, which can take for ever.
+            let _ = gs_top(below)?
+            let a = trax_words(below[0])
+            if a.len() < 2 || a[0] != "v" || (gs_long(a[1]).0 ?? 0) < 19700101 { why = "File '$full' is not a valid gEDA schematic." }
+        }
+        if why.is_empty() { gs_read_sheet(full, below, g.paths, up, name, nick, mut d)?; continue }
+        d.warnings.push("Failed to load sub-schematic '$full': $why")
+        if !d.sheets.any({ x => x.file == name }) { d.sheets.push(SchSheet { file: name.clone(), items: [gs_tree("(paper \"A4\")")?] }) }
+    }
+}
+
+/// Reads a gEDA or Lepton schematic at `path` for the project `stem`, with the symbols and sheets it names.
+pub fn read_sch_geda_file(path: str, data: [u8], stem: str = "geda") -> SchDesign needs { std.sys.Fs, std.sys.Env } fails { Broken } {
     let d = SchDesign.new()
-    let power_counter: i64 = 0
-    let slot_counter: i64 = 0
-    let stack: Set<str> = Set.new()
-    if !path.is_empty() { stack.insert(path.clone()) }
-    gs_read_sheet(path, s, sym_paths, mut sym_cache, mut d, mut power_counter, mut slot_counter, mut stack, "")?
+    gs_read_sheet(path, gs_lines(gs_text(data)?), gs_init_sym_lib(path), Set.new(), "", "$stem-geda-import", mut d)?
     d
 }
 
+/// The same for a sheet by itself, without any files; one that names some is refused.
 pub fn read_sch_geda(data: [u8]) -> SchDesign fails { Broken } {
-    // Pure in-memory entry point (embedded components + standalone wiring/graphics only)
-    let s = std.text.from_utf8_slice(data) ?? fail broken("")
-    let (rows, comps, top) = gs_rows(s)?
     let d = SchDesign.new()
-    let items: Vec<kicad_sexpr.Tree> = []
-    let wires: Vec<GsLine> = []
-    let buses: Vec<GsLine> = []
-    for c in comps {
-        if c.basename.starts_with("title-") { continue }
-        if !c.embedded { fail broken("") }
-        if gs_find_attr(c.attrs, "source") is .Some(sa) && sa.val.ends_with(".sch") { fail broken("") }
-        if gs_find_attr(c.attrs, "net").is_some() { fail broken("") }
-        let (sym_tree, _) = gs_build_sym(c.basename, c.sym_rows)?
-        let lid = "geda:${c.basename}"
-        if !d.looks.contains(lid) {
-            d.looks.insert(lid.clone(), sym_tree.clone())
-            d.parts.push(SchPart { library: "geda", name: c.basename.clone(), tree: sym_tree })
-        }
-        let pos = pt(c.x * 254, (top - c.y) * 254)
-        let ang = match c.angle { 90 => 90i64, 180 => 180i64, 270 => 270i64, _ => 0i64 }
-        let graphical = match gs_find_attr(c.attrs, "graphical") { .Some(a) => a.val == "1", .None => false }
-        let sym_items: Vec<kicad_sexpr.Tree> = [
-            kicad_sexpr.atom("symbol"),
-            kicad_sexpr.strings("lib_id", [lid]),
-            kicad_sexpr.atoms("at", [sch_mm(pos.x), sch_mm(pos.y), "$ang"]),
-        ]
-        if c.mirror { sym_items.push(kicad_sexpr.atoms("mirror", ["y"])) }
-        sym_items.push(kicad_sexpr.atoms("unit", ["1"]))
-        sym_items.push(kicad_sexpr.atoms("body_style", ["0"]))
-        sym_items.push(kicad_sexpr.atoms("exclude_from_sim", [if graphical { "yes" } else { "no" }]))
-        sym_items.push(kicad_sexpr.atoms("in_bom", [if graphical { "no" } else { "yes" }]))
-        sym_items.push(kicad_sexpr.atoms("on_board", [if graphical { "no" } else { "yes" }]))
-        sym_items.push(kicad_sexpr.atoms("dnp", ["no"]))
-        let inst_ref = ""
-        if gs_find_attr(c.attrs, "refdes") is .Some(ra) {
-            inst_ref = ra.val.clone()
-            let rp = pt(ra.x * 254, (top - ra.y) * 254)
-            let sz = sch_mm(std.num.max(ra.size, 1) * 2540)
-            let hide = if ra.vis { "" } else { " (hide yes)" }
-            sym_items.push(gs_tree("(property \"Reference\" ${kicad_sexpr.quote(gs_ref_prefix(ra.val))} (at ${gs_xy(rp)} 0) (effects (font (size $sz $sz))$hide))")?)
-        } else {
-            sym_items.push(gs_tree("(property \"Reference\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
-        }
-        if gs_find_attr(c.attrs, "value") is .Some(va) {
-            let vp = pt(va.x * 254, (top - va.y) * 254)
-            let sz = sch_mm(std.num.max(va.size, 1) * 2540)
-            let hide = if va.vis { "" } else { " (hide yes)" }
-            sym_items.push(gs_tree("(property \"Value\" ${kicad_sexpr.quote(va.val)} (at ${gs_xy(vp)} 0) (effects (font (size $sz $sz))$hide))")?)
-        } else {
-            sym_items.push(gs_tree("(property \"Value\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))))")?)
-        }
-        let fp = match gs_find_attr(c.attrs, "footprint") { .Some(a) => a.val, .None => "" }
-        sym_items.push(gs_tree("(property \"Footprint\" ${kicad_sexpr.quote(fp)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        let ds = match gs_find_attr(c.attrs, "documentation") { .Some(a) => a.val, .None => "" }
-        sym_items.push(gs_tree("(property \"Datasheet\" ${kicad_sexpr.quote(ds)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        sym_items.push(gs_tree("(property \"Description\" \"\" (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27)) (hide yes)))")?)
-        if !inst_ref.is_empty() {
-            sym_items.push(gs_tree("(instances (project \"\" (path \"/root\" (reference ${kicad_sexpr.quote(inst_ref)}) (unit 1))))")?)
-        }
-        items.push(.List(move sym_items))
-    }
-    for row in rows {
-        let n = row.n
-        let a = pt(n[1] * 254, (top - n[2]) * 254)
-        let b = pt(n[3] * 254, (top - n[4]) * 254)
-        let k = row.k
-        if k == "G" { fail broken("") }
-        if k == "P" || k == "N" {
-            let pin: i64 = if k == "N" { 0 } else if n[7] == 0 { 1 } else { 2 }
-            wires.push(GsLine { a, b, pin })
-            let at = if pin == 2 { b } else { a }
-            if !row.text.is_empty() { items.push(gs_tree("(label ${kicad_sexpr.quote(row.text)} (at ${gs_xy(at)} 0) (effects (font (size 0.635 0.635))))")?) }
-            continue
-        }
-        if k == "U" {
-            buses.push(GsLine { a, b, dir: n[6] })
-            items.push(gs_tree("(bus (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
-            continue
-        }
-        if k == "T" {
-            if n[5] == 0 { continue }
-            let text = gs_bars(row.text)
-            let j = (try text.find("=")).ok() ?? text.len()
-            if j < text.len() {
-                if n[6] == 1 { text = text[j + 1..text.len()].clone() } else if n[6] == 2 { text = text[0..j].clone() }
-            }
-            let angle = ((n[7] % 360 + 405) % 360) / 90 * 90
-            let size = sch_mm(std.num.max(n[4], 1) * 2540)
-            let h = match n[8] / 3 { 1 => "", 2 => "right", _ => "left" }
-            let v = match n[8] % 3 { 1 => "", 2 => "top", _ => "bottom" }
-            let just = if h == "" && v == "" { "" } else { "(justify $h $v)" }
-            items.push(gs_tree("(text ${kicad_sexpr.quote(text)} (at ${gs_xy(a)} $angle) (effects (font (size $size $size)) $just))")?)
-            continue
-        }
-        let j: u64 = if k == "V" { 5 } else if k == "A" { 7 } else { 6 }
-        let style = match n[j + 2] { 1 => "dot", 2 => "dash", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "default" }
-        let stroke = "(stroke (width ${sch_mm(n[j] * 254)}) (type $style))"
-        if k == "curve" {
-            let c = pt(n[10] * 254, (top - n[11]) * 254)
-            let end = pt(n[12] * 254, (top - n[13]) * 254)
-            items.push(gs_tree("(bezier (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}) (xy ${gs_xy(c)}) (xy ${gs_xy(end)})) $stroke (fill (type none)))")?)
-            continue
-        }
-        let fill = match n[j + 5] { 0 => "none", 1 => "outline", _ => fail broken("") }
-        let body = match k {
-            "L" => "polyline (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)}))",
-            "B" => "rectangle (start ${gs_xy(pt(a.x, a.y - n[4] * 254))}) (end ${gs_xy(pt(a.x + n[3] * 254, a.y))}) (fill (type $fill))",
-            "V" => "circle (center ${gs_xy(a)}) (radius ${sch_mm(n[3] * 254)}) (fill (type $fill))",
-            "A" => {
-                let base = pt(a.x + n[3] * 254, a.y)
-                let start = kicad_plot.spin_about(base, a, (n[4] + n[5]).to_f64())
-                let mid = kicad_plot.spin_about(base, a, n[4].to_f64() + n[5].to_f64() / 2.0)
-                let end = kicad_plot.spin_about(base, a, n[4].to_f64())
-                "arc (start ${gs_xy(start)}) (mid ${gs_xy(mid)}) (end ${gs_xy(end)}) (fill (type none))"
-            }
-            _ => fail broken(""),
-        }
-        items.push(gs_tree("($body $stroke)")?)
-    }
-    let seen: Set<str> = Set.new()
-    for l in wires {
-        for side in 1..3 {
-            if l.pin != 0 && l.pin != side.to_i64() { continue }
-            let p = if side == 1 { l.a } else { l.b }
-            if !seen.insert(gs_xy(p)) { continue }
-            let count: u64 = 0
-            for w in wires {
-                let first = w.a.x == p.x && w.a.y == p.y
-                let last = w.b.x == p.x && w.b.y == p.y
-                if first && w.pin != 2 { count += 1 }
-                if last && w.pin != 1 { count += 1 }
-                if !first && !last && gs_on(p, w) { count += 2 }
-                if count >= 3 { break }
-            }
-            if count >= 3 { items.push(gs_tree("(junction (at ${gs_xy(p)}))")?) }
-        }
-        let a = gs_tip(l.a, l.b, buses, mut items)?
-        let b = gs_tip(l.b, l.a, buses, mut items)?
-        items.push(gs_tree("(wire (pts (xy ${gs_xy(a)}) (xy ${gs_xy(b)})))")?)
-    }
-    gs_fit(mut items, d.looks, [])?
-    if !comps.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
-    d.sheets.push(SchSheet { file: "", items })
+    provide { std.sys.MemFs() } { gs_read_sheet("", gs_lines(gs_text(data)?), Map.new(), Set.new(), "", "geda", mut d)? }
     d
 }
