@@ -450,3 +450,37 @@ test "detach drops orphaned lazy child sheets while keeping shared children owne
         assert(!(kicad_doc.render(sshared) catch { _ => "" }).contains("DISCARDED"))
     }
 }
+
+test "discard_sheet drops only the targeted private lazy sheet while protecting shared and foreign sheets" {
+    provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let root_a = "/proj/a.kicad_sch"
+        let root_b = "/proj/b.kicad_sch"
+        let priv_a = "/proj/priv_a.kicad_sch"
+        let shared = "/proj/shared.kicad_sch"
+        let min_sch = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"11111111-1111-4111-8111-111111111111\"))\n"
+        let _ = try { std.sys.Fs.make_dir_all("/proj")? } catch { std.sys.IoError { .. } => () }
+        for p in [root_a.clone(), root_b.clone(), priv_a.clone(), shared.clone()] {
+            let _ = try { std.sys.write_text(p, min_sch)? } catch { std.sys.IoError { .. } => assert(false) }
+        }
+        let s = embedded("human")
+        let sa = kicad_doc.open_owned(min_sch.clone()) catch { _ => { assert(false); return } }
+        let sb = kicad_doc.open_owned(min_sch.clone()) catch { _ => { assert(false); return } }
+        let (saved_a, saved_b): (u64, u64) = (0, 0)
+        assert(attach(mut s, root_a, mut sa, mut saved_a).is_ok())
+        assert(attach(mut s, root_b, mut sb, mut saved_b).is_ok())
+
+        let idx_priv = sheet_document(mut s, 0, priv_a) catch { _ => 999 }
+        let idx_sh_a = sheet_document(mut s, 0, shared) catch { _ => 999 }
+        let idx_sh_b = sheet_document(mut s, 1, shared) catch { _ => 999 }
+        assert(idx_priv == 2 && idx_sh_a == 3 && idx_sh_b == 3)
+
+        // Foreign root B cannot discard A's private child.
+        discard_sheet(mut s, root_b, priv_a)
+        assert(s.docs.len() == 4)
+        // Root A discards priv_a: priv_a is dropped while shared stays alive for attached B.
+        discard_sheet(mut s, root_a, priv_a)
+        discard_sheet(mut s, root_a, shared)
+        assert(s.docs.len() == 3)
+        assert(s.docs[2].path == shared)
+    }
+}

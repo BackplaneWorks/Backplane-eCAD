@@ -106,6 +106,21 @@ pub fn c_ipc_discard_lazy(server: u64, path: [u8]) -> i32 {
     OK
 }
 
+@export("kb_ipc_discard_sheet")
+pub fn c_ipc_discard_sheet(server: u64, root: [u8], sheet: [u8]) -> i32 {
+    let .Some(root_name) = utf8(root) else { return E_UTF8 }
+    let .Some(sheet_name) = utf8(sheet) else { return E_UTF8 }
+    let held = match std.hot.try_box_lease<Desk>(server, DESK_KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, desk) = move held
+    kicad_ipc.discard_sheet(mut desk.server, root_name, sheet_name)
+    std.hot.box_restore(move lease, move desk)
+    OK
+}
+
 /// Answer one kiapi.common.ApiRequest, v1 or v2. Fetch the ApiResponse with
 /// kb_ipc_reply(`reply`), `len` bytes. When `retry_ms` is not 0 there is no
 /// reply: the request waits for a change. Send it again after any other

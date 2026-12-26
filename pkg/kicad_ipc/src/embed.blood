@@ -194,6 +194,43 @@ pub fn discard_lazy(mut s: Server, root_path: str) {
     }
 }
 
+/// Explicitly discard one server-owned lazy sheet (`sheet_path`) on behalf of `root_path`.
+/// Never touches host-attached documents, never drops a sheet whose `lazy_owners` does not
+/// include `root_path` (when `root_path` is non-empty), and preserves the sheet if another
+/// currently host-attached owner remains.
+pub fn discard_sheet(mut s: Server, root_path: str, sheet_path: str) {
+    let sheet_norm = normalize_path(file_path(sheet_path))
+    if sheet_norm.is_empty() { return }
+    let root_norm = if root_path.is_empty() { "" } else { normalize_path(file_path(root_path)) }
+    let attached: Set<str> = Set.new()
+    for d in s.docs {
+        if d.src.text.is_empty() && d.kind == DOC_SCH {
+            let p = normalize_path(d.path)
+            if p != root_norm { let _ = attached.insert(p) }
+        }
+    }
+    let drop_ids: Set<str> = Set.new()
+    for i in 0..s.docs.len() {
+        if !s.docs[i].src.text.is_empty()
+            && s.docs[i].lazy_owned
+            && normalize_path(s.docs[i].path) == sheet_norm
+            && (root_norm.is_empty() || s.docs[i].lazy_owners.contains(root_norm))
+        {
+            let kept: Vec<str> = []
+            for o in s.docs[i].lazy_owners {
+                if o != root_norm && attached.contains(o) { kept.push(o.clone()) }
+            }
+            s.docs[i].lazy_owners = move kept
+            if s.docs[i].lazy_owners.is_empty() {
+                let _ = drop_ids.insert(s.docs[i].id.clone())
+            }
+        }
+    }
+    if !drop_ids.is_empty() {
+        s.docs.retain { d => !drop_ids.contains(d.id) }
+    }
+}
+
 /// Whether a request works only on what it carries. Route previews do, and may
 /// take long: answer them with `handle_apart`, lending nothing.
 pub fn apart(req: [u8]) -> bool {

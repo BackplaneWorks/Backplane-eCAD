@@ -314,6 +314,30 @@ pub(crate) fn discard_lazy_children(root_path: &Path) -> Result<(), String> {
     status("discard lazy children", code)
 }
 
+/// Explicitly discard one server-owned lazy sheet (`sheet_path`) on behalf of `root_path`
+/// (never touches host-attached docs, foreign roots' sheets, or shared sheets owned by another
+/// currently host-attached root).
+pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let root_canon = if root_path.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        canonical_path(root_path).unwrap_or_else(|_| root_path.to_path_buf())
+    };
+    let sheet_canon = canonical_path(sheet_path).unwrap_or_else(|_| sheet_path.to_path_buf());
+    let (Some(r), Some(s)) = (root_canon.to_str(), sheet_canon.to_str()) else {
+        return Ok(());
+    };
+    let a = library()?;
+    let Some(code) = (unsafe { a.ipc_discard_sheet(server, r.as_ptr(), r.len(), s.as_ptr(), s.len()) }) else {
+        return Err("engine does not support kb_ipc_discard_sheet".into());
+    };
+    status("discard lazy sheet", code)
+}
+
 /// Save an engine-only modified document under the caller's turn.
 pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
     if kind_word == "sch" {

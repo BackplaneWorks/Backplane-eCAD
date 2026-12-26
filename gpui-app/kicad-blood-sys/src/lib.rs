@@ -12,6 +12,20 @@ impl Blood {
             unsafe { self.__library.get(b"kb_ipc_discard_lazy\0").ok()? };
         Some(unsafe { f(server, path, len) })
     }
+    /// Optional FFI entrypoint (`kb_ipc_discard_sheet`) introduced after `6c161c3f`.
+    /// Drops one exact server-owned lazy sheet on behalf of `root` if no other attached owner remains.
+    pub unsafe fn ipc_discard_sheet(
+        &self,
+        server: u64,
+        root: *const u8,
+        root_len: usize,
+        sheet: *const u8,
+        sheet_len: usize,
+    ) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *const u8, usize, *const u8, usize) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_discard_sheet\0").ok()? };
+        Some(unsafe { f(server, root, root_len, sheet, sheet_len) })
+    }
 }
 
 use std::{
