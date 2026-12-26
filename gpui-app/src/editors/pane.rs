@@ -982,8 +982,23 @@ impl Sheet {
     }
     /// The missing connections, without those that end on something being carried.
     fn show_unrouted(&mut self, moving: HashSet<[u64; 2]>) {
-        let still = |line: &&[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
-        self.scene.airwires = self.unrouted.iter().flat_map(|u| u.lines.iter().filter(still).copied()).collect();
+        let still = |line: &[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
+        let (mut lines, mut meta) = (Vec::new(), Vec::new());
+        for u in &self.unrouted {
+            for (i, line) in u.lines.iter().enumerate() {
+                if still(line) {
+                    lines.push(*line);
+                    meta.push(
+                        u.meta
+                            .get(i)
+                            .copied()
+                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2] }),
+                    );
+                }
+            }
+        }
+        self.scene.airwires = lines.into();
+        self.scene.airwire_meta = meta.into();
     }
     /// The nets being drawn stand out until they are done. Then what stood out before does again.
     fn light_drawn_nets(&mut self) -> Result<(), String> {
@@ -5787,32 +5802,55 @@ impl KicadBloodPane {
                     return Err("Ratsnest mode is only in the board editor".into());
                 }
                 let sheet = self.sheet()?;
-                let next = if sheet.scene.veiled & canvas::class::RATSNEST != 0 {
-                    canvas::RatsnestMode::All
-                } else {
-                    sheet.scene.ratsnest_mode.cycle()
-                };
-                sheet.scene.ratsnest_mode = next;
-                let show_global = next != canvas::RatsnestMode::None;
-                if show_global {
+                let (show_global, label) = if sheet.scene.veiled & canvas::class::RATSNEST != 0 {
                     sheet.scene.veiled &= !canvas::class::RATSNEST;
+                    sheet.scene.ratsnest_mode = canvas::RatsnestMode::All;
+                    (true, canvas::RatsnestMode::All.label())
+                } else if sheet.scene.ratsnest_mode == canvas::RatsnestMode::All {
+                    sheet.scene.ratsnest_mode = canvas::RatsnestMode::Visible;
+                    (true, canvas::RatsnestMode::Visible.label())
                 } else {
+                    // Retain Visible when cycled off (pcb_control.cpp:454-464) so showRatsnest restores Visible.
                     sheet.scene.veiled |= canvas::class::RATSNEST;
-                }
+                    (false, "Off")
+                };
                 if let Some(obj) = self.ui.layers.objects.iter_mut().find(|o| o.name == "Ratsnest") {
                     obj.visible = show_global;
                 }
-                self.message = Some(format!("Ratsnest: {}", next.label()));
+                self.message = Some(format!("Ratsnest: {label}"));
             }
             LocalRatsnestTool => {
                 if self.mode() != EditorMode::Pcb {
                     return Err("Local ratsnest is only in the board editor".into());
                 }
                 let sheet = self.sheet()?;
-                sheet.scene.local_ratsnest = !sheet.scene.local_ratsnest;
-                self.message = Some(
-                    if sheet.scene.local_ratsnest { "Local ratsnest: on" } else { "Local ratsnest: off" }.into(),
-                );
+                if sheet.tools.selection.is_empty() {
+                    if !sheet.scene.local_ratsnest_ids.is_empty() {
+                        sheet.scene.local_ratsnest_ids.clear();
+                        self.message = Some("Local ratsnest: cleared".into());
+                    } else {
+                        self.message = Some("Select items to toggle local ratsnest".into());
+                    }
+                } else {
+                    let targets: Vec<u64> = sheet
+                        .tools
+                        .selection
+                        .iter()
+                        .map(|&id| sheet.doc.owner(id).unwrap_or(id))
+                        .collect();
+                    let all_toggled = targets.iter().all(|id| sheet.scene.local_ratsnest_ids.contains(id));
+                    if all_toggled {
+                        for id in &targets {
+                            sheet.scene.local_ratsnest_ids.remove(id);
+                        }
+                        self.message = Some("Local ratsnest: toggled off for selection".into());
+                    } else {
+                        for id in targets {
+                            sheet.scene.local_ratsnest_ids.insert(id);
+                        }
+                        self.message = Some("Local ratsnest: toggled on for selection".into());
+                    }
+                }
             }
             ToggleCursor => {
                 let sheet = self.sheet()?;

@@ -1,6 +1,6 @@
 //! What is still to be connected on a board, net by net, and where a route or a carried part is
 //! heading. Only nets whose copper changed are worked out again after an edit.
-use super::review::{Copper, join, pieces};
+use super::review::{Copper, join_with_ids, pieces};
 use super::*;
 use std::collections::HashSet;
 
@@ -17,6 +17,7 @@ pub struct RouteTarget {
 pub struct Unrouted {
     pub net: String,
     pub lines: Vec<[XY; 2]>,
+    pub meta: Vec<crate::canvas::AirwireMeta>,
 }
 /// A net of some carried items: the ends that move, and those that stay.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -25,8 +26,8 @@ pub struct Loose {
     pub here: Vec<XY>,
     pub there: Vec<XY>,
 }
-/// By net, a digest of its copper and the lines found for it.
-pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>)>;
+/// By net, a digest of its copper, the lines found for it, and per-endpoint copper/owner metadata.
+pub(super) type Known = HashMap<String, (u64, Vec<[XY; 2]>, Vec<crate::canvas::AirwireMeta>)>;
 
 struct Digest(u64);
 impl Digest {
@@ -71,10 +72,11 @@ impl Doc {
         self.each_copper(|net, item, _, t| {
             let d = digests.entry(net).or_insert(Digest(0));
             d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
+            d.add(item.id);
             d.shape(&item.shape);
         })?;
         let mut known: Known = HashMap::with_capacity(digests.len());
-        let mut changed: HashMap<&str, Vec<Copper>> = HashMap::new();
+        let mut changed: HashMap<&str, Vec<(Copper, u64, i32)>> = HashMap::new();
         for (net, d) in &digests {
             match self.airwires.get(*net) {
                 Some(old) if old.0 == d.0 => drop(known.insert((*net).into(), old.clone())),
@@ -84,32 +86,59 @@ impl Doc {
         if !changed.is_empty() {
             self.each_copper(|net, item, owner, t| {
                 if let Some(copper) = changed.get_mut(net) {
-                    copper.push(Copper::new(item, owner, t.kind));
+                    copper.push((Copper::new(item, owner, t.kind), item.id, item.layer));
                 }
             })?;
             // The largest first, so that no thread is left alone with it.
-            let mut work: Vec<(&str, Vec<Copper>)> = changed.into_iter().collect();
+            let mut work: Vec<(&str, Vec<(Copper, u64, i32)>)> = changed.into_iter().collect();
             work.sort_by_key(|w| w.1.len());
             let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16));
             let work = std::sync::Mutex::new(work);
             let found = std::sync::Mutex::new(vec![]);
             let run = || loop {
-                let Some((net, copper)) = work.lock().unwrap().pop() else { break };
-                let lines = join(pieces(&copper).into_iter().map(|p| p.1).collect());
-                found.lock().unwrap().push((net, lines));
+                let Some((net, entries)) = work.lock().unwrap().pop() else { break };
+                let copper: Vec<Copper> = entries.iter().map(|(c, _, _)| c.clone()).collect();
+                let raw_pieces = pieces(&copper);
+                // Keep per-island endpoint metadata separate so two disconnected islands at
+                // identical XY (e.g. F.Cu and B.Cu SMD pads without a via) never merge layers.
+                let mut island_maps: Vec<HashMap<[u64; 2], (u64, u64)>> = Vec::with_capacity(raw_pieces.len());
+                let mut groups: Vec<Vec<XY>> = Vec::with_capacity(raw_pieces.len());
+                for (members, ends) in raw_pieces {
+                    let mut map: HashMap<[u64; 2], (u64, u64)> = HashMap::new();
+                    for idx in members {
+                        let (c, item_id, layer) = &entries[idx];
+                        let bit = if (0..64).contains(layer) { 1u64 << *layer } else { 0 };
+                        for pt in c.ends() {
+                            let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id));
+                            e.0 |= bit;
+                        }
+                    }
+                    island_maps.push(map);
+                    groups.push(ends);
+                }
+                let joined = join_with_ids(groups);
+                let mut lines = Vec::with_capacity(joined.len());
+                let mut meta = Vec::with_capacity(joined.len());
+                for ([a, b], [ia, ib]) in joined {
+                    lines.push([a, b]);
+                    let (la, oa) = island_maps[ia].get(&a.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0));
+                    let (lb, ob) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0));
+                    meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob] });
+                }
+                found.lock().unwrap().push((net, lines, meta));
             };
             std::thread::scope(|s| {
                 (1..threads).for_each(|_| drop(s.spawn(run)));
                 run();
             });
-            for (net, lines) in found.into_inner().unwrap() {
-                known.insert(net.into(), (digests[net].0, lines));
+            for (net, lines, meta) in found.into_inner().unwrap() {
+                known.insert(net.into(), (digests[net].0, lines, meta));
             }
         }
         let mut out: Vec<Unrouted> = known
             .iter()
             .filter(|(_, k)| !k.1.is_empty())
-            .map(|(net, k)| Unrouted { net: net.clone(), lines: k.1.clone() })
+            .map(|(net, k)| Unrouted { net: net.clone(), lines: k.1.clone(), meta: k.2.clone() })
             .collect();
         out.sort_by(|a, b| a.net.cmp(&b.net));
         self.airwires = known;
@@ -348,3 +377,30 @@ impl Doc {
 #[cfg(test)]
 #[path = "ratsnest_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    #[test]
+    fn three_coincident_islands_keep_all_distinct_owners_and_layers() {
+        let pt = [10.0, 20.0];
+        let k = pt.map(f64::to_bits);
+        let island_maps = [
+            HashMap::from([(k, (1u64 << 0, 101u64))]), // F.Cu
+            HashMap::from([(k, (1u64 << 1, 202u64))]), // In1.Cu
+            HashMap::from([(k, (1u64 << 2, 303u64))]), // B.Cu
+        ];
+        let joined = join_with_ids(vec![vec![pt], vec![pt], vec![pt]]);
+        assert_eq!(joined.len(), 2);
+        let mut seen_owners = HashSet::new();
+        for ([a, b], [ia, ib]) in joined {
+            assert_ne!(ia, ib);
+            let (la, oa) = island_maps[ia][&a.map(f64::to_bits)];
+            let (lb, ob) = island_maps[ib][&b.map(f64::to_bits)];
+            assert_ne!(la, lb);
+            seen_owners.insert(oa);
+            seen_owners.insert(ob);
+        }
+        assert_eq!(seen_owners, HashSet::from([101, 202, 303]));
+    }
+}

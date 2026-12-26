@@ -644,38 +644,50 @@ pub(super) fn pieces(copper: &[Copper]) -> Vec<(Vec<usize>, Vec<XY>)> {
     groups.into_values().collect()
 }
 
-pub(super) fn join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
-    // One order whatever the hashing, largest first.
-    left.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0][0].total_cmp(&b[0][0])).then(a[0][1].total_cmp(&b[0][1])));
+pub(super) fn join(left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
+    join_with_ids(left).into_iter().map(|(line, _)| line).collect()
+}
+
+/// Like `join`, also returning the original `[source_island, target_island]` indices for each edge.
+pub(super) fn join_with_ids(left: Vec<Vec<XY>>) -> Vec<([XY; 2], [usize; 2])> {
     if left.len() < 2 {
         return vec![];
     }
-    if left.len() > 32 || left.iter().map(Vec::len).sum::<usize>() > 512 {
-        return indexed_join(left);
+    let mut tagged: Vec<(usize, Vec<XY>)> = left.into_iter().enumerate().collect();
+    // One order whatever the hashing, largest first.
+    tagged.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then(a.1[0][0].total_cmp(&b.1[0][0]))
+            .then(a.1[0][1].total_cmp(&b.1[0][1]))
+    });
+    if tagged.len() > 32 || tagged.iter().map(|(_, v)| v.len()).sum::<usize>() > 512 {
+        return indexed_join(tagged);
     }
-    scan_join(left)
+    scan_join(tagged)
 }
 
-fn scan_join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
+fn scan_join(mut left: Vec<(usize, Vec<XY>)>) -> Vec<([XY; 2], [usize; 2])> {
     let mut lines = vec![];
-    let nearest = |from: &[XY], to: &[XY], best: &mut (f64, [XY; 2])| {
+    let nearest = |(fi, from): (usize, &[XY]), (ti, to): (usize, &[XY]), best: &mut (f64, [XY; 2], [usize; 2])| {
         for a in from {
             for b in to {
                 let d = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
                 if d < best.0 {
-                    *best = (d, [*a, *b]);
+                    *best = (d, [*a, *b], [fi, ti]);
                 }
             }
         }
     };
     let mut newest = left.remove(0);
-    let mut reach = vec![(f64::INFINITY, [[0.; 2]; 2]); left.len()];
+    let mut reach = vec![(f64::INFINITY, [[0.; 2]; 2], [0usize; 2]); left.len()];
     while !left.is_empty() {
-        for (group, best) in left.iter().zip(&mut reach) {
-            nearest(&newest, group, best);
+        for ((ti, group), best) in left.iter().zip(&mut reach) {
+            nearest((newest.0, &newest.1), (*ti, group), best);
         }
         let next = (0..left.len()).min_by(|&a, &b| reach[a].0.total_cmp(&reach[b].0)).unwrap();
-        lines.push(reach.remove(next).1);
+        let (_, edge, pair) = reach.remove(next);
+        lines.push((edge, pair));
         newest = left.remove(next);
     }
     lines
@@ -684,9 +696,11 @@ fn scan_join(mut left: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
 /// Prim's algorithm with one candidate per connected endpoint. Removing an
 /// island can only increase the distance to the nearest remaining endpoint.
 /// Refresh stale candidates only when they reach the front of the queue.
-fn indexed_join(mut groups: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
+fn indexed_join(tagged: Vec<(usize, Vec<XY>)>) -> Vec<([XY; 2], [usize; 2])> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
+
+    let (orig, mut groups): (Vec<usize>, Vec<Vec<XY>>) = tagged.into_iter().unzip();
 
     // Median-split k-d tree. Each node counts points still available below
     // it, including itself, to skip completely connected subtrees.
@@ -772,7 +786,7 @@ fn indexed_join(mut groups: Vec<Vec<XY>>) -> Vec<[XY; 2]> {
                 queue.push(nearest(rank, a));
                 continue;
             }
-            lines.push([groups[order[rank]][a], groups[target][b]]);
+            lines.push(([groups[order[rank]][a], groups[target][b]], [orig[order[rank]], orig[target]]));
             order.push(target);
             // The popped endpoint is still a source. Queue its old distance
             // as a lower bound until the new target has been removed.
@@ -800,7 +814,8 @@ mod tests {
                     [(k % 29) as f64, ((k * 5) % 31) as f64]
                 }).collect()
             }).collect();
-            assert_eq!(indexed_join(groups.clone()), scan_join(groups));
+            let tagged: Vec<_> = groups.into_iter().enumerate().collect();
+            assert_eq!(indexed_join(tagged.clone()), scan_join(tagged));
         }
     }
 

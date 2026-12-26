@@ -18,27 +18,25 @@ mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
 
-/// Ratsnest visibility mode (`pcbnew.Control.ratsnestModeCycle`).
+/// Per-endpoint copper layer bitmask and owning item ID for one ratsnest airwire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AirwireMeta {
+    pub layers: [u64; 2],
+    pub owners: [u64; 2],
+}
+
+/// Ratsnest layer filter (`pcbnew.Control.ratsnestModeCycle`); global on/off is `class::RATSNEST` veil.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RatsnestMode {
     #[default]
     All,
     Visible,
-    None,
 }
 impl RatsnestMode {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::All => Self::Visible,
-            Self::Visible => Self::None,
-            Self::None => Self::All,
-        }
-    }
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All layers",
             Self::Visible => "Visible layers",
-            Self::None => "Off",
         }
     }
 }
@@ -282,6 +280,8 @@ pub struct Scene {
     pub veiled: u16,
     /// Connections still to be made.
     pub airwires: Arc<[[XY; 2]]>,
+    /// Per-endpoint copper layer bitmasks and owner IDs parallel to `airwires`.
+    pub airwire_meta: Arc<[AirwireMeta]>,
     /// Where a route or a carried part is heading.
     pub guides: Vec<[XY; 2]>,
     /// Shapes of what can be picked by itself though it is drawn as a part of something: by place, its own number.
@@ -314,10 +314,10 @@ pub struct Scene {
     pub layer_alpha: HashMap<i32, u8>,
     /// Draw PCB ratsnest airwires as curved lines (`pcbnew.Control.ratsnestLineMode`).
     pub curved_ratsnest: bool,
-    /// Three-state ratsnest display mode (`pcbnew.Control.ratsnestModeCycle`).
+    /// Ratsnest layer filter (`All` or `Visible`); global on/off is `class::RATSNEST` veil.
     pub ratsnest_mode: RatsnestMode,
-    /// Show ratsnest only for selected items (`pcbnew.Control.localRatsnestTool`).
-    pub local_ratsnest: bool,
+    /// Item IDs whose ratsnest visibility is inverted from global (`pcbnew.Control.localRatsnestTool`).
+    pub local_ratsnest_ids: HashSet<u64>,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]

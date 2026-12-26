@@ -866,10 +866,10 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         }
     }
     if scene.review.is_none() {
-        let show_local = scene.local_ratsnest && !scene.selected.is_empty();
-        let show_global = scene.veiled & super::class::RATSNEST == 0 && scene.ratsnest_mode != super::RatsnestMode::None;
-        let show_guides = scene.veiled & super::class::RATSNEST == 0 && !scene.guides.is_empty();
-        if show_local || show_global || show_guides {
+        let show_global = scene.veiled & super::class::RATSNEST == 0;
+        let has_local = !scene.local_ratsnest_ids.is_empty();
+        let show_guides = show_global && !scene.guides.is_empty();
+        if show_global || has_local || show_guides {
             let across = width;
             let mut wire = |[a, b]: [XY; 2], color, width, curved| {
                 if curved {
@@ -889,46 +889,22 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                     }
                 }
             };
-            if show_local {
-                let sel_boxes: Vec<Rect> = scene
-                    .items
-                    .iter()
-                    .zip(scene.boxes.iter())
-                    .filter(|(item, _)| scene.selected.contains(&item.id))
-                    .map(|(_, b)| *b)
-                    .collect();
-                let touches_sel = |p: XY| {
-                    sel_boxes
-                        .iter()
-                        .any(|&[l, u, r, d]| p[0] >= l - 0.05 && p[0] <= r + 0.05 && p[1] >= u - 0.05 && p[1] <= d + 0.05)
-                };
-                for &w in scene.airwires.iter() {
-                    if touches_sel(w[0]) || touches_sel(w[1]) {
+            if show_global || has_local {
+                let vis_mask = visible_copper_mask(scene);
+                let visible_only = scene.ratsnest_mode == super::RatsnestMode::Visible;
+                for (i, &w) in scene.airwires.iter().enumerate() {
+                    let meta = scene
+                        .airwire_meta
+                        .get(i)
+                        .copied()
+                        .unwrap_or(super::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2] });
+                    let visible_ok = !visible_only
+                        || (meta.layers[0] & vis_mask != 0 && meta.layers[1] & vis_mask != 0);
+                    let toggled = has_local
+                        && meta.owners.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id));
+                    if visible_ok && (show_global ^ toggled) {
                         wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
                     }
-                }
-            } else if show_global {
-                let filter_visible = scene.ratsnest_mode == super::RatsnestMode::Visible && !scene.hidden.is_empty();
-                if filter_visible {
-                    let vis_boxes: Vec<Rect> = scene
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, item)| item.layer >= 0 && scene.shows(*i))
-                        .map(|(i, _)| scene.boxes[i])
-                        .collect();
-                    let touches_vis = |p: XY| {
-                        vis_boxes
-                            .iter()
-                            .any(|&[l, u, r, d]| p[0] >= l - 0.05 && p[0] <= r + 0.05 && p[1] >= u - 0.05 && p[1] <= d + 0.05)
-                    };
-                    for &w in scene.airwires.iter() {
-                        if touches_vis(w[0]) || touches_vis(w[1]) {
-                            wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
-                        }
-                    }
-                } else {
-                    scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2, scene.curved_ratsnest));
                 }
             }
             if show_guides {
@@ -1197,6 +1173,24 @@ impl Batch {
             });
         }
     }
+}
+
+/// Bitmask of copper layers currently visible (honouring both `scene.hidden` and `HighContrastMode::Hidden`).
+fn visible_copper_mask(scene: &Scene) -> u64 {
+    let mut mask = if scene.high_contrast == super::HighContrastMode::Hidden {
+        match scene.active_layer {
+            Some(a) if (0..64).contains(&a) => 1u64 << a,
+            _ => u64::MAX,
+        }
+    } else {
+        u64::MAX
+    };
+    for &h in &scene.hidden {
+        if (0..64).contains(&h) {
+            mask &= !(1u64 << h);
+        }
+    }
+    mask
 }
 
 /// KiCad `ratsnest_view_item.cpp`: compute control = midpoint + 0.1 * perpendicular in board space
@@ -2131,16 +2125,16 @@ fn sketch_modes_and_layer_alpha_stepping() {
 
 #[test]
 fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
-    use super::{Item, RatsnestMode};
-    assert_eq!(RatsnestMode::All.cycle(), RatsnestMode::Visible);
-    assert_eq!(RatsnestMode::Visible.cycle(), RatsnestMode::None);
-    assert_eq!(RatsnestMode::None.cycle(), RatsnestMode::All);
-
+    use super::{AirwireMeta, HighContrastMode, Item, RatsnestMode, class};
     let mut scene = Scene::new(vec![
-        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Circle([10., 10.], 1., 0.) },
-        Item { id: 2, layer: 2, color: 0x3464c8ff, shape: Shape::Circle([30., 10.], 1., 0.) },
+        // Surrounding visible Edge.Cuts outline (layer 44) must never keep hidden-copper airwires visible.
+        Item { id: 99, layer: 44, color: 0xffffffff, shape: Shape::Rect([25., 10.], [60., 30.], 0., 0.) },
     ]);
-    scene.airwires = std::sync::Arc::from([[[10., 10.], [20., 10.]], [[30., 10.], [40., 10.]]]);
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] }, // F.Cu <-> B.Cu
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [3, 4] }, // F.Cu <-> F.Cu
+    ]);
     let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
     let count_wires = |s: &Scene| {
         let mut batch = Batch::default();
@@ -2148,21 +2142,48 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
         batch.flush();
         batch.paths.iter().filter(|(_, c)| *c == 0xe6fbffd8).count()
     };
-    assert!(count_wires(&scene) > 0);
-    // RatsnestMode::None hides global ratsnest.
-    scene.ratsnest_mode = RatsnestMode::None;
-    assert_eq!(count_wires(&scene), 0);
-    // Local ratsnest shows airwires touching selected item even when global ratsnest is None.
-    scene.local_ratsnest = true;
-    scene.selected.insert(1);
-    assert_eq!(count_wires(&scene), 1);
-    // RatsnestMode::Visible filters out airwires on hidden layers.
-    scene.local_ratsnest = false;
-    scene.selected.clear();
+    assert_eq!(count_wires(&scene), 1); // Both airwires batched into 1 same-color path.
+    // Hide only layer 2 in Visible mode: (10,10)->(30,10) drops out while (40,10)->(50,10) stays.
     scene.ratsnest_mode = RatsnestMode::Visible;
-    scene.hidden.insert(0);
     scene.hidden.insert(2);
+    assert_eq!(count_wires(&scene), 1);
+    // Hide layer 0 too: both drop out even with visible Edge.Cuts rectangle surrounding them.
+    scene.hidden.insert(0);
     assert_eq!(count_wires(&scene), 0);
+    // HighContrast::Hidden with active_layer=0 and no manually hidden layers filters out layer-2 wire.
+    scene.hidden.clear();
+    scene.high_contrast = HighContrastMode::Hidden;
+    scene.active_layer = Some(0);
+    // Remove the F.Cu<->F.Cu wire to check F.Cu<->B.Cu alone drops out under HighContrast::Hidden.
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] }]);
+    assert_eq!(count_wires(&scene), 0);
+    // Local ratsnest: on global All, toggling owner 1 hides edge [1,2] while keeping unrelated [3,4].
+    scene.high_contrast = HighContrastMode::Normal;
+    scene.ratsnest_mode = RatsnestMode::All;
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
+    scene.airwire_meta = std::sync::Arc::from([
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] },
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [3, 4] },
+    ]);
+    scene.local_ratsnest_ids.insert(1);
+    assert_eq!(count_wires(&scene), 1); // [3,4] still shown!
+    scene.local_ratsnest_ids.insert(3);
+    assert_eq!(count_wires(&scene), 0); // Both hidden!
+    // When global ratsnest is veiled (off), toggling owner 1 shows ONLY [1,2].
+    scene.veiled |= class::RATSNEST;
+    scene.local_ratsnest_ids.clear();
+    assert_eq!(count_wires(&scene), 0);
+    // Visibility gate applies after XOR (p1798298310): toggling owner 1 with B.Cu hidden in Visible
+    // must NOT draw the hidden F.Cu->B.Cu edge whether global ratsnest is on or off.
+    scene.ratsnest_mode = RatsnestMode::Visible;
+    scene.hidden.insert(2);
+    scene.veiled &= !class::RATSNEST;
+    scene.local_ratsnest_ids.clear();
+    scene.local_ratsnest_ids.insert(1);
+    assert_eq!(count_wires(&scene), 1); // Only [3,4] (F.Cu<->F.Cu) draws, not hidden [1,2].
+    scene.veiled |= class::RATSNEST;
+    assert_eq!(count_wires(&scene), 0); // Global off + owner 1 toggled still hidden by Visible gate.
 }
 
 #[test]
