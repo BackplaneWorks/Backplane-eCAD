@@ -42,6 +42,18 @@ enum Drag {
     Grip { grip: Grip, to: Option<XY> },
 }
 
+impl Drag {
+    /// Which change it makes. Where it has come to by now is still the same one, and what only looks or
+    /// selects makes none.
+    fn begun(&self) -> Option<(Option<XY>, Option<Grip>)> {
+        match self {
+            Drag::Move { from, .. } => Some((Some(*from), None)),
+            Drag::Grip { grip, .. } => Some((None, Some(*grip))),
+            Drag::Pan(_) | Drag::Marquee { .. } => None,
+        }
+    }
+}
+
 /// What a value being typed belongs to.
 #[derive(Clone, PartialEq)]
 enum Target {
@@ -254,12 +266,7 @@ impl LibraryEditor {
     /// What rereading the file would lose, to tell whether the person went on since.
     pub(crate) fn work(&self) -> impl PartialEq + use<> {
         let form = |f: &[Field]| f.iter().map(|f| f.value.clone()).collect::<Vec<_>>();
-        // Where a drag has come to by now is still the same drag.
-        let drag = match &self.drag {
-            Some(Drag::Move { from, .. }) => Some((Some(*from), self.selected.clone())),
-            Some(Drag::Grip { .. }) => Some((None, self.selected.clone())),
-            Some(Drag::Pan(_) | Drag::Marquee { .. }) | None => None,
-        };
+        let drag = self.drag.as_ref().and_then(Drag::begun).map(|d| (d, self.selected.clone()));
         // Looking at another part loses nothing by itself.
         let begun = self.editing.is_some() || !self.points.is_empty() || drag.is_some();
         (
@@ -2447,6 +2454,18 @@ mod peer_sync_tests {
         ] {
             assert!(one.draft() != other.draft());
         }
+    }
+
+    #[test]
+    fn a_drag_is_the_same_until_another_begins() {
+        let grip = |grip, to| Drag::Grip { grip, to }.begun();
+        assert!(grip(Grip::Corner(0, 1), None) == grip(Grip::Corner(0, 1), Some([3., 4.])));
+        assert!(grip(Grip::Corner(0, 1), None) != grip(Grip::Corner(0, 2), None));
+        assert!(grip(Grip::Corner(0, 1), None) != grip(Grip::Side(0, 1), None));
+        let shift = |from, to| Drag::Move { from, to }.begun();
+        assert!(shift([1., 1.], [1., 1.]) == shift([1., 1.], [5., 1.]));
+        assert!(shift([1., 1.], [5., 1.]) != shift([2., 1.], [5., 1.]));
+        assert!(Drag::Marquee { from: [0., 0.], to: [1., 1.], add: false }.begun().is_none());
     }
 
     #[test]
