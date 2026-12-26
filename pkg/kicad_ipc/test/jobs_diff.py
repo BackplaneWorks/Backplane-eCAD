@@ -195,9 +195,10 @@ def one_board(server, board):
                         return board, 0, [("edit", "no segment found for EDIT=1")], clock
                     status, said, _, _ = s.ask(C + "DeleteItems", encode(C + "DeleteItems",
                         'header { document { type: DOCTYPE_PCB board_filename: "%s" } } item_ids { value: "%s" }' % (s.file, gone.group(1))))
-                    if status == "AS_OK" and s.tag == "k":
-                        status, said, _, _ = s.ask(C + "SaveDocument", encode(C + "SaveDocument", 'document { type: DOCTYPE_PCB board_filename: "%s" }' % s.file))
                     if status != "AS_OK": return board, 0, [("delete", said)], clock
+                    if s.tag == "k":
+                        status, said, _, _ = s.ask(C + "SaveDocument", encode(C + "SaveDocument", 'document { type: DOCTYPE_PCB board_filename: "%s" }' % s.file))
+                        if status != "AS_OK": return board, 0, [("save", said)], clock
             for n, (job, where, settings) in enumerate(JOBS):
                 ran += 1
                 got = []
