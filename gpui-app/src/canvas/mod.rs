@@ -1056,7 +1056,7 @@ fn parse_kicad_css_color(text: &str) -> Option<u32> {
 /// 2. Effective netclass `pcb_color` (by `netclass_assignments`, `netclass_patterns`, then `Default`),
 /// 3. Absent if uncolored (so copper keeps its layer color and ratsnest keeps its default color).
 pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, u32> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(project_json) else {
+    let Ok(val) = crate::engine::jsonc::parse(project_json.as_bytes()) else {
         return HashMap::new();
     };
     let Some(ns) = val.get("net_settings") else {
@@ -1082,7 +1082,7 @@ pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, 
     classes.sort_by(|a, b| {
         let a_def = a.0 == "Default";
         let b_def = b.0 == "Default";
-        a_def.cmp(&b_def).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(b.0))
+        a_def.cmp(&b_def).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(b.0))
     });
     let assigned = ns.get("netclass_assignments").and_then(|v| v.as_object());
     let mut patterns: Vec<(&str, regex::Regex)> = Vec::new();
@@ -1132,24 +1132,28 @@ pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, 
 #[test]
 fn pcb_net_colors_resolves_explicit_then_class_and_leaves_uncolored_absent() {
     let pro = r#"{
+        // JSONC project comment must not disable net colors
         "net_settings": {
             "classes": [
                 { "name": "Default", "priority": 0, "pcb_color": "rgba(0, 0, 0, 0)" },
-                { "name": "Power", "priority": 10, "pcb_color": "rgb(255, 0, 0)" }
+                { "name": "Red", "priority": 1, "pcb_color": "rgb(255, 0, 0)" },
+                { "name": "Blue", "priority": 2, "pcb_color": "rgb(0, 0, 255)" }
             ],
             "net_colors": {
                 "VCC": "rgb(0, 255, 0)"
             },
             "netclass_assignments": {
-                "VCC": ["Power"],
-                "GND": ["Power"]
+                "VCC": ["Red"],
+                "GND": ["Red"]
             },
-            "netclass_patterns": []
+            "netclass_patterns": [
+                { "pattern": "GND", "netclass": "Blue" }
+            ]
         }
     }"#;
     let names = vec!["VCC".into(), "GND".into(), "SIG".into()];
     let map = pcb_net_colors(pro, &names);
     assert_eq!(map.get(&net_key("VCC")).copied(), Some(0x00ff00ff)); // explicit override beats class color
-    assert_eq!(map.get(&net_key("GND")).copied(), Some(0xff0000ff)); // class-only PCB color
+    assert_eq!(map.get(&net_key("GND")).copied(), Some(0xff0000ff)); // priority 1 (Red) beats priority 2 (Blue)
     assert_eq!(map.get(&net_key("SIG")).copied(), None); // uncolored stays absent
 }
