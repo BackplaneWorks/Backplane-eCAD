@@ -12,6 +12,7 @@ pub(crate) mod chrome;
 pub(crate) mod comment;
 mod ems;
 pub mod events;
+mod gerbers;
 pub(crate) mod keys;
 mod plan;
 pub mod progress;
@@ -114,11 +115,12 @@ pub fn converse(
         let get_markers = kind(&request) == Some(checks::MARKERS);
         let set_theme = kind(&request) == Some(theme::SET);
         let set_chrome = kind(&request) == Some(chrome::SET);
+        let open_gerbers = kind(&request) == Some(gerbers::OPEN);
         let field_sim = ems::ours(&request);
         let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::SELECT));
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL | keys::SET));
         let probe =
-            (review_cmd.is_some() || select || run || comment || reload || check || get_markers || set_theme || set_chrome || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || check || get_markers || set_theme || set_chrome || open_gerbers || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -172,6 +174,8 @@ pub fn converse(
                 theme::set(&request, reply, &client)
             } else if set_chrome {
                 chrome::set(&request, reply, &client)
+            } else if open_gerbers {
+                gerbers::open(&request, reply, &client)
             } else if show {
                 show::serve(&request, reply, &client)
             } else if field_sim {

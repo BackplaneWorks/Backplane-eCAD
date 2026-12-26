@@ -1419,6 +1419,7 @@ impl LibraryEditor {
                 title: format!("{}{stem} — {editor}", if modified { "*" } else { "" }),
                 modified,
                 shown: true,
+                ..Default::default()
             };
             if forwarder.forward(
                 Some(&frame),

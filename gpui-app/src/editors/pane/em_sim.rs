@@ -351,7 +351,7 @@ impl EmSim {
         (self.status, self.wrong) = (text, wrong);
     }
     fn frame() -> Frame {
-        Frame { kind: 9, document: String::new(), title: TITLE.into(), modified: false, shown: true }
+        Frame { kind: 9, document: String::new(), title: TITLE.into(), modified: false, shown: true, ..Default::default() }
     }
 
     /// Reads the board as it is in the editor, saved or not. With `chosen` also what is selected there.

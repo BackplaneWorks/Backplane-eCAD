@@ -165,7 +165,7 @@ mod tests {
         for (name, data, code) in [(SHOW, &[8, 6][..], 3), (SHOW, &[], 3), (SHOW, &[8], 3), (SELECT, &[8, 3], 5), (SELECT, &[8], 3)] {
             assert_eq!(status(&serve(&ask(name, data), probe.clone(), &client)), code);
         }
-        let frame = events::Frame { kind: 5, document: "/a.kicad_pcb".into(), title: "a".into(), modified: false, shown: true };
+        let frame = events::Frame { kind: 5, document: "/a.kicad_pcb".into(), title: "a".into(), modified: false, shown: true, ..Default::default() };
         let sent = frame.clone();
         let worker = std::thread::spawn(move || {
             let reply = serve(&ask(SHOW, &[8, 5]), probe.clone(), &client);

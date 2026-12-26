@@ -49,6 +49,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "embed-gl-fallback", true),
             (5, "embed-reserved-key-event", true),
             (5, "embed-checks", true),
+            (5, "embed-gerbview", true),
             (5, "em-sim-frame", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
@@ -62,6 +63,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (6, theme::SET, true),
             (6, chrome::SET, true),
             (6, keys::SET, true),
+            (6, gerbers::OPEN, true),
             (6, show::SHOW, true),
             (6, show::SELECT, true),
         ] {
@@ -264,6 +266,7 @@ mod tests {
                 field(5, b"embed-gl-fallback"),
                 field(5, b"embed-reserved-key-event"),
                 field(5, b"embed-checks"),
+                field(5, b"embed-gerbview"),
                 field(5, b"em-sim-frame"),
                 field(6, action::RUN.as_bytes()),
                 field(6, comment::COMMENT.as_bytes()),
@@ -276,6 +279,7 @@ mod tests {
                 field(6, theme::SET.as_bytes()),
                 field(6, chrome::SET.as_bytes()),
                 field(6, keys::SET.as_bytes()),
+                field(6, gerbers::OPEN.as_bytes()),
                 field(6, show::SHOW.as_bytes()),
                 field(6, show::SELECT.as_bytes())
             ]

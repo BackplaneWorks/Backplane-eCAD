@@ -21,25 +21,31 @@ impl KicadBloodPane {
         for (kind, mode, editor) in [(1, EditorMode::Pcb, "PCB Editor"), (2, EditorMode::Schematic, "Schematic Editor")] {
             let modified = self.dirty(mode);
             let Some(path) = self.sheets.get(&mode).map(|s| s.doc.path()) else { continue };
-            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode });
+            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode, ..Default::default() });
         }
         for (kind, mode, editor) in [(3, EditorMode::Symbol, "Symbol Editor"), (4, EditorMode::Footprint, "Footprint Editor")] {
             let Some(library) = self.libraries.get(&mode).map(|l| l.read(cx)) else { continue };
             let (path, modified) = (&library.doc.path, library.dirty());
-            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode });
+            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode, ..Default::default() });
         }
         if on == EditorMode::Viewer3D && let Some(board) = self.sheets.get(&EditorMode::Pcb) {
             let path = board.doc.path();
-            out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: true });
+            out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: true, ..Default::default() });
         }
         out.extend(self.em_frame(cx));
         if self.spice_sim.is_open && let Some(root) = self.schematic_root_path() {
-            out.push(Frame { kind: 8, document: root.display().to_string(), title: title(&file(&root), false, "SPICE Simulator"), modified: false, shown: on == EditorMode::Schematic });
+            out.push(Frame { kind: 8, document: root.display().to_string(), title: title(&file(&root), false, "SPICE Simulator"), modified: false, shown: on == EditorMode::Schematic, ..Default::default() });
         }
         // The main pane speaks for the views of other files.
         if self.group.main.entity_id() == self.id() {
-            let guests = self.group.guests().into_iter().map(|g| g.path(cx));
-            out.extend(guests.filter(|p| crate::editors::gerbview::is_gerber_file(p)).map(|p| show_frame::gerber_frame(&p)));
+            for g in self.group.guests() {
+                if let Some(view) = g.as_gerbview() {
+                    out.push(show_frame::gerber_frame(view.read(cx), true));
+                }
+            }
+            if let Some(parked) = self.group.parked_gerbview() {
+                out.push(show_frame::gerber_frame(parked.read(cx), false));
+            }
         }
         out
     }
@@ -58,7 +64,7 @@ impl KicadBloodPane {
             (kind, editor, library.dirty())
         };
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        Some(Frame { kind, document, title: title(&name, modified, editor), modified, shown: false })
+        Some(Frame { kind, document, title: title(&name, modified, editor), modified, shown: false, ..Default::default() })
     }
 
     /// What was changed in the open documents, by the person or an agent.

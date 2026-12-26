@@ -32,7 +32,7 @@ pub struct Viewer3dView {
     layers: [bool; 4],
     stream: stream::Panel,
     key_forwarder: Option<crate::nng::events::KeyForwarder>,
-    auto_focus: bool,
+    parent_focus: Option<FocusHandle>,
 }
 
 impl Viewer3dView {
@@ -57,14 +57,14 @@ impl Viewer3dView {
             layers: [true, true, true, false],
             stream: Default::default(),
             key_forwarder: None,
-            auto_focus: true,
+            parent_focus: None,
         }
     }
     pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
         self.key_forwarder = Some(forwarder);
     }
-    pub fn set_auto_focus(&mut self, auto_focus: bool) {
-        self.auto_focus = auto_focus;
+    pub fn set_parent_focus(&mut self, parent: FocusHandle) {
+        self.parent_focus = Some(parent);
     }
     pub fn focus_handle(&self) -> Option<FocusHandle> {
         self.focus.clone()
@@ -305,7 +305,11 @@ impl Render for Viewer3dView {
         self.prepare(cx);
         if self.focus.is_none() {
             let focus = cx.focus_handle();
-            if self.auto_focus {
+            let take_focus = self
+                .parent_focus
+                .as_ref()
+                .map_or(true, |parent| parent.is_focused(window));
+            if take_focus {
                 focus.focus(window);
             }
             self.focus = Some(focus);
@@ -324,6 +328,7 @@ impl Render for Viewer3dView {
                             title: format!("{stem} — 3D Viewer"),
                             modified: false,
                             shown: true,
+                            ..Default::default()
                         }
                     });
                     if forwarder.forward(

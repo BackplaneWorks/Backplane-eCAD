@@ -2500,6 +2500,49 @@ impl Focusable for GerbView {
     }
 }
 
+/// Loads a batch of Gerber/drill/job files for `OpenGerbers`, matching KiCad 17.4
+/// `GERBVIEW_FRAME::EmbedOpenFiles` (`gerbview/files.cpp:826–879`, `job_file_reader.cpp:212–225`):
+/// each input is tried in order; a valid `.gbrjob` clears prior layers before adding its own
+/// (an invalid `.gbrjob` leaves prior layers intact).
+/// Returns `(layers, active_paths, loaded_inputs, errors)`.
+pub fn load_gerber_files_batch(
+    files: &[PathBuf],
+) -> (Vec<GerbLayer>, Vec<PathBuf>, Vec<String>, Vec<(String, String)>) {
+    let mut layers = Vec::new();
+    let mut active_paths = Vec::new();
+    let mut loaded = Vec::new();
+    let mut errors = Vec::new();
+    for path in files {
+        let raw = path.display().to_string();
+        if !path.is_file() {
+            errors.push((raw, "no such file".into()));
+            continue;
+        }
+        match load_gerber_path(path) {
+            Ok(new_layers) => {
+                let is_job = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
+                if is_job {
+                    layers.clear();
+                    active_paths.clear();
+                }
+                layers.extend(new_layers);
+                active_paths.push(path.clone());
+                loaded.push(raw);
+            }
+            Err(why) => {
+                errors.push((
+                    raw,
+                    if why.is_empty() { "could not be read".into() } else { why },
+                ));
+            }
+        }
+    }
+    (layers, active_paths, loaded, errors)
+}
+
 impl GerbView {
     /// Opens a `.gbr`, `.gbrjob`, or `.drl` file as a standalone or embedded GPUI view.
     pub fn open(path: PathBuf, cx: &mut Context<Self>) -> Result<Self, String> {
@@ -2511,6 +2554,70 @@ impl GerbView {
     pub fn open_entity(path: PathBuf, cx: &mut App) -> Result<gpui::Entity<Self>, String> {
         let layers = load_gerber_path(&path)?;
         Ok(cx.new(|cx| Self::from_layers(path, layers, cx)))
+    }
+
+    /// Opens a `GerbView` entity for `OpenGerbers` (possibly empty or with partial failures).
+    pub fn open_files_entity(
+        files: &[PathBuf],
+        cx: &mut App,
+    ) -> (gpui::Entity<Self>, Vec<String>, Vec<(String, String)>) {
+        let (layers, active_paths, loaded, errors) = load_gerber_files_batch(files);
+        let (path, extra_paths) = match active_paths.split_first() {
+            Some((first, rest)) => (first.clone(), rest.to_vec()),
+            None => (PathBuf::new(), Vec::new()),
+        };
+        let entity = cx.new(|cx| {
+            let mut view = Self::from_layers(path, layers, cx);
+            view.extra_paths = extra_paths;
+            view
+        });
+        (entity, loaded, errors)
+    }
+
+    /// Replaces all loaded layers with `files` (KiCad `OpenGerbers`), fitting the viewport.
+    pub fn replace_files(
+        &mut self,
+        files: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let (layers, active_paths, loaded, errors) = load_gerber_files_batch(files);
+        match active_paths.split_first() {
+            Some((first, rest)) => {
+                self.path = first.clone();
+                self.extra_paths = rest.to_vec();
+            }
+            None => {
+                self.path = PathBuf::new();
+                self.extra_paths.clear();
+            }
+        }
+        self.layers = layers;
+        self.highlight = GerbHighlight::None;
+        self.highlight_query.clear();
+        self.searching_highlight = false;
+        self.measuring = false;
+        self.measure_pts = None;
+        self.measure_locked = false;
+        self.message = None;
+        self.rebuild();
+        if let Some(b) = combined_bounds(&self.layers) {
+            self.viewport.fit(b);
+        }
+        cx.notify();
+        (loaded, errors)
+    }
+
+    /// Deduplicated paths of the currently loaded Gerber/drill layers in order (`FrameInfo.files`).
+    pub fn loaded_files(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let s = layer.path.display().to_string();
+            if seen.insert(s.clone()) {
+                out.push(s);
+            }
+        }
+        out
     }
 
     fn from_layers(path: PathBuf, layers: Vec<GerbLayer>, cx: &mut Context<Self>) -> Self {
@@ -2706,6 +2813,11 @@ impl GerbView {
     /// Reloads all loaded Gerber/drill layers from disk while keeping the current viewport and
     /// per-layer visibility intact. On error, keeps the previous layers and shows the error.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.path.as_os_str().is_empty() {
+            self.message = Some("No Gerber files loaded".into());
+            cx.notify();
+            return;
+        }
         match reload_gerber_layers(&self.path, &self.extra_paths, &self.layers) {
             Ok(fresh) => {
                 let count = fresh.len();
@@ -2775,6 +2887,7 @@ impl GerbView {
                 title: format!("{} — Gerber Viewer", self.title()),
                 modified: false,
                 shown: true,
+                files: self.loaded_files(),
             };
             if forwarder.forward(Some(&frame), &e.keystroke.key, m.control, m.alt, m.shift, m.platform) {
                 cx.stop_propagation();
@@ -4155,5 +4268,53 @@ M02*
     fn gerbview_ime_search_filter_strips_controls_and_preserves_unicode() {
         assert_eq!(filter_gerb_search_input("GND\r\n\t/Net_日本語"), "GND/Net_日本語");
         assert_eq!(filter_gerb_search_input("\x08\x1b"), "");
+    }
+
+    #[test]
+    fn open_gerbers_batch_handles_jobs_order_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.gbr");
+        let b = tmp.path().join("b.gbr");
+        let c = tmp.path().join("c.drl");
+        let job = tmp.path().join("board.gbrjob");
+        let bad_job = tmp.path().join("bad.gbrjob");
+        let missing = tmp.path().join("missing.gbr");
+        std::fs::write(&a, SAMPLE_GERBER).unwrap();
+        std::fs::write(&b, SAMPLE_GERBER).unwrap();
+        std::fs::write(&c, SAMPLE_EXCELLON).unwrap();
+        std::fs::write(
+            &job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&bad_job, "{not valid json").unwrap();
+
+        // Valid .gbrjob clears prior layers (a.gbr), keeping job members + subsequent c.drl.
+        let (layers, _, loaded, errors) =
+            load_gerber_files_batch(&[a.clone(), job.clone(), c.clone()]);
+        assert!(errors.is_empty());
+        assert_eq!(
+            loaded,
+            vec![a.display().to_string(), job.display().to_string(), c.display().to_string()]
+        );
+        let paths: Vec<_> = layers.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(paths, vec![b.clone(), c.clone()]);
+
+        // Reversing [job, a] retains both b.gbr and a.gbr.
+        let (layers2, _, _, errors2) = load_gerber_files_batch(&[job.clone(), a.clone()]);
+        assert!(errors2.is_empty());
+        let paths2: Vec<_> = layers2.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(paths2, vec![b.clone(), a.clone()]);
+
+        // Invalid .gbrjob does not clear a.gbr; missing file reports "no such file".
+        let (layers3, _, loaded3, errors3) =
+            load_gerber_files_batch(&[a.clone(), bad_job.clone(), missing.clone()]);
+        assert_eq!(loaded3, vec![a.display().to_string()]);
+        assert_eq!(layers3.len(), 1);
+        assert_eq!(layers3[0].path, a);
+        assert_eq!(errors3.len(), 2);
+        assert_eq!(errors3[0].0, bad_job.display().to_string());
+        assert!(errors3[0].1.contains("Invalid .gbrjob"));
+        assert_eq!(errors3[1], (missing.display().to_string(), "no such file".into()));
     }
 }

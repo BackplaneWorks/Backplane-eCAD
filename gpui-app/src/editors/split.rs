@@ -33,6 +33,10 @@ pub trait Guest {
     fn pointed_at(&self, _cx: &App) -> Vec<ProbeEvent> {
         vec![]
     }
+    /// If this guest is a `GerbView`, return its entity handle.
+    fn as_gerbview(&self) -> Option<Entity<GerbView>> {
+        None
+    }
 }
 impl Guest for Entity<AssemblyView> {
     fn id(&self) -> EntityId {
@@ -125,6 +129,9 @@ impl Guest for Entity<GerbView> {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+    fn as_gerbview(&self) -> Option<Entity<GerbView>> {
+        Some(self.clone())
+    }
 }
 impl Guest for Entity<PcbCalculatorView> {
     fn id(&self) -> EntityId {
@@ -369,6 +376,8 @@ pub struct Group {
     pub chrome: Cell<crate::nng::chrome::Chrome>,
     /// Reserved-key forwarder for guests (`GerbView`, etc.).
     pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
+    /// Hidden `GerbView` created by `OpenGerbers{show: false}` before it is shown.
+    parked_gerbview: RefCell<Option<Entity<GerbView>>>,
 }
 
 impl Node {
@@ -422,7 +431,30 @@ impl Group {
             notes: Cell::new(false),
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
             keys: RefCell::new(None),
+            parked_gerbview: RefCell::new(None),
         })
+    }
+    /// Returns the first open `GerbView` and whether it is currently shown in the layout.
+    pub fn gerbview(&self) -> Option<(Entity<GerbView>, bool)> {
+        if let Some(view) = self.guests().into_iter().find_map(|g| g.as_gerbview()) {
+            return Some((view, true));
+        }
+        self.parked_gerbview.borrow().clone().map(|v| (v, false))
+    }
+    pub fn parked_gerbview(&self) -> Option<Entity<GerbView>> {
+        self.parked_gerbview.borrow().clone()
+    }
+    pub fn park_gerbview(&self, view: Entity<GerbView>, cx: &mut App) {
+        view.update(cx, |v, cx| {
+            v.set_chrome(self.chrome.get(), cx);
+            if let Some(forwarder) = self.keys.borrow().clone() {
+                v.set_key_forwarder(forwarder);
+            }
+        });
+        *self.parked_gerbview.borrow_mut() = Some(view);
+    }
+    pub fn take_parked_gerbview(&self) -> Option<Entity<GerbView>> {
+        self.parked_gerbview.borrow_mut().take()
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
         match leaf {
@@ -459,8 +491,13 @@ impl Group {
             if let Some(forwarder) = self.keys.borrow().clone() {
                 new.set_key_forwarder(forwarder, cx);
             }
+            if self.parked_gerbview.borrow().as_ref().is_some_and(|g| g.entity_id() == new.id()) {
+                self.parked_gerbview.borrow_mut().take();
+            }
             let path = new.path(cx);
-            if let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path)) {
+            if !path.as_os_str().is_empty()
+                && let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path))
+            {
                 self.active.set(old.id());
                 return cx.notify(self.main.entity_id());
             }

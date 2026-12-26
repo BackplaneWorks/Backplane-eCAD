@@ -83,6 +83,8 @@ pub struct Frame {
     pub title: String,
     pub modified: bool,
     pub shown: bool,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// What is chosen, KiCad's `ItemNames`.
@@ -109,7 +111,18 @@ pub(super) fn text(number: u64, value: &str) -> Vec<u8> {
 
 impl Frame {
     pub(super) fn encode(&self) -> Vec<u8> {
-        [count(1, self.kind.into()), text(2, &self.document), text(3, &self.title), count(4, self.modified.into()), count(8, self.shown.into())].concat()
+        let mut out = [
+            count(1, self.kind.into()),
+            text(2, &self.document),
+            text(3, &self.title),
+            count(4, self.modified.into()),
+            count(8, self.shown.into()),
+        ]
+        .concat();
+        for f in &self.files {
+            out.extend(text(13, f));
+        }
+        out
     }
 }
 impl Names {
@@ -444,7 +457,14 @@ impl Teller {
             state.tools.remove(&(self.pane, old.kind));
         }
         for frame in &now {
-            let new = Frame { kind: frame.kind, document: frame.document.clone(), title: frame.title.clone(), modified: frame.modified, shown: false };
+            let new = Frame {
+                kind: frame.kind,
+                document: frame.document.clone(),
+                title: frame.title.clone(),
+                modified: frame.modified,
+                shown: false,
+                files: frame.files.clone(),
+            };
             let old = had.iter().find(|f| same(f, frame)).unwrap_or_else(|| {
                 state.push_for(Some(self.pane), Kind::Opened, Some(&new), "", &[]);
                 &new
@@ -576,7 +596,7 @@ mod tests {
     use super::*;
 
     fn frame(kind: u8, title: &str, shown: bool) -> Frame {
-        Frame { kind, document: format!("/p/{title}"), title: title.into(), modified: false, shown }
+        Frame { kind, document: format!("/p/{title}"), title: title.into(), modified: false, shown, files: vec![] }
     }
     fn ask(name: &str, data: &[u8]) -> Vec<u8> {
         field(2, &[field(1, name.as_bytes()), field(2, data)].concat())

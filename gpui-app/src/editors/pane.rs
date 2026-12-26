@@ -1104,8 +1104,6 @@ pub struct KicadBloodPane {
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     studio_generation: u64,
-    /// Pending explicit refocus requested while the 3D viewer was still loading.
-    focus_3d_on_load: bool,
     message: Option<String>,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
@@ -1419,7 +1417,6 @@ impl KicadBloodPane {
             reading: false,
             stale_3d: false,
             studio_generation: 0,
-            focus_3d_on_load: false,
             message,
             loading: None,
             load_seq: 0,
@@ -1943,7 +1940,6 @@ impl KicadBloodPane {
         self.drop_reread(cx);
         self.refocus = true;
         self.studio_generation += 1;
-        self.focus_3d_on_load = false;
         if mode != EditorMode::Viewer3D {
             if let Some(viewer) = &self.viewer {
                 viewer.update(cx, |v, _| v.hide());
@@ -1965,7 +1961,7 @@ impl KicadBloodPane {
             self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
-            self.open_3d(!self.keep_focus, cx);
+            self.open_3d(cx);
         }
         self.sync();
     }
@@ -2056,36 +2052,30 @@ impl KicadBloodPane {
             Ok(board)
         })
     }
-    fn open_3d(&mut self, auto_focus: bool, cx: &mut Context<Self>) {
+    fn open_3d(&mut self, cx: &mut Context<Self>) {
         self.stale_3d = false;
         let generation = self.studio_generation;
         let read = match self.board_3d() {
             Ok(read) => read,
             Err(e) => return self.message = Some(format!("3D: {e}")),
         };
-        if let Some(viewer) = &self.viewer {
-            viewer.update(cx, |v, _| v.set_auto_focus(auto_focus));
-        }
         let task = cx.background_executor().spawn(async move { read() });
         cx.spawn(async move |this, cx| {
             let board = task.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.studio_generation { return; }
-                let auto_focus = auto_focus || std::mem::take(&mut this.focus_3d_on_load);
                 match board {
                     Ok(board) => match &this.viewer {
                         Some(viewer) => {
-                            viewer.update(cx, |v, cx| {
-                                v.set_auto_focus(auto_focus);
-                                v.sync_board_live(board, cx);
-                            });
+                            viewer.update(cx, |v, cx| v.sync_board_live(board, cx));
                         }
                         None => {
                             let forwarder = this.events.key_forwarder();
+                            let parent_focus = this.focus.clone();
                             this.viewer = Some(cx.new(|_| {
                                 let mut view = viewer3d::Viewer3dView::new(board);
                                 view.set_key_forwarder(forwarder);
-                                view.set_auto_focus(auto_focus);
+                                view.set_parent_focus(parent_focus);
                                 view
                             }));
                         }
@@ -2107,7 +2097,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             let _ = this.update(cx, |this, cx| {
-                if generation == this.studio_generation { this.open_3d(false, cx); }
+                if generation == this.studio_generation { this.open_3d(cx); }
             });
         })
         .detach();
@@ -4806,6 +4796,9 @@ impl KicadBloodPane {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_chrome") {
             return self.route_set_chrome(request, cx);
         }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.open_gerbers") {
+            return self.route_open_gerbers(request, window, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
@@ -5983,15 +5976,9 @@ impl KicadBloodPane {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
                 (EditorMode::Viewer3D, _) => {
-                    if let Some(viewer) = &self.viewer {
-                        viewer.update(cx, |v, _| v.set_auto_focus(true));
-                        if let Some(handle) = viewer.read(cx).focus_handle() {
-                            handle.focus(window);
-                        } else {
-                            self.focus.focus(window);
-                        }
+                    if let Some(handle) = self.viewer.as_ref().and_then(|v| v.read(cx).focus_handle()) {
+                        handle.focus(window);
                     } else {
-                        self.focus_3d_on_load = true;
                         self.focus.focus(window);
                     }
                 }
@@ -6721,6 +6708,9 @@ impl KicadBloodPane {
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
+            if let Some(parked) = self.group.parked_gerbview() {
+                parked.update(cx, |v, cx| v.set_theme(theme, cx));
+            }
             let peers = self.other_panes();
             cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_theme(theme, cx))));
         }
@@ -6767,6 +6757,9 @@ impl KicadBloodPane {
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_chrome(chrome, cx));
+            if let Some(parked) = self.group.parked_gerbview() {
+                parked.update(cx, |v, cx| v.set_chrome(chrome, cx));
+            }
             let peers = self.other_panes();
             cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_chrome(chrome, cx))));
         }

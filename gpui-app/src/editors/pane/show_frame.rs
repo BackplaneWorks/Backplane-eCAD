@@ -1,7 +1,7 @@
 //! `ShowFrame` brings an editor to the front, at a sheet, a part or a library part, and `SelectItems`
 //! selects what a host names. The bytes of both are in `nng::show`.
 use super::*;
-use crate::editors::{gerbview::is_gerber_file, library::Unit, schematic_hierarchy::SheetNode, sexpr::Sexpr, split::Leaf};
+use crate::editors::{gerbview::{GerbView, GerbViewEvent}, library::Unit, schematic_hierarchy::SheetNode, sexpr::Sexpr, split::Leaf};
 use crate::nng::events::Frame;
 
 const LOST: &str = "KiCad did not open the frame (see its log)";
@@ -231,12 +231,81 @@ impl KicadBloodPane {
     fn at_work(&self, mode: EditorMode) -> bool {
         self.plan_hand.is_some() && mode == EditorMode::Pcb || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
     }
-    /// The one Gerber view to be shown: the first there is.
-    fn gerbers(&self, cx: &App) -> Option<(EntityId, Frame)> {
-        self.group.guests().into_iter().find_map(|g| {
-            let path = g.path(cx);
-            is_gerber_file(&path).then(|| (g.id(), gerber_frame(&path)))
+    /// The one Gerber view to be shown: the first there is (shown or parked).
+    fn gerbers(&self, cx: &App) -> Option<(Entity<GerbView>, bool, Frame)> {
+        self.group.gerbview().map(|(view, shown)| {
+            let frame = gerber_frame(view.read(cx), shown);
+            (view, shown, frame)
         })
+    }
+
+    pub(super) fn route_open_gerbers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() {
+            return refuse(request, (7, DIALOG.into()));
+        }
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let files: Vec<PathBuf> = params["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect();
+        let show = params["show"] == true;
+        let (frame, loaded, errors) = match self.group.gerbview() {
+            Some((view, already_shown)) => {
+                let (loaded, errors) = view.update(cx, |v, cx| v.replace_files(&files, cx));
+                let now_shown = already_shown || show;
+                if show {
+                    let group = self.group.clone();
+                    let id = view.entity_id();
+                    if !already_shown {
+                        let at = group.active.get();
+                        let leaf = Leaf::Guest(Rc::new(view.clone()));
+                        window.defer(cx, move |window, cx| {
+                            group.take_parked_gerbview();
+                            group.put(at, false, leaf, cx);
+                            group.focus(id, window, cx);
+                        });
+                    } else {
+                        window.defer(cx, move |window, cx| group.focus(id, window, cx));
+                    }
+                }
+                (gerber_frame(view.read(cx), now_shown), loaded, errors)
+            }
+            None => {
+                let (view, loaded, errors) = GerbView::open_files_entity(&files, cx);
+                let theme = self.theme;
+                view.update(cx, |v, cx| v.set_theme(theme, cx));
+                let id = view.entity_id();
+                cx.subscribe(&view, move |this, _, GerbViewEvent::Open { path, beside }: &GerbViewEvent, cx| {
+                    this.open_from(id, path.clone(), *beside, cx);
+                })
+                .detach();
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                if show {
+                    let group = self.group.clone();
+                    let at = group.active.get();
+                    let leaf = Leaf::Guest(Rc::new(view.clone()));
+                    window.defer(cx, move |window, cx| {
+                        group.put(at, false, leaf, cx);
+                        group.focus(id, window, cx);
+                    });
+                } else {
+                    self.group.park_gerbview(view.clone(), cx);
+                }
+                (gerber_frame(view.read(cx), show), loaded, errors)
+            }
+        };
+        cx.notify();
+        let (failed, reasons): (Vec<_>, Vec<_>) = errors.into_iter().unzip();
+        request.reply_ok(json!({
+            "status": 0,
+            "frame": frame,
+            "loaded": loaded,
+            "failed": failed,
+            "errors": reasons,
+        }));
     }
 
     // ShowFrame
@@ -269,11 +338,26 @@ impl KicadBloodPane {
             return request.reply_ok(json!({"status": 0, "frame": open.unwrap_or_else(|| blank(kind))}));
         }
         let Some(mode) = page(kind) else {
-            let Some((id, frame)) = self.gerbers(cx) else {
+            let Some((view, shown, mut frame)) = self.gerbers(cx) else {
                 return refuse(request, (9, "KiCad did not open the frame: open a Gerber file first".into()));
             };
-            if focus {
-                let group = self.group.clone();
+            if !shown && self.modal() {
+                return refuse(request, (7, DIALOG.into()));
+            }
+            let group = self.group.clone();
+            let id = view.entity_id();
+            if !shown {
+                let at = group.active.get();
+                let leaf = Leaf::Guest(Rc::new(view));
+                window.defer(cx, move |window, cx| {
+                    group.take_parked_gerbview();
+                    group.put(at, false, leaf, cx);
+                    if focus {
+                        group.focus(id, window, cx);
+                    }
+                });
+                frame.shown = true;
+            } else if focus {
                 window.defer(cx, move |window, cx| group.focus(id, window, cx));
             }
             return request.reply_ok(json!({"status": 0, "frame": frame}));
@@ -608,11 +692,19 @@ impl KicadBloodPane {
 
 /// Of an editor that is not open, or has no file.
 fn blank(kind: u64) -> Frame {
-    Frame { kind: kind as u8, document: String::new(), title: String::new(), modified: false, shown: false }
+    Frame { kind: kind as u8, document: String::new(), title: String::new(), modified: false, shown: false, files: vec![] }
 }
-pub(super) fn gerber_frame(path: &Path) -> Frame {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    Frame { kind: 7, document: path.display().to_string(), title: format!("{name} — Gerber Viewer"), modified: false, shown: true }
+pub(super) fn gerber_frame(view: &GerbView, shown: bool) -> Frame {
+    let path = view.path();
+    let document = if path.as_os_str().is_empty() { String::new() } else { path.display().to_string() };
+    Frame {
+        kind: 7,
+        document,
+        title: format!("{} — Gerber Viewer", view.title()),
+        modified: false,
+        shown,
+        files: view.loaded_files(),
+    }
 }
 
 #[cfg(test)]
