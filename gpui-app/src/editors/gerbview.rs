@@ -1637,6 +1637,8 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut tools: BTreeMap<u32, f64> = BTreeMap::new();
     let mut cur_tool: Option<u32> = None;
     let mut cur = [0.0f64, 0.0f64];
+    let mut routing = false;
+    let mut route_down = false;
     let mut prims: Vec<GerbPrimitive> = Vec::new();
     let mut metas: Vec<GerbMeta> = Vec::new();
     let mut saw_m48 = false;
@@ -1680,6 +1682,19 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
+        }
+        if upper == "M15" {
+            route_down = true;
+            continue;
+        }
+        if upper == "M16" {
+            route_down = false;
+            continue;
+        }
+        if upper == "G05" {
+            routing = false;
+            route_down = false;
             continue;
         }
         if upper.starts_with("METRIC") {
@@ -1726,6 +1741,14 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 continue;
             }
         }
+        let is_g00 = upper.starts_with("G00");
+        let is_g01 = upper.starts_with("G01");
+        if is_g00 {
+            routing = true;
+            route_down = false;
+        } else if is_g01 {
+            routing = true;
+        }
         if upper.contains('X') || upper.contains('Y') {
             let tcode = cur_tool.unwrap_or(0);
             let dia = cur_tool
@@ -1770,18 +1793,34 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 }
                 let x = x_parsed.unwrap_or(cur[0]);
                 let y = y_parsed.unwrap_or(cur[1]);
-                prims.push(GerbPrimitive::Circle {
-                    center: [x, -y],
-                    radius: dia * 0.5,
-                    clear: false,
-                });
-                metas.push(meta);
-                cur = [x, y];
+                if is_g00 {
+                    cur = [x, y];
+                } else if routing && (is_g01 || route_down) {
+                    prims.push(GerbPrimitive::Stroke {
+                        a: [cur[0], -cur[1]],
+                        b: [x, -y],
+                        width: dia,
+                        clear: false,
+                    });
+                    metas.push(meta);
+                    cur = [x, y];
+                } else if !routing {
+                    prims.push(GerbPrimitive::Circle {
+                        center: [x, -y],
+                        radius: dia * 0.5,
+                        clear: false,
+                    });
+                    metas.push(meta);
+                    cur = [x, y];
+                } else {
+                    cur = [x, y];
+                }
             }
         }
     }
 
-    let recognized = (saw_tool && !prims.is_empty())
+    let framed = saw_m48 || (saw_pct && saw_m30_after_pct);
+    let recognized = (framed && saw_tool && !prims.is_empty())
         || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct);
     if !recognized {
         return Err("not a recognized Excellon drill file".into());
@@ -1854,7 +1893,8 @@ fn looks_like_excellon(text: &str) -> bool {
             saw_coord_after_tool = true;
         }
     }
-    (saw_tool && saw_coord_after_tool)
+    let framed = saw_m48 || (saw_pct && saw_m30_after_pct);
+    (framed && saw_tool && saw_coord_after_tool)
         || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct)
         || (saw_m48 && saw_tool && saw_unit)
 }
@@ -4766,6 +4806,24 @@ M02*
         .unwrap();
         assert!(m47_empty.primitives.is_empty());
         assert!(looks_like_excellon("M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM47 CHECK D01*\nM45 CHECK D03*\nM30\n"));
+
+        // Truncated Excellon fragment without M48 or %..M30 framing fails detection and parsing.
+        assert!(!looks_like_excellon("T01\nX100Y200\n"));
+        assert!(parse_excellon(PathBuf::from("trunc.drl"), "T01\nX100Y200\n").is_err());
+
+        // Routed slot (G00 / M15 / G01 / M16 / G05) produces the same single Stroke as G85.
+        let g85 = parse_excellon(
+            PathBuf::from("slot_g85.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0G85X3.0Y2.0\nM30\n",
+        )
+        .unwrap();
+        let routed = parse_excellon(
+            PathBuf::from("slot_g00.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nG00X1.0Y2.0\nM15\nG01X3.0Y2.0\nM16\nG05\nM30\n",
+        )
+        .unwrap();
+        assert_eq!(g85.primitives.len(), 1);
+        assert_eq!(routed.primitives, g85.primitives);
 
         // .gbrjob listing copper.drl (containing SAMPLE_GERBER) succeeds via both direct load and OpenGerbers.
         let gdrl_job = tmp.path().join("gdrl.gbrjob");
