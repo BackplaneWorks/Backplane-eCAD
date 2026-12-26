@@ -12,9 +12,10 @@ fn easy_number(s: str) -> f64 fails { Broken } {
         from += 1
     }
     let text = s[from..s.len()]
-    // ToCDouble also accepts hexadecimal floats. Leave those to KiCad.
     let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
-    if start + 1 < text.len() && text.byte(start) == '0' && (text.byte(start + 1) == 'x' || text.byte(start + 1) == 'X') { fail broken("") }
+    if start + 1 < text.len() && text.byte(start) == '0' && (text.byte(start + 1) == 'x' || text.byte(start + 1) == 'X') {
+        return easy_hex(text, start + 2) ?? fail broken("Failed to parse number from '$s'")
+    }
     for i in 0..text.len() {
         let c = text.byte(i)
         if !digit(c) && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E' {
@@ -24,6 +25,84 @@ fn easy_number(s: str) -> f64 fails { Broken } {
     let value = std.num.parse_f64(text) ?? fail broken("Failed to parse number from '$s'")
     if !std.f64.is_finite(value) || easy_underflow(text, value) { fail broken("Failed to parse number from '$s'") }
     value
+}
+
+// ToCDouble accepts a hexadecimal significand with an optional binary
+// exponent. Retain one rounding bit and remember any nonzero bits beyond it.
+fn easy_hex(text: str, from: u64) -> Option<f64> {
+    let i = from
+    let point = false
+    let seen = false
+    let sticky = false
+    let significand: u64 = 0
+    let power: i64 = 0
+    let guard: u64 = 1 << 53
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 'p' || c == 'P' { break }
+        i += 1
+        if c == '.' && !point { point = true; continue }
+        let digit_value = hex_of(c) ?? return .None
+        seen = true
+        if point { power -= 4 }
+        if significand >= guard {
+            power += 4
+            if digit_value != 0 { sticky = true }
+        } else {
+            significand = (significand << 4) | digit_value
+        }
+    }
+    if !seen { return .None }
+    if i < text.len() {
+        i += 1
+        let negative = i < text.len() && text.byte(i) == '-'
+        if negative || (i < text.len() && text.byte(i) == '+') { i += 1 }
+        if i == text.len() { return .None }
+        let exponent: i64 = 0
+        while i < text.len() {
+            let c = text.byte(i)
+            if !digit(c) { return .None }
+            // No longer field can bring this exponent back into range.
+            if exponent <= text.len().to_i64() * 4 + 1075 { exponent = exponent * 10 + (c - '0').to_i64() }
+            i += 1
+        }
+        power += if negative { -exponent } else { exponent }
+    }
+    let sign: u64 = if text.starts_with("-") { 1 << 63 } else { 0 }
+    if significand == 0 { return .Some(std.f64.from_bits(sign)) }
+    while significand < guard { significand = significand << 1; power -= 1 }
+    while significand >= guard * 2 {
+        if (significand & 1) != 0 { sticky = true }
+        significand = significand >> 1
+        power += 1
+    }
+    // The leading bit now has exponent power + 53. As for decimal
+    // input, exact subnormals and the midpoint to normal are accepted.
+    let exponent = power + 53
+    if exponent < -1022 {
+        if exponent == -1023 && significand == guard * 2 - 1 { return .Some(std.f64.from_bits(sign | (guard >> 1))) }
+        if exponent < -1074 || sticky { return .None }
+        let shift = (-1074 - power).to_u64()
+        let bits = significand >> shift
+        if (bits << shift) != significand { return .None }
+        return .Some(std.f64.from_bits(sign | bits))
+    }
+    let rounded = significand >> 1
+    if (significand & 1) != 0 && (sticky || (rounded & 1) != 0) { rounded += 1 }
+    if exponent > 1023 || (exponent == 1023 && rounded == guard) { return .None }
+    // The implicit leading bit adds one to the biased exponent.
+    .Some(std.f64.from_bits(sign | (((exponent + 1022).to_u64() << 52) + rounded)))
+}
+
+test "EasyEDA hexadecimal fields round to nearest even and check range" {
+    assert easy_number(" -0X.8p+1")? == -1.0
+    assert easy_number("0x1e")? == 30.0
+    assert easy_number("0x1.00000000000008p0")? == 1.0
+    assert easy_number("0x1.0000000000000801p0")?.to_bits() == 0x3ff0000000000001
+    assert easy_number("0x1p-1074")?.to_bits() == 1
+    for bad in ["0x", "0x.p0", "0x1p-", "0x1p-1075", "0x1.fffffffffffff8p1023"] {
+        assert (try easy_number(bad)).ok() is .None
+    }
 }
 
 // ToCDouble checks ERANGE. A tiny result is an error only if rounding

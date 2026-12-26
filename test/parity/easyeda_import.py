@@ -80,6 +80,13 @@ tiny = ['1e-999', '1e-320', '1e-310', '1e-308', '0e-999', '-0.000E-321', '+1e-30
         f'{5**1074}e-1074', f'{5**1023}e-1023', f'{(2**54-1)*5**1076}e-1076']
 for i, width in enumerate(tiny):
     f(f'tiny_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
+hex_widths = ['0x1', '+0X1.F', '  -0x.8p1', '\t0xaP-3', '0x1.', '0X.4', '0x1e-2', '0x1e',
+              '0x1.2p+1', '0x', '0X.', '0x.p0', '0x1p', '0x1p+', '0x1x', '0x1p2 ', '0x1.2.3',
+              '0x1p-1074', '0x1p-1075', '0x1p-1022', '0x1.fffffffffffffp-1023',
+              '0x1.fffffffffffffcp-1023', '0x0p99999', '-0x0p-99999', '0x1p+1024',
+              '0x1.00000000000008p0', '0x1.0000000000000801p0', '0x000000000000000000.0fp4']
+for i, width in enumerate(hex_widths):
+    f(f'hex_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
 def z(name, *members):
     with zipfile.ZipFile(D + name + '.zip', 'w', zipfile.ZIP_DEFLATED) as a:
         for n, d in members: a.writestr(n, d)
