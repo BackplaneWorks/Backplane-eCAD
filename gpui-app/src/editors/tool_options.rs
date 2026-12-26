@@ -262,7 +262,6 @@ impl Opt {
             PairsStay => flip(&mut tools.alone),
             RemoveLoops => flip(&mut tools.keep_loops),
             ClassSizes => tools.own_sizes = !tools.own_sizes,
-            StartingWidth => flip(&mut tools.starting_width),
             Partner => {
                 flip(&mut tools.tune.partner);
                 tools.tune.pair = false;

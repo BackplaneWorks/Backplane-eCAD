@@ -429,12 +429,7 @@ impl KicadBloodPane {
             class.iter().chain(&own).any(|s| s.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6))
         };
         let typed = sheet.tools.own_sizes && !(has("Track width", &[r.width]) && has("Via size", &[r.via_size, r.via_drill]));
-        let tools = &mut sheet.tools;
-        if typed {
-            tools.own_sizes = false;
-        }
-        tools.starting_width = typed || !tools.starting_width;
-        let on = tools.starting_width;
+        let on = sheet.tools.turn_starting_width(typed);
         self.message = Some(if on { "New tracks are as wide as the one they start on" } else { "New tracks have the width that is set" }.into());
         Ok(())
     }

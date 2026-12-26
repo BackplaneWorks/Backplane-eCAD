@@ -1737,6 +1737,12 @@ impl Tools {
     pub fn track_width(&self) -> f64 {
         self.running.unwrap_or(self.rules.width)
     }
+    /// On or off. Sizes that were `typed` go instead, and then it is on.
+    pub fn turn_starting_width(&mut self, typed: bool) -> bool {
+        self.own_sizes &= !typed;
+        self.starting_width = typed || !self.starting_width;
+        self.starting_width
+    }
     /// The person says what sizes to use, also for the route in hand.
     pub fn choose_sizes(&mut self) {
         (self.own_sizes, self.running) = (true, None);
@@ -4003,6 +4009,12 @@ mod tests {
         assert_eq!(route(&mut t, Some(0.7), None), 0.4);
         t.own_sizes = false;
         assert_eq!(route(&mut t, Some(0.7), None), 0.25);
+        // With typed sizes the switch only takes those away: it stays on, and pads get the class's width.
+        assert!(t.turn_starting_width(false));
+        (t.rules.width, t.own_sizes) = (0.413, true);
+        assert!(t.turn_starting_width(true) && !t.own_sizes);
+        assert_eq!((route(&mut t, Some(0.6), None), route(&mut t, None, None)), (0.6, 0.25));
+        assert!(!t.turn_starting_width(false));
     }
 
     #[test]

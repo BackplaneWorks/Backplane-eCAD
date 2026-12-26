@@ -5147,7 +5147,11 @@ impl KicadBloodPane {
         self.message = None;
         self.focus.focus(window);
         let mils = self.ui.status_bar.use_mils;
-        if let Ok(sheet) = self.sheet() {
+        if option == Opt::StartingWidth {
+            // The check box is the same as the command, which knows the sizes in Board Setup.
+            let done = self.turn_starting_width();
+            self.say(done);
+        } else if let Ok(sheet) = self.sheet() {
             if option.press(&mut sheet.tools) {
                 self.prompt = None;
             } else {
