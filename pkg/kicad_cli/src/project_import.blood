@@ -26,9 +26,10 @@ fn is_easyeda_std_pcb(data: [u8]) -> bool {
     head.contains("\"docType\":\"3\"") || head.contains("\"docType\": \"3\"") || head.contains("\"docType\":3") || head.contains("\"docType\": 3")
 }
 
-fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
+fn probe_pcb(path: str, data: [u8]) -> PcbProbe needs { std.sys.Fs } {
     let low = kicad_cli.import_job.lower(path)
-    if low.ends_with(".kicad_pcb") || low.ends_with(".kicad_sch") || low.ends_with(".kicad_pro") { return PcbProbe.No }
+    if low.ends_with(".kicad_pcb") { return if kicad_cli.usage.begins_as(path, "kicad_pcb") { PcbProbe.Yes } else { PcbProbe.No } }
+    if low.ends_with(".kicad_sch") || low.ends_with(".kicad_pro") { return PcbProbe.No }
     if low.ends_with(".txt") || low.ends_with(".fab") {
         if kicad_import.is_fabmaster(data) { return PcbProbe.Yes }
     }
