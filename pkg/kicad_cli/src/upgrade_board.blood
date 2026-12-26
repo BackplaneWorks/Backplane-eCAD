@@ -466,6 +466,70 @@ priv fn generated(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+priv fn bad_land(t: kicad_sexpr.Tree) -> bool {
+    number(t.value("size", 0)) <= 0.0 || number(t.value("size", 1)) <= 0.0
+}
+
+/// Early 8.99 stacks repeated the front land. The current writer represents
+/// that land on the pad itself, followed by the remaining copper layers.
+priv fn old_stack(p: kicad_sexpr.Tree, copper: [str]) -> kicad_sexpr.Tree fails { NoUpgrade } {
+    let stack = p.find("padstack") ?? return p.clone()
+    let mode = stack.value("mode", 0)
+    let expected: Vec<str> = []
+    if mode == "front_inner_back" { expected = ["Inner", "B.Cu"] }
+    else if mode == "custom" { for name in copper { if name != "F.Cu" { expected.push(name.clone()) } } }
+    let rows = stack.without(["layer"]).items().clone()
+    let unsupported = NoUpgrade { what: "incomplete or conflicting pre-9 padstack" }
+    if expected.is_empty() || rows.len() != 2 { fail unsupported }
+    let i: u64 = 0
+    for layer in stack.parts() {
+        if !layer.is("layer") { continue }
+        let shape = layer.value("shape", 0)
+        if layer.arg(0) == "F.Cu" {
+            if layer.parts().len() != 4 || shape != p.arg(2) || layer.value("size", 0) != p.value("size", 0) || layer.value("size", 1) != p.value("size", 1) { fail unsupported }
+            continue
+        }
+        if i >= expected.len() || expected[i] != layer.arg(0) || shape.is_empty() || shape == "custom" || layer.find("size").is_none() { fail unsupported }
+        i += 1
+        let land = layer.clone()
+        if bad_land(layer) { land = land.with("size", kicad_sexpr.atoms("size", ["0.001", "0.001"])) }
+        if shape != "circle" && land.find("thermal_bridge_angle").is_none() {
+            land = missing(land, ["layer", "shape", "size", "rect_delta", "offset", "roundrect_rratio", "chamfer_ratio", "chamfer"], [node("thermal_bridge_angle", "45")])
+        }
+        let items = land.items().clone()
+        if land.find("zone_connect").is_none() { items.push(node("zone_connect", "-1")) }
+        rows.push(.List(move items))
+    }
+    if i != expected.len() { fail unsupported }
+    let out = p.without(["padstack"]).items().clone()
+    out.push(.List(move rows))
+    .List(move out)
+}
+
+/// KiCad reports the closing parenthesis of the pad, even for an inner land.
+priv fn warn_lands(src: str, file: str) needs { std.sys.Stdio } {
+    let nodes = kicad_sexpr.parse(src) catch { _ => return }
+    let line: u64 = 1
+    let start: u64 = 0
+    let pos: u64 = 0
+    let v = kicad_sexpr.child(src, nodes, 0, "version") ?? return
+    if v+2 >= nodes[v].after || src[nodes[v+2].start..nodes[v+2].end] >= KICAD_9 { return }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if !n.list || i + 1 >= n.after || src[nodes[i+1].start..nodes[i+1].end] != "pad" { continue }
+        let k = kicad_sexpr.child(src, nodes, i, "padstack") ?? continue
+        let stack = kicad_sexpr.tree(src[nodes[k].start..nodes[k].end]) catch { _ => continue }
+        for layer in stack.parts() {
+            if !layer.is("layer") || !bad_land(layer) { continue }
+            while pos < n.end {
+                if src.byte(pos) == '\n' { line += 1; start = pos + 1 }
+                pos += 1
+            }
+            std.sys.Stdio.eprintln("Warning: Invalid zero-sized pad pinned to 1µm in\nfile: $file\nline: $line\noffset: ${n.end - start}")
+        }
+    }
+}
+
 priv fn pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let out = if t.arg(1) == "thru_hole" && t.find("remove_unused_layers") is .None {
         after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
@@ -1214,7 +1278,7 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
 /// File upgrades can also resolve the project's drills and outline fonts.
 pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
     let tables = src.contains("(drill_chart") || src.contains("(stackup_table")
-    if !tables && !src.contains("(render_cache") { return upgrade_board(src)? }
+    if !tables && !src.contains("(render_cache") && !src.contains("(padstack") { return upgrade_board(src)? }
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     let charts: Option<str> = if tables {
@@ -1222,6 +1286,7 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
     } else { .None }
     let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
     let text = tree.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+    if src.contains("(padstack") { warn_lands(src, path) }
     if !src.contains("(render_cache") || is_current(src, true) { return text }
     // Refresh board text as one batch. Keep the original outlines when a
     // font cannot be resolved or a string has no replacement polygons.
@@ -1294,7 +1359,6 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false)
     }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
     if !lower && (src.contains("(start_shape") || src.contains("(end_shape")) { whole = without_closed_ends(whole) }
-    if version < KICAD_9 && src.contains("(padstack") { fail NoUpgrade { what: "pads with a shape per layer from before KiCad 9" } }
     if !lower && !refreshed && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
     let tables: Map<str, bool> = Map.new()
     for x in whole.parts() {
@@ -1311,9 +1375,19 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false)
     if whole.find("layers") is .Some(table) {
         for row in layers(table).items() { if row is .List(_) && kicad_sexpr.unquote(row.parts()[1].raw()).ends_with(".Cu") { copper.push(kicad_sexpr.unquote(row.parts()[1].raw())) } }
     }
+    let old_stacks = version < KICAD_9 && src.contains("(padstack")
     let out: Vec<kicad_sexpr.Tree> = []
     for x in whole.parts() {
         if x is .Atom(_) { out.push(x.clone()); continue }
+        if old_stacks && x.is("footprint") {
+            let rows = x.items().clone()
+            for i in 0..rows.len() {
+                if rows[i].is("pad") { rows[i] = old_stack(rows[i], copper)? }
+            }
+            out.push(zones_on_layers(footprint(.List(move rows), nets, true)?, copper))
+            continue
+        }
+        if old_stacks && x.is("via") && x.find("padstack").is_some() { fail NoUpgrade { what: "pre-9 via stacks" } }
         match x.head() {
             "version" => out.push(node("version", BOARD_FORMAT)),
             "general" => out.push(missing(x, ["thickness"], [node("legacy_teardrops", "no")])),
@@ -1594,4 +1668,20 @@ test "only canonical board layers can terminate a duplicated stackup" {
     assert s.parts()[2].arg(0) == "dielectric 1"
     assert s.parts()[4].arg(0) == "dielectric 2"
     assert s.parts()[5].arg(0) == "B.Cu"
+}
+
+test "8.99 padstack retains layer overrides, repairs negative sizes and writes the uuid first" {
+    let p = kicad_sexpr.tree(r#"(pad "1" thru_hole rect (size 1 1)
+        (padstack (mode custom) (layer "F.Cu" (shape rect) (size 1 1))
+            (layer "In1.Cu" (shape rect) (size 2 -1))
+            (layer "B.Cu" (shape oval) (size 3 2) (thermal_bridge_angle 30) (zone_connect 2)))
+        (uuid "id"))"#)?
+    let q = old_stack(p, ["F.Cu", "In1.Cu", "B.Cu"])?
+    assert q.parts()[5].is("uuid")
+    let rows = q.parts()[6].parts()
+    assert rows.len() == 4 && rows[2].arg(0) == "In1.Cu"
+    assert rows[2].value("size", 0) == "0.001" && rows[2].value("size", 1) == "0.001"
+    assert rows[2].value("thermal_bridge_angle", 0) == "45" && rows[2].value("zone_connect", 0) == "-1"
+    assert rows[3].value("thermal_bridge_angle", 0) == "30" && rows[3].value("zone_connect", 0) == "2"
+    assert (try old_stack(p, ["F.Cu", "B.Cu"])).is_err()
 }
