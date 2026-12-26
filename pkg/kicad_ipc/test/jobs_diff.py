@@ -61,6 +61,10 @@ JOBS = [
     ("Drill", "out", "units: U_MILS"),
     ("Ps", "out/", "plot_settings { %s } page_mode: BJPM_EACH_LAYER_OWN_FILE x_scale_adjust: 1 y_scale_adjust: 1" % FULL),
     ("Ps", "out.ps", "plot_settings { %s mirror: true black_and_white: true } page_mode: BJPM_ALL_LAYERS_ONE_PAGE x_scale_adjust: 1 y_scale_adjust: 1 force_a4: true" % FULL),
+    # Of the body, the parts and the thickness of pads, KiCad takes silence for a no, ours for a yes.
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true export_tracks_and_vias: true export_pads: true export_soldermask: true"),
+    ("3D", "out.pdf", "format: B3D_PDF board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
 ]
 if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
@@ -69,9 +73,24 @@ EDIT = os.environ.get("EDIT") == "1"
 OWN = re.compile(rb"Generat|GENERAT|Creat|CREAT|\"(Vendor|Application|Version)\"|SoftwarePackage|Person |[Dd]ate|DATE|DRILL file|\d{4}[-/]\d\d[-/]\d\d|^P  JOB")
 
 
+def solids(path):
+    """The parts of a 3D model with their colours, areas and boxes."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../test/parity"))
+    from u3d_diff import measured, model_of, read
+    _, groups, meshes = read(model_of(path)[0])
+    out = [repr(groups)]
+    # Heights end in 5, so the tenths are not cut there.
+    for name, m in sorted(meshes.items()):
+        area, _, box = measured(m)
+        out.append(f"{name} {[round(v, 3) for v in m['look']]} {area:.3g} mm2 {[round(v + 0.0123, 1) + 0.0 for v in box]}")
+    return out
+
+
 def words(path, top):
     with open(path, "rb") as f:
         b = f.read().replace(top.encode(), b"DIR")
+    if path.endswith(".u3d") or b"/Subtype /U3D" in b:
+        return solids(path)
     if path.endswith(".png"):
         from PIL import Image
         with Image.open(path) as im:
@@ -131,6 +150,7 @@ def answer(side, n, job, where, settings):
     for at, _, names in os.walk(root):
         for f in names:
             files[os.path.relpath(os.path.join(at, f), root)] = words(os.path.join(at, f), side.dir)
+    if job == "3D": reply = re.sub(r'\noutput_path: "[^"]*"', "", reply)  # KiCad names no file for these.
     return reply.replace(root, "ROOT").replace(side.dir, "DIR"), files
 
 

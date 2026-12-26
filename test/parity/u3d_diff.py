@@ -3,10 +3,10 @@
 
 usage: u3d_diff.py CLI [BOARD ... | --all] [-- OPTION ...]     compares, --all takes the demo and QA boards
        u3d_diff.py --read FILE                                 prints what a .u3d or 3D PDF holds
-JOBS is how many boards run at once.
+JOBS is how many boards run at once; KINDS=u3d leaves the PDF out.
 """
 import math, os, re, struct, subprocess, sys, tempfile, zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 KICAD = os.environ.get("KICAD_CLI") or str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
@@ -253,10 +253,10 @@ def main():
         ref = next(p / ".ref/Backplane_KiCad" for p in Path(__file__).resolve().parents if (p / ".ref/Backplane_KiCad").is_dir())
         words = sorted(str(p) for d in ("demos", "qa/data") for p in (ref / d).rglob("*.kicad_pcb"))
     if not words or any(not os.path.isfile(w) for w in words): raise SystemExit("no such board: " + ", ".join(w for w in words if not os.path.isfile(w)))
-    jobs = [(w, k) for w in words for k in ("u3d", "3dpdf")]
+    jobs = [(w, k) for w in words for k in os.environ.get("KINDS", "u3d,3dpdf").split(",")]
     same = neither = crashed = 0
-    with ThreadPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool:
-        for (board, kind), why in zip(jobs, pool.map(lambda j: compare(cli, j[0], options, j[1]), jobs)):
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", "4"))) as pool:
+        for (board, kind), why in zip(jobs, pool.map(compare, [cli] * len(jobs), [w for w, _ in jobs], [options] * len(jobs), [k for _, k in jobs])):
             if why is None: neither += 1
             elif why == "crash":
                 crashed += 1
