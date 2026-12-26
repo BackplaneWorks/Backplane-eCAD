@@ -815,13 +815,7 @@ impl KicadBloodPane {
         Ok((sheet.doc.text()?, picked))
     }
     pub(super) fn em_sims(&self) -> Vec<Entity<EmSim>> {
-        let mut all: Vec<Entity<EmSim>> = self.group.guests().iter().filter_map(|g| g.view().downcast().ok()).collect();
-        for parked in self.group.parked_em_sims() {
-            if !all.iter().any(|v| v.entity_id() == parked.entity_id()) {
-                all.push(parked);
-            }
-        }
-        all
+        self.group.em_sims().into_iter().map(|(v, _)| v).collect()
     }
     /// The simulator of the open board, new or brought to the front. With `only` it takes what is chosen
     /// as what to simulate.

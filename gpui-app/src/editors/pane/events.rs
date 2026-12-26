@@ -45,13 +45,8 @@ impl KicadBloodPane {
         }
         // The main pane speaks for the views of other files.
         if self.group.main.entity_id() == self.id() {
-            for g in self.group.guests() {
-                if let Some(view) = g.as_gerbview() {
-                    out.push(show_frame::gerber_frame(view.read(cx), true));
-                }
-            }
-            if let Some(parked) = self.group.parked_gerbview() {
-                out.push(show_frame::gerber_frame(parked.read(cx), false));
+            for (view, shown) in self.group.gerbviews() {
+                out.push(show_frame::gerber_frame(view.read(cx), shown));
             }
         }
         out

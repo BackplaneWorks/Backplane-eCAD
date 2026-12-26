@@ -376,10 +376,12 @@ pub struct Group {
     pub chrome: Cell<crate::nng::chrome::Chrome>,
     /// Reserved-key forwarder for guests (`GerbView`, etc.).
     pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
-    /// Hidden `GerbView` created by `OpenGerbers{show: false}` before it is shown.
-    parked_gerbview: RefCell<Option<Entity<GerbView>>>,
+    /// Hidden `GerbView`s created by `OpenGerbers{show: false}` or parked by `HideFrame(7)`.
+    parked_gerbviews: RefCell<Vec<Entity<GerbView>>>,
     /// Hidden `EmSim` windows parked by `HideFrame(FK_EM_SIMULATOR)` without stopping runs.
     parked_em_sims: RefCell<Vec<Entity<EmSim>>>,
+    /// Stable registration order of `GerbView` and `EmSim` guests across hide/show cycles.
+    guest_order: RefCell<Vec<EntityId>>,
 }
 
 impl Node {
@@ -433,36 +435,85 @@ impl Group {
             notes: Cell::new(false),
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
             keys: RefCell::new(None),
-            parked_gerbview: RefCell::new(None),
+            parked_gerbviews: RefCell::new(Vec::new()),
             parked_em_sims: RefCell::new(Vec::new()),
+            guest_order: RefCell::new(Vec::new()),
         })
     }
-    /// Returns the first open `GerbView` and whether it is currently shown in the layout.
-    pub fn gerbview(&self) -> Option<(Entity<GerbView>, bool)> {
-        if let Some(view) = self.guests().into_iter().find_map(|g| g.as_gerbview()) {
-            return Some((view, true));
+    fn remember_guest_order(&self, id: EntityId) {
+        let mut order = self.guest_order.borrow_mut();
+        if !order.contains(&id) {
+            order.push(id);
         }
-        self.parked_gerbview.borrow().clone().map(|v| (v, false))
     }
-    pub fn parked_gerbview(&self) -> Option<Entity<GerbView>> {
-        self.parked_gerbview.borrow().clone()
+    fn order_index(&self, id: EntityId) -> usize {
+        self.remember_guest_order(id);
+        self.guest_order.borrow().iter().position(|x| *x == id).unwrap_or(usize::MAX)
+    }
+    /// Returns all open `GerbView`s (shown and parked) in stable registration order.
+    pub fn gerbviews(&self) -> Vec<(Entity<GerbView>, bool)> {
+        let mut out: Vec<(Entity<GerbView>, bool)> = self
+            .guests()
+            .into_iter()
+            .filter_map(|g| g.as_gerbview().map(|v| (v, true)))
+            .collect();
+        for parked in self.parked_gerbviews.borrow().iter() {
+            if !out.iter().any(|(v, _)| v.entity_id() == parked.entity_id()) {
+                out.push((parked.clone(), false));
+            }
+        }
+        for (v, _) in &out {
+            self.remember_guest_order(v.entity_id());
+        }
+        out.sort_by_key(|(v, _)| self.order_index(v.entity_id()));
+        out
+    }
+    /// Returns the first open `GerbView` in registration order and whether it is currently shown.
+    pub fn gerbview(&self) -> Option<(Entity<GerbView>, bool)> {
+        self.gerbviews().into_iter().next()
+    }
+    pub fn parked_gerbviews(&self) -> Vec<Entity<GerbView>> {
+        self.parked_gerbviews.borrow().clone()
     }
     pub fn park_gerbview(&self, view: Entity<GerbView>, cx: &mut App) {
+        self.remember_guest_order(view.entity_id());
         view.update(cx, |v, cx| {
             v.set_chrome(self.chrome.get(), cx);
             if let Some(forwarder) = self.keys.borrow().clone() {
                 v.set_key_forwarder(forwarder);
             }
         });
-        *self.parked_gerbview.borrow_mut() = Some(view);
+        let mut parked = self.parked_gerbviews.borrow_mut();
+        if !parked.iter().any(|v| v.entity_id() == view.entity_id()) {
+            parked.push(view);
+        }
     }
-    pub fn take_parked_gerbview(&self) -> Option<Entity<GerbView>> {
-        self.parked_gerbview.borrow_mut().take()
+    pub fn unpark_gerbview(&self, id: EntityId) {
+        self.parked_gerbviews.borrow_mut().retain(|v| v.entity_id() != id);
+    }
+    /// Returns all open `EmSim`s (shown and parked) in stable registration order.
+    pub(crate) fn em_sims(&self) -> Vec<(Entity<EmSim>, bool)> {
+        let mut out: Vec<(Entity<EmSim>, bool)> = self
+            .guests()
+            .into_iter()
+            .filter_map(|g| g.view().downcast::<EmSim>().ok().map(|v| (v, true)))
+            .collect();
+        for parked in self.parked_em_sims.borrow().iter() {
+            if !out.iter().any(|(v, _)| v.entity_id() == parked.entity_id()) {
+                out.push((parked.clone(), false));
+            }
+        }
+        for (v, _) in &out {
+            self.remember_guest_order(v.entity_id());
+        }
+        out.sort_by_key(|(v, _)| self.order_index(v.entity_id()));
+        out
     }
     pub fn parked_em_sims(&self) -> Vec<Entity<EmSim>> {
         self.parked_em_sims.borrow().clone()
     }
     pub fn park_em_sim(&self, view: Entity<EmSim>) {
+        self.remember_guest_order(view.entity_id());
         let mut parked = self.parked_em_sims.borrow_mut();
         if !parked.iter().any(|v| v.entity_id() == view.entity_id()) {
             parked.push(view);
@@ -503,9 +554,10 @@ impl Group {
             if let Some(forwarder) = self.keys.borrow().clone() {
                 new.set_key_forwarder(forwarder, cx);
             }
-            if self.parked_gerbview.borrow().as_ref().is_some_and(|g| g.entity_id() == new.id()) {
-                self.parked_gerbview.borrow_mut().take();
+            if new.as_gerbview().is_some() || new.view().downcast::<EmSim>().is_ok() {
+                self.remember_guest_order(new.id());
             }
+            self.parked_gerbviews.borrow_mut().retain(|g| g.entity_id() != new.id());
             self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
             let path = new.path(cx);
             if !path.as_os_str().is_empty()

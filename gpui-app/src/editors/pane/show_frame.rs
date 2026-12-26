@@ -263,7 +263,7 @@ impl KicadBloodPane {
                         let at = group.active.get();
                         let leaf = Leaf::Guest(Rc::new(view.clone()));
                         window.defer(cx, move |window, cx| {
-                            group.take_parked_gerbview();
+                            group.unpark_gerbview(id);
                             group.put(at, false, leaf, cx);
                             group.focus(id, window, cx);
                         });
@@ -388,10 +388,10 @@ impl KicadBloodPane {
             return request.reply_ok(json!({"status": 0}));
         }
         if kind == 9 {
-            let Some(first) = self.em_sims().into_iter().next() else {
+            let Some((first, shown)) = self.group.em_sims().into_iter().next() else {
                 return refuse(request, (3, "no such frame".into()));
             };
-            if self.group.guests().iter().any(|g| g.id() == first.entity_id()) {
+            if shown {
                 self.group.park_em_sim(first.clone());
                 self.group.take(first.entity_id(), cx);
             }
@@ -401,7 +401,18 @@ impl KicadBloodPane {
         if page(kind).is_none() {
             return refuse(request, (3, "no such frame".into()));
         }
-        let mut found = self.hide_local(kind, cx);
+        // Hide the first matching registration in `GetFrames` order.
+        let mut found = false;
+        if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
+            if self.events.pane_id() == first_pane {
+                found = self.hide_local(kind, cx);
+            } else if let Some(peer) = self.other_panes().into_iter().find(|p| p.read(cx).events.pane_id() == first_pane) {
+                found = peer.update(cx, |p, cx| p.hide_local(kind, cx));
+            }
+        }
+        if !found {
+            found = self.hide_local(kind, cx);
+        }
         if !found {
             for peer in self.other_panes() {
                 if peer.update(cx, |p, cx| p.hide_local(kind, cx)) {
@@ -444,7 +455,7 @@ impl KicadBloodPane {
                 let at = group.active.get();
                 let leaf = Leaf::Guest(Rc::new(view));
                 window.defer(cx, move |window, cx| {
-                    group.take_parked_gerbview();
+                    group.unpark_gerbview(id);
                     group.put(at, false, leaf, cx);
                     if focus {
                         group.focus(id, window, cx);

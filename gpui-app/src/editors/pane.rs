@@ -6723,7 +6723,7 @@ impl KicadBloodPane {
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
-            if let Some(parked) = self.group.parked_gerbview() {
+            for parked in self.group.parked_gerbviews() {
                 parked.update(cx, |v, cx| v.set_theme(theme, cx));
             }
             for parked in self.group.parked_em_sims() {
@@ -6775,7 +6775,7 @@ impl KicadBloodPane {
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_chrome(chrome, cx));
-            if let Some(parked) = self.group.parked_gerbview() {
+            for parked in self.group.parked_gerbviews() {
                 parked.update(cx, |v, cx| v.set_chrome(chrome, cx));
             }
             let peers = self.other_panes();

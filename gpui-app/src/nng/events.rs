@@ -438,6 +438,13 @@ impl Teller {
             entry.tool_name.push_str(name);
         }
     }
+    pub fn pane_id(&self) -> u64 {
+        self.pane
+    }
+    /// First pane ID in `GetFrames` registration order that has an open frame of `kind`.
+    pub fn first_pane_for(&self, kind: u8) -> Option<u64> {
+        self.queue.state().frames.iter().find(|(_, f)| f.kind == kind).map(|(p, _)| *p)
+    }
     /// These editors are open now, one of a kind but for the Gerber views, which are told apart by their file.
     /// Tells what changed.
     pub fn frames(&self, now: Vec<Frame>) {
@@ -448,9 +455,11 @@ impl Teller {
             return;
         }
         let same = |a: &Frame, b: &Frame| a.kind == b.kind && (a.kind != GERBVIEW || a.document == b.document);
-        // The events are about what is open now.
+        // Preserve this pane's slot in `GetFrames` order across visibility/title updates.
+        let insert_at = state.frames.iter().position(|(pane, _)| *pane == self.pane);
         state.frames.retain(|(pane, _)| *pane != self.pane);
-        state.frames.extend(now.iter().map(|f| (self.pane, f.clone())));
+        let at = insert_at.unwrap_or(state.frames.len()).min(state.frames.len());
+        state.frames.splice(at..at, now.iter().map(|f| (self.pane, f.clone())));
         for old in had.iter().filter(|old| !now.iter().any(|f| same(f, old))) {
             state.push_for(Some(self.pane), Kind::Closed, Some(old), "", &[]);
             state.frame_input.remove(&(self.pane, old.kind));
@@ -936,5 +945,33 @@ mod tests {
         // Physical Control matches RawCtrl+K on every platform (aliased to Ctrl+K outside macOS).
         queue.set_reserved_keys(&["RawCtrl+K".into()]).unwrap();
         assert!(pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
+    }
+
+    #[test]
+    fn frame_registration_order_survives_visibility_updates() {
+        let queue = Arc::new(Queue::default());
+        let pane_a = Teller::new(queue.clone());
+        let pane_b = Teller::new(queue.clone());
+        // Register B's PCB before A's PCB even though A was created first.
+        pane_b.frames(vec![frame(1, "board_b", true)]);
+        pane_a.frames(vec![frame(1, "board_a", true)]);
+        assert_eq!(pane_a.first_pane_for(1), Some(pane_b.pane_id()));
+
+        let titles = || {
+            let mut out = Vec::new();
+            plan::fields(&queue.frames(), |key, _, data| {
+                if key == 10 {
+                    out.push(String::from_utf8_lossy(part(data, 3).unwrap_or_default()).into_owned());
+                }
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(titles(), ["board_b", "board_a"]);
+
+        // Hiding B updates B's frame in place without moving A ahead of B.
+        pane_b.frames(vec![frame(1, "board_b", false)]);
+        assert_eq!(titles(), ["board_b", "board_a"]);
+        assert_eq!(pane_a.first_pane_for(1), Some(pane_b.pane_id()));
     }
 }
