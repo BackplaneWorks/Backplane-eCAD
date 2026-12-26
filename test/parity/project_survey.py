@@ -7,6 +7,7 @@ Prints each file whose `.kicad_pro` differs, with the settings that do, then how
 `SURVEY_CACHE`, a folder, keeps what KiCad wrote for the next time; `SURVEY_JOBS` is how many run at once (4).
 A sheet file that KiCad names by a way back to the folder of the source counts by its last part: it writes that file elsewhere."""
 import collections, concurrent.futures as cf, hashlib, json, os, re, subprocess, sys, tempfile
+from itertools import islice
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,8 +15,30 @@ from project_import_diff import norm_pro
 
 KICAD = os.environ.get("KICAD_CLI", "/home/user/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
 SCH = {".schdoc", ".csa", ".dsn", ".dch", ".sch", ".txt", ".dchx"}
-PCB = {".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc", ".cpa", ".dip", ".brd", ".pcb", ".pdc", ".fpc", ".dipb", ".dipx", ".lay6", ".lay"}
+PCB = {".fab", ".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc", ".cpa", ".dip", ".brd", ".pcb", ".pdc", ".fpc", ".dipb", ".dipx", ".lay6", ".lay"}
 BOTH = {".epro", ".epro2", ".t3001", ".asc", ".json", ".zip"}
+
+
+# Match fab_reader.is_fabmaster for .txt, shared with schematic readers.
+FAB_COLUMNS = b"REFDES COMPCLASS NETNAME SUBCLASS GRAPHICDATANAME SYMNAME PINNAME VIAX PADSHAPENAME PADNAME LAYERSORT".split()
+
+
+def included(file, kinds):
+    suffix = file.suffix.lower()
+    if suffix != ".txt" and suffix not in kinds:
+        return False
+    with file.open("rb") as stream:
+        if stream.read(9) == b"EESchema ":
+            return False
+        if suffix != ".txt":
+            return True
+        stream.seek(0)
+        for line in islice(stream, 100):
+            if line.count(b"!") >= 2:
+                upper = line.upper()
+                if any(column in upper for column in FAB_COLUMNS):
+                    return ".fab" in kinds
+        return ".txt" in kinds
 
 
 def flat(x, at=""):
@@ -104,7 +127,7 @@ def main():
     files = []
     for root in map(Path, args[1:]):
         for f in [root] if root.is_file() else sorted(root.rglob("*")):
-            if f.is_file() and f.suffix.lower() in kinds and only.lower() in str(f).lower() and not f.read_bytes()[:9] == b"EESchema ":
+            if f.is_file() and only.lower() in str(f).lower() and included(f, kinds):
                 files.append(f)
     sums, keys = collections.Counter(), collections.Counter()
     with cf.ThreadPoolExecutor(int(os.environ.get("SURVEY_JOBS", 4))) as pool:
