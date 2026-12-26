@@ -347,6 +347,8 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.changeTrackWidth", Run(TracksSized)),
         ("Control.layerPrev", Run(LayerPrevious)),
         ("Control.layerToggle", Run(LayerToggle)),
+        ("Control.layerPairPresetCycle", Run(NextLayerPair)),
+        ("InteractiveRouter.SelectLayerPair", Id("layer.pair")),
         ("Control.flipBoard", Run(FlipBoard)),
         ("Control.trackDisplayMode", Run(TrackDisplayMode)),
         ("Control.viaDisplayMode", Run(ViaDisplayMode)),
@@ -886,7 +888,6 @@ mod tests {
         // A copy of the board and of a sheet go by names of their own.
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.InteractiveRouter.SelectLayerPair", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveEdit.cycleArcEditMode", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));

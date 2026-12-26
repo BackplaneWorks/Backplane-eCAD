@@ -23,6 +23,7 @@ mod cleanup_drawings;
 #[path = "options.rs"]
 mod options;
 mod grids;
+mod layer_pairs;
 pub(in crate::editors::pane) use grids::GridOverrides;
 mod paste_special;
 mod push_pad;
@@ -72,6 +73,8 @@ pub(super) enum Kind {
     Options,
     /// Edit Grids (`common.Control.editGrids`), which changes no document.
     Grids,
+    /// Set Layer Pair, which changes only the project.
+    Pairs,
     /// Paste Special.
     Special,
     /// Push Pad Properties.
@@ -113,6 +116,7 @@ impl Kind {
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
             Self::Options => ("Editing Options", Icon::Settings, "Set"),
             Self::Grids => ("Edit Grids", Icon::Grid, "Apply"),
+            Self::Pairs => ("Set Layer Pair", Icon::LayerPair, "Set"),
             Self::Special => ("Paste Special", Icon::Paste, "Paste"),
             Self::PushPad => ("Push Pad Properties", Icon::Pad, "Apply"),
             Self::SwapPadNets => ("Swap Pad Nets", Icon::Pad, "Apply"),
@@ -223,6 +227,7 @@ pub(super) struct Form {
     stacks: via_stacks::Stacks,
     symbols: renew::Symbols,
     parts: renew_parts::Parts,
+    pairs: layer_pairs::Pairs,
     clip: String,
     push_pad_mark: Option<crate::engine::Mark>,
     swap_pad_ids: Vec<u64>,
@@ -302,6 +307,7 @@ impl Form {
             stacks: Default::default(),
             symbols: Default::default(),
             parts: Default::default(),
+            pairs: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -402,7 +408,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Special | Kind::PushPad | Kind::SwapPadNets => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -576,7 +582,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Grids | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -722,6 +728,7 @@ impl KicadBloodPane {
             Kind::Stack => return self.open_stack(None, vec![]),
             Kind::Options => return self.open_options(),
             Kind::Grids => return self.open_grids(),
+            Kind::Pairs => return self.open_pairs(),
             Kind::Special => return Err("Paste Special starts from the clipboard".into()),
             Kind::PushPad => return self.open_push_pad(),
             Kind::SwapPadNets => return self.run_swap_pad_nets(),
@@ -931,6 +938,9 @@ impl KicadBloodPane {
         if form.kind == Kind::Grids {
             return self.keep_grids();
         }
+        if form.kind == Kind::Pairs {
+            return self.keep_pairs();
+        }
         if form.kind == Kind::Special {
             return self.paste_special();
         }
@@ -973,7 +983,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Grids | Kind::Special | Kind::PushPad | Kind::SwapPadNets => what,
+            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

@@ -190,6 +190,8 @@ struct Sheet {
     axis: Option<[XY; 2]>,
     /// The nets whose missing connections are not shown.
     hidden_nets: std::collections::BTreeSet<String>,
+    /// The layer pair last chosen by hand, which stays among the presets of `Shift+V`.
+    manual_pair: Option<[String; 2]>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -695,7 +697,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -5915,6 +5917,7 @@ impl KicadBloodPane {
             CopyByPoint => self.take_reference(true)?,
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
+            NextLayerPair => self.next_pair()?,
             NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
             PackToMove => self.pack_to_move()?,
@@ -6349,7 +6352,7 @@ impl KicadBloodPane {
             Via => tools.via(cursor, &mut pick),
             // While a track is drawn the key puts a via and goes on, as in KiCad.
             LayerToggle if tools.routing() => tools.via(cursor, &mut pick),
-            LayerToggle => tools.layer = if tools.layer == FRONT { BACK } else { FRONT }.into(),
+            LayerToggle => tools.layer = tools.rules.other_of_pair(&tools.layer),
             Posture => {
                 tools.swap_posture();
                 tools.guide(cursor, &mut pick);
@@ -7838,6 +7841,8 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.find_to_move" => Command::FindToMove,
         "tool.pack_to_move" => Command::PackToMove,
         "layer.toggle" => Command::LayerToggle,
+        "layer.pair" => return Some(Bulk(bulk::Kind::Pairs)),
+        "layer.next_pair" => Command::NextLayerPair,
         "via.blind" => Command::BlindVia,
         "via.micro" => Command::MicroVia,
         "via.stack" => Command::StackPlace,

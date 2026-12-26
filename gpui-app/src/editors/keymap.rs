@@ -169,6 +169,8 @@ pub enum Command {
     PackToMove,
     Skip,
     LayerToggle,
+    /// The next preset of the two layers that `LayerToggle` goes between.
+    NextLayerPair,
     BlindVia,
     MicroVia,
     ViaTo(super::pane::ViaSort),
@@ -315,6 +317,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "8") if kind == Pcb => TunePair,
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
+        (false, true, false, "v") if kind == Pcb => NextLayerPair,
         (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),

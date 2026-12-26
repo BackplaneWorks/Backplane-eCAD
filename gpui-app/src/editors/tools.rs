@@ -799,6 +799,12 @@ pub struct RouteRules {
     /// `V` switches between these two copper layers.
     pub pair: [String; 2],
 }
+impl RouteRules {
+    /// Where `V` goes from `layer`.
+    pub fn other_of_pair(&self, layer: &str) -> String {
+        self.pair[usize::from(layer == self.pair[0])].clone()
+    }
+}
 impl Default for RouteRules {
     fn default() -> Self {
         Self { width: 0.2, via_size: 0.6, via_drill: 0.3, micro: (0.3, 0.1), pair_width: 0.2, pair_gap: 0.25, pair: ["F.Cu".into(), "B.Cu".into()] }
@@ -1982,8 +1988,7 @@ impl Tools {
 
     /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
     pub fn via(&mut self, raw: XY, doc: &mut dyn Picker) {
-        let other = usize::from(self.leg_layer() == self.rules.pair[0]);
-        self.change_layer(self.rules.pair[other].clone(), None, true, raw, doc);
+        self.change_layer(self.rules.other_of_pair(self.leg_layer()), None, true, raw, doc);
         if !self.busy() {
             self.set_mode(Mode::Via);
         }
