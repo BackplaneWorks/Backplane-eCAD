@@ -483,9 +483,50 @@ impl KicadBloodPane {
             .into_iter()
             .find(|f| u64::from(f.kind) == kind)
             .unwrap_or_else(|| blank(kind));
+        let mut modified_frames = Vec::new();
         if frame.modified {
+            modified_frames.push(frame.clone());
+        }
+        let matching_libs: Vec<Entity<LibraryEditor>> =
+            if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
+                let want_symbols = mode == EditorMode::Symbol;
+                let editor = if want_symbols { "Symbol Editor" } else { "Footprint Editor" };
+                let mut libs = Vec::new();
+                if let Some(active) = self.libraries.get(&mode) {
+                    libs.push(active.clone());
+                }
+                for parked in &self.parked_libraries {
+                    let l = parked.read(cx);
+                    if l.doc.symbols == want_symbols {
+                        if l.dirty() {
+                            let doc = l.doc.path.display().to_string();
+                            if !modified_frames.iter().any(|f| f.document == doc) {
+                                let stem = l.doc.path.file_stem().unwrap_or_default().to_string_lossy();
+                                modified_frames.push(Frame {
+                                    kind: kind as u8,
+                                    document: doc,
+                                    title: format!("*{stem} — {editor}"),
+                                    modified: true,
+                                    shown: false,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        libs.push(parked.clone());
+                    }
+                }
+                libs
+            } else {
+                Vec::new()
+            };
+        if !modified_frames.is_empty() {
             if mode_code == 0 {
-                return Some(Err((3, format!("unsaved changes in '{}'", frame.title))));
+                let list = modified_frames
+                    .iter()
+                    .map(|f| format!("'{}'", f.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(Err((3, format!("unsaved changes in {list}"))));
             }
             if mode_code == 1 {
                 let saved = match mode {
@@ -496,11 +537,17 @@ impl KicadBloodPane {
                     EditorMode::Schematic => self
                         .make_sheets()
                         .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc))),
-                    EditorMode::Symbol | EditorMode::Footprint => self
-                        .libraries
-                        .get(&mode)
-                        .cloned()
-                        .map_or(Ok(()), |l| l.update(cx, |l, cx| l.save_unasked(cx))),
+                    EditorMode::Symbol | EditorMode::Footprint => {
+                        let mut failed = Vec::new();
+                        for l in &matching_libs {
+                            if l.read(cx).dirty()
+                                && let Err(e) = l.update(cx, |l, cx| l.save_unasked(cx))
+                            {
+                                failed.push(e);
+                            }
+                        }
+                        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+                    }
                     _ => Ok(()),
                 };
                 if let Err(why) = saved {
@@ -520,6 +567,10 @@ impl KicadBloodPane {
                 cx.background_executor().spawn(async move { drop(s.doc) }).detach();
             }
         }
+        if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
+            let want_symbols = mode == EditorMode::Symbol;
+            self.parked_libraries.retain(|l| l.read(cx).doc.symbols != want_symbols);
+        }
         if let Some(mut sheet) = self.sheets.remove(&mode) {
             sheet.doc.withdraw();
             cx.background_executor().spawn(async move { drop(sheet.doc) }).detach();
@@ -533,7 +584,7 @@ impl KicadBloodPane {
             self.enter(EditorMode::Project, cx);
         }
         cx.notify();
-        Some(Ok(if frame.modified { vec![frame] } else { vec![] }))
+        Some(Ok(modified_frames))
     }
 
     fn collect_modified_frames(&mut self, cx: &App) -> Vec<Frame> {
@@ -590,19 +641,36 @@ impl KicadBloodPane {
                 modified.extend(peer_mod);
                 busy |= peer_busy;
             }
-            for (em, shown) in self.group.em_sims() {
-                if em.read(cx).unsaved() {
-                    modified.push(Frame {
-                        kind: 9,
-                        document: em.read(cx).path().display().to_string(),
-                        title: "EM Simulator".into(),
-                        modified: true,
-                        shown,
-                        ..Default::default()
-                    });
+            for guest in self.group.all_guests() {
+                if guest.unsaved(cx) {
+                    let path = guest.path(cx);
+                    let doc = path.display().to_string();
+                    let shown = self.group.shows(guest.id());
+                    let is_em = guest.view().downcast::<crate::editors::pane::em_sim::EmSim>().is_ok();
+                    let (gkind, title) = if is_em {
+                        (9u8, "EM Simulator".to_owned())
+                    } else {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| doc.clone());
+                        (0u8, format!("*{name}"))
+                    };
+                    if !modified.iter().any(|f| f.kind == gkind && f.document == doc) {
+                        modified.push(Frame {
+                            kind: gkind,
+                            document: doc,
+                            title,
+                            modified: true,
+                            shown,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
-            if mode_code == 0 && !modified.is_empty() {
+            let has_unsaved = !modified.is_empty() || !self.unsaved(cx).is_empty();
+            if mode_code == 0 && has_unsaved {
                 let list = modified
                     .iter()
                     .map(|f| format!("'{}'", f.title))
@@ -616,7 +684,7 @@ impl KicadBloodPane {
                     (3, "KiCad did not close (a save failed or a frame is busy)".into()),
                 );
             }
-            if mode_code == 1 && !modified.is_empty()
+            if mode_code == 1 && has_unsaved
                 && let Err(why) = self.save_all(cx)
             {
                 return refuse(
