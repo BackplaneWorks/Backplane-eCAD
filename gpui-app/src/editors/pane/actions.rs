@@ -28,7 +28,15 @@ enum Does {
     Inner(u8),
     /// Shows or hides these, by their name in the panel.
     Object(&'static str),
+    /// Sets an object class visible (`true`) or hidden (`false`) in the panel.
+    SetObject(&'static str, bool),
     Panel(ui::PanelId),
+    /// Opens the ERC/DRC panel and switches to a violation filter.
+    CheckFilter(ui::ViolationFilter),
+    /// Saves every open modified document in this pane.
+    SaveAll,
+    /// Unroutes the selected track segment.
+    UnrouteSegment,
     Mils(bool),
     /// Closer or further about the middle of the window.
     Zoom(bool),
@@ -76,6 +84,7 @@ const COMMON: &[(&str, Does)] = {
     &[
         ("Control.open", Run(Open)),
         ("Control.save", Run(Save)),
+        ("Control.saveAll", SaveAll),
         ("Control.saveAs", Run(SaveAs)),
         ("Control.print", Run(Print)),
         ("Control.plot", Run(Export)),
@@ -112,6 +121,7 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.unselectAll", Unselect),
         ("InteractiveSelection.clear", Unselect),
         ("Interactive.find", Run(Find)),
+        ("Interactive.search", Run(Find)),
         ("Interactive.findNext", Run(FindNext)),
         ("Interactive.findAndReplace", Run(Replace)),
         ("Interactive.measureTool", Run(Measure)),
@@ -141,6 +151,7 @@ const COMMON: &[(&str, Does)] = {
 /// Common ones that only the board has here.
 const BOARD_COMMON: &[(&str, Does)] = &[
     ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
+    ("Control.editGridOrigin", Does::Id("board.grid_origin")),
     ("Control.gridResetOrigin", Does::Id("board.grid_origin_reset")),
 ];
 
@@ -246,6 +257,11 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.selectOnPCB", Id("view.cross_probe")),
         ("EditorControl.highlightNetTool", Run(Highlight)),
         ("EditorControl.generateBOMLegacy", Id("tools.bom")),
+        ("EditorControl.generateBOMExternal", Id("tools.bom")),
+        ("EditorControl.showERCErrors", CheckFilter(ui::ViolationFilter::Errors)),
+        ("EditorControl.showERCWarnings", CheckFilter(ui::ViolationFilter::Warnings)),
+        ("EditorControl.showERCExclusions", CheckFilter(ui::ViolationFilter::Excluded)),
+        ("InteractiveDrawing.drawSheetFromFile", Run(Sheet)),
         ("EditorControl.importFPAssignments", Id("tools.assign_footprints")),
         ("EditorControl.ddImportGraphics", Run(ImportGraphics)),
         ("EditorControl.ddAddImage", Run(Picture)),
@@ -431,6 +447,17 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.filletTracks", Id("shape.fillet")),
         ("EditorControl.openNonKicadBoard", Id("file.import_foreign")),
         ("Control.zoneDisplayToggle", Object("Zones")),
+        ("Control.zoneDisplayEnable", SetObject("Zones", true)),
+        ("Control.zoneDisplayDisable", SetObject("Zones", false)),
+        ("EditorControl.generateBOM", Run(Export)),
+        ("EditorControl.generateODBPPFile", Run(Export)),
+        ("EditorControl.toggleLastNetHighlight", Run(Highlight)),
+        ("GraphicEdit.extend", Id("shape.extend")),
+        ("PointEditor.chamferCorner", Id("shape.chamfer")),
+        ("InteractiveSelection.unrouteSegment", UnrouteSegment),
+        ("InteractiveRouter.DiffPairDialog", Id("file.board_setup")),
+        ("InteractiveRouter.SettingsDialog", Id("file.editing_options")),
+        ("Plan.edit", Run(PlanView)),
     ]
 };
 
@@ -549,7 +576,30 @@ impl KicadBloodPane {
                 }
             }
             Does::Object(name) => self.act(UiAction::ToggleObjectVisibility(name.into()), window, cx),
+            Does::SetObject(name, visible) => {
+                if self.ui.layers.objects.iter().any(|o| o.name == name && o.visible != visible) {
+                    self.act(UiAction::ToggleObjectVisibility(name.into()), window, cx);
+                }
+            }
             Does::Panel(panel) => self.act(UiAction::TogglePanel(panel), window, cx),
+            Does::CheckFilter(filter) => {
+                if let Some(kind) = check_kind(mode) {
+                    self.ui.show_check(kind);
+                    self.act(UiAction::SetViolationFilter(filter), window, cx);
+                }
+            }
+            Does::SaveAll => {
+                let saved = self.save_all(cx);
+                self.say(saved);
+                self.sync();
+                cx.notify();
+            }
+            Does::UnrouteSegment => {
+                let done = self.unroute_segment().map(|_| ());
+                self.say(done);
+                self.sync();
+                cx.notify();
+            }
             Does::Mils(on) => if self.ui.status_bar.use_mils != on { self.act(UiAction::ToggleUnits, window, cx) },
             Does::PlanNote => self.act(UiAction::AddPlanNote, window, cx),
             Does::PlanSplit => self.act(UiAction::SplitPlanGroup, window, cx),
@@ -777,6 +827,19 @@ mod tests {
         assert_eq!(find("common.Control.gridSetOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(refused("common.Control.gridSetOrigin", 2, BOTH).0, 3);
         assert_eq!(find("eeschema.AlignToGrid"), Ok(Does::Id("align.grid")));
+        assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
+        assert_eq!(find("common.Interactive.search"), Ok(Does::Run(Command::Find)));
+        assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
+        assert_eq!(find("eeschema.EditorControl.showERCErrors"), Ok(Does::CheckFilter(ui::ViolationFilter::Errors)));
+        assert_eq!(find("eeschema.EditorControl.showERCWarnings"), Ok(Does::CheckFilter(ui::ViolationFilter::Warnings)));
+        assert_eq!(find("eeschema.EditorControl.showERCExclusions"), Ok(Does::CheckFilter(ui::ViolationFilter::Excluded)));
+        assert_eq!(find("eeschema.InteractiveDrawing.drawSheetFromFile"), Ok(Does::Run(Command::Sheet)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayEnable"), Ok(Does::SetObject("Zones", true)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::SetObject("Zones", false)));
+        assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));
+        assert_eq!(find("pcbnew.PointEditor.chamferCorner"), Ok(Does::Id("shape.chamfer")));
+        assert_eq!(find("pcbnew.InteractiveSelection.unrouteSegment"), Ok(Does::UnrouteSegment));
+        assert_eq!(find("pcbnew.Plan.edit"), Ok(Does::Run(Command::PlanView)));
     }
 
     #[test]
