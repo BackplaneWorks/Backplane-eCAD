@@ -260,6 +260,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     let at = if spec.len() == 0 && c.kind.ends_with("Commit") {
         // Older clients name no document; they mean the board.
         find_doc(s, DOC_PCB, "")
+    } else if c.kind == "kiapi.common.commands.SaveDocument" && uint(body, 100) != 0 && uint(spec, 1) == DOC_SCH && !has(spec, 3) {
+        lone_sheet(mut s, spec) catch { Failed { why } => return refuse(BAD, why) }
     } else { spec_root(mut s, spec) }
     let .Some(root) = at else { return unhandled(c.kind) }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
@@ -284,7 +286,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             } else { let _ = s.docs.try_remove(i) }
             done()
         }
-        "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec),
+        "kiapi.common.commands.SaveDocument" => save_schematic_target(mut s, i, spec, uint(body, 100) != 0),
         "kiapi.common.commands.SaveCopyOfDocument" => save_copy(s.docs[i], body),
         "kiapi.common.commands.RevertDocument" => if s.docs[root].kind == DOC_SCH { revert_schematic(mut s, root) } else { revert(mut s, i) },
         "kiapi.common.commands.SaveDocumentToString" => {
@@ -422,10 +424,10 @@ priv fn version() -> Reply {
 
 /// Capabilities a client may rely on in full. The fork's own names are given
 /// only where this server does all they stand for.
-pub const CAPABILITIES: [str; 51] = [
+pub const CAPABILITIES: [str; 52] = [
     "api-server", "api-descriptor", "api-introspection", "parent-pid", "capabilities", "idle-exit", "shutdown", "coedit", "headless-no-lock",
     "api-field-fixes", "api-handler-order", "task-gate-reads", "drc-zone-guard", "export-v10", "global-tables-seeded",
-    "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
+    "symbol-from-libid", "schematic-sheets", "schematic-sheets-live", "schematic-instance-refs", "save-one-sheet", "review-view", "footprint-partial-update", "headless-pcb", "headless-sch", "no-load-migration",
     "rules-merge", "rules-insert-position", "sketch-route", "sketch-route-width", "sketch-route-2", "optimize-tracks",
     "routing-plan", "plan-keys", "plan-view-api", "replicate-layout",
     "footprint-library", "library-authoring", "sch-workflow", "pcb-sync-3d",

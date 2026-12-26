@@ -393,10 +393,35 @@ priv fn newest_actor_desc(doc: kicad_doc.Document, actor: str, redo: bool) -> Op
     found
 }
 
+/// The open sheet an `only_this_sheet` save names by its path, or by a file name only one open sheet has. A project
+/// without a file is its design's root sheet. It fails rather than guess, as the wrong sheet would be written.
+priv fn lone_sheet(mut s: Server, spec: [u8]) -> Option<u64> needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    let file = text(spec, 4)
+    let project = part(spec, 5)
+    if file.is_empty() {
+        if text(project, 1).is_empty() && text(project, 2).is_empty() { fail Failed { why: "only_this_sheet needs the path of a sheet" } }
+        let .Some(found) = design_doc(mut s, spec) else { return .None }
+        return .Some(found.1)
+    }
+    let at: Option<u64> = .None
+    for i in 0..s.docs.len() {
+        let d = s.docs[i]
+        if d.kind != DOC_SCH || (d.file != file && d.path != file) { continue }
+        if !text(project, 1).is_empty() && d.project != text(project, 1) { continue }
+        if !dir_matches(d.dir, text(project, 2)) { continue }
+        if d.path == file { return .Some(i) }
+        if at.is_some() { fail Failed { why: "more than one open sheet is called $file; give its full path" } }
+        at = .Some(i)
+    }
+    at
+}
+
 /// Save either a specific targeted sub-sheet (when `doc_spec` names a `sheet_path`)
 /// or the root schematic plus all dirty lazy-opened sub-sheets in the same project.
-pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8]) -> Reply needs { std.sys.Fs } {
-    if s.docs[target_idx].kind != DOC_SCH || has(doc_spec, 3) {
+/// `alone` (`only_this_sheet`, field 100 of `SaveDocument`) writes the target's own file only: sheets below it keep
+/// their changes unsaved, also ones that have no file yet.
+pub fn save_schematic_target(mut s: Server, target_idx: u64, doc_spec: [u8], alone: bool = false) -> Reply needs { std.sys.Fs } {
+    if s.docs[target_idx].kind != DOC_SCH || alone || has(doc_spec, 3) {
         return save_document(mut s.docs[target_idx])
     }
     // Children can live in subdirectories. A shared directory alone does
