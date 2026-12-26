@@ -76,6 +76,7 @@ priv struct CompanionDoc {
     construction_active_layer: u64 = 0
     construction_vis: Vec<bool> = []
     rigid_flex: RfState = RfState {}
+    version: i64 = 2
     extensions: std.json.Value = std.json.Value.Null
     extra_top: Vec<(str, std.json.Value)> = []
     has_viewer_state: bool = false
@@ -137,14 +138,23 @@ priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std
             return .Err("Invalid Backplane companion metadata $path: missing '$container_key'")
         }
         if !cont.is_object() { return .Err("Invalid Backplane companion metadata $path: '$container_key' must be an object") }
-        doc.extensions = cont.to_owned()
-        if cont.get_view("root") is .Some(root) && root.is_object() {
+        let cont_owned = cont.to_owned()
+        if cont_owned is .Object { keys: ckeys, values: cvals } {
+            for i in 0..ckeys.len() {
+                if !cvals[i].is_object() {
+                    return .Err("Invalid Backplane companion metadata $path: '${ckeys[i]}' must be an object")
+                }
+            }
+        }
+        doc.version = ver
+        doc.extensions = move cont_owned
+        if doc.extensions.get_view("root") is .Some(root) && root.is_object() {
             read_companion_fields(mut doc, root.to_owned())
         }
         if parsed is .Object { keys, values } {
             for i in 0..keys.len() {
                 let k = keys[i]
-                if k != "format" && k != "version" && k != container_key {
+                if k != "format" && k != "version" && k != "items" && k != "extensions" {
                     doc.extra_top.push((k.clone(), values[i].clone()))
                 }
             }
@@ -157,7 +167,8 @@ priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std
         for i in 0..keys.len() {
             let k = keys[i]
             if k != "board_structure" && k != "viewer_construction_view" && k != "viewer_folded_view"
-                && k != "construction_active_layer" && k != "construction_vis" && k != "rigid_flex" {
+                && k != "construction_active_layer" && k != "construction_vis" && k != "rigid_flex"
+                && k != "format" && k != "version" && k != "items" && k != "extensions" {
                 doc.extra_top.push((k.clone(), values[i].clone()))
             }
         }
@@ -191,14 +202,14 @@ priv fn write_companion(board_path: str, doc: CompanionDoc) -> Result<(), str> n
         root = asm_with(root, "rigid_flex", rf_val)
     }
     ext = asm_with(ext, "root", root)
+    let ver = if doc.version == 1 { 1i64 } else { 2i64 }
+    let container_key = if ver == 1 { "items" } else { "extensions" }
     let top = std.json.object()
     top.push("format", string_value("backplane-kicad-metadata"))
-    top.push("version", std.json.Value.from_i64(2))
-    top.push("extensions", ext)
+    top.push("version", std.json.Value.from_i64(ver))
+    top.push(container_key, ext)
     for (k, v) in doc.extra_top { top.push(k.clone(), v.clone()) }
-    let out = ""
-    write_json(mut out, top.finish(), 0, false)
-    out.push("\n")
+    let out = "${std.json.encode(top.finish())}\n"
     kicad_cli.paths.save_bytes(companion_path(board_path), std.bytes.of_str(out)) catch {
         std.sys.IoError { .. } => return .Err("Cannot write Backplane companion metadata: ${companion_path(board_path)}")
     }
@@ -1601,45 +1612,52 @@ test "CheckAssemblyCollisions native manifest bounds and rotated transform via m
 
 test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, and refuses corrupt files" {
     provide { std.sys.MemFs() } {
-        // 1. KiCad v1 items.root format + unknown keys preserved across writes -> written as v2 extensions.root
+        // 1. KiCad v1 items.root format stays v1 (preserving legacy custom_properties & integer outline coords)
         let b1 = "/v1.kicad_pcb"
-        let v1_json = r#"{"format":"backplane-kicad-metadata","version":1,"extra_top":42,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid"}]},"keep_root":"ok"},"item-1":{"note":"keep"}}}"#
+        let v1_json = r#"{"format":"backplane-kicad-metadata","version":1,"extra_top":42,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]},"keep_root":"ok"},"item-1":{"custom_properties":{"k":"v"},"note":"keep"}}}"#
         std.sys.write_text("${b1}.backplane.json", v1_json)?
         let .Ok(c1) = load_companion(b1) else { assert false; return }
-        assert c1.board_structure.contains("\"rigid\"")
+        assert c1.version == 1 && c1.board_structure.contains("\"rigid\"")
         c1.viewer_construction_view = true
         c1.has_viewer_state = true
         assert write_companion(b1, c1).is_ok()
-        let saved1 = std.json.Value.parse(std.sys.Fs.read_text("${b1}.backplane.json")?)?
+        let saved1_text = std.sys.Fs.read_text("${b1}.backplane.json")?
+        assert !saved1_text.contains("20000000.0")
+        let saved1 = std.json.Value.parse(saved1_text)?
         assert (saved1.get_view("format") ?? std.json.Value.Null).as_str() == .Some("backplane-kicad-metadata")
-        assert (saved1.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(2)
+        assert (saved1.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(1)
         assert (saved1.get_view("extra_top") ?? std.json.Value.Null).as_i64() == .Some(42)
-        let ext1 = saved1.get_view("extensions") ?? std.json.Value.Null
-        let root1 = ext1.get_view("root") ?? std.json.Value.Null
+        let items1 = saved1.get_view("items") ?? std.json.Value.Null
+        let root1 = items1.get_view("root") ?? std.json.Value.Null
         assert (root1.get_view("keep_root") ?? std.json.Value.Null).as_str() == .Some("ok")
-        assert (root1.get_view("board_structure") ?? std.json.Value.Null).is_object()
+        let bs1 = (root1.get_view("board_structure") ?? std.json.Value.Null).to_owned()
+        assert bs1.is_object()
+        assert (try pcbnew.structure.parse(bs1)).is_ok()
         assert (root1.get_view("viewer_construction_view") ?? std.json.Value.Null).as_bool() == .Some(true)
-        assert ((ext1.get_view("item-1") ?? std.json.Value.Null).get_view("note") ?? std.json.Value.Null).as_str() == .Some("keep")
-        // Re-read v2 file -> board_structure & viewer_construction_view intact
+        assert ((items1.get_view("item-1") ?? std.json.Value.Null).get_view("custom_properties") ?? std.json.Value.Null).is_object()
         let .Ok(c1b) = load_companion(b1) else { assert false; return }
-        assert c1b.board_structure.contains("\"rigid\"") && c1b.viewer_construction_view
+        assert c1b.version == 1 && c1b.board_structure.contains("\"rigid\"") && c1b.viewer_construction_view
 
-        // 2. Legacy flat Blood format still loads and preserves unknown top-level keys
+        // 2. Legacy flat Blood format still loads and writes v2 without duplicate keys
         let b2 = "/flat.kicad_pcb"
-        let flat_json = r#"{"board_structure":"{\"version\":1,\"regions\":[{\"id\":\"r1\"}]}","viewer_folded_view":true,"legacy_extra":"yes"}"#
+        let flat_json = r#"{"board_structure":"{\"schema_version\":1,\"regions\":[]}","viewer_folded_view":true,"legacy_extra":"yes"}"#
         std.sys.write_text("${b2}.backplane.json", flat_json)?
         let .Ok(c2) = load_companion(b2) else { assert false; return }
-        assert c2.board_structure.contains("\"r1\"") && c2.viewer_folded_view
+        assert c2.board_structure.contains("schema_version") && c2.viewer_folded_view
         assert write_companion(b2, c2).is_ok()
         let saved2 = std.json.Value.parse(std.sys.Fs.read_text("${b2}.backplane.json")?)?
+        assert (saved2.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(2)
         assert (saved2.get_view("legacy_extra") ?? std.json.Value.Null).as_str() == .Some("yes")
         assert ((saved2.get_view("extensions") ?? std.json.Value.Null).get_view("root") ?? std.json.Value.Null).get_view("board_structure").is_some()
 
-        // 3. Corrupt existing companion file is refused (not wiped)
+        // 3. Corrupt file and non-object root/item records are refused (not wiped)
         let b3 = "/corrupt.kicad_pcb"
         std.sys.write_text("${b3}.backplane.json", "{not valid json")?
         assert load_companion(b3).is_err()
         assert std.sys.Fs.read_text("${b3}.backplane.json")? == "{not valid json"
+        let b4 = "/badroot.kicad_pcb"
+        std.sys.write_text("${b4}.backplane.json", r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":[1]}}"#)?
+        assert load_companion(b4).is_err()
     }
 }
 
