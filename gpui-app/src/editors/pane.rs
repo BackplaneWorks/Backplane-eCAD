@@ -7350,10 +7350,12 @@ impl KicadBloodPane {
     }
     /// Synthesize a left click (`dbl == false`) or left double-click (`dbl == true`) at the active
     /// cursor (`common.Control.cursorClick` / `cursorDblClick`, `common_tools.cpp:150-177`).
-    /// While a tool is already active (`tools.busy()`), preserves `Finish` behavior for `Enter`/`End`.
+    /// While actively routing or pairing (`tools.routing()`), preserves `Finish` behavior for `Enter`/`End`;
+    /// all other phases (idle `Select`, `Phase::Path` wires/shapes, `Phase::Carry` Move, `Phase::Paste` Ctrl+V)
+    /// take the real `down` + `up` click at the cursor.
     fn cursor_click(&mut self, dbl: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        let busy = self.sheet()?.tools.busy();
-        if busy {
+        let routing = self.sheet()?.tools.routing();
+        if routing {
             let (sheet, filter) = self.picked()?;
             let (tools, mut pick) = sheet.picking(filter);
             let edits = tools.finish_here(&mut pick);
@@ -11609,6 +11611,65 @@ mod run_checks_idle_tests {
         let (raw_c, at_c) = resolve_cursor_click_point(None, false, [10.2, 4.0], snap_half);
         assert_eq!(raw_c, [10.2, 4.0]);
         assert_eq!(at_c, [10.0, 4.0]);
+    }
+
+    #[test]
+    fn cursor_click_dispatches_wire_move_and_paste_instead_of_dropping() {
+        use crate::editors::tools::{Edit, Mode, Mods, Picker, Tools};
+        use crate::canvas::XY;
+        struct StubPicker;
+        impl Picker for StubPicker {
+            fn hit(&mut self, _: XY) -> Option<u64> { None }
+            fn within(&mut self, _: [f64; 4], _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+        }
+        let mut pick = StubPicker;
+        let mods = Mods::default();
+        let click = |t: &mut Tools, at: XY, clicks: usize, pick: &mut dyn Picker| -> Vec<Edit> {
+            assert!(!t.routing());
+            let mut edits = t.down(at, at, clicks, mods, pick);
+            edits.extend(t.up(at, pick));
+            edits
+        };
+
+        // 1. Wire (Phase::Path): Enter places a bend instead of dropping the 1-point wire; End finishes it.
+        let mut wire = Tools::default();
+        wire.set_mode(Mode::Wire { bus: false });
+        assert!(click(&mut wire, [0.0, 0.0], 1, &mut pick).is_empty());
+        assert!(wire.busy() && !wire.routing());
+        wire.moved_to([10.0, 0.0], [10.0, 0.0], 0.1);
+        assert!(click(&mut wire, [10.0, 0.0], 1, &mut pick).is_empty());
+        assert!(wire.busy(), "Enter on Phase::Path must place a bend and continue drawing");
+        wire.moved_to([10.0, 10.0], [10.0, 10.0], 0.1);
+        let wire_edits = click(&mut wire, [10.0, 10.0], 2, &mut pick);
+        assert!(!wire.busy());
+        assert!(wire_edits.iter().any(|e| matches!(e, Edit::Wire { points, .. } if points.len() >= 2)));
+
+        // 2. Move (Phase::Carry): M -> arrow to [5.2, 0.0] -> Enter commits Edit::Move instead of dropping.
+        let mut moving = Tools::default();
+        moving.selection.insert(7);
+        moving.moved_to([0.0, 0.0], [0.0, 0.0], 0.1);
+        moving.pick_up(false, false, &mut pick);
+        assert!(moving.busy() && !moving.routing());
+        moving.moved_to([5.2, 0.0], [5.2, 0.0], 0.1);
+        let move_edits = click(&mut moving, [5.2, 0.0], 1, &mut pick);
+        assert!(!moving.busy());
+        assert!(
+            move_edits.iter().any(|e| matches!(e, Edit::Move { ids, delta } if ids == &[7] && (delta[0] - 5.2).abs() < 1e-6)),
+            "expected Edit::Move by 5.2, got {move_edits:?}"
+        );
+
+        // 3. Paste (Phase::Paste): Ctrl+V -> arrow to [5.2, 0.0] -> Enter commits Edit::Paste instead of dropping.
+        let mut pasting = Tools::default();
+        pasting.hold("(wire (pts (xy 0 0) (xy 1 0)))".into(), vec![], [0.0, 0.0]);
+        assert!(pasting.busy() && !pasting.routing());
+        pasting.moved_to([5.2, 0.0], [5.2, 0.0], 0.1);
+        let paste_edits = click(&mut pasting, [5.2, 0.0], 1, &mut pick);
+        assert!(!pasting.busy());
+        assert!(
+            paste_edits.iter().any(|e| matches!(e, Edit::Paste { to, .. } if (to[0] - 5.2).abs() < 1e-6)),
+            "expected Edit::Paste at 5.2, got {paste_edits:?}"
+        );
     }
 
     #[test]
