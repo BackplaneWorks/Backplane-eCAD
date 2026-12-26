@@ -795,21 +795,58 @@ test "unknown sheet tokens differ from unsupported records and future formats" {
     assert !unknown_sheet_record("(kicad_sch (version 20260629) (net_chain A (from U1 1) (to U2 1)) (ellipse) (ellipse_arc) (directive_label) (bus_alias A))")
 }
 
-/// The bus aliases that the projects beside the schematic at `path` hold, and whether these have a table of them.
+/// The bus aliases that the project of the schematic at `path` holds, and whether it has a table of them. That is the
+/// project of the same name, or without one those beside it whose sheets lead to it, as far as they agree.
 priv fn aliases_beside(path: str, src: str) -> (Map<str, Vec<str>>, bool) needs { std.sys.Fs } {
     let aliases: Map<str, Vec<str>> = Map.new()
-    let (tables, silent) = (false, false)
+    let (table, first) = (false, true)
+    if !src.contains("(bus_alias") { return (move aliases, false) }
     let folder = kicad_cli.paths.parent(path)
-    if src.contains("(bus_alias") {
-        for e in (try std.sys.Fs.list(if folder.is_empty() { "." } else { folder.clone() })).ok() ?? [] {
-            if !e.name.ends_with(".kicad_pro") { continue }
-            let text = std.sys.Fs.read_text(kicad_cli.paths.join(folder, e.name)) catch { _ => continue }
-            let s = eeschema.erc.Settings.parse(text) catch { _ => continue }
-            if s.bus_table { tables = true } else { silent = true }
-            for name in s.bus_aliases.keys() { aliases.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
+    let own = "${path[0..path.len() - 10]}.kicad_pro"
+    let projects: Vec<str> = []
+    if std.sys.Fs.exists(own) catch { _ => false } { projects.push(own.clone()) }
+    else { for e in (try std.sys.Fs.list(if folder.is_empty() { "." } else { folder.clone() })).ok() ?? [] { if e.name.ends_with(".kicad_pro") { projects.push(kicad_cli.paths.join(folder, e.name)) } } }
+    for file in projects {
+        // One that cannot be read may need the aliases: nothing is known to hold them.
+        let text = std.sys.Fs.read_text(file) catch { _ => return (Map.new(), false) }
+        let s = eeschema.erc.Settings.parse(text) catch { _ => return (Map.new(), false) }
+        if file != own {
+            let tops: Vec<str> = ["${file[0..file.len() - 10]}.kicad_sch"]
+            for t in s.top_level_sheets { tops.push(eeschema.erc.child_file(file, t.filename)) }
+            if !leads_to(tops, path) { continue }
+        }
+        let held: Map<str, Vec<str>> = Map.new()
+        for name in s.bus_aliases.keys() { held.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
+        if first { aliases = move held } else {
+            for name in aliases.keys() { if (held.lookup(name) ?? []) != (aliases.lookup(name) ?? []) { let _ = aliases.remove(name) } }
+        }
+        table = s.bus_table && (first || table)
+        first = false
+    }
+    (move aliases, table)
+}
+
+/// Whether the sheets in `tops`, or those within them, lead to the one at `path`.
+priv fn leads_to(tops: [str], path: str) -> bool needs { std.sys.Fs } {
+    let to = kicad_cli.paths.normalize(path)
+    let queue: Vec<str> = []
+    for t in tops { queue.push(kicad_cli.paths.normalize(t)) }
+    let i: u64 = 0
+    while i < queue.len() {
+        let here = queue[i].clone()
+        i += 1
+        if here == to { return true }
+        let whole = kicad_sexpr.tree(std.sys.Fs.read_text(here) catch { _ => continue }) catch { _ => continue }
+        for x in whole.parts() {
+            if !is_list(x, "sheet") { continue }
+            for p in x.parts() {
+                if !is_list(p, "property") || (p.arg(0) != "Sheetfile" && p.arg(0) != "Sheet file") { continue }
+                let child = kicad_cli.paths.normalize(eeschema.erc.child_file(here, p.arg(1)))
+                if !queue.contains(child) { queue.push(child) }
+            }
         }
     }
-    (move aliases, tables && !silent)
+    false
 }
 
 /// What the schematic `src`, which lies at `path`, loses in KiCad's upgrade.

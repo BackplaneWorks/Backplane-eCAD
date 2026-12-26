@@ -2,7 +2,7 @@
 """pcb/sch upgrade against kicad-cli: same exit status, output and file, and
 no change at all when KiCad's writer is needed but not available, or when
 KiCad would lose data and --allow-data-loss is not given."""
-import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
+import concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BIN = os.path.abspath(sys.argv[1])
@@ -152,10 +152,52 @@ def check_preserved(tmp):
     print("Schematic preserves two custom pin properties KiCad drops. Other lines match.")
 
 
+def check_aliases(tmp):
+    """A bus alias is lost unless the sheet's own project holds it or has a table of its own. Without a project of its
+    own, that goes for each project beside it whose sheets lead to it. Others do not count."""
+    head = '(kicad_sch (version 20250114) (generator "eeschema") (uuid "%d0000000-0000-0000-0000-000000000000") (paper "A4") (lib_symbols) %s)'
+    alias = '(bus_alias "DATA" (members "D0" "D1"))'
+    sheet = '(sheet (at 10 10) (size 20 20) (uuid "20000000-0000-0000-0000-00000000000%d") (property "Sheetname" "s" (at 10 9 0)) (property "Sheetfile" "%s" (at 10 31 0)))'
+    def project(version, table): return json.dumps({"meta": {"version": version}, "schematic": {"meta": {"version": 1}, **table}})
+    kinds = {"none": None, "bare": "{}", "old": project(1, {}), "empty": project(4, {"bus_aliases": {}}),
+             "same": project(4, {"bus_aliases": {"DATA": ["D0", "D1"]}}), "torn": "{"}
+    holds = ("empty", "same")
+    cases = []
+    for a in kinds:
+        for b in kinds:
+            # Beside B, which has nothing to do with the sheet, or below it.
+            cases.append(({"S": a, "B": b}, {}, a not in holds))
+            if a == "none": cases.append(({"B": b}, {"B": ["S"]}, b not in holds))
+            # Two parents, in both orders of their names, and a sheet between.
+            if "none" not in (a, b): cases.append(({"A": a, "B": b}, {"A": ["S"], "B": ["M"], "M": ["S"]}, not (a in holds and b in holds)))
+    def one(args):
+        i, (projects, trees, lost) = args
+        said = []
+        for side, cli, flags in (("k", ORACLE, []), ("r", BIN, []), ("l", BIN, [LOSS])):
+            d = tmp / f"alias{i}{side}"; d.mkdir()
+            (d / "S.kicad_sch").write_text(head % (1, alias))
+            for n, (name, subs) in enumerate(trees.items()):
+                (d / f"{name}.kicad_sch").write_text(head % (n + 2, " ".join(sheet % (k, f"{x}.kicad_sch") for k, x in enumerate(subs))))
+            for name, text in projects.items():
+                if kinds[text] is not None: (d / f"{name}.kicad_pro").write_text(kinds[text])
+            r = subprocess.run([cli, "sch", "upgrade", *flags, "S.kicad_sch"], cwd=d, env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"), capture_output=True, text=True)
+            said.append((r.returncode, (d / "S.kicad_sch").read_text(), r.stderr))
+        k, r, l = said
+        bad = []
+        if lost and (r[0] != 2 or alias not in r[1] or LOSS not in r[2]): bad.append("lost without a word")
+        if not lost and r[:2] != k[:2]: bad.append("not as KiCad")
+        if l[:2] != k[:2] or ("DATA" in l[2]) != lost: bad.append(f"not as KiCad with {LOSS}")
+        return [f"FAIL aliases {projects} {trees}: {', '.join(bad)}"] if bad else []
+    with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool: bad = sum(pool.map(one, enumerate(cases)), [])
+    print(*bad, f"Bus aliases beside projects: {len(cases) - len(bad)}/{len(cases)} as they should be.", sep="\n")
+    return bool(bad)
+
+
 def main():
     if not QA.is_dir(): sys.exit(f"missing KiCad test files: {QA}")
     with tempfile.TemporaryDirectory(prefix="upgrade-", dir=os.environ.get("BP_TMP")) as t:
         if PRESERVED.exists(): check_preserved(Path(t))
+        lost = check_aliases(Path(t))
         work = [(i, f, Path(t)) for i, f in enumerate(cases())]
         with concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(check, work))
@@ -170,7 +212,7 @@ def main():
     native = sum(r[1] for r in results)
     migrated = sum(r[3] for r in results)
     print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge), {sum(not r[2] for r in forced)}/{len(forced)} with --force ({sum(not r[1] for r in forced)} left to KiCad)")
-    sys.exit(bool(bad) or any(r[2] for r in forced) or migrated < 15)
+    sys.exit(lost or bool(bad) or any(r[2] for r in forced) or migrated < 15)
 
 
 main()
