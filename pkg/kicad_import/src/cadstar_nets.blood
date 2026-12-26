@@ -24,9 +24,29 @@ fn CadBoard.net(mut o: CadBoard, id: str) -> u64 fails { Broken } {
     }
     let n = 0u64
     for i in 1..o.b.nets.len() { if o.b.nets[i] == name { n = i; break } }
-    if n == 0 { n = o.b.nets.len(); o.b.nets.push(name) }
+    if n == 0 { n = o.b.nets.len(); o.b.nets.push(name.clone()) }
     o.nets.insert(id.clone(), n)
+    let nc_name = "Default"
+    if o.route_width(route) is .Some(rw) {
+        if o.routes.lookup(route) is .Some(rk) {
+            let built = "Route code: ${o.c.s(rk, 1)}"
+            if !class.is_empty() { built.push(" | Net class: ${o.code_name("NETCLASS", class)}") }
+            if !room.is_empty() { built.push(" | Spacing class: ${o.code_name("SPCCLASSNAME", room)}") }
+            nc_name = move built
+            let exists = false
+            for c in o.b.pro.classes { if c.name == nc_name { exists = true; break } }
+            if !exists {
+                o.b.pro.classes.push(ProNetClass { name: nc_name.clone(), full: true, track_width: cad_size(rw, 200000) })
+            }
+        }
+    }
+    o.b.pro.patterns.push((name, nc_name))
     n
+}
+
+fn CadBoard.code_name(o: CadBoard, kind: str, id: str) -> str {
+    for a in o.c.all(0, "ASSIGNMENTS") { for d in o.c.all(a, "CODEDEFS") { for i in o.c.all(d, kind) { if o.c.s(i, 0) == id { return o.c.s(i, 1) } } } }
+    ""
 }
 
 fn CadBoard.has_code(o: CadBoard, kind: str, id: str) -> bool {

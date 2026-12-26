@@ -228,6 +228,20 @@ fn nm_to_json(nm: i64) -> std.json.Value {
 
 fn jint(n: i64) -> std.json.Value { std.json.Value.parse("$n") catch { _ => std.json.Value.Null } }
 
+fn obj_remove(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let nk = std.buf.new<str>()
+            let nv = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if keys[i] != key { nk.push(keys[i].clone()); nv.push(values[i].clone()) }
+            }
+            std.json.Value.Object { keys: nk, values: nv }
+        }
+        other => other.clone(),
+    }
+}
+
 fn obj_set_sorted(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
     let .Object { keys, values } = v else { return v.clone() }
     let pairs: Vec<(str, std.json.Value)> = []
@@ -263,7 +277,7 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
 }
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
-    if !ps.has_rules && ps.classes.is_empty() && ps.patterns.is_empty() { return pro_txt.clone() }
+    if !ps.has_rules && !ps.omit_meta_filename && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
     let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
     if ps.has_rules {
         if root.get_view("board") is .Some(brd) {
@@ -288,7 +302,7 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                     if ps.min_hole_to_hole >= 0 { r = obj_set(r, "min_hole_to_hole", nm_to_json(ps.min_hole_to_hole)) }
                     if ps.min_through_hole_diameter >= 0 { r = obj_set(r, "min_through_hole_diameter", nm_to_json(ps.min_through_hole_diameter)) }
                     if ps.min_track_width >= 0 { r = obj_set(r, "min_track_width", nm_to_json(ps.min_track_width)) }
-                    if ps.min_via_annular_width >= 0 { r = obj_set(r, "min_via_annular_width", nm_to_json(ps.min_via_annular_width)) }
+                    if ps.has_min_via_annular_width || ps.min_via_annular_width >= 0 { r = obj_set(r, "min_via_annular_width", nm_to_json(ps.min_via_annular_width)) }
                     if ps.min_via_diameter >= 0 { r = obj_set(r, "min_via_diameter", nm_to_json(ps.min_via_diameter)) }
                     if ps.solder_mask_to_copper_clearance >= 0 { r = obj_set(r, "solder_mask_to_copper_clearance", nm_to_json(ps.solder_mask_to_copper_clearance)) }
                     let ds2 = obj_set(ds.clone(), "rules", r)
@@ -328,6 +342,26 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
             }
             root = obj_set(root, "net_settings", ns2)
         }
+    }
+    if ps.omit_meta_filename {
+        if root.get_view("board") is .Some(brd) {
+            if brd.get_view("design_settings") is .Some(ds) {
+                if ds.get_view("meta") is .Some(meta) {
+                    let meta2 = obj_remove(meta.clone(), "filename")
+                    let ds2 = obj_set(ds.clone(), "meta", meta2)
+                    let brd2 = obj_set(brd.clone(), "design_settings", ds2)
+                    root = obj_set(root, "board", brd2)
+                }
+            }
+        }
+    }
+    if !ps.text_variables.is_empty() {
+        let vars: std.json.Value = jobj([])
+        if root.get_view("text_variables") is .Some(v) { vars = v.to_owned() }
+        for (k, v) in ps.text_variables {
+            vars = obj_set_sorted(vars, k, std.json.Value.Str { value: v.clone() })
+        }
+        root = obj_set_sorted(root, "text_variables", vars)
     }
     let out = std.bytes.Bytes.new()
     format_json(root, 0, mut out)

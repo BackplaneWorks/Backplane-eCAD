@@ -17,7 +17,7 @@ pub fn is_eagle(text: str) -> bool {
 
 /// A board from Eagle's document. A failure without words is something only KiCad reads.
 pub fn read_eagle(doc: Tag, map: Vec<(str, str)> = []) -> Board fails { Broken } {
-    let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
+    let e = Eagle { board: Board.new(), rules: EagleRules {}, names: Map.new(), copper: Map.new(), to: Map.new(), classes: Map.new(), class_idx: Map.new(), pads: Map.new(), words: Map.new(), kinds: Map.new() }
     for m in map { e.board.given.insert(m.0.clone(), m.1.clone()) }
     e.board.thick = 1600000
     let none = Tag { name: "", attrs: [], text: "", kids: [] }
@@ -40,11 +40,33 @@ pub fn read_eagle(doc: Tag, map: Vec<(str, str)> = []) -> Board fails { Broken }
             e.element(g) catch { b => fail in_path(b, "board.elements.element$before") }
         }
     }
+    e.finish_pro()
     let out = e.board.clone()
     // KiCad has an A3 sheet in mind here.
     out.center(419989000, 297002200)
     out.tell_unmet(map)
     out
+}
+
+fn Eagle.finish_pro(mut e: Eagle) {
+    for f in e.board.foots {
+        for p in f.pads {
+            if p.mount == Mount.Plated && p.drill.x > 0 && p.drill.x < e.min_hole {
+                e.min_hole = p.drill.x
+            }
+        }
+    }
+    e.board.pro.has_rules = true
+    if e.min_trace < 200000 { e.board.pro.min_track_width = e.min_trace }
+    if e.min_via < 500000 { e.board.pro.min_via_diameter = e.min_via }
+    if e.min_hole < 300000 { e.board.pro.min_through_hole_diameter = e.min_hole }
+    if e.min_annulus < 100000 { e.board.pro.min_via_annular_width = e.min_annulus; e.board.pro.has_min_via_annular_width = true }
+    if e.rules.md_wire_wire != 0 { e.board.pro.min_clearance = e.rules.md_wire_wire }
+    for i in 0..e.board.pro.classes.len() {
+        if e.board.pro.classes[i].track_width >= 999999999999 { e.board.pro.classes[i].track_width = -1 }
+        if e.board.pro.classes[i].via_diameter >= 999999999999 { e.board.pro.classes[i].via_diameter = -1 }
+        if e.board.pro.classes[i].via_drill >= 999999999999 { e.board.pro.classes[i].via_drill = -1 }
+    }
 }
 
 /// A thing on the board that belongs to no net.
@@ -160,15 +182,29 @@ fn Eagle.read_signals(mut e: Eagle, t: Tag) fails { Broken } {
         let net = codes.lookup(name) ?? e.board.nets.len()
         if net == e.board.nets.len() { e.board.nets.push(name.clone()); codes.insert(name.clone(), net) }
         code = net + 1
-        for g in s.kids { e.signal_item(g, net) catch { b => fail in_path(b, "board.signals.signal[name=$name].${g.name}") } }
+        let ci: Option<u64> = if s.some("class") is .Some(cls_num) { e.class_idx.lookup(cls_num) } else { .None }
+        if ci is .Some(idx) {
+            e.board.pro.patterns.push((name.clone(), e.board.pro.classes[idx].name.clone()))
+        }
+        for g in s.kids { e.signal_item(g, net, ci) catch { b => fail in_path(b, "board.signals.signal[name=$name].${g.name}") } }
     }
 }
 
 /// A thing that belongs to a net.
-fn Eagle.signal_item(mut e: Eagle, g: Tag, net: u64) fails { Broken } {
+fn Eagle.signal_item(mut e: Eagle, g: Tag, net: u64, ci: Option<u64>) fails { Broken } {
             match g.name.clone() {
-                "wire" => { let layer = e.layer(g.number("layer")?); if is_copper(layer) { e.board.tracks.push(g.track(layer, net)?) } }
-                "via" => e.via(g, net)?,
+                "wire" => {
+                    let layer = e.layer(g.number("layer")?)
+                    if is_copper(layer) {
+                        let tr = g.track(layer, net)?
+                        if tr.width < e.min_trace { e.min_trace = tr.width }
+                        if ci is .Some(idx) && tr.width < e.board.pro.classes[idx].track_width {
+                            e.board.pro.classes[idx].track_width = tr.width
+                        }
+                        e.board.tracks.push(tr)
+                    }
+                }
+                "via" => e.via(g, net, ci)?,
                 "contactref" => e.pads.insert("${g.word("element")}\u{2}${g.word("pad")}", net),
                 "polygon" => { if e.polygon(g)? is .Some(z) { if !z.rule { z.net = net }; e.board.zones.push(z) } }
                 _ => {},
@@ -186,15 +222,23 @@ fn Tag.track(t: Tag, layer: i64, net: u64) -> Track fails { Broken } {
     Track { a, m, b, center: c, round: true, width, layer, net }
 }
 
-fn Eagle.via(mut e: Eagle, t: Tag, net: u64) fails { Broken } {
+fn Eagle.via(mut e: Eagle, t: Tag, net: u64, ci: Option<u64>) fails { Broken } {
     let ends = t.need("extent")?.split("-")
     let (one, two) = if ends.len() >= 2 { (lead_int(ends[0]), lead_int(ends[1])) } else { (0i64, 0i64) }
     let (from, to) = (e.layer(std.num.min(one, two)), e.layer(std.num.max(one, two)))
     let (drill, own) = (t.length("drill")?, t.maybe_length("diameter")?)
     if !is_copper(from) || !is_copper(to) || from == to { return }
     let r = e.rules.clone()
-    let size = own ?? nearest(drill.to_f64() + 2.0 * held_real(r.via_low, drill.to_f64() * r.via_ring, r.via_high))
+    let kidiam = own ?? nearest(drill.to_f64() + 2.0 * held_real(r.via_low, drill.to_f64() * r.via_ring, r.via_high))
+    let size = kidiam
     if own.is_none() || size <= drill { size = (drill.to_f64() + 2.0 * held_real(r.via_low, (size - drill).to_f64() / 2.0, r.via_high)).to_i64() }
+    if kidiam < e.min_via { e.min_via = kidiam }
+    if drill > 0 && drill < e.min_hole { e.min_hole = drill }
+    if (kidiam - drill) / 2 < e.min_annulus { e.min_annulus = (kidiam - drill) / 2 }
+    if ci is .Some(idx) {
+        if kidiam < e.board.pro.classes[idx].via_diameter { e.board.pro.classes[idx].via_diameter = kidiam }
+        if drill > 0 && drill < e.board.pro.classes[idx].via_drill { e.board.pro.classes[idx].via_drill = drill }
+    }
     let kind: u64 = if from == F_CU && to == B_CU { 0 } else if from == F_CU || to == B_CU { 1 } else { 2 }
     // A layer map can turn the ends round; KiCad writes the upper one first.
     if from == B_CU || (to != B_CU && from > to) { let t = from; from = to; to = t }

@@ -8,6 +8,7 @@ struct EagleRules {
     front: i64 = -1, back: i64 = -1, first: i64 = -1, round: f64 = 0.0, round_low: i64 = 0, round_high: i64 = 0
     ring: f64 = 0.25, ring_low: i64 = 254000, ring_high: i64 = 508000, inner_low: i64 = 0, back_low: i64 = 0
     via_ring: f64 = 0.25, via_low: i64 = 254000, via_high: i64 = 508000
+    md_wire_wire: i64 = 0
 }
 
 fn real_or(s: str, other: f64) -> f64 { std.num.parse_f64(s) catch { _ => other } }
@@ -24,6 +25,7 @@ fn EagleRules.read(mut r: EagleRules, t: Tag) fails { Broken } {
             "rvPadTop" => r.ring = real_or(v, r.ring), "rlMinPadTop" => r.ring_low = eagle_length(v)?, "rlMaxPadTop" => r.ring_high = eagle_length(v)?,
             "rlMinPadInner" => r.inner_low = eagle_length(v)?, "rlMinPadBottom" => r.back_low = eagle_length(v)?,
             "rvViaOuter" => r.via_ring = real_or(v, r.via_ring), "rlMinViaOuter" => r.via_low = eagle_length(v)?, "rlMaxViaOuter" => r.via_high = eagle_length(v)?,
+            "mdWireWire" => r.md_wire_wire = eagle_length(v)?,
             _ => {},
         }
     }
@@ -35,7 +37,8 @@ fn held_real(low: i64, v: f64, high: i64) -> f64 { std.num.min(high.to_f64(), st
 /// An Eagle board on its way to KiCad's.
 struct Eagle {
     board: Board, rules: EagleRules, names: Map<i64, str>, copper: Map<i64, i64>, to: Map<str, i64>
-    classes: Map<str, str>, pads: Map<str, u64>, words: Map<str, str>, kinds: Map<str, u64>, holes: u64 = 0
+    classes: Map<str, str>, class_idx: Map<str, u64>, pads: Map<str, u64>, words: Map<str, str>, kinds: Map<str, u64>, holes: u64 = 0
+    min_trace: i64 = 999999999999, min_via: i64 = 999999999999, min_hole: i64 = 999999999999, min_annulus: i64 = 999999999999
 }
 
 const E_FRONT_BAR: i64 = 41
@@ -107,12 +110,40 @@ fn Eagle.read_layers(mut e: Eagle, t: Tag) fails { Broken } {
 /// The rules between net classes, which KiCad has in a file beside the board.
 fn Eagle.read_classes(mut e: Eagle, t: Tag) fails { Broken } {
     let all: Vec<(str, str, Vec<(str, i64)>)> = []
+    if e.board.pro.classes.is_empty() {
+        e.board.pro.classes.push(ProNetClass { name: "Default", full: true })
+    }
     for c in t.kids {
         let gaps: Vec<(str, i64)> = []
-        for g in c.kids { if g.name == "clearance" { gaps.push((g.need("class")?, g.length("value")?)) } }
+        let clr0: i64 = -1
+        for g in c.kids {
+            if g.name == "clearance" {
+                let target = g.need("class")?
+                let val = g.length("value")?
+                if target == "0" { clr0 = val }
+                gaps.push((move target, val))
+            }
+        }
         gaps.sort()
         let (number, name) = (c.need("number")?, c.need("name")?)
-        e.classes.insert(number.clone(), if lower(name) == "default" { "Default" } else { name.clone() })
+        let is_def = lower(name) == "default"
+        let cname = if is_def { "Default" } else { name.clone() }
+        e.classes.insert(number.clone(), cname.clone())
+        let idx: u64 = 0
+        if is_def {
+            idx = 0
+            e.board.pro.classes[0].track_width = 999999999999
+            e.board.pro.classes[0].via_diameter = 999999999999
+            e.board.pro.classes[0].via_drill = 999999999999
+            if clr0 >= 0 { e.board.pro.classes[0].clearance = clr0 }
+        } else {
+            idx = e.board.pro.classes.len()
+            e.board.pro.classes.push(ProNetClass {
+                name: cname, full: true,
+                clearance: clr0, track_width: 999999999999, via_diameter: 999999999999, via_drill: 999999999999,
+            })
+        }
+        e.class_idx.insert(number.clone(), idx)
         all.push((move number, move name, move gaps))
     }
     let out = ""

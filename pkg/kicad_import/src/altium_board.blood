@@ -24,10 +24,12 @@ pub struct ProNetClass {
 /// Project-level board design rules and netclass settings populated by a PCB importer for `.kicad_pro`.
 pub struct ProSettings {
     has_rules: bool = false
+    omit_meta_filename: bool = false
+    has_min_via_annular_width: bool = false
     min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
     min_hole_to_hole: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
     min_via_annular_width: i64 = -1, min_via_diameter: i64 = -1, solder_mask_to_copper_clearance: i64 = -1
-    classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = []
+    classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = [], text_variables: Vec<(str, str)> = []
 }
 
 pub struct Board {
