@@ -3190,6 +3190,9 @@ impl KicadBloodPane {
             Ask::ClassNets { .. } => return self.ask_class_name(value),
             Ask::ClassName { pattern } => {
                 let result = self.assign_class(&pattern, &value);
+                if result.is_ok() {
+                    self.project_written(cx);
+                }
                 return self.say(result);
             }
             Ask::Picture => {
