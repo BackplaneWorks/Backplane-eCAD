@@ -99,13 +99,6 @@ fn flat(ring: [kicad_plot.P]) -> bool {
     std.f64.abs(twice) < way * 10.0
 }
 
-/// What to say of something that is not in the file. Once there are texts KiCad tells of their fonts first, so then it is left to it.
-fn CadBoard.lost(o: CadBoard, what: str) -> str {
-    if o.b.words.any({ w => !w.face.is_empty() }) { return "" }
-    for f in o.b.foots { if !f.reference.face.is_empty() || !f.value.face.is_empty() || f.more.any({ m => !m.1.face.is_empty() }) { return "" } }
-    what.clone()
-}
-
 /// The area of a shape, with its holes, grown by half the width of its line.
 fn CadBoard.shape_area(o: CadBoard, shape: u64, width: i64, m: CadMove) -> kicad_plot.PolySet fails { Broken } {
     let rings: Vec<Vec<kicad_plot.P>> = [cad_ring(o.edges(o.c.corners(shape)?, m))?.points()]
@@ -142,15 +135,17 @@ fn CadBoard.draw_shape(mut o: CadBoard, shape: u64, layer: i64, width: i64, pen:
     let d = Drawn { layer, form: Form.Poly, a: pt(0, 0), m: pt(0, 0), b: pt(0, 0), width, pen, filled: kind == "SOLID" }
     if kind == "HATCHED" { d.lines = if o.hatch_turn(o.c.s(shape, 0))? > 90.0 { 2 } else { 1 } }
     let whole = o.shape_area(shape, -1, m)?.fractured()
-    for poly in whole.polys { d.rings.push(ring_of(poly[0])) }
-    if d.rings.len() != 1 { fail broken("") }
+    if whole.polys.is_empty() { fail broken("") }
+    // Of an outline that crosses itself KiCad writes one part only.
+    d.rings.push(ring_of(whole.polys[0][0]))
     o.keep(d, place)?
 }
 
-fn CadBoard.width_of(o: CadBoard, id: str) -> i64 fails { Broken } { let k = o.lines.lookup(id) ?? fail broken(""); cad_size(o.c.n(k, 2), 50000) }
+// A code that the file does not have leaves KiCad with its usual values.
+fn CadBoard.width_of(o: CadBoard, id: str) -> i64 fails { Broken } { let k = o.lines.lookup(id) ?? o.none; cad_size(o.c.n(k, 2), 50000) }
 
 fn CadBoard.pen_of(o: CadBoard, id: str) -> u64 fails { Broken } {
-    let k = o.lines.lookup(id) ?? fail broken("")
+    let k = o.lines.lookup(id) ?? return 0
     let first = o.c.nodes[k].kids[0]
     if o.c.nodes[first].name != "STYLE" { fail broken("") }
     match o.c.s(first, 0) { "SOLID" => 0, "DASH" => 2, "DOT" => 3, "DASHDOT" => 4, "DASHDOTDOT" => 5, _ => fail broken("") }
@@ -164,7 +159,7 @@ fn said_length(v: i64) -> str fails { Broken } {
 
 /// Tells once of a pattern of lines that KiCad cannot have.
 fn CadBoard.hatch(mut o: CadBoard, id: str) -> Vec<u64> fails { Broken } {
-    let k = o.hatches.lookup(id) ?? fail broken("")
+    let k = o.hatches.lookup(id) ?? o.none
     let all = o.c.all(k, "HATCH")
     if all.len() != 2 {
         o.once(1, "The CADSTAR Hatching code '${o.c.s(k, 1)}' has ${all.len()} hatches defined. KiCad only supports 2 hatches (crosshatching) 90 degrees apart.  The imported hatching will be crosshatched.")
@@ -204,8 +199,8 @@ fn CadBoard.zone_of(mut o: CadBoard, shape: u64, width: i64) -> Zone fails { Bro
 }
 
 /// How a text looks, by one of the file's kinds of texts.
-fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) fails { Broken } {
-    let k = o.looks.lookup(id) ?? fail broken("")
+fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) needs { std.sys.Fs } fails { Broken } {
+    let k = o.looks.lookup(id) ?? o.none
     let face = "CADSTAR"
     if !o.c.nodes[k].kids.is_empty() {
         let f = o.c.nodes[k].kids[0]
@@ -214,9 +209,14 @@ fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) fails { Broken } {
         w.bold = o.c.n(f, 1) == 700
         w.italic = o.c.has(f, "ITALIC")
     }
-    if face != "CADSTAR" { fail broken("") }
-    w.face = "KiCad Font"
-    o.b.said.push("Font 'CADSTAR' not found; substituting 'KiCad Font'.")
+    let drawn = false
+    if face == "CADSTAR" { o.b.said.push("Font 'CADSTAR' not found; substituting 'KiCad Font'.") } else if !face.is_empty() && !face.starts_with("KiCad Font") {
+        let told = o.font.missed.len()
+        if o.font.face_named(face, w.bold, w.italic, o.places) == 0 { fail broken("") }
+        for i in told..o.font.missed.len() { o.b.said.push(o.font.missed[i].clone()) }
+        drawn = true
+    }
+    w.face = if drawn { face } else { "KiCad Font" }
     let high = cad_size(o.c.n(k, 3), 800000)
     let wide = cad_size(o.c.n(k, 4), 800000)
     if wide == 0 { wide = high }
@@ -225,7 +225,7 @@ fn CadBoard.look(mut o: CadBoard, mut w: Words, id: str) fails { Broken } {
     w.wide = std.num.min(std.num.max(wide, 1000), 250000000)
     w.high = std.num.min(std.num.max(high, 1000), 250000000)
     w.pen = cad_size(o.c.n(k, 2), 80000)
-    if w.bold && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
+    if w.bold && !drawn && w.pen > 1 { w.pen = std.num.max(2, nearest(w.pen.to_f64() / 1.6)) }
 }
 
 /// Which corner of a text is its place; with true for one that goes by its first line.
@@ -243,7 +243,7 @@ fn Words.by_first_line(mut w: Words) {
     if w.text.is_empty() { return }
     let more: i64 = 0
     for i in 0..w.text.len() - 1 { if w.text.byte(i) == '\n' { more += 1 } }
-    let by = kicad_plot.spin_about(pt(0, nearest(kicad_plot.line_pitch(w.high))), pt(0, 0), w.angle)
+    let by = kicad_plot.spin_about(pt(0, nearest(if w.face == "KiCad Font" { kicad_plot.line_pitch(w.high) } else { w.high.to_f64() * 1.68 })), pt(0, 0), w.angle)
     w.at = plus(w.at, pt(by.x * more, by.y * more))
 }
 
@@ -253,8 +253,27 @@ const CAD_FIELDS: [(str, str); 20] = [
     ("FROM_FILE", ""), ("DISTANCE", ""), ("UNITS SHORT", ""), ("UNITS ABBREV", ""), ("UNITS FULL", ""), ("HYPERLINK", ""),
 ]
 
-/// A text with CADSTAR's fields as KiCad's. Texts out of files and links are for KiCad.
-fn cad_words(s: str) -> str fails { Broken } {
+/// The name KiCad gives the text out of a file.
+fn file_field(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let name = path[from..path.len()].clone()
+    let dot: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot == 0 { "FROM_FILE_${name}_" } else { "FROM_FILE_${name[0..dot]}_${name[dot + 1..name.len()]}" }
+}
+
+/// What a field has in quotes, and where what follows them starts. Without the second quote the field starts over.
+fn in_quotes(s: str) -> (str, u64) {
+    for i in 1..s.len() { if s.byte(i) == '"' { return (s[1..i].clone(), i + 1) } }
+    // KiCad takes any letter for the first quote.
+    let at: u64 = 1
+    while at < s.len() && s.byte(at) >= 0x80 && s.byte(at) < 0xc0 { at += 1 }
+    (if at < s.len() { s[at..s.len()].clone() } else { "" }, 0)
+}
+
+/// A text with CADSTAR's fields as KiCad's; `files` are what the fields say, and the texts out of files, by the names KiCad gives them.
+fn cad_words(s: str, mut files: Map<str, str>) -> str {
     let left = s.clone()
     let out = ""
     while !left.is_empty() {
@@ -266,8 +285,28 @@ fn cad_words(s: str) -> str fails { Broken } {
         for f in CAD_FIELDS { if left.starts_with(f.0) { field = .Some((f.0.clone(), f.1.clone())); break } }
         let .Some(f) = field else { out.push("<@"); continue }
         let end = left.find("@>") ?? { out.push("<@"); out.push(left); break }
-        if f.0 == "FROM_FILE" || f.0 == "HYPERLINK" || end < f.0.len() { fail broken("") }
-        if f.1.is_empty() { out.push(left[f.0.len()..end]) } else { out.push("$${${f.1}}") }
+        if f.0 == "FROM_FILE" {
+            let value = left[f.0.len()..end].clone()
+            let (path, rest) = in_quotes(value)
+            value = value[rest..value.len()].clone()
+            let first = file_field(path)
+            let (name, more) = (first.clone(), 1u64)
+            while (files.lookup(name) ?? value.clone()) != value { name = "${first}_$more"; more += 1 }
+            files.insert(name.clone(), value)
+            out.push("$${$name}")
+        } else if f.0 == "HYPERLINK" {
+            // The link goes to the end of the text, whatever the last two letters are.
+            let (_, rest) = in_quotes(left[f.0.len()..end])
+            let last = left.len()
+            for _ in 0..2 { last -= 1; while last > 0 && left.byte(last) >= 0x80 && left.byte(last) < 0xc0 { last -= 1 } }
+            let from = f.0.len() + rest
+            if last > from { let shown = left[from..last].clone(); out.push(cad_words(shown, mut files)) }
+            break
+        } else if f.1.is_empty() { out.push(left[f.0.len()..end]) } else {
+            out.push("$${${f.1}}")
+            // The first of its kind counts. What says nothing of sheets is a variable of the project.
+            if !f.0.contains("SHEET") && files.lookup(f.1).is_none() { files.insert(f.1.clone(), left[f.0.len()..end].clone()) }
+        }
         if end + 2 >= left.len() { break }
         left = left[end + 2..left.len()].clone()
     }
@@ -275,11 +314,11 @@ fn cad_words(s: str) -> str fails { Broken } {
 }
 
 /// Draws a text; `on` are other layers than its own.
-fn CadBoard.draw_text(mut o: CadBoard, k: u64, on: str, group: str, m: CadMove) fails { Broken } {
+fn CadBoard.draw_text(mut o: CadBoard, k: u64, on: str, group: str, m: CadMove) needs { std.sys.Fs } fails { Broken } {
     let at = o.at_node(o.c.last(k, "PT") ?? fail broken(""))
     at = kicad_plot.spin_about(at, m.about, m.angle)
     at = plus(m.about, pt(nearest((at.x - m.about.x).to_f64() * m.scale), nearest((at.y - m.about.y).to_f64() * m.scale)))
-    let w = plain_words(cad_words(o.c.s(k, 1))?, 0, at, 0, 0)
+    let w = plain_words(o.read.lookup(k) ?? "", 0, at, 0, 0)
     w.angle = o.turn(o.c.number(k, "ORIENT", 0)) + m.angle
     w.mirror = o.c.has(k, "MIRROR")
     o.look(mut w, o.c.s(k, 2))?
@@ -312,7 +351,14 @@ fn CadBoard.read_outlines(mut o: CadBoard) fails { Broken } {
     }
 }
 
-fn CadBoard.read_drawings(mut o: CadBoard) fails { Broken } {
+/// Reads the texts in the file's order, in which KiCad names those out of files. Those of dimensions wait until they are drawn.
+fn CadBoard.read_texts(mut o: CadBoard) {
+    let later: Set<u64> = Set.new()
+    for n in o.c.nodes { if n.name == "LINEARDIM" || n.name == "LEADERDIM" || n.name == "ANGLEDIM" { for i in n.kids { later.insert(i) } } }
+    for k in 0..o.c.nodes.len() { if o.c.nodes[k].name == "TEXT" && !later.contains(k) { let s = cad_words(o.c.s(k, 1), mut o.files); o.read.insert(k, s) } }
+}
+
+fn CadBoard.read_drawings(mut o: CadBoard) needs { std.sys.Fs } fails { Broken } {
     for x in o.c.by_id(o.layout, "FIGURE") {
         let shape = o.c.shape_in(x.1) ?? fail broken("")
         for layer in o.layer_set(o.c.s(x.1, 2))?.list() {
@@ -323,10 +369,10 @@ fn CadBoard.read_drawings(mut o: CadBoard) fails { Broken } {
 }
 
 /// Symbols that are only drawn, each in a group of its own.
-fn CadBoard.read_doc_symbols(mut o: CadBoard) fails { Broken } {
+fn CadBoard.read_doc_symbols(mut o: CadBoard) needs { std.sys.Fs } fails { Broken } {
     for x in o.c.by_id(o.layout, "DOCSYMBOL") {
         let k = x.1
-        let s = o.symbol.lookup(o.c.s(k, 1)) ?? fail broken(o.lost("Unable to find documentation symbol in the library (Symdef ID: '${o.c.s(k, 1)}')"))
+        let s = o.symbol.lookup(o.c.s(k, 1)) ?? fail broken("Unable to find documentation symbol in the library (Symdef ID: '${o.c.s(k, 1)}')")
         let home = o.at_node(o.c.last(s, "PT") ?? fail broken(""))
         let place = o.at_node(o.c.first(k, "PT") ?? fail broken(""))
         let m = CadMove { by: minus(place, home), about: home, mirror: o.c.has(k, "MIRROR") }
@@ -356,8 +402,9 @@ fn CadBoard.unit(o: CadBoard, k: u64) -> u64 fails { Broken } {
 }
 
 /// What all kinds of dimensions have.
-fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> Dimension fails { Broken } {
-    let t = o.c.first(k, "TEXT") ?? fail broken("")
+fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> Dimension needs { std.sys.Fs } fails { Broken } {
+    let t = o.c.first(k, "TEXT") ?? o.none
+    if o.lines.lookup(code).is_none() { fail broken("") }
     let points = o.c.all(ext, "PT")
     let w = plain_words("", 0, pt(0, 0), 0, 0)
     o.look(mut w, o.c.s(t, 2))?
@@ -367,10 +414,10 @@ fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> 
     let d = Dimension { kind: 0, layer, a: o.at_node(points[0]), b: o.at_node(points[1]), line: o.width_of(code)?, precision: digits, away: o.c.n(ext, 4) * 10, words: w }
     let text = o.c.s(t, 1)
     if (try text.find("<@DISTANCE")).ok() is .Some(at) {
-        d.prefix = cad_words(text[0..at])?
+        d.prefix = cad_words(text[0..at].clone(), mut o.files)
         let rest = text[at..text.len()].clone()
         let end = rest.find("@>") ?? fail broken("")
-        d.suffix = cad_words(rest[end + 2..rest.len()])?
+        d.suffix = cad_words(rest[end + 2..rest.len()].clone(), mut o.files)
     }
     if d.suffix.starts_with("mm") { d.suffix = d.suffix[2..d.suffix.len()].clone(); d.unit_text = 1 }
     let unit = if o.c.first(k, "UNITS") is .Some(u) { o.unit(u)? } else { fail broken("") }
@@ -392,14 +439,14 @@ fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> 
 fn Dimension.read_early(mut d: Dimension, digits: i64) {
     let to = if d.kind == 0 { d.b } else if d.upright { pt(d.a.x, d.b.y) } else { pt(d.b.x, d.a.y) }
     let early = Dimension { kind: 0, layer: d.layer, a: d.a, b: to, line: d.line, precision: digits, unit_text: 1, words: d.words.clone() }
-    if early.words.bold { early.words.bold = false; early.words.pen = nearest(early.words.pen.to_f64() * 1.6) }
+    if early.words.bold && early.words.face == "KiCad Font" { early.words.bold = false; early.words.pen = nearest(early.words.pen.to_f64() * 1.6) }
     early.settle()
     d.words.text = early.words.text.clone()
     d.words.at = early.words.at
     d.words.angle = early.words.angle
 }
 
-fn CadBoard.read_dimensions(mut o: CadBoard) fails { Broken } {
+fn CadBoard.read_dimensions(mut o: CadBoard) needs { std.sys.Fs } fails { Broken } {
     let all: Vec<(str, u64)> = []
     let met: Set<str> = Set.new()
     for l in o.layout { for g in o.c.all(l, "DIMENSIONS") { for i in o.c.nodes[g].kids {
@@ -458,7 +505,7 @@ fn CadBoard.read_dimensions(mut o: CadBoard) fails { Broken } {
             d.a = o.at(to)
             d.b = o.at(end)
             d.words.at = o.at(pt(end.x + o.c.n(line, 6) * x, end.y))
-            d.words.text = cad_words(o.c.s(o.c.first(k, "TEXT") ?? fail broken(""), 1))?
+            d.words.text = cad_words(o.c.s(o.c.first(k, "TEXT") ?? o.none, 1), mut o.files)
             d.words.across = x
             d.prefix = ""
             d.suffix = ""
@@ -468,4 +515,17 @@ fn CadBoard.read_dimensions(mut o: CadBoard) fails { Broken } {
         }
         o.b.dimensions.push(d)
     }
+}
+
+test "CADSTAR's texts out of files, and links" {
+    let files: Map<str, str> = Map.new()
+    assert cad_words("a <@FROM_FILE\"/x/n.txt\"one@> b", mut files) == "a $${FROM_FILE_n_txt} b"
+    assert cad_words("<@FROM_FILE\"n.txt\"two@><@FROM_FILE\"n.txt\"one@>", mut files) == "$${FROM_FILE_n_txt_1}$${FROM_FILE_n_txt}"
+    assert cad_words("<@FROM_FILE\".hidden\"x@>", mut files) == "$${FROM_FILE_.hidden_}"
+    assert cad_words("<@FROM_FILE@>", mut files) == "$${FROM_FILE__}"
+    assert cad_words("<@FROM_FILE\"open@>", mut files) == "$${FROM_FILE_open_}"
+    assert cad_words("see <@HYPERLINK\"u\"by <@DATEnow@>@>", mut files) == "see by $${DATE}"
+    assert cad_words("<@HYPERLINK\"u\"shown@> é", mut files) == "shown@>"
+    assert cad_words("<@HYPERLINK\"u\"@>", mut files) == ""
+    assert cad_words("<@HYPERLINK@>", mut files) == ""
 }

@@ -190,13 +190,24 @@ fn Cadstar.check(c: Cadstar) fails { Broken } {
         all.push((f.1.clone(), f.2))
         musts.insert(f.0.clone(), all)
     }
+    let up: Map<u64, u64> = Map.new()
+    for k in 0..c.nodes.len() { for i in c.nodes[k].kids { up.insert(i, k) } }
+    // A number too large for a board matters only where nothing else is wrong with the file.
+    let far = false
     let todo: Vec<u64> = [0]
     while !todo.is_empty() {
         let k = todo[todo.len() - 1]
         todo.truncate(todo.len() - 1)
         let name = c.nodes[k].name.clone()
         if name == "DEFAULTS" || name == "DISPLAY" { continue }
-        if forms.lookup(name) is .Some(form) { c.check_words(k, form)? }
+        if forms.lookup(name) is .Some(form) {
+            if c.check_words(k, form) catch { Broken { what } => fail broken(if what.is_empty() { what } else { "$what${c.whilst(k, up)}" }) } { far = true }
+        }
+        if name == "ACWARC" || name == "CWARC" || name == "ACWSEMI" || name == "CWSEMI" {
+            let (points, most) = (c.all(k, "PT"), if name.ends_with("ARC") { 2u64 } else { 1 })
+            for p in points { c.check_words(p, "ll") catch { Broken { what } => fail broken(if what.is_empty() { what } else { "$what${c.whilst(p, up)}" }) } }
+            if points.len() != most { fail broken("Unexpected number of points in '$name'. Found ${points.len()} but expected $most.${c.whilst(k, up)}") }
+        }
         if musts.lookup(name) is .Some(kids) {
             for m in kids {
                 if c.all(k, m.0).len() < m.1 {
@@ -215,17 +226,39 @@ fn Cadstar.check(c: Cadstar) fails { Broken } {
             }
         }
         if name == "MATERIAL" || name == "LAYERDEFS" || name == "ASSIGNMENTS" { if c.nodes[k].kids.is_empty() { fail broken("") } }
-        if name == "FIGURE" || name == "BOARD" || name == "AREA" || name == "COMPAREA" || name == "COMPCOPPER" || name == "TEMPLATE" || name == "COPPER" { if c.shape_in(k).is_none() { fail broken("") } }
+        if name == "FIGURE" || name == "BOARD" || name == "AREA" || name == "COMPAREA" || name == "COMPCOPPER" || name == "TEMPLATE" || name == "COPPER" {
+            if c.shape_in(k).is_none() {
+                if !c.nodes[k].kids.is_empty() || name == "TEMPLATE" || name == "COPPER" { fail broken("") }
+                let where = if name == "FIGURE" { "Figure ${c.s(k, 0)}" } else if name == "COMPCOPPER" { name.clone() } else { "$name ${c.s(k, 0)}" }
+                fail broken("Missing node 'Shape' in '$where'")
+            }
+        }
         if name == "SYMDEF" && !c.has(k, "STUB") && !c.has(k, "PT") { fail broken("") }
-        if name == "PADREASSIGN" || name == "VIAREASSIGN" { if c.nodes[k].kids.is_empty() { fail broken("") } }
         let nk = c.nodes[k].kids.len()
         for r in 0..nk { todo.push(c.nodes[k].kids[nk - 1 - r]) }
     }
+    if far { fail broken("") }
 }
 
-fn Cadstar.check_words(c: Cadstar, k: u64, form: str) fails { Broken } {
+/// Where in an outline KiCad was when it met what it could not read.
+fn Cadstar.whilst(c: Cadstar, k: u64, up: Map<u64, u64>) -> str {
+    let out = ""
+    let at = k
+    while c.nodes[at].name == "CUTOUT" || is_corner(c.nodes[at].name) {
+        let over = up.lookup(at) ?? break
+        let name = c.nodes[over].name.clone()
+        if !["OPENSHAPE", "OUTLINE", "SOLID", "HATCHED", "CUTOUT", "ACWARC", "CWARC", "ACWSEMI", "CWSEMI"].any({ e => e == name }) { break }
+        out.push(" (whilst parsing '${c.nodes[at].name}' in '$name')")
+        at = over
+    }
+    out
+}
+
+/// Whether one of the numbers is too large for a place on a board.
+fn Cadstar.check_words(c: Cadstar, k: u64, form: str) -> bool fails { Broken } {
     let n = c.nodes[k].words.len()
-    if form == "*" { for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken("") } }; return }
+    if form == "*" { for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken("") } }; return false }
+    let far = false
     for i in 0..form.len() {
         let kind = form.byte(i)
         if kind == '-' { continue }
@@ -233,8 +266,9 @@ fn Cadstar.check_words(c: Cadstar, k: u64, form: str) fails { Broken } {
         if kind == 's' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
         let v = cad_long(c.nodes[k].words[i]) ?? fail broken("Unable to parse '$i' in '${c.nodes[k].name}'")
         // KiCad takes -1 for a number that is not there.
-        if v > CAD_MOST || v < -CAD_MOST || (v == -1 && c.nodes[k].name == "PT") { fail broken("") }
+        if v > CAD_MOST || v < -CAD_MOST || (v == -1 && c.nodes[k].name == "PT") { far = true }
     }
+    far
 }
 
 fn Cadstar.s(c: Cadstar, k: u64, i: u64) -> str { if i < c.nodes[k].words.len() { c.nodes[k].words[i].clone() } else { "" } }

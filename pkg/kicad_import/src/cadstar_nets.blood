@@ -252,14 +252,14 @@ fn CadBoard.read_pours(mut o: CadBoard) fails { Broken } {
         if o.c.n(p, 7) != least { o.b.tell(1, "The CADSTAR template '$name' has different settings for 'Retain Poured Copper - Disjoint' and 'Retain Poured Copper - Isolated'. KiCad does not distinguish between these two settings. The setting for disjoint copper has been applied as the minimum island area of the KiCad Zone.") }
         if least != -1 { z.islands = 2; z.least = least * 10 * least * 10 / 1000000 }
         z.clear = cad_size(o.c.n(p, 4), 500) + o.space
-        z.thin = cad_size(o.c.n(o.coppers.lookup(o.c.s(p, 0)) ?? fail broken(""), 2), 250000)
+        z.thin = cad_size(o.copper_width(o.c.s(p, 0)), 250000)
         z.hatched = false
         let lines: Option<u64> = .None
         for i in o.c.nodes[p].kids { if o.c.nodes[i].name == "HATCHCODEREF" { lines = .Some(i) } else if o.c.nodes[i].name == "FILLED" { lines = .None } }
         if lines is .Some(h) { o.hatch_zone(mut z, o.c.s(h, 0))? }
         let warm = !o.c.has(p, "NOPINRELIEF")
         if warm != !o.c.has(p, "NOVIARELIEF") || o.c.n(p, 5) != o.c.n(p, 6) { o.b.tell(1, "The CADSTAR template '$name' has different settings for thermal relief in pads and vias. KiCad only supports one single setting for both. The setting for pads has been applied.") }
-        let spoke = cad_size(o.c.n(o.coppers.lookup(o.c.s(p, 1)) ?? fail broken(""), 2), 500000)
+        let spoke = cad_size(o.copper_width(o.c.s(p, 1)), 500000)
         let gap = cad_size(o.c.n(p, 2), 500000)
         z.join = 1
         if warm && gap > 0 {
@@ -290,12 +290,15 @@ fn CadBoard.read_pours(mut o: CadBoard) fails { Broken } {
     }
 }
 
+/// How wide a copper code draws, which is nothing for one that the file does not have.
+fn CadBoard.copper_width(o: CadBoard, id: str) -> i64 { if o.coppers.lookup(id) is .Some(k) { o.c.n(k, 2) } else { 0 } }
+
 fn CadBoard.read_coppers(mut o: CadBoard) fails { Broken } {
     let held: Map<str, u64> = Map.new()
     for a in o.areas { held.insert(a.0.clone(), a.1) }
     for x in o.c.by_id(o.layout, "COPPER") {
         let k = x.1
-        let width = cad_size(o.c.n(o.coppers.lookup(o.c.s(k, 1)) ?? fail broken(""), 2), 200000)
+        let width = cad_size(o.copper_width(o.c.s(k, 1)), 200000)
         let shape = o.c.shape_in(k) ?? fail broken("")
         let kind = o.c.nodes[shape].name.clone()
         let layer = o.layer(o.c.s(k, 2))?
@@ -382,14 +385,11 @@ fn CadBoard.rank_pours(mut o: CadBoard, layer: i64) fails { Broken } {
     if met.is_empty() { return }
     let order: Vec<u64> = []
     for i in 0..n { if met.contains(i) { order.push(i) } }
-    // The sorting of KiCad's compiler goes this way for as many as these.
-    if order.len() > 16 { fail broken("") }
-    for i in 1..order.len() {
-        let v = order[i]
-        let j = i
-        if wins.contains((order[0], v)) { while j > 0 { order[j] = order[j - 1]; j -= 1 } } else { while wins.contains((order[j - 1], v)) { order[j] = order[j - 1]; j -= 1 } }
-        order[j] = v
-    }
+    let pairs: Set<(u64, u64)> = Set.new()
+    for i in 0..order.len() { for j in 0..order.len() { if wins.contains((order[j], order[i])) { pairs.insert((i, j)) } } }
+    let sorted: Vec<u64> = []
+    for i in kicad_plot.std_sorted(order.len(), .Pairs { less: pairs }) { sorted.push(order[i]) }
+    order = sorted
     for i in 1..order.len() {
         let (last, now) = (order[i - 1], order[i])
         let rank = o.b.zones[o.areas[last].1].priority + (if wins.contains((now, last)) { 1 } else { 0 })

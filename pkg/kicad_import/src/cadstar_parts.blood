@@ -38,7 +38,7 @@ fn Cadstar.other_looks(c: Cadstar, k: u64, name: str) -> Vec<(str, CadLook)> fai
     let met: Set<str> = Set.new()
     let out: Vec<(str, CadLook)> = []
     let order: Vec<(str, u64)> = []
-    for i in c.all(k, name) { if c.pad_look(c.nodes[i].kids[0]).is_some() { let id = c.s(i, 0); if met.insert(id.clone()) { order.push((id, i)) } } }
+    for i in c.all(k, name) { if !c.nodes[i].kids.is_empty() && c.pad_look(c.nodes[i].kids[0]).is_some() { let id = c.s(i, 0); if met.insert(id.clone()) { order.push((id, i)) } } }
     order.sort()
     for x in order { out.push((x.0.clone(), c.pad_look(c.nodes[x.1].kids[0]) ?? continue)) }
     out
@@ -75,7 +75,7 @@ struct CadPad { code: str, side: str, turn: i64, name: str, at: kicad_plot.P }
 
 /// A pad, `at` in the part's own coordinates.
 fn CadBoard.pad(mut o: CadBoard, q: CadPad) -> Pad fails { Broken } {
-    let k = o.pads.lookup(q.code) ?? fail broken("")
+    let k = o.pads.lookup(q.code) ?? o.none
     let title = o.c.s(k, 1)
     let base = CadLook {}
     for i in o.c.nodes[k].kids { if o.c.pad_look(i) is .Some(l) { base = l } }
@@ -240,8 +240,7 @@ fn CadBoard.library_part(mut o: CadBoard, k: u64) -> CadPart fails { Broken } {
     for p in pads { foot.pads.push(o.pad(o.pad_said(p.1, home)?)?) }
     let extra: Vec<(i64, u64)> = []
     for c in o.c.all(k, "COMPCOPPER") {
-        let code = o.coppers.lookup(o.c.s(c, 0)) ?? fail broken("")
-        let (shape, width) = (o.c.shape_in(c) ?? fail broken(""), cad_size(o.c.n(code, 2), 200000))
+        let (shape, width) = (o.c.shape_in(c) ?? fail broken(""), cad_size(o.copper_width(o.c.s(c, 0)), 200000))
         let left = o.layer_set(o.c.s(c, 1))?
         let metal = left.both(ALL_COPPER)
         let mates: Vec<i64> = []
@@ -251,7 +250,7 @@ fn CadBoard.library_part(mut o: CadBoard, k: u64) -> CadPart fails { Broken } {
             for id in mates { if !o.c.has(node_of(pads, id) ?? fail broken(""), "PCBONLYPAD") { chief = id; break } }
             let from = node_of(pads, chief) ?? fail broken("")
             let look = CadLook {}
-            for i in o.c.nodes[o.pads.lookup(o.c.s(from, 2)) ?? fail broken("")].kids { if o.c.pad_look(i) is .Some(l) { look = l } }
+            for i in o.c.nodes[o.pads.lookup(o.c.s(from, 2)) ?? o.none].kids { if o.c.pad_look(i) is .Some(l) { look = l } }
             let at = minus(o.at_node(o.c.last(from, "PT") ?? fail broken("")), home)
             let area = o.shape_area(shape, width, CadMove { by: pt(-home.x - at.x, -home.y - at.y), about: pt(0, 0) })?
             if area.polys.any({ p => p.len() > 1 }) { area = area.fractured() }
@@ -306,11 +305,11 @@ fn CadBoard.shown(o: CadBoard, k: u64) -> Vec<(str, u64)> {
     out
 }
 
-fn CadBoard.read_components(mut o: CadBoard) fails { Broken } {
+fn CadBoard.read_components(mut o: CadBoard) needs { std.sys.Fs } fails { Broken } {
     for x in o.c.by_id(o.layout, "COMP") {
         let k = x.1
         if o.c.last(k, "VCOMPMASTER") is .Some(v) { if !o.c.s(v, 1).is_empty() && o.c.s(v, 0) != x.0 { continue } }
-        let kind = o.kind_of.lookup(o.c.s(k, 3)) ?? fail broken(o.lost("Unable to find component '${o.c.s(k, 1)}' in the library (Symdef ID: '${o.c.s(k, 3)}')"))
+        let kind = o.kind_of.lookup(o.c.s(k, 3)) ?? fail broken("Unable to find component '${o.c.s(k, 1)}' in the library (Symdef ID: '${o.c.s(k, 3)}')")
         let f = o.library[kind].foot.clone()
         // What a copy of a pad says in KiCad.
         for i in 0..f.pads.len() { for l in 0..f.pads[i].lands.len() { f.pads[i].lands[l].join = .Some(-1) } }
@@ -397,7 +396,7 @@ fn CadBoard.name_pads(o: CadBoard, mut f: Foot, part: str) fails { Broken } {
 }
 
 /// Shows an attribute at its place.
-fn CadBoard.show(mut o: CadBoard, mut f: Foot, k: u64, id: str, at: u64) fails { Broken } {
+fn CadBoard.show(mut o: CadBoard, mut f: Foot, k: u64, id: str, at: u64) needs { std.sys.Fs } fails { Broken } {
     let w = plain_words("", o.layer(o.c.s(at, if o.c.nodes[at].name == "ATTRLOC" { 1 } else { 2 }))?, o.at_node(o.c.last(at, "PT") ?? fail broken("")), 0, 0)
     let inner = o.c.nodes[at].name == "ATTRLOC"
     if id != "__COMPONENT_NAME__" {

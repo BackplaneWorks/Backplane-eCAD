@@ -335,16 +335,18 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
 fn run_cadstar(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let kind = "CADSTAR PCB Archive"
     let start = "Importing '${a.file}' using $kind format...\n"
-    let told: Vec<str> = []
-    let b = kicad_import.read_cadstar(data, map, mut told, a.file) catch { kicad_import.Broken { what } => {
+    let (told, said): (Vec<str>, Vec<str>) = ([], [])
+    let places = kicad_cli.plot.places_here()
+    let b = kicad_import.read_cadstar(data, map, mut told, mut said, a.file, places) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
         for t in told { say("$t\n") }
+        for t in said { std.sys.Stdio.eprintln(t) }
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3
     } }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(mut a, move b, [], kind, start, mut pens)
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places }
+    finish(mut a, move b, [], kind, start, mut pens, true, true)
 }
 
 /// An Easy-PC or DesignSpark board. 254 for what only KiCad reads.
