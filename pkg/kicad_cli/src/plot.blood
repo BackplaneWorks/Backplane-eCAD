@@ -1000,11 +1000,13 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
 }
 
 /// The board at `path`, or `given` in its place, ready for Gerber files.
-pub fn gerber_board(path: str, given: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
+/// `stored_charts` leaves drill charts and stackup tables as the file has them.
+pub fn gerber_board(path: str, given: str = "", stored_charts: bool = false) -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { kicad_plot.Unsupported } {
     let r = BoardRequest { input: path.clone(), given: given.clone() }
     r.board.frame = false
     r.board.drill = 0
     r.board.gerber = true
+    r.board.stored_charts = stored_charts
     load_board(mut r)?
 }
 

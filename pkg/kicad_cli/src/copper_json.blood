@@ -450,7 +450,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
     }
     let out = std.bytes.Bytes.new()
     try {
-        let b = kicad_cli.plot.gerber_board(path, src)?
+        let b = kicad_cli.plot.gerber_board(path, src, true)?
         if !r.layers.is_empty() {
             let (named, wrong) = b.pick_all(r.layers)
             for n in wrong { std.sys.Stdio.write_out("Invalid layer name '$n'\n") ?? () }
