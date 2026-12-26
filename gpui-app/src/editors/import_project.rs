@@ -148,7 +148,7 @@ struct Project {
 fn altium_project<'a>(files: &[PathBuf], projects: &'a [Project]) -> Result<Option<&'a Path>, String> {
     let mut of = projects.iter().filter(|p| files.iter().any(|f| is_sheet(f) && p.listed.contains(f))).map(|p| p.file.as_path());
     match (of.next(), of.next()) {
-        (Some(one), Some(other)) => Err(format!("{} and {} are two projects. Leave out the sheets of one and import it by itself", one.display(), other.display())),
+        (Some(one), Some(other)) => Err(format!("{} and {} are two projects. Leave out one of them and import it by itself", one.display(), other.display())),
         (one, _) => Ok(one),
     }
 }
@@ -304,6 +304,11 @@ fn run(cli: &Path, args: Vec<OsString>, stop: &Stop) -> Result<(bool, String), S
 fn drop_file(files: &mut Vec<PathBuf>, projects: &mut Vec<Project>, i: usize) {
     files.remove(i);
     projects.retain(|p| p.listed.iter().any(|f| files.contains(f)));
+}
+/// Takes a project away with its files, but for those that another one lists too.
+fn drop_project(files: &mut Vec<PathBuf>, projects: &mut Vec<Project>, i: usize) {
+    let gone = projects.remove(i);
+    files.retain(|f| !gone.listed.contains(f) || projects.iter().any(|p| p.listed.contains(f)));
 }
 /// Whether `note` misses a sheet that the import of `all` files together finds.
 fn comes_along(note: &str, all: &[PathBuf]) -> bool {
@@ -521,7 +526,7 @@ impl ImportProject {
     fn add(&mut self, files: Vec<PathBuf>) {
         for chosen in files {
             let with = with_companions(&chosen);
-            if extension(&chosen) == "prjpcb" && !self.projects.iter().any(|p| p.file == chosen) {
+            if extension(&chosen) == "prjpcb" && !self.projects.iter().any(|p| real(p.file.clone()) == real(chosen.clone())) {
                 // One that lists nothing has the files of its name.
                 let listed = altium_listed(&chosen);
                 self.projects.push(Project { listed: if listed.is_empty() { with.clone() } else { listed }, file: chosen });
@@ -727,18 +732,23 @@ impl ImportProject {
     }
     fn render_choice(&self, cx: &Context<Self>) -> Div {
         let t = self.theme;
+        // The projects, then the files.
+        let projects = self.projects.len();
         let row = |(i, f): (usize, &PathBuf)| {
             div().h(px(24.)).px_2().gap_2().flex().flex_none().items_center().when(i > 0, |d| d.border_t_1().border_color(t.line()))
-                .child(div().flex_none().child(name(f)))
+                .child(div().flex_none().when(i < projects, |d| d.text_color(t.accent())).child(name(f)))
                 .child(div().flex_1().min_w_0().truncate().text_color(t.faint()).child(f.parent().unwrap_or(Path::new("")).display().to_string()))
-                .child(icon_button(("import-drop", i), Icon::Close, "Leave Out", "", false, &t).on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.busy() && i < this.files.len() { drop_file(&mut this.files, &mut this.projects, i); this.message = None; cx.notify() }
+                .child(icon_button(("import-drop", i), Icon::Close, if i < projects { "Leave Out with Its Files" } else { "Leave Out" }, "", false, &t).on_click(cx.listener(move |this, _, _, cx| {
+                    if this.busy() || this.projects.len() != projects || i >= projects + this.files.len() { return }
+                    if i < projects { drop_project(&mut this.files, &mut this.projects, i) } else { drop_file(&mut this.files, &mut this.projects, i - projects) }
+                    this.message = None;
+                    cx.notify()
                 })))
         };
         div().p_3().gap_2().flex().flex_col()
             .child(self.line("Files", self.entry("import-file", Field::File, "A board, a schematic or a project of another program", cx)))
             .when(!self.files.is_empty(), |d| d.child(self.line("", div().id("import-files").flex_1().min_w_0().max_h(px(150.)).overflow_y_scroll().border_1().border_color(t.line())
-                .children(self.files.iter().enumerate().map(row)))))
+                .children(self.projects.iter().map(|p| &p.file).chain(&self.files).enumerate().map(row)))))
             .child(self.line("Folder", self.entry("import-folder", Field::Folder, "", cx)))
             .child(self.line("", div().min_w_0().truncate().text_color(t.dim()).child(self.place().map_or_else(|e| e, |p| format!("Written as {}", p.display())))))
             .child(self.line("", div().min_w_0().text_color(t.faint()).child(
@@ -978,6 +988,15 @@ mod tests {
         // The import is told of one project: two are refused by name until the sheets of one are gone.
         let no = altium_project(&files, &lists).unwrap_err();
         assert!([&project, &two].iter().all(|p| no.contains(&*p.to_string_lossy())), "{no}");
+        // Projects can share a sheet, which then stays for the other.
+        let both = [&a, &b].map(|p| Project { file: p.clone(), listed: altium_listed(p) }).to_vec();
+        for i in [0, 1] {
+            let (mut all, mut left) = ([altium_documents(&a), altium_documents(&b)].concat(), both.clone());
+            assert!(altium_project(&all, &left).is_err());
+            drop_project(&mut all, &mut left, i);
+            assert_eq!(altium_project(&all, &left), Ok(Some(both[1 - i].file.as_path())));
+            assert!(all.iter().all(|f| both[1 - i].listed.contains(f)) && names(&all).contains(&"Mid.SchDoc".into()));
+        }
         drop_file(&mut files, &mut lists, 0);
         assert_eq!((files.len(), lists.len()), (3, 2));
         assert!(altium_project(&files, &lists).is_err());
