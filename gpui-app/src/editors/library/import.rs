@@ -57,6 +57,9 @@ fn own(mut n: Sexpr, symbols: bool, place: XY) -> Sexpr {
 }
 
 impl Import {
+    pub(super) fn fields(&self) -> &[Field] {
+        &self.fields
+    }
     pub(super) fn new(symbols: bool, layer: &str) -> Self {
         let row = |label: &str, kind, value: &str| Field { label: label.into(), path: vec![], index: 0, kind, value: value.into() };
         let mut fields = vec![

@@ -66,6 +66,11 @@ struct Editing {
 }
 
 impl Editing {
+    /// What is typed, and for which value of what: the same text elsewhere is something else.
+    fn draft(&self) -> impl PartialEq + use<> {
+        let of = &self.field;
+        (self.target.clone(), (of.label.clone(), of.path.clone(), of.index), self.text.clone())
+    }
     /// The value of an item that is not the one it has. Searches and forms change nothing yet.
     fn changes_part(&self) -> bool {
         let same = self.text.iter().copied().eq(self.field.value.chars());
@@ -248,13 +253,22 @@ impl LibraryEditor {
 
     /// What rereading the file would lose, to tell whether the person went on since.
     pub(crate) fn work(&self) -> impl PartialEq + use<> {
-        let form = |f: &Option<Vec<Field>>| f.as_ref().map(|f| f.iter().map(|f| f.value.clone()).collect::<Vec<_>>());
+        let form = |f: &[Field]| f.iter().map(|f| f.value.clone()).collect::<Vec<_>>();
+        // Where a drag has come to by now is still the same drag.
+        let drag = match &self.drag {
+            Some(Drag::Move { from, .. }) => Some((Some(*from), self.selected.clone())),
+            Some(Drag::Grip { .. }) => Some((None, self.selected.clone())),
+            Some(Drag::Pan(_) | Drag::Marquee { .. }) | None => None,
+        };
+        // Looking at another part loses nothing by itself.
+        let begun = self.editing.is_some() || !self.points.is_empty() || drag.is_some();
         (
             self.doc.mark(),
-            self.editing.as_ref().map(|e| e.text.clone()),
-            self.points.clone(),
-            (self.pad.is_some(), self.drag.is_some(), self.import.is_some()),
-            (form(&self.array), form(&self.outset)),
+            (begun.then_some((self.current, self.unit)), self.editing.as_ref().map(Editing::draft)),
+            (self.points.clone(), drag, self.pad.clone()),
+            self.array.as_deref().map(form),
+            self.outset.as_deref().map(|f| (self.asked, form(f))),
+            self.import.as_ref().map(|i| form(i.fields())),
         )
     }
 
@@ -2413,6 +2427,26 @@ mod peer_sync_tests {
         let mut conflict_b = None;
         assert!(pane_b.save(&mut conflict_b).is_err());
         assert!(conflict_b.is_some());
+    }
+
+    #[test]
+    fn the_same_text_for_another_value_is_another_draft() {
+        let field = |label: &str, index| Field { label: label.into(), path: vec!["name"], index, kind: FieldKind::Text, value: "A".into() };
+        let typed = |target: Target, field: Field, text: &str| {
+            Editing { target, field, text: text.chars().collect(), caret: 0, all: false }
+        };
+        let one = typed(Target::Row(vec![1]), field("Name", 0), "NEW");
+        let again = Editing { caret: 3, all: true, ..one.clone() };
+        assert!(one.draft() == again.draft());
+        for other in [
+            typed(Target::Row(vec![2]), field("Name", 0), "NEW"),
+            typed(Target::Items([1].into()), field("Name", 0), "NEW"),
+            typed(Target::Row(vec![1]), field("Number", 0), "NEW"),
+            typed(Target::Row(vec![1]), field("Name", 1), "NEW"),
+            typed(Target::Row(vec![1]), field("Name", 0), "NEWER"),
+        ] {
+            assert!(one.draft() != other.draft());
+        }
     }
 
     #[test]
