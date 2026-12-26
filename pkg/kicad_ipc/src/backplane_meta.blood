@@ -257,8 +257,35 @@ priv fn encode_structure_reply(json: str, valid: bool, errs: [str], warns: [str]
     good("kiapi.backplane.BoardStructureResponse", move o)
 }
 
+priv fn derive_board_structure(s: Server, bpath: str, mut comp: CompanionDoc, input: str, validate_only: bool) -> Reply needs { std.sys.Fs } {
+    let doc_idx: Option<u64> = .None
+    for i in 0..s.docs.len() { if s.docs[i].path == bpath { doc_idx = .Some(i); break } }
+    let .Some(idx) = doc_idx else { return refuse(BAD, "the requested document is not open") }
+    if !validate_only && !s.docs[idx].txs.is_empty() {
+        return refuse(BAD, "Construction changes cannot participate in an item edit transaction")
+    }
+    let src = if !input.trim().is_empty() { input.trim().clone() } else if !comp.board_structure.is_empty() { comp.board_structure.clone() } else { default_structure_json() }
+    let parsed = std.json.Value.parse(src) catch {
+        std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at")
+    }
+    let st = pcbnew.structure.parse(parsed) catch { pcbnew.structure.Bad { why } => return refuse(BAD, why) }
+    let raw_board = kicad_doc.render(s.docs[idx].src) catch { _ => return refuse(INTERNAL, "cannot render board") }
+    let board = pcbnew.board.parse(raw_board) catch { pcbnew.board.Bad { why } => return refuse(BAD, why) }
+    let outline = pcbnew.structure.board_outline(board)
+    if outline.is_empty() { return refuse(BAD, "A closed valid Edge.Cuts outline is required") }
+    let derived = pcbnew.structure.derive(st, outline) catch { pcbnew.structure.Bad { why } => return refuse(BAD, why) }
+    let errs = pcbnew.structure.validate(derived)
+    if !errs.is_empty() { return refuse(BAD, errs[0]) }
+    let out_json = std.json.encode(pcbnew.structure.write(derived))
+    if !validate_only {
+        comp.board_structure = out_json.clone()
+        if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
+    }
+    encode_structure_reply(out_json, true, [], [])
+}
+
 priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
-    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
     if c.kind == "kiapi.backplane.ValidateBoardStructure" {
         let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
         return encode_structure_reply(norm, ok, errs, warns)
@@ -273,13 +300,13 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
             let (norm, ok, errs, warns) = validate_structure_json(cur)
             encode_structure_reply(norm, ok, errs, warns)
         }
-        "kiapi.backplane.SetBoardStructure" | "kiapi.backplane.DeriveBoardStructurePartition" => {
+        "kiapi.backplane.DeriveBoardStructurePartition" => {
+            derive_board_structure(s, bpath, mut comp, text(body, 2), uint(body, 3) != 0)
+        }
+        "kiapi.backplane.SetBoardStructure" => {
             let input = text(body, 2)
             let validate_only = uint(body, 3) != 0
-            let src = if input.is_empty() && c.kind == "kiapi.backplane.DeriveBoardStructurePartition" {
-                if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
-            } else { input }
-            let (norm, ok, errs, warns) = validate_structure_json(src)
+            let (norm, ok, errs, warns) = validate_structure_json(input)
             if ok && !validate_only {
                 comp.board_structure = norm.clone()
                 if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
@@ -541,7 +568,7 @@ priv fn run_rf_drc(st: RfState, min_r_override: f64) -> Vec<RfViolation> {
 }
 
 priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
-    let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
+    let .Some(bpath) = resolve_board_path(s, body, 1) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
     let root = match load_companion(bpath) {
         .Ok(d) => d,
         .Err(why) => return refuse(INTERNAL, why),
@@ -1613,5 +1640,44 @@ test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, 
         std.sys.write_text("${b3}.backplane.json", "{not valid json")?
         assert load_companion(b3).is_err()
         assert std.sys.Fs.read_text("${b3}.backplane.json")? == "{not valid json"
+    }
+}
+
+test "DeriveBoardStructurePartition derives from live Edge.Cuts and guards active transactions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let pcb = r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (44 "Edge.Cuts" user)) (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001")))"#
+        let bpath = "/derive.kicad_pcb"
+        std.sys.write_text(bpath, pcb)?
+        let s = server("")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "derive.kicad_pcb")
+        let input = r#"{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[{"id":"m1","category":"copper","material":"Copper","thickness_nm":35000,"min_thickness_nm":35000,"max_thickness_nm":35000},{"id":"m2","category":"dielectric","material":"FR4","thickness_nm":1530000,"min_thickness_nm":1530000,"max_thickness_nm":1530000},{"id":"m3","category":"copper","material":"Copper","thickness_nm":35000,"min_thickness_nm":35000,"max_thickness_nm":35000}],"layers":[{"material_id":"m1","global_copper_layer":0,"z_offset_nm":0},{"material_id":"m2","global_copper_layer":-1,"z_offset_nm":35000},{"material_id":"m3","global_copper_layer":2,"z_offset_nm":1565000}]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]}"#
+        // 1. validate_only=true derives without writing companion
+        let req_val = std.bytes.Bytes.new()
+        put_message(mut req_val, 1, spec.clone())
+        put_text(mut req_val, 2, input)
+        put_bool(mut req_val, 3, true)
+        let r_val = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_val.view_of())
+        if r_val.code != OK { assert r_val.words == "" }
+        assert r_val.code == OK && uint(r_val.body.view_of(), 2) == 1
+        assert text(r_val.body.view_of(), 1).contains("\"regions\"")
+        assert !(std.sys.Fs.exists("${bpath}.backplane.json") ?? true)
+        // 2. Active transaction blocks non-validate derive
+        let tx = Tx { actor: "a", id: "tx1", base: 0, edits: [] }
+        s.docs[0].txs.push(move tx)
+        let req_write = std.bytes.Bytes.new()
+        put_message(mut req_write, 1, spec.clone())
+        put_text(mut req_write, 2, input)
+        let r_tx = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_tx.code == BAD && r_tx.words.contains("transaction")
+        s.docs[0].txs = []
+        // 3. Clean derive persists v2 companion
+        let r_ok = run_v1(mut s, Call { kind: "kiapi.backplane.DeriveBoardStructurePartition", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_ok.code == OK && (std.sys.Fs.exists("${bpath}.backplane.json") ?? false)
+        // 4. MoveAssemblyComponent stays unreachable (UNIMPLEMENTED)
+        let r_move = run_v1(mut s, Call { kind: "kiapi.backplane.MoveAssemblyComponent", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
+        assert r_move.code == UNIMPLEMENTED
     }
 }

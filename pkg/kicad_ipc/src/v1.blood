@@ -72,7 +72,7 @@ priv const V1: [(str, str, bool); 57] = [
 /// output (for example a STEP file) would let clients proceed on stale data.
 priv fn meta_ready(name: str) -> bool {
     match cut_dots(name) {
-        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure"
+        "GetBoardStructure" | "SetBoardStructure" | "ValidateBoardStructure" | "DeriveBoardStructurePartition"
         | "GetViewerConstructionState" | "SetViewerConstructionState"
         | "GetConstructionLayerState" | "SetConstructionLayerState"
         | "RoutePlan" | "StopPlanRouting" | "VerifyPlan" | "SyncAssemblyElectrical" | "ResolveAssemblyMates" | "ExportAssemblyStep"
