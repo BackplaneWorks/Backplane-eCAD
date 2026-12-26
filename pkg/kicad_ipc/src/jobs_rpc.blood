@@ -242,12 +242,78 @@ priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Repl
     job_err("unsupported schematic job: $kind")
 }
 
+priv fn push_render_vec3(mut argv: Vec<str>, body: [u8], field: u64, flag: str, skip_zero: bool) {
+    if !has(body, field) { return }
+    let v = part(body, field)
+    let (x, y, z) = (double(v, 1), double(v, 2), double(v, 3))
+    if skip_zero && x == 0.0 && y == 0.0 && z == 0.0 { return }
+    argv.push(flag.clone())
+    argv.push("$x,$y,$z")
+}
+
+priv fn export_render(board_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let w = uint(body, 5).to_i64()
+    let h = uint(body, 6).to_i64()
+    if w <= 0 || h <= 0 { return job_err("Invalid image dimensions") }
+    if out_path.ends_with("/") || out_path.ends_with("\\") { return job_err("no file name in $out_path") }
+    let fmt_id = uint(body, 2)
+    let as_kind = if fmt_id == 2 { "jpeg" } else if fmt_id == 1 { "png" } else if out_path.lower().ends_with(".jpg") || out_path.lower().ends_with(".jpeg") { "jpeg" } else { "png" }
+    let target = if out_path.is_empty() {
+        let leaf = kicad_cli.paths.leaf(board_path)
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf }
+        let ext = if as_kind == "jpeg" { "jpg" } else { "png" }
+        let dir = kicad_cli.paths.parent(board_path)
+        if dir.is_empty() { "$stem.$ext" } else { kicad_cli.paths.join(dir, "$stem.$ext") }
+    } else { out_path.clone() }
+    let argv: Vec<str> = ["--as", as_kind, "-o", target.clone(), "--width", "$w", "--height", "$h"]
+    let side = match uint(body, 9) {
+        1 => "top", 2 => "bottom", 3 => "left", 4 => "right", 5 => "front", 6 => "back", _ => "top"
+    }
+    argv.push("--side"); argv.push(side)
+    match uint(body, 3) {
+        1 => { argv.push("--quality"); argv.push("basic") }
+        2 => { argv.push("--quality"); argv.push("high") }
+        3 => { argv.push("--quality"); argv.push("user") }
+        _ => {}
+    }
+    match uint(body, 4) {
+        1 => { argv.push("--background"); argv.push("default") }
+        2 => { argv.push("--background"); argv.push("transparent") }
+        3 => { argv.push("--background"); argv.push("opaque") }
+        _ => {}
+    }
+    let preset = text(body, 7)
+    if !preset.is_empty() { argv.push("--preset"); argv.push(preset) }
+    if uint(body, 8) != 0 { argv.push("--use-board-stackup-colors") }
+    let z = double(body, 10)
+    if z > 0.0 && z != 1.0 { argv.push("--zoom"); argv.push("$z") }
+    if uint(body, 11) != 0 { argv.push("--perspective") }
+    push_render_vec3(mut argv, body, 12, "--rotate", true)
+    push_render_vec3(mut argv, body, 13, "--pan", true)
+    push_render_vec3(mut argv, body, 14, "--pivot", true)
+    if uint(body, 16) != 0 { argv.push("--floor") }
+    push_render_vec3(mut argv, body, 19, "--light-top", false)
+    push_render_vec3(mut argv, body, 20, "--light-bottom", false)
+    push_render_vec3(mut argv, body, 21, "--light-camera", false)
+    push_render_vec3(mut argv, body, 22, "--light-side", false)
+    if has(body, 23) {
+        argv.push("--light-side-elevation")
+        argv.push("${uint(body, 23).to_i64()}")
+    }
+    argv.push(board_path.clone())
+    provide { std.sys.Stdio.Capture() } {
+        let rc = kicad_cli.pcb_render.run(argv.view_of())
+        let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
+        job_from_rc(rc, target, err.trim())
+    }
+}
+
 priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8], folded: bool = false) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     if kind == "kiapi.board.jobs.RunBoardJobExportODB" {
         return job_err("ODB++ export is unverified")
     }
     if kind == "kiapi.board.jobs.RunBoardJobExportRender" {
-        return job_err("3D raytracing render is not available headless")
+        provide { std.sys.Process.Test } { return export_render(board_path, out_path, body) }
     }
     if kind == BOARD_3D {
         provide { std.sys.Process.Test } { return export_3d(board_path, out_path, body, folded) }
@@ -270,6 +336,12 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
         if job_doc_index(s, part(settings, 1), DOC_PCB) is .Some(idx) {
             if run_board_job(s.docs[idx], c.kind["kiapi.board.jobs.RunBoardJobExport".len()..c.kind.len()], body) is .Some(reply) { return .Some(reply) }
+            if c.kind == "kiapi.board.jobs.RunBoardJobExportRender" {
+                let now = kicad_doc.render(s.docs[idx].src) catch { kicad_sexpr.Bad { at } => return .Some(job_err("an edit left the document malformed at byte $at")) }
+                let resolved = kicad_cli.board_vars.output_path(out_path, now, bp)
+                let at = bp.clone()
+                provide { Lent(move at, move now), std.sys.Process.Test } { return .Some(export_render(bp, resolved, body)) }
+            }
         }
         return .Some(run_board_fab_job(c.kind, bp, out_path, body))
     }
@@ -663,4 +735,69 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
         return .Some(refuse(BAD, "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"))
     }
     .None
+}
+
+test "RunBoardJobExportRender writes PNG and JPEG and refuses invalid dimensions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        let board = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 20 15) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.Fs.write("/sample.kicad_pcb", std.bytes.of_str(board)) catch { _ => assert false }
+        let s = server("test")
+        assert preload(mut s, "/sample.kicad_pcb").is_none()
+
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "sample.kicad_pcb")
+
+        // 1. PNG render with options
+        let js1 = std.bytes.Bytes.new()
+        put_message(mut js1, 1, spec)
+        put_text(mut js1, 2, "/top.png")
+        let req1 = std.bytes.Bytes.new()
+        put_message(mut req1, 1, js1)
+        put_uint(mut req1, 2, 1) // RF_PNG
+        put_uint(mut req1, 3, 1) // RQ_BASIC
+        put_uint(mut req1, 4, 3) // RBS_OPAQUE
+        put_uint(mut req1, 5, 64)
+        put_uint(mut req1, 6, 48)
+        put_uint(mut req1, 9, 1) // RS_TOP
+        let r1 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req1.view_of())
+        let .Some(rep1) = r1 else { assert false; return }
+        assert rep1.code == OK
+        assert uint(rep1.body.view_of(), 1) == JS_SUCCESS
+        assert text(rep1.body.view_of(), 2) == "/top.png"
+        let png: std.Vec<u8> = std.sys.Fs.read("/top.png") catch { _ => { assert false; [] } }
+        assert png.len() > 24 && png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+
+        // 2. JPEG render
+        let js2 = std.bytes.Bytes.new()
+        put_message(mut js2, 1, spec)
+        put_text(mut js2, 2, "/bot.jpg")
+        let req2 = std.bytes.Bytes.new()
+        put_message(mut req2, 1, js2)
+        put_uint(mut req2, 2, 2) // RF_JPEG
+        put_uint(mut req2, 5, 48)
+        put_uint(mut req2, 6, 32)
+        put_uint(mut req2, 9, 2) // RS_BOTTOM
+        let r2 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req2.view_of())
+        let .Some(rep2) = r2 else { assert false; return }
+        assert rep2.code == OK
+        assert uint(rep2.body.view_of(), 1) == JS_SUCCESS
+        assert text(rep2.body.view_of(), 2) == "/bot.jpg"
+        let jpg: std.Vec<u8> = std.sys.Fs.read("/bot.jpg") catch { _ => { assert false; [] } }
+        assert jpg.len() > 16 && jpg[0] == 255 && jpg[1] == 216
+
+        // 3. Zero dimensions -> JS_ERROR
+        let js3 = std.bytes.Bytes.new()
+        put_message(mut js3, 1, spec)
+        put_text(mut js3, 2, "/bad.png")
+        let req3 = std.bytes.Bytes.new()
+        put_message(mut req3, 1, js3)
+        put_uint(mut req3, 2, 1)
+        put_uint(mut req3, 5, 0)
+        put_uint(mut req3, 6, 48)
+        let r3 = dispatch_jobs_rpc(s, Call { kind: "kiapi.board.jobs.RunBoardJobExportRender", client: "", actor: "", arrived: 0, now: 0 }, req3.view_of())
+        let .Some(rep3) = r3 else { assert false; return }
+        assert rep3.code == OK
+        assert uint(rep3.body.view_of(), 1) == JS_ERROR
+    }
 }
