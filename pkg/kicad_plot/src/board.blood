@@ -2309,10 +2309,12 @@ fn BoardPlot.track(mut b: BoardPlot, mut c: Canvas, t: Thing, layer: u64) {
     }
 }
 
-/// Degrees in (-180, 180].
+/// Degrees in (-180, 180], matching KiCad's `EDA_ANGLE::Normalize180` without a +360/-360 round-trip.
 fn half_turn(a: f64) -> f64 {
-    let v = turn(a)
-    if v > 180.0 { v - 360.0 } else { v }
+    let v = a
+    while v <= -180.0 { v += 360.0 }
+    while v > 180.0 { v -= 360.0 }
+    v
 }
 
 /// The fill of a zone from before KiCad 6, which was drawn with a pen around it or as many lines.
