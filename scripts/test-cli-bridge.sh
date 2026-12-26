@@ -32,18 +32,19 @@ EOF
 chmod +x "$tmp/probe"
 export BRIDGE_MARKER="$tmp/called"
 rc=0
-BLOOD_KICAD_NO_BRIDGE=1 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" pcb export u3d -o "$tmp/board.u3d" "$board" 2>"$tmp/error" || rc=$?
+BLOOD_KICAD_NO_BRIDGE=1 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" >"$tmp/said" 2>"$tmp/error" || rc=$?
 test "$rc" = 2
 test ! -e "$BRIDGE_MARKER"
-test ! -e "$tmp/board.u3d"
-grep -q 'pcb export u3d: unsupported' "$tmp/error"
+test ! -e "$tmp/api.sock"
+test ! -s "$tmp/said"
+grep -q 'api-server: unsupported' "$tmp/error"
 rc=0
-BLOOD_KICAD_NO_BRIDGE=0 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" pcb export u3d -o "$tmp/board.u3d" "$board" || rc=$?
+BLOOD_KICAD_NO_BRIDGE=0 BLOOD_KICAD_BRIDGE="$tmp/probe" "$bin" api-server --socket "$tmp/api.sock" || rc=$?
 test "$rc" = 37
 test -f "$BRIDGE_MARKER"
 rc=0
-# Any command that still goes to KiCad will do here.
-BLOOD_KICAD_BRIDGE="$bin" "$bin" pcb export u3d -o "$tmp/board.u3d" "$board" 2>"$tmp/error" || rc=$?
+# Any command that still goes to KiCad will do here and above.
+BLOOD_KICAD_BRIDGE="$bin" "$bin" api-server --socket "$tmp/api.sock" 2>"$tmp/error" || rc=$?
 test "$rc" = 2
 grep -q 'recursive KiCad bridge' "$tmp/error"
 echo 'CLI bridge checks passed'
