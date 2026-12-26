@@ -245,7 +245,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         for i in 0..children.len() { if is_list(children[i], "stroke") && children[i].value("type", 0) == "default" { children[i] = children[i].with("type", node("type", "dash")) } }
     }
     if (head == "label" || head == "global_label" || head == "hierarchical_label") && t.find("effects") is .Some(_) { children = facing(children) }
-    if head == "text_box" && t.find("margins") is .None { children = with_margins(children) }
+    if head == "text_box" && t.find("margins") is .None { children = with_margins(children, parent == "symbol") }
     if head == "global_label" { children = with_references(children, t) }
     if head == "symbol" && parent == "kicad_sch" { children = places_sorted(own_variants(if on.fresh { in_simulation(children) } else { first_place(in_simulation(children)) }, on.bom_turned, !on.rename)) }
     if head == "rule_area" { children = area_variants(own_variants(children, false, false)) }
@@ -256,7 +256,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     let made: kicad_sexpr.Tree = .List(move all)
     for d in sheet_defaults(parent, made) { if made.find(d.head()) is .None { children.push(d.clone()) } }
     let known = " $order "
-    if parent == "part" && head == "symbol" { known = " unit_name arc circle polyline rectangle bezier text pin ${if on.fresh { "text_box " } else { "" }}" }
+    if parent == "part" && head == "symbol" { known = " unit_name arc circle polyline rectangle bezier text text_box pin " }
     for c in children { if !known.contains(" ${c.head()} ") { fail NoUpgrade { what: "a ${c.head()} in a $head" } } }
     let names: Vec<str> = []
     for w in order.split(" ") { names.push(w.clone()) }
@@ -379,7 +379,14 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 
             let size = ("0", "0")
             if x.find("effects") is .Some(e) { if e.find("font") is .Some(f) { if f.find("size") is .Some(z) { size = (z.arg(1), z.arg(0)) } } }
             key = "2${drawing_key(x)?}${x.arg(0).lower()}\u{1}${step_key(steps(size.0), steps(size.1))}"
-        } else if is_list(x, "text_box") { key = "2~${drawing_key(x)?}"
+        } else if is_list(x, "text_box") {
+            if !fresh { for w in ["at", "size", "stroke", "fill", "effects"] { if x.find(w) is .None { fail NoUpgrade { what: "a text box without its $w in a library symbol" } } } }
+            if !fresh && x.find("exclude_from_sim").is_some() { fail NoUpgrade { what: "a text box with a simulation setting in a library symbol" } }
+            // By place, then by the margins, then by the words; nothing else counts.
+            let sides = ""
+            if x.find("margins") is .Some(m) { for k in 0..4 { sides.push(wide((steps(m.arg(k)) + 100000000).to_u64(), 12)) } }
+            let words = if x.parts()[1].raw() == "private" { x.arg(1) } else { x.arg(0) }
+            key = "2~${drawing_key(x)?}$sides$words\u{1}"
         } else {
             let place = ""
             if is_list(x, "arc") {
@@ -478,17 +485,33 @@ priv fn own_variants(items: [kicad_sexpr.Tree], turned: bool, empty: bool) -> Ve
 priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool, empty: bool) -> kicad_sexpr.Tree {
     if t is .Atom(_) { return t.clone() }
     let out: Vec<kicad_sexpr.Tree> = []
+    // KiCad has them by name, and of two with one name the last.
+    let named: Map<str, kicad_sexpr.Tree> = Map.new()
     for x in t.parts() {
         if !is_list(x, "variant") { out.push(less_variants(x, base, turned, empty)); continue }
         let kept: Vec<kicad_sexpr.Tree> = []
-        for y in x.parts() {
+        for y in fields_by_name(x).parts() {
             let z = if turned && is_list(y, "in_bom") { node("in_bom", if y.arg(0) == "yes" { "no" } else { "yes" }) } else { y.clone() }
             let same = base.get(z.head()) catch { _ => "" }
             if z is .List(_) && !same.is_empty() && z.arg(0) == same { continue }
             kept.push(move z)
         }
-        if kept.len() > 2 || empty { out.push(.List(move kept)) }
+        named.insert(x.value("name", 0), .List(move kept))
     }
+    let names = named.keys()
+    names.sort()
+    for n in names { if named.lookup(n) is .Some(v) { if v.items().len() > 2 || empty { out.push(v) } } }
+    .List(move out)
+}
+
+/// A variant with its fields by name after all else it says, and of two with one name the last.
+priv fn fields_by_name(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let named: Map<str, kicad_sexpr.Tree> = Map.new()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.items() { if is_list(x, "field") { named.insert(x.value("name", 0), x.clone()) } else { out.push(x.clone()) } }
+    let names = named.keys()
+    names.sort()
+    for n in names { if named.lookup(n) is .Some(f) { out.push(f) } }
     .List(move out)
 }
 
@@ -526,7 +549,8 @@ priv fn fuller(t: kicad_sexpr.Tree, word: str, least: u64) -> Option<kicad_sexpr
 }
 
 /// The space between a text box and its text, which files did not say at first.
-priv fn with_margins(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+/// The margins of a text box that does not say them; one in a library symbol goes by its text alone.
+priv fn with_margins(items: [kicad_sexpr.Tree], drawn: bool) -> Vec<kicad_sexpr.Tree> {
     let tall = 1.27
     let line: f64 = 0.0
     let out: Vec<kicad_sexpr.Tree> = []
@@ -535,7 +559,7 @@ priv fn with_margins(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
         if is_list(x, "stroke") { line = number(x.value("width", 0)) }
         out.push(x.clone())
     }
-    let gap = from_steps(steps("${line / 2.0 + tall * 0.75}"))
+    let gap = from_steps(steps("${if drawn { tall * 0.8 } else { line / 2.0 + tall * 0.75 }}"))
     out.push(kicad_sexpr.atoms("margins", [gap.clone(), gap.clone(), gap.clone(), gap]))
     out
 }
@@ -856,11 +880,11 @@ pub fn sheet_losses_at(path: str, src: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// The schematic `src`, which lies at `path`, in KiCad's newest format. With `lossy` what KiCad loses is lost.
-pub fn upgrade_schematic_at(path: str, src: str, lossy: bool = false) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+pub fn upgrade_schematic_at(path: str, src: str, home: eeschema.erc.LibraryHome, lossy: bool = false) -> str needs { std.sys.Fs } fails { NoUpgrade } {
     let stem = path[0..path.len() - 10]
     let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
     let (aliases, table) = aliases_beside(path, src)
-    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", table, lossy)?
+    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", table, lossy, .Some(alternates_for(path, src, home)?))?
 }
 
 /// A bus alias with its overbars as they are written now.
@@ -886,7 +910,8 @@ priv fn alias_recorded(t: kicad_sexpr.Tree, aliases: Map<str, Vec<str>>) -> bool
 /// Without `rename` the places of symbols and sheets keep the project names they have,
 /// and variants that change nothing stay and the lists of the root sheet are dropped, as `sch downgrade` does.
 /// `seed` is given for a sheet that was only just made; the ids it lacks come from it.
-pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "", table: bool = false, lossy: bool = false) -> str fails { NoUpgrade } {
+/// `alternates` are the symbols of variants that the sheet does not hold, as far as the libraries have them.
+pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "", table: bool = false, lossy: bool = false, alternates: Option<Map<str, kicad_sexpr.Tree>> = .None) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
@@ -936,10 +961,18 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
         old.push(made_id("$seed$head/$i"))
         rows[i] = .List(arranged(old, [], last))
     }
+    if alternates is .Some(more) {
+        for i in 0..rows.len() {
+            if !is_list(rows[i], "lib_symbols") { continue }
+            let all = rows[i].clone()
+            for id in more.keys() { if more.lookup(id) is .Some(t) { all = plus(all, t) } }
+            rows[i] = library(all)
+        }
+    }
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     for x in rows { if is_list(x, "lib_symbols") { for p in x.parts() { if p is .List(_) { parts.insert(p.arg(0), p.clone()) } } } }
-    // KiCad fetches the symbol of a variant from the installed libraries.
-    for x in rows { if is_list(x, "symbol") { for name in overrides(x) { if !parts.contains(name) { fail NoUpgrade { what: "a variant with a symbol that the sheet does not hold" } } } } }
+    // KiCad fetches the symbol of a variant from the libraries.
+    if alternates is .None { for x in rows { if is_list(x, "symbol") { for name in overrides(x) { if !parts.contains(name) { fail NoUpgrade { what: "a variant with a symbol that the sheet does not hold" } } } } } }
     for i in 0..rows.len() {
         if !is_list(rows[i], "symbol") { continue }
         if rename && lossy && unit_lost(rows[i]) { rows[i] = rows[i].with("unit", node("unit", "1")) }
@@ -1110,6 +1143,23 @@ test "rule areas keep only the places with a variant of their own" {
     for x in t.parts() { if x is .List(_) { items.push(x.clone()) } }
     let made = area_variants(own_variants(items, false, false))
     assert made.len() == 2 && made[1].pretty().contains("/x") && !made[1].pretty().contains("/y")
+}
+
+test "text boxes of a library symbol go by place, margins and words" {
+    let of = "(size 5 -2) MARGINS (stroke (width 0) (type default)) (fill (type none)) (effects (font (size 1.27 1.27)))"
+    let one = of.replace("MARGINS", "(margins 1 1 1 1)")
+    let src = "(symbol \"A_0_1\" (text_box \"b\" (at 0 0 0) $one) (text_box \"a\" (at 0 0 0) $one) (text_box private \"B\" (at 0 0 0) $one) (text_box \"z\" (at 0 0 0) ${of.replace("MARGINS", "")}) (text_box \"y\" (at -1 0 0) $one))"
+    let t = sheet_item(kicad_sexpr.tree(src) catch { _ => return assert false }, "part", Sheet { root: "", project: "", wide_bold: false, tilde_empty: false, bom_turned: false, dashed: false, rename: false, mend_arcs: false, old_bars: false, pins_alike: false, fresh: false })?
+    let said = ""
+    for x in t.parts() { if is_list(x, "text_box") { said.push("${if x.parts()[1].raw() == "private" { x.arg(1) } else { x.arg(0) }}${x.value("margins", 0)} ") } }
+    assert said == "y1 B1 a1 b1 z1.016 "
+}
+
+test "variants and their fields are written by name, the last of each" {
+    let t = kicad_sexpr.tree("(path \"/x\" (reference \"R1\") (variant (name \"B\") (dnp yes)) (variant (name \"A\") (field (name \"z\") (value \"1\")) (field (name \"b\") (value \"2\")) (field (name \"z\") (value \"3\"))) (variant (name \"B\") (in_bom no)))") catch { _ => return assert false }
+    let said = ""
+    for v in less_variants(t, Map.new(), false, false).parts() { if is_list(v, "variant") { said.push("${v.value("name", 0)}:"); for x in v.parts() { if x is .List(_) && x.head() != "name" { said.push(" ${x.head()}${x.value("name", 0)}${x.value("value", 0)}") } }; said.push(";") } }
+    assert said == "A: fieldb2 fieldz3;B: in_bom;"
 }
 
 test "variants lose what the symbol says too, and once had in_bom turned round" {

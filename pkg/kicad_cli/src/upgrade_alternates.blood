@@ -1,0 +1,128 @@
+/// The symbols that variants show and a sheet does not hold: `sch upgrade` writes them into the sheet, taken from the libraries.
+namespace kicad_cli.upgrade;
+
+/// Those of the schematic `src` at `path`, by the name the variant gives and in the newest format. One that no library has
+/// is left out without a word, as KiCad leaves it out.
+priv fn alternates_for(path: str, src: str, home: eeschema.erc.LibraryHome) -> Map<str, kicad_sexpr.Tree> needs { std.sys.Fs } fails { NoUpgrade } {
+    let found: Map<str, kicad_sexpr.Tree> = Map.new()
+    if !src.contains("symbol_override") { return found }
+    let sheet = kicad_sexpr.tree(src) catch { _ => return found }
+    let held: Map<str, bool> = Map.new()
+    if sheet.find("lib_symbols") is .Some(all) { for x in all.parts() { if is_list(x, "symbol") { held.insert(x.arg(0), true) } } }
+    // The project's own table counts only with a project of the sheet's name.
+    let folder = kicad_cli.paths.parent(path)
+    if folder.is_empty() { folder = "." }
+    if !(std.sys.Fs.exists("${path[0..path.len() - 10]}.kicad_pro") ?? false) { folder = "" }
+    let read: Map<str, Vec<eeschema.symbol_format.Entry>> = Map.new()
+    for x in sheet.parts() {
+        if !is_list(x, "symbol") { continue }
+        for id in overrides(x) {
+            if held.contains(id) || id == x.value("lib_id", 0) { continue }
+            held.insert(id.clone(), true)
+            let at = id.find(":") catch { _ => continue }
+            let row = library_row(id[0..at].clone(), folder, home) ?? continue
+            if row.row.kind != "KiCad" && row.row.kind != "Legacy" { fail NoUpgrade { what: "a variant with a symbol from a library of the kind ${row.row.kind}" } }
+            if !read.contains(row.path) { read.insert(row.path.clone(), whole_library(row.path, row.row.kind == "Legacy")?) }
+            let entries = read.lookup(row.path) ?? []
+            let name = id[at + 1..id.len()].clone().replace("{slash}", "/")
+            let spot = eeschema.symbol_format.find(entries, name) ?? continue
+            let t = eeschema.symbol_format.flat(entries, spot) ?? continue
+            if t.find("embedded_files").is_some() { fail NoUpgrade { what: "a variant with a library symbol that holds files" } }
+            found.insert(id.clone(), eeschema.symbol_format.named(t, id, id[at + 1..id.len()].clone()))
+        }
+    }
+    found
+}
+
+/// The library folders, with the variables the person set in KiCad and above them those of the environment.
+pub fn upgrade_home() -> eeschema.erc.LibraryHome needs { std.sys.Fs, std.sys.Env } {
+    let home = kicad_cli.erc.library_home()
+    let own = kicad_plot.own_vars(std.sys.Fs.read_text("${kicad_cli.erc.user_library_home().config}/kicad_common.json") ?? "")
+    for k in own.keys() { if own.lookup(k) is .Some(v) { home.vars.insert(k.clone(), kicad_cli.paths.portable(v)) } }
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() catch { _ => continue }
+        let value = e.value.to_str() catch { _ => continue }
+        if !value.is_empty() { home.vars.insert(key.clone(), kicad_cli.paths.portable(value)) }
+    }
+    home
+}
+
+/// The library KiCad takes for this name: the project's before the user's, and in each the last of that name.
+/// One that is switched off counts too.
+priv fn library_row(name: str, folder: str, home: eeschema.erc.LibraryHome) -> Option<eeschema.library.Row> needs { std.sys.Fs } {
+    let out: Option<eeschema.library.Row> = .None
+    for x in eeschema.library.rows("symbol", folder, kicad_cli.erc.global_table(home, "sym-lib-table"), home.vars) {
+        if x.row.name != name { continue }
+        if out is .Some(o) { if o.scope != x.scope { break } }
+        out = .Some(x.clone())
+    }
+    out
+}
+
+/// The symbols of a library in the newest format. None from one that KiCad cannot read: a single damaged file spoils a folder of them.
+priv fn whole_library(path: str, legacy: bool) -> Vec<eeschema.symbol_format.Entry> needs { std.sys.Fs } fails { NoUpgrade } {
+    if legacy {
+        let src = legacy_text(std.sys.Fs.read(path) catch { _ => return [] })
+        let docs = if path.ends_with(".lib") { legacy_text(std.sys.Fs.read("${path[0..path.len() - 4]}.dcm") ?? []) } else { "" }
+        // What this cannot convert is said; only what KiCad cannot read either is no library.
+        let made = symbols_made(legacy_library(src, docs) catch { _ => return [] }, true)?
+        return eeschema.symbol_format.read(made) catch { _ => [] }
+    }
+    let files: Vec<str> = [path.clone()]
+    let list = std.sys.Fs.list(path) catch { _ => [] }
+    if !list.is_empty() {
+        files = []
+        for f in list { if f.name.ends_with(".kicad_sym") { files.push("$path/${f.name}") } }
+        files.sort()
+    }
+    let out: Vec<eeschema.symbol_format.Entry> = []
+    for f in files {
+        let t = kicad_sexpr.tree(std.sys.Fs.read_text(f) catch { _ => return [] }) catch { _ => return [] }
+        let version = t.value("version", 0)
+        if t.head() != "kicad_symbol_lib" || version.len() != 8 || version > SCHEMATIC_FORMAT { return [] }
+        let (whole, lent) = with_parents(t)
+        let made = upgrade_symbols(whole.pretty(), true)?
+        for e in eeschema.symbol_format.read(made) catch { _ => return [] } { if !lent.contains(e.name) { out.push(e.clone()) } }
+    }
+    // Neither does it read one with a symbol that derives from nothing.
+    for e in out { if !e.parent.is_empty() && eeschema.symbol_format.find(out, e.parent).is_none() { return [] } }
+    out
+}
+
+/// A library file with an empty symbol for each that others derive from and another file has, and the names of those.
+priv fn with_parents(t: kicad_sexpr.Tree) -> (kicad_sexpr.Tree, Vec<str>) {
+    let own: Map<str, bool> = Map.new()
+    for x in t.parts() { if is_list(x, "symbol") { own.insert(x.arg(0), true) } }
+    let lent: Vec<str> = []
+    let out = t.clone()
+    for x in t.parts() {
+        if !is_list(x, "symbol") { continue }
+        let up = x.value("extends", 0)
+        if up.is_empty() || own.contains(up) { continue }
+        own.insert(up.clone(), true)
+        lent.push(up.replace("{slash}", "/"))
+        out = plus(out, kicad_sexpr.strings("symbol", [up]))
+    }
+    (out, lent)
+}
+
+test "a variant's symbol comes from the project's library, or else from the user's" {
+    provide { std.sys.MemFs() } {
+        for d in ["/p", "/c"] { std.sys.Fs.make_dir_all(d)? }
+        let part = "(kicad_symbol_lib (version 20251024) (generator \"x\") (symbol \"ALT\" (property \"Reference\" \"R\" (at 0 0 0)) (property \"Value\" \"WHOSE\" (at 0 0 0))) (symbol \"KID\" (extends \"ALT\") (property \"Reference\" \"R\" (at 0 0 0)) (property \"Value\" \"kid\" (at 0 0 0))))"
+        std.sys.write_text("/p/own.kicad_sym", part.replace("WHOSE", "own"))?
+        std.sys.write_text("/p/user.kicad_sym", part.replace("WHOSE", "user"))?
+        std.sys.write_text("/p/s.kicad_pro", "{}")?
+        std.sys.write_text("/p/sym-lib-table", "(sym_lib_table (lib (name \"l\") (type \"KiCad\") (uri \"$${KIPRJMOD}/gone.kicad_sym\")) (lib (name \"l\") (type \"KiCad\") (uri \"$${KIPRJMOD}/own.kicad_sym\") (disabled)))")?
+        std.sys.write_text("/c/sym-lib-table", "(sym_lib_table (lib (name \"l\") (type \"KiCad\") (uri \"/p/user.kicad_sym\")))")?
+        let home = eeschema.erc.LibraryHome.new("/c", "/stock")
+        let src = "(kicad_sch (version 20260722) (lib_symbols (symbol \"l:A\")) (symbol (lib_id \"l:A\") (instances (project \"s\" (path \"/x\" (variant (name \"1\") (symbol_override \"l:ALT\")) (variant (name \"2\") (symbol_override \"l:KID\")) (variant (name \"3\") (symbol_override \"l:NO\")) (variant (name \"4\") (symbol_override \"l:A\")))))))"
+        let all = alternates_for("/p/s.kicad_sch", src, home)?
+        assert all.len() == 2
+        assert (all.lookup("l:ALT") ?? .List([])).pretty().contains("\"own\"")
+        assert (all.lookup("l:KID") ?? .List([])).pretty().contains("\"kid\"")
+        // Without a project of its name beside it only the user's table counts.
+        let lone = alternates_for("/p/t.kicad_sch", src, home)?
+        assert (lone.lookup("l:ALT") ?? .List([])).pretty().contains("\"user\"")
+    }
+}
