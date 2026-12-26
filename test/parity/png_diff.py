@@ -68,7 +68,7 @@ def one(cli, case, board, keep):
             if x.size != y.size or x.mode != y.mode:
                 notes.append(f"{n}: {x.size} {x.mode} / {y.size} {y.mode}")
                 continue
-            x, y = np.asarray(x).astype(int), np.asarray(y).astype(int)
+            x, y = np.asarray(x).astype(np.int16), np.asarray(y).astype(np.int16)  # large sheets: eight bytes a value took 13 GB
             off = np.abs(x - y).max(axis=2)
             if not off.any():
                 alike += 1
