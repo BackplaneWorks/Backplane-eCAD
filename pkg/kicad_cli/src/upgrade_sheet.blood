@@ -728,7 +728,7 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
 }
 
 /// Distinguish an invalid top-level token from a valid record that
-/// the native writer cannot safely round-trip. Only called after failure.
+/// the native writer cannot safely round-trip. Check even when the format is current.
 pub fn unknown_sheet_record(src: str) -> bool {
     let sheet = kicad_sexpr.tree(src) catch { _ => return false }
     let version = sheet.value("version", 0)
@@ -746,6 +746,8 @@ pub fn unknown_sheet_record(src: str) -> bool {
 }
 
 test "unknown sheet tokens differ from unsupported records and future formats" {
+    assert unknown_sheet_record("(kicad_sch (version 20261130) (invalid_content))")
+    assert !unknown_sheet_record("(kicad_sch (version 20261130) (lib_symbols (symbol X (property A B))) (net_chain A (from U1 1) (to U2 1)))")
     assert unknown_sheet_record("(kicad_sch (version 20260629) (unknown_record (x 1)))")
     assert !unknown_sheet_record("(kicad_sch (version 20990101) (future_item))")
     assert !unknown_sheet_record("(kicad_sch (version 20260629) (net_chain A (from U1 1) (to U2 1)) (ellipse) (ellipse_arc) (directive_label) (bus_alias A))")

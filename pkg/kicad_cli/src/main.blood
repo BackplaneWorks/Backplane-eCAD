@@ -404,6 +404,11 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             std.sys.Stdio.write_out(std.bytes.of_str("Successfully saved board file using the latest format\n")) catch { _ => return 1 }
             return 0
         }
+        // JobUpgrade loads the sheet before deciding whether to save it.
+        if !pcb && file.ends_with(".kicad_sch") && kicad_cli.upgrade.unknown_sheet_record(text) {
+            std.sys.Stdio.eprintln("Failed to load schematic")
+            return 3
+        }
         // KiCad reports this on stderr.
         std.sys.Stdio.eprintln(if pcb { "Board file was not updated" } else { "Schematic file was not updated" })
         return 0
