@@ -427,6 +427,20 @@ impl KicadBloodPane {
         request.reply_ok(json!({"status": 0}));
     }
 
+    fn has_transaction_for(&self, mode: EditorMode, cx: &App) -> bool {
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return false;
+        }
+        let targets = |tx: &Transaction| {
+            tx.mode == mode
+                && (self.sheets.get(&mode).is_some_and(|s| s.doc.handle() == tx.on || is_file(s.doc.path(), &tx.path))
+                    || (mode == EditorMode::Schematic
+                        && self.parked_schematics.values().any(|s| s.doc.handle() == tx.on || is_file(s.doc.path(), &tx.path))))
+        };
+        self.transactions.values().any(targets)
+            || self.other_panes().iter().any(|p| p.read(cx).transactions.values().any(targets))
+    }
+
     fn close_local(
         &mut self,
         kind: u64,
@@ -475,7 +489,7 @@ impl KicadBloodPane {
         if !open {
             return None;
         }
-        if self.at_work(mode) {
+        if self.at_work(mode) || self.has_transaction_for(mode, cx) {
             return Some(Err((3, "KiCad did not close (a save failed or a frame is busy)".into())));
         }
         let frame = self
@@ -630,12 +644,16 @@ impl KicadBloodPane {
             };
             // Close everything and exit after replying.
             let mut modified = self.collect_modified_frames(cx);
-            let mut busy = self.at_work(EditorMode::Pcb) || self.at_work(EditorMode::Schematic);
+            let mut busy = self.at_work(EditorMode::Pcb)
+                || self.at_work(EditorMode::Schematic)
+                || !self.transactions.is_empty();
             for peer in self.other_panes() {
                 let (peer_mod, peer_busy) = peer.update(cx, |p, cx| {
                     (
                         p.collect_modified_frames(cx),
-                        p.at_work(EditorMode::Pcb) || p.at_work(EditorMode::Schematic),
+                        p.at_work(EditorMode::Pcb)
+                            || p.at_work(EditorMode::Schematic)
+                            || !p.transactions.is_empty(),
                     )
                 });
                 modified.extend(peer_mod);
@@ -695,6 +713,7 @@ impl KicadBloodPane {
             for (em, _) in self.group.em_sims() {
                 em.read(cx).stop();
             }
+            self.exiting = true;
             request.reply_ok(json!({"status": 0, "modified": modified, "exiting": true}));
             // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting.
             cx.spawn_in(window, async move |this, cx| {
