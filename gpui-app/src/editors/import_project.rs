@@ -206,11 +206,31 @@ fn free(to: &Path) -> Result<(), String> {
         Ok(_) => Err(format!("{} is there already. Choose another folder", to.display())),
     }
 }
+/// The path that was typed or `picked`. There is no project yet that `${KIPRJMOD}` could stand for.
+fn place(text: &str, picked: Option<&Path>) -> Result<PathBuf, String> {
+    if text.contains("${KIPRJMOD}") && picked.is_none_or(|p| p.to_string_lossy() != text) {
+        return Err("${KIPRJMOD} stands for no folder here. Give the whole path".into());
+    }
+    folder(text, picked, Path::new(""), |v| std::env::var(v).ok())
+}
+/// Runs `make`, which wants the folder `parent`. Folders made for it go again when it fails.
+fn within<T>(parent: &Path, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let new: Vec<_> = parent.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
+    let made = std::fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display())).and_then(|_| make());
+    if made.is_err() {
+        // Only empty ones can be removed this way.
+        new.iter().for_each(|p| _ = std::fs::remove_dir(p));
+    }
+    made
+}
 /// Makes the project beside `to` first, so that it is there as a whole or not at all.
 fn import(cli: &Path, files: &[PathBuf], look: &Look, to: &Path, job: &Job) -> Result<(PathBuf, Vec<String>), String> {
     free(to)?;
-    let (parent, stem) = (to.parent().ok_or("Choose a folder")?, name(to));
-    std::fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display()))?;
+    let parent = to.parent().ok_or("Choose a folder")?;
+    within(parent, || import_in(parent, cli, files, look, to, job))
+}
+fn import_in(parent: &Path, cli: &Path, files: &[PathBuf], look: &Look, to: &Path, job: &Job) -> Result<(PathBuf, Vec<String>), String> {
+    let stem = name(to);
     let dir = tempfile::Builder::new().prefix(".import-").tempdir_in(parent).map_err(|e| format!("Cannot write into {}: {e}", parent.display()))?;
     let made = dir.path().join("made");
     std::fs::create_dir(&made).map_err(|e| e.to_string())?;
@@ -248,6 +268,16 @@ fn kicad_layers() -> Vec<String> {
     ["F.Cu", "B.Cu"].map(str::to_owned).into_iter().chain(drawn.map(str::to_owned)).chain(user).chain(inner).collect()
 }
 
+/// What came of it when the person may have cancelled: nothing is shown of the files then, but a
+/// project that was there already is told of.
+fn in_time(cancelled: bool, done: Result<Step, String>) -> Result<Step, String> {
+    match done {
+        Ok(Step::Done(..)) => done,
+        _ if cancelled => Err(crate::nng::progress::STOPPED.into()),
+        _ => done,
+    }
+}
+
 enum Step {
     Choose,
     Look(Look),
@@ -275,8 +305,6 @@ pub struct ImportProject {
     /// The layer whose place is being chosen.
     layer: usize,
     scroll: gpui::ScrollHandle,
-    /// Counts what is being worked out, so that an answer for an earlier question is let go.
-    turn: usize,
     stop: Option<Stop>,
     begin: Rc<dyn Fn(&str, &mut App) -> Option<Job>>,
     message: Option<(bool, String)>,
@@ -302,7 +330,7 @@ impl ImportProject {
     pub fn new(theme: Theme, begin: Rc<dyn Fn(&str, &mut App) -> Option<Job>>, cx: &mut Context<Self>) -> Self {
         Self {
             files: vec![], file: TextBox::default(), folder: TextBox::line(documents().to_string_lossy().into_owned()), picked: None, field: Field::File, step: Step::Choose, layer: 0, scroll: gpui::ScrollHandle::new(),
-            turn: 0, stop: None, begin, message: find_blood_cli().is_none().then(|| (true, NO_CLI.into())), theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
+            stop: None, begin, message: find_blood_cli().is_none().then(|| (true, NO_CLI.into())), theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
         }
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -329,7 +357,7 @@ impl ImportProject {
         if self.file.text.trim().is_empty() {
             return Ok(());
         }
-        let file = folder(&self.file.text, None, Path::new(""), |v| std::env::var(v).ok()).map_err(|_| "Give the whole path of the file")?;
+        let file = place(&self.file.text, None)?;
         if !file.is_file() {
             return Err(format!("{} is no file", file.display()));
         }
@@ -339,14 +367,11 @@ impl ImportProject {
     }
     fn place(&self) -> Result<PathBuf, String> {
         let stem = self.files.first().and_then(|f| f.file_stem()).ok_or("Add the files of the other program")?;
-        Ok(folder(&self.folder.text, self.picked.as_deref(), Path::new(""), |v| std::env::var(v).ok())?.join(stem))
+        Ok(place(&self.folder.text, self.picked.as_deref())?.join(stem))
     }
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(stop) = self.stop.take() {
-            stop.ask();
-            self.turn += 1;
-            self.message = Some((false, crate::nng::progress::STOPPED.into()));
-        }
+        // The worker's answer tells whether that was in time.
+        self.stop.iter().for_each(Stop::ask);
         cx.notify();
     }
     /// Continue, Import, Open.
@@ -375,8 +400,7 @@ impl ImportProject {
         let Some(job) = begin("Import Non-KiCad Project", cx) else { return };
         self.message = None;
         self.stop = Some(job.stop());
-        self.turn += 1;
-        let (turn, files) = (self.turn, self.files.clone());
+        let files = self.files.clone();
         let work = cx.background_executor().spawn(async move {
             Ok::<_, String>(match agreed {
                 None => {
@@ -392,14 +416,11 @@ impl ImportProject {
         cx.spawn(async move |this, cx| {
             let done = work.await;
             let _ = this.update(cx, |this, cx| {
-                if this.turn != turn {
-                    return;
-                }
-                this.stop = None;
-                match done {
+                let asked = this.stop.take().is_some_and(|s| s.asked());
+                match in_time(asked, done) {
                     Err(e) => this.message = Some((e != crate::nng::progress::STOPPED, e)),
                     // Nothing to tell of.
-                    Ok(Step::Done(project, said)) if said.is_empty() => return cx.emit(Event::Open(project)),
+                    Ok(Step::Done(project, said)) if said.is_empty() && !asked => return cx.emit(Event::Open(project)),
                     Ok(step) => {
                         this.layer = 0;
                         this.message = if let Step::Look(l) = &step { l.fits().err().map(|e| (true, e)) } else { None };
@@ -632,7 +653,12 @@ impl Render for ImportProject {
         });
         let foot = div().h(px(44.)).flex_none().px_2().gap_2().flex().items_center().border_t_1().border_color(t.line())
             .when(done, |d| d.child(self.button("import-report", Icon::Save, "Save report", false, true).on_click(cx.listener(|this, _, _, cx| this.save_report(cx)))))
-            .child(div().flex_1().text_color(t.dim()).child(if self.busy() { if looking { "Importing…" } else { "Reading the files…" } } else { "" }))
+            .child(div().flex_1().text_color(t.dim()).child(match &self.stop {
+                Some(stop) if stop.asked() => "Cancelling…",
+                Some(_) if looking => "Importing…",
+                Some(_) => "Reading the files…",
+                None => "",
+            }))
             .when(self.busy(), |d| d.child(self.button("import-stop", Icon::Close, "Cancel", false, true).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))))
             .when(looking && !self.busy(), |d| d.child(self.button("import-back", Icon::ChevronLeft, "Back", false, true).on_click(cx.listener(|this, _, _, cx| this.back(cx)))))
             .child(self.button("import-go", next.1, next.0, true, able && !self.busy()).on_click(cx.listener(|this, _, _, cx| this.go(cx))));
@@ -712,6 +738,35 @@ mod tests {
         let no = "Layer map entry 'Dimension' -> 'F.SilkS' is not a permitted target for this layer; using automatic mapping instead\n";
         assert_eq!(refused(no).unwrap(), "Not possible in this format: 'Dimension' to 'F.SilkS'. Choose another layer, or as proposed");
         assert_eq!(why("error: Input file is odd\n", "a.txt"), "Input file is odd");
+    }
+
+    #[test]
+    fn a_late_cancel_does_not_hide_a_project_that_is_there() {
+        let done = || Ok(Step::Done("/a/a.kicad_pro".into(), vec![]));
+        assert!(matches!(in_time(true, done()), Ok(Step::Done(..))) && matches!(in_time(false, done()), Ok(Step::Done(..))));
+        assert!(matches!(in_time(true, Ok(Step::Look(Look::default()))), Err(e) if e == crate::nng::progress::STOPPED));
+        assert!(matches!(in_time(true, Err("killed".into())), Err(e) if e == crate::nng::progress::STOPPED));
+        assert!(matches!(in_time(false, Err("odd".into())), Err(e) if e == "odd"));
+    }
+
+    #[test]
+    fn a_typed_path_never_begins_at_a_project_that_is_not_there() {
+        assert!(place("${KIPRJMOD}/imports", None).is_err() && place("${KIPRJMOD}/imports", Some(Path::new("/b"))).is_err());
+        let odd = std::env::temp_dir().join("${KIPRJMOD}");
+        assert_eq!(place(&odd.to_string_lossy(), Some(&odd)), Ok(odd));
+    }
+
+    #[test]
+    fn folders_made_for_nothing_go_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (deep, old) = (dir.path().join("a/b"), dir.path().join("old"));
+        std::fs::create_dir(&old).unwrap();
+        assert!(within::<()>(&deep, || { assert!(deep.is_dir()); Err("no".into()) }).is_err());
+        assert!(!dir.path().join("a").exists());
+        assert!(within::<()>(&old, || Err("no".into())).is_err() && old.is_dir());
+        // What somebody else has put there stays.
+        assert!(within::<()>(&deep, || { std::fs::write(deep.join("f"), "").unwrap(); Err("no".into()) }).is_err() && deep.join("f").is_file());
+        assert!(within(&dir.path().join("c"), || Ok(())).is_ok() && dir.path().join("c").is_dir());
     }
 
     #[test]
