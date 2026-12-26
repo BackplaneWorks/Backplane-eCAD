@@ -1942,6 +1942,11 @@ impl Session for Doc {
     fn mark_saved_at(&mut self, revision: u64) -> R<()> {
         status("mark saved", unsafe { api().doc_mark_saved_at(self.h, revision) }.ok_or("The engine is older than this app")?)
     }
+    fn saved_revision(&self) -> R<Option<u64>> {
+        let mut revision = 0;
+        let Some(code) = (unsafe { api().doc_saved_revision(self.h, &mut revision) }) else { return Ok(None) };
+        status("saved revision", code).map(|()| Some(revision))
+    }
     fn saves_behind(&self) -> bool {
         api().can_mark_saved_at()
     }

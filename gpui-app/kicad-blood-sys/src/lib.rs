@@ -33,6 +33,12 @@ impl Blood {
             unsafe { self.__library.get(b"kb_doc_mark_saved_at\0").ok()? };
         Some(unsafe { f(doc, revision) })
     }
+    /// Optional FFI entrypoint (`kb_doc_saved_revision`), as new as `kb_doc_mark_saved_at`.
+    pub unsafe fn doc_saved_revision(&self, doc: u64, out: *mut u64) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *mut u64) -> i32> =
+            unsafe { self.__library.get(b"kb_doc_saved_revision\0").ok()? };
+        Some(unsafe { f(doc, out) })
+    }
     pub fn can_mark_saved_at(&self) -> bool {
         unsafe { self.__library.get::<unsafe extern "C" fn(u64, u64) -> i32>(b"kb_doc_mark_saved_at\0").is_ok() }
     }

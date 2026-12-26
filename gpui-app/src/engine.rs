@@ -334,7 +334,7 @@ pub struct Document {
     place: Arc<Common>,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
-    /// The common save that `saved` counts from.
+    /// The save that `saved` counts from.
     based: u64,
     /// The file as it was before it was read, or as it was written here.
     stamp: Option<Stamp>,
@@ -615,6 +615,8 @@ trait Session {
     fn mark_saved(&mut self) -> Result<(), String>;
     /// The file is as the document was at this revision.
     fn mark_saved_at(&mut self, _revision: u64) -> Result<(), String> { Err("Not supported".into()) }
+    /// The revision that is on disk, whoever saved it. `None` from an engine that cannot tell.
+    fn saved_revision(&self) -> Result<Option<u64>, String> { Ok(None) }
     /// Whether a document can be edited while its file is written.
     fn saves_behind(&self) -> bool { false }
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
@@ -1170,9 +1172,12 @@ impl Document {
         self.rebase()?;
         Ok(turn)
     }
-    /// Another view has saved it, perhaps as it was some steps ago: changes count from there now.
+    /// Another view or an agent has saved it, perhaps as it was some steps ago: changes count from there now.
     fn rebase(&mut self) -> Result<(), String> {
-        let saved = self.place.saved.load(Ordering::Relaxed);
+        let saved = match self.engine.saved_revision()? {
+            Some(revision) => revision,
+            None => self.place.saved.load(Ordering::Relaxed),
+        };
         if saved == self.based {
             return Ok(());
         }
@@ -1184,6 +1189,8 @@ impl Document {
             for c in &changes {
                 self.saved.record(c.revision, c.replay_of);
             }
+            // Taking steps back does not lead to what the file has.
+            self.saved.unreachable |= agents::handed(self.engine.handle());
         }
         self.based = saved;
         Ok(())

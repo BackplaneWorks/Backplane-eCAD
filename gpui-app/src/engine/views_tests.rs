@@ -318,3 +318,33 @@ fn what_is_edited_during_a_save_stays_unsaved() {
     assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
+
+/// An agent changes a document that is open here, saves it, and takes the change back, all before it is looked at again.
+#[test]
+#[ignore = "isolated process with the real Blood library"]
+fn what_an_agent_takes_back_after_its_save_is_unsaved() {
+    use agents::{Answer, answer, field, part};
+    let file = sheet("agent-undo").canonicalize().unwrap();
+    let mut doc = Document::open_shared(&file).unwrap();
+    let ask = |kind: &str, body: Vec<u8>| {
+        let any = [field(1, format!("type.googleapis.com/kiapi.{kind}").as_bytes()), field(2, &body)].concat();
+        let request = [field(1, &field(2, b"agent:test")), field(2, &any)].concat();
+        let Answer::Reply(r) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("{kind} waits") };
+        assert!(part(&r, 2).unwrap().starts_with(&[8, 1]), "{kind}: {}", String::from_utf8_lossy(&r));
+        String::from_utf8_lossy(&r).into_owned()
+    };
+    let document = [vec![8, 1], field(4, file.to_str().unwrap().as_bytes())].concat();
+    ask("common.commands.GetOpenDocuments", vec![8, 1]);
+    assert!(!doc.unsaved_now());
+    let was = std::fs::read_to_string(&file).unwrap();
+    ask("common.commands.DeleteItems", [field(1, &field(1, &document)), field(2, &field(1, b"10000000-0000-4000-8000-000000000003"))].concat());
+    ask("common.commands.SaveDocument", field(1, &document));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(was.contains("two") && !saved.contains("two"));
+    let undone = ask("backplane.v2.UndoActor", field(1, serde_json::json!({"doc_id": file}).to_string().as_bytes()));
+    assert!(doc.unsaved_now(), "the file has the change and the document has not: {undone}");
+    assert!(doc.text().unwrap().contains("two"));
+    doc.save_changed().unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("two") && !doc.unsaved_now());
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
