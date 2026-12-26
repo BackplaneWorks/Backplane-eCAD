@@ -238,6 +238,8 @@ struct Sheet {
     grid_overrides: bulk::GridOverrides,
     /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
     net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
+    /// True when `MarkersSet` installed custom canvas markers that ERC visibility toggles must not overwrite.
+    custom_markers: bool,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -712,7 +714,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1582,6 +1584,60 @@ fn hit_host_marker<'a>(
     best.map(|(m, _)| m)
 }
 
+/// Schematic ERC marker visibility flags (`eeschema_settings.cpp:213-220`, `sch_editor_control.cpp:3552-3581`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ErcVisibility {
+    errors: bool,
+    warnings: bool,
+    exclusions: bool,
+}
+impl Default for ErcVisibility {
+    fn default() -> Self {
+        Self { errors: true, warnings: true, exclusions: false }
+    }
+}
+
+/// Resolve the canvas color for one schematic ERC marker under `vis` (`sch_marker.cpp:335-348`):
+/// - Report-only `unresolved_sheet_path` rows never appear on the canvas.
+/// - `excluded` takes precedence over severity (`show_erc_exclusions`).
+/// - `"ignore"` has no layer and is never drawn.
+fn erc_marker_color(m: &Value, vis: ErcVisibility) -> Option<u32> {
+    if m["unresolved_sheet_path"].as_str().is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    if m["excluded"].as_bool().unwrap_or(false) {
+        return vis.exclusions.then_some(0x8e98a8cc);
+    }
+    match m["severity"].as_str().unwrap_or_default() {
+        "error" => vis.errors.then_some(0xff5c5cff),
+        "ignore" => None,
+        _ => vis.warnings.then_some(0xf2b84bff),
+    }
+}
+
+/// Build schematic canvas markers from stored `last_markers` using the exact same `host_sheet_matches`
+/// and `erc_marker_color` rules as `hit_drc_marker_filtered`.
+fn erc_canvas_markers(
+    markers: &[Value],
+    active_kicad_path: &str,
+    root_uuid: &str,
+    vis: ErcVisibility,
+) -> Vec<canvas::Marker> {
+    markers
+        .iter()
+        .filter_map(|m| {
+            let color = erc_marker_color(m, vis)?;
+            let sp = m["sheet_path"].as_str().unwrap_or_default();
+            if !sp.is_empty() && !host_sheet_matches(sp, active_kicad_path, root_uuid) {
+                return None;
+            }
+            let x_mm = m["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+            let y_mm = m["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+            Some(canvas::Marker { at: [x_mm, y_mm], color })
+        })
+        .collect()
+}
+
 fn hit_drc_marker<'a>(
     markers: &'a [Value],
     mode: EditorMode,
@@ -1590,16 +1646,30 @@ fn hit_drc_marker<'a>(
     at: XY,
     radius: f64,
 ) -> Option<&'a Value> {
+    hit_drc_marker_filtered(markers, mode, active_kicad_path, root_uuid, ErcVisibility::default(), at, radius)
+}
+
+fn hit_drc_marker_filtered<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    vis: ErcVisibility,
+    at: XY,
+    radius: f64,
+) -> Option<&'a Value> {
     let mut best: Option<(&Value, f64)> = None;
     for m in markers {
-        if m["excluded"].as_bool().unwrap_or(false) {
-            continue;
-        }
         if mode == EditorMode::Schematic {
+            if erc_marker_color(m, vis).is_none() {
+                continue;
+            }
             let sp = m["sheet_path"].as_str().unwrap_or_default();
             if !sp.is_empty() && !host_sheet_matches(sp, active_kicad_path, root_uuid) {
                 continue;
             }
+        } else if m["excluded"].as_bool().unwrap_or(false) {
+            continue;
         }
         let x_mm = m["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
         let y_mm = m["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
@@ -1892,6 +1962,8 @@ pub struct KicadBloodPane {
     checking: bool,
     /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
     last_markers: HashMap<MarkerKey, Vec<Value>>,
+    /// Schematic ERC canvas/hit-test visibility flags (`eeschema.EditorControl.showERC*`).
+    erc_vis: ErcVisibility,
     /// Host review markers (`SetHostMarkers`) stored on `self.group.main`, keyed by canonical board/root path
     /// and then by independent named set (`BTreeMap` for deterministic `GetMarkers` ordering).
     host_markers: HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
@@ -2226,6 +2298,7 @@ impl KicadBloodPane {
             fill_job: None,
             checking: false,
             last_markers: HashMap::new(),
+            erc_vis: ErcVisibility::default(),
             host_markers: HashMap::new(),
             expiring: false,
             behind: false,
@@ -4402,11 +4475,22 @@ impl KicadBloodPane {
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.markers(report)?;
         let excluded = sheet.doc.excluded_markers(report)?;
-        sheet.scene.markers = found
-            .iter()
-            .filter(|m| m.sheet.is_none())
-            .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
-            .collect();
+        sheet.custom_markers = false;
+        let mut stored = report.embed_markers();
+        stamp_marker_ids(&mut stored);
+        if mode == EditorMode::Schematic {
+            let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+            if let Some(sheet) = self.sheets.get_mut(&mode) {
+                sheet.scene.markers = erc_canvas_markers(&stored, &active_kicad, &root_uuid, self.erc_vis);
+            }
+        } else if let Some(sheet) = self.sheets.get_mut(&mode) {
+            sheet.scene.markers = found
+                .iter()
+                .filter(|m| m.sheet.is_none())
+                .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
+                .collect();
+        }
+        let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let count = found.len();
         let outdated = sheet.doc.outdates(report);
         self.ui.show_check(kind);
@@ -4437,8 +4521,6 @@ impl KicadBloodPane {
             .collect();
         self.ui.show_erc_drc = true;
         if let Some(key) = self.marker_key(mode) {
-            let mut stored = report.embed_markers();
-            stamp_marker_ids(&mut stored);
             if self.group.main.entity_id() == self.id() {
                 self.last_markers.insert(key, stored);
             } else {
@@ -4451,6 +4533,26 @@ impl KicadBloodPane {
             }
         }
         Ok(count)
+    }
+
+    /// Rebuild schematic canvas ERC markers from `last_markers` using the active sheet path and `self.erc_vis`,
+    /// preserving custom markers installed via `MarkersSet`.
+    fn refresh_erc_canvas_markers(&mut self, cx: &Context<Self>) {
+        if self.mode() != EditorMode::Schematic {
+            return;
+        }
+        if self.sheets.get(&EditorMode::Schematic).is_none_or(|s| s.custom_markers) {
+            return;
+        }
+        let Some(key) = self.marker_key(EditorMode::Schematic) else { return };
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let main = (self.group.main.entity_id() != self.id()).then(|| self.group.main.upgrade()).flatten();
+        let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+        let Some(ms) = drc_map.get(&key) else { return };
+        let rebuilt = erc_canvas_markers(ms, &active_kicad, &root_uuid, self.erc_vis);
+        if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+            sheet.scene.markers = rebuilt;
+        }
     }
 
     fn resolve_host_markers(&mut self, mode: EditorMode, set: &str, raw_markers: &[Value]) -> Vec<HostMarkerEntry> {
@@ -6409,6 +6511,27 @@ impl KicadBloodPane {
                     if sheet.scene.draw_bounding_boxes { "Bounding boxes: on" } else { "Bounding boxes: off" }.into(),
                 );
             }
+            ShowErcErrors | ShowErcWarnings | ShowErcExclusions => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("ERC marker visibility is only in the schematic editor".into());
+                }
+                let (label, on) = match command {
+                    ShowErcErrors => {
+                        self.erc_vis.errors = !self.erc_vis.errors;
+                        ("ERC errors", self.erc_vis.errors)
+                    }
+                    ShowErcWarnings => {
+                        self.erc_vis.warnings = !self.erc_vis.warnings;
+                        ("ERC warnings", self.erc_vis.warnings)
+                    }
+                    _ => {
+                        self.erc_vis.exclusions = !self.erc_vis.exclusions;
+                        ("ERC exclusions", self.erc_vis.exclusions)
+                    }
+                };
+                self.refresh_erc_canvas_markers(cx);
+                self.message = Some(format!("{label}: {}", if on { "shown" } else { "hidden" }));
+            }
             ToggleCursor => {
                 let sheet = self.sheet()?;
                 sheet.view.force_cursor = !sheet.view.force_cursor;
@@ -7007,7 +7130,7 @@ impl KicadBloodPane {
             marker_key
                 .as_ref()
                 .and_then(|k| drc_map.get(k))
-                .and_then(|ms| hit_drc_marker(ms, mode, &active_kicad, &root_uuid, raw, radius))
+                .and_then(|ms| hit_drc_marker_filtered(ms, mode, &active_kicad, &root_uuid, self.erc_vis, raw, radius))
                 .map(crate::nng::checks::encode_marker)
         };
         if let Some(encoded) = drc_hit {
@@ -7730,12 +7853,16 @@ impl KicadBloodPane {
                 done()
             }
             MarkersSet { markers } => {
-                sheet!().scene.markers =
+                let s = sheet!();
+                s.custom_markers = true;
+                s.scene.markers =
                     markers.iter().map(|m| canvas::Marker { at: m.at, color: m.color }).collect();
                 done()
             }
             MarkersClear => {
-                sheet!().scene.markers.clear();
+                let s = sheet!();
+                s.custom_markers = false;
+                s.scene.markers.clear();
                 done()
             }
             TxBegin { .. } => {
@@ -8265,6 +8392,9 @@ fn palette(id: &str) -> Option<Entry> {
         "view.zone_triangulated" => Command::ZoneDisplayTriangulated,
         "view.zone_toggle" => Command::ZoneDisplayToggle,
         "view.toggle_bounding_boxes" => Command::ToggleBoundingBoxes,
+        "view.show_erc_errors" => Command::ShowErcErrors,
+        "view.show_erc_warnings" => Command::ShowErcWarnings,
+        "view.show_erc_exclusions" => Command::ShowErcExclusions,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),
@@ -8792,6 +8922,7 @@ impl KicadBloodPane {
     /// This pane without those beside it.
     pub(super) fn alone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         self.keep_up(cx);
+        self.refresh_erc_canvas_markers(cx);
         if !self.painted {
             self.painted = true;
             self.tell_graphics(window, cx);
@@ -11112,6 +11243,39 @@ mod run_checks_idle_tests {
         assert_eq!(super::schematic_key_grid("line", sch_ov, 0.5), 0.635);
         assert_eq!(super::schematic_key_grid("image", sch_ov, 0.5), 0.635);
         assert_eq!(super::schematic_key_grid("table", sch_ov, 0.5), 0.5);
+    }
+
+    #[test]
+    fn erc_visibility_filters_canvas_and_hit_testing_with_exclusion_precedence() {
+        use super::{ErcVisibility, EditorMode, erc_canvas_markers, hit_drc_marker_filtered};
+        use serde_json::json;
+        let markers = vec![
+            // Hidden error nearer the click (10.1, 20.0) than visible warning (10.4, 20.0).
+            json!({"id": "e1", "severity": "error", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_100_000, "y_nm": 20_000_000}),
+            json!({"id": "w1", "severity": "warning", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_400_000, "y_nm": 20_000_000}),
+            // Excluded error: governed by exclusions, NOT errors (sch_marker.cpp:335-348).
+            json!({"id": "x1", "severity": "error", "excluded": true, "sheet_path": "/root/a/", "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            // Ignored severity gets no layer.
+            json!({"id": "i1", "severity": "ignore", "excluded": false, "sheet_path": "/root/a/", "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            // Shared child B instance at identical XY must only appear when /root/b/ is active.
+            json!({"id": "b1", "severity": "error", "excluded": false, "sheet_path": "/root/b/", "x_nm": 10_100_000, "y_nm": 20_000_000}),
+        ];
+        // Default: errors + warnings on, exclusions off -> canvas has e1 + w1 on /root/a/ only.
+        let def = ErcVisibility::default();
+        assert_eq!(erc_canvas_markers(&markers, "/root/a/", "root", def).len(), 2);
+        assert_eq!(erc_canvas_markers(&markers, "/root/b/", "root", def).len(), 1);
+        // Hide errors: nearer error e1 must not shadow farther warning w1 in hit testing!
+        let no_err = ErcVisibility { errors: false, warnings: true, exclusions: false };
+        assert_eq!(erc_canvas_markers(&markers, "/root/a/", "root", no_err).len(), 1);
+        let hit = hit_drc_marker_filtered(&markers, EditorMode::Schematic, "/root/a/", "root", no_err, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(hit["id"], "w1");
+        // Show exclusions alone (errors off, warnings off): excluded error x1 is both drawn and clickable!
+        let only_ex = ErcVisibility { errors: false, warnings: false, exclusions: true };
+        let ex_drawn = erc_canvas_markers(&markers, "/root/a/", "root", only_ex);
+        assert_eq!(ex_drawn.len(), 1);
+        assert_eq!(ex_drawn[0].color, 0x8e98a8cc);
+        let ex_hit = hit_drc_marker_filtered(&markers, EditorMode::Schematic, "/root/a/", "root", only_ex, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(ex_hit["id"], "x1");
     }
 
     #[test]

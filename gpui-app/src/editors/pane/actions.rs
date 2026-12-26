@@ -217,6 +217,9 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.lineMode45", Run(LineMode(Some(Lines::Eighth)))),
         ("EditorControl.lineModeNext", Run(LineMode(None))),
         ("EditorControl.togglePinAltIcons", Object("Alternate pin icons")),
+        ("EditorControl.showERCErrors", Run(ShowErcErrors)),
+        ("EditorControl.showERCWarnings", Run(ShowErcWarnings)),
+        ("EditorControl.showERCExclusions", Run(ShowErcExclusions)),
         ("EditorControl.showHiddenPins", Object("Hidden pins")),
         ("EditorControl.showNetNavigator", Run(NetNavigator)),
         ("InteractiveEdit.findNetInInspector", Run(FindNet)),
@@ -1029,6 +1032,9 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveSelection.SelectNetChain"), Ok(Does::Id("select.net_chain")));
         assert_eq!(find("pcbnew.InteractiveSelection.FilterSelection"), Ok(Does::Id("select.filter")));
         assert_eq!(find("eeschema.InteractiveEdit.editReference"), Ok(Does::Run(Command::EditReference)));
+        assert_eq!(find("eeschema.EditorControl.showERCErrors"), Ok(Does::Run(Command::ShowErcErrors)));
+        assert_eq!(find("eeschema.EditorControl.showERCWarnings"), Ok(Does::Run(Command::ShowErcWarnings)));
+        assert_eq!(find("eeschema.EditorControl.showERCExclusions"), Ok(Does::Run(Command::ShowErcExclusions)));
         assert_eq!(find("eeschema.InteractiveEdit.editValue"), Ok(Does::Run(Command::EditValue)));
         assert_eq!(find("eeschema.InteractiveEdit.editFootprint"), Ok(Does::Run(Command::EditFootprint)));
         assert_eq!(find("eeschema.InteractiveEdit.toggleDeMorgan"), Ok(Does::Id("edit.cycle_body_style")));

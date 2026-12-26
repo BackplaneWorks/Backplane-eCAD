@@ -254,6 +254,9 @@ pub enum Command {
     ZoneDisplayToggle,
     CursorStep { dx: i8, dy: i8, fast: bool },
     ToggleBoundingBoxes,
+    ShowErcErrors,
+    ShowErcWarnings,
+    ShowErcExclusions,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
