@@ -4,7 +4,7 @@ use super::assembly_view::{AssemblyEvent, AssemblyView};
 use super::gerbview::{GerbView, GerbViewEvent, is_gerber_file};
 use super::multiboard::MbAssemblyEditor;
 use super::multiboard_view::{MultiBoardEvent, MultiBoardView, same_place};
-use super::pane::{KicadBloodPane, live_probe::ProbeEvent};
+use super::pane::{KicadBloodPane, em_sim::EmSim, live_probe::ProbeEvent};
 use super::pcb_calculator::PcbCalculatorView;
 use super::wks_editor::{WksEditorEvent, WksEditorView};
 use crate::theme::Theme;
@@ -141,6 +141,33 @@ impl Guest for Entity<PcbCalculatorView> {
         self.focus_handle(cx).focus(window);
     }
     fn hide(&self, _: &mut App) {}
+}
+impl Guest for Entity<EmSim> {
+    fn id(&self) -> EntityId {
+        self.entity_id()
+    }
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn path(&self, cx: &App) -> PathBuf {
+        self.read(cx).path()
+    }
+    fn unsaved(&self, cx: &App) -> bool {
+        self.read(cx).unsaved()
+    }
+    fn save(&self, cx: &mut App) -> Result<(), String> {
+        self.update(cx, |v, _| v.save())
+    }
+    fn set_theme(&self, theme: Theme, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window);
+    }
+    /// A run ends with its window.
+    fn hide(&self, cx: &mut App) {
+        self.read(cx).stop();
+    }
 }
 impl Guest for Entity<WksEditorView> {
     fn id(&self) -> EntityId {

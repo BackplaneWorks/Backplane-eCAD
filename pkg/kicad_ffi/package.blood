@@ -11,6 +11,7 @@ Package {
         Dep { name: "kicad_scene" }, Dep { name: "kicad_sexpr" }
         Dep { name: "eeschema", caps: [.Clock, .Fs] }
         Dep { name: "pcbnew", caps: [.Clock, .Fs] }
+        Dep { name: "kicad_opencl", allow_ffi: true }
     ]
     ffi: Ffi { symbols: ["kb_*"] }
 }

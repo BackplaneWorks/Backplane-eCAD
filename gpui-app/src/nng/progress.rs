@@ -22,7 +22,7 @@ impl Stop {
     pub fn check(&self) -> Result<(), String> {
         if self.asked() { Err(STOPPED.into()) } else { Ok(()) }
     }
-    fn ask(&self) {
+    pub(crate) fn ask(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 }
@@ -126,6 +126,10 @@ impl Job {
         if self.stop.asked() { return false }
         if let Some(job) = state.jobs.iter_mut().find(|j| j.id == self.id) { job.kept = true }
         true
+    }
+    /// Whether its result is in use already.
+    pub fn kept(&self) -> bool {
+        self.queue.state().jobs.iter().any(|j| j.id == self.id && j.kept)
     }
     /// The result was of no use, and the work begins again.
     pub fn again(&self) {

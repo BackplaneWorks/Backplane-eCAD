@@ -1,0 +1,422 @@
+/// The field simulator for an editor's window: what KiCad's EM Simulator shows of a board, and runs
+/// that can be followed and ended. A run takes minutes on a large grid, so it works on a desk of its
+/// own: `ems.new` gives one, `ems.model` and `ems.run` leave their answer on it, `ems.reply` hands
+/// it out, `ems.progress` and `ems.stop` may come from another thread meanwhile.
+namespace kicad_ffi
+
+/// What runs and those who watch them share. Never held for longer than it takes to read it.
+priv struct EmsDesk {
+    done: u64 = 0
+    of: u64 = 0
+    energy_db: f64 = 0.0
+    stop: bool = false
+    reply: str = ""
+}
+priv const EMS_KEY: std.hot.BoxKey<EmsDesk> = std.hot.box_key<EmsDesk>()
+
+@derive(std.Json)
+priv struct EmsAsk {
+    desk: u64 = 0
+    /// The board's text and path.
+    board: str = ""
+    path: str = ""
+    /// The text of the file beside it, empty for none.
+    setup: str = ""
+    /// Items chosen in the editor.
+    chosen: Vec<str> = []
+    cores: i64 = 1
+}
+
+@derive(std.Json)
+priv struct EmsDeskMade { desk: u64 }
+
+@derive(std.Json)
+priv struct EmsProgress { done: u64, of: u64, energy_db: f64 }
+
+/// The solver's settings, by the names they have in the file.
+@derive(std.Json)
+priv struct EmsSolver {
+    backend: i64
+    cpu_threads: i64
+    gpu_device_index: i64
+    gpu_auto_fallback: bool
+    binary_path: str
+    f_start_ghz: f64
+    f_stop_ghz: f64
+    freq_points: i64
+    excitation_type: i64
+    mesh_density: i64
+    custom_cell_mm: f64
+    graded_mesh_ratio: f64
+    airbox_padding_mm: f64
+    boundary_type: i64
+    end_criteria_db: f64
+    max_timesteps: i64
+    output_sparameters: bool
+    output_touchstone: bool
+    output_field_dump: bool
+    output_csx_xml: bool
+}
+
+@derive(std.Json)
+priv struct EmsPort {
+    id: i64
+    name: str
+    microstrip: bool
+    x: f64
+    y: f64
+    width: f64
+    length: f64
+    signal: i64
+    reference: i64
+    ohm: f64
+    active: bool
+    net: str
+    uuid: str
+}
+
+@derive(std.Json)
+priv struct EmsSheet { name: str, material: str, copper: bool, thickness: f64, epsilon: f64, loss: f64 }
+
+@derive(std.Json)
+priv struct EmsItem { kind: str, label: str, layer: str, net: str }
+
+/// Copper as the preview draws it: numbers in millimetres, y upwards.
+@derive(std.Json)
+priv struct EmsTrack { layer: u64, at: Vec<f64> }
+@derive(std.Json)
+priv struct EmsLand { layer: u64, round: bool, at: Vec<f64> }
+@derive(std.Json)
+priv struct EmsPour { layer: u64, ring: Vec<f64> }
+
+@derive(std.Json)
+priv struct EmsView {
+    /// Why there is no model, or nothing.
+    error: str = ""
+    /// The setup's file as it is to be written.
+    setup: str = ""
+    /// The settings in use, which are the program's own unless the file has its own.
+    solver: Option<EmsSolver> = .None
+    /// Why these settings cannot run, or nothing.
+    wrong: str = ""
+    cards: Vec<pcbnew.ems.Gpu> = []
+    ports: Vec<EmsPort> = []
+    /// From the top of the board down.
+    sheets: Vec<EmsSheet> = []
+    /// At most 200, as KiCad's list has.
+    items: Vec<EmsItem> = []
+    tracks: Vec<EmsTrack> = []
+    /// x, y, diameter
+    vias: Vec<Vec<f64>> = []
+    lands: Vec<EmsLand> = []
+    pours: Vec<EmsPour> = []
+    /// x0, y0, x1, y1 of the board as far as it is simulated.
+    area: Vec<f64> = []
+    xs: Vec<f64> = []
+    ys: Vec<f64> = []
+    layers_z: u64 = 0
+    xml: str = ""
+}
+
+@derive(std.Json)
+priv struct EmsRun {
+    error: str = ""
+    stopped: bool = false
+    on_card: bool = false
+    fallback: bool = false
+    threads: u64 = 0
+    nx: u64 = 0
+    ny: u64 = 0
+    nz: u64 = 0
+    steps: u64 = 0
+    dt: f64 = 0.0
+    energy_db: f64 = 0.0
+    ohm: f64 = 50.0
+    ports: u64 = 0
+    ghz: Vec<f64> = []
+    /// Real and imaginary part, by frequency, receiving port, driven port.
+    s: Vec<f64> = []
+    /// Voltages at the first two ports while the first is driven, by step.
+    v1: Vec<f32> = []
+    v2: Vec<f32> = []
+    field: Vec<f32> = []
+    field_z: f64 = 0.0
+    touchstone: str = ""
+}
+
+/// Reads or changes a desk, and waits while another thread does. The answer to give, none for a desk that is gone.
+priv fn at_desk(desk: u64, op: str, reply: str) -> Option<str> {
+    loop {
+        match std.hot.try_box_lease<EmsDesk>(desk, EMS_KEY) {
+            .Claimed(p) => {
+                let (lease, d) = move p
+                let answer = "{}"
+                if op == "ems.stop" { d.stop = true }
+                if op == "ems.progress" { answer = std.json.encode(EmsProgress { done: d.done, of: d.of, energy_db: d.energy_db }) }
+                if op == "ems.reply" { answer = d.reply.clone() }
+                if op == "ems.model" || op == "ems.run" { d.reply = reply.clone() }
+                std.hot.box_restore(move lease, move d)
+                return .Some(answer)
+            }
+            .Invalid => return .None,
+            .Busy => {}
+        }
+    }
+}
+
+/// Ends a run whose desk is cleared away or told to stop.
+priv layer EmsWatch(desk: u64): pcbnew.ems.Watch {
+    fn wanted() -> bool {
+        match std.hot.try_box_lease<EmsDesk>(desk, EMS_KEY) {
+            .Claimed(p) => {
+                let (lease, d) = move p
+                let go = !d.stop
+                std.hot.box_restore(move lease, move d)
+                go
+            }
+            .Invalid => false,
+            // Asked again before the next step.
+            .Busy => true,
+        }
+    }
+    fn reached(step: u64, of: u64, energy_db: f64) {
+        if std.hot.try_box_lease<EmsDesk>(desk, EMS_KEY) is .Claimed(p) {
+            let (lease, d) = move p
+            d.done = step
+            d.of = of
+            d.energy_db = energy_db
+            std.hot.box_restore(move lease, move d)
+        }
+    }
+}
+
+priv fn ems_layer(n: u64) -> str {
+    if n == 0 { "F.Cu" } else if n == 2 { "B.Cu" } else if n < 64 && n % 2 == 0 { "In${n / 2 - 1}.Cu" } else { "" }
+}
+
+/// The items a model was made of, by KiCad's names and in its order.
+priv fn ems_items(b: pcbnew.board.Board, m: pcbnew.ems.Model) -> Vec<EmsItem> {
+    let out: Vec<EmsItem> = []
+    let tracks: Map<str, u64> = Map.new()
+    let vias: Map<str, u64> = Map.new()
+    let lands: Map<str, u64> = Map.new()
+    for i in 0..m.tracks.len() { let _ = tracks.insert(m.tracks[i].uuid.clone(), i) }
+    for i in 0..m.barrels.len() { let _ = vias.insert(m.barrels[i].uuid.clone(), i) }
+    for i in 0..m.lands.len() { let _ = lands.insert(m.lands[i].uuid.clone(), i) }
+    for it in b.items {
+        if out.len() >= 200 { return out }
+        match it.kind {
+            .Track | .Arc => if tracks.lookup(it.uuid) is .Some(i) {
+                let t = m.tracks[i].clone()
+                let layer = ems_layer(t.layer)
+                let arc = it.kind == .Arc
+                let um = std.f64.round(t.width * 1000.0).to_i64()
+                out.push(EmsItem { kind: if arc { "Arc" } else { "Track" }, label: if arc { "Arc ($layer)" } else { "Track $um um" }, layer, net: t.net })
+            }
+            .Via => if vias.lookup(it.uuid) is .Some(i) {
+                let v = m.barrels[i].clone()
+                out.push(EmsItem { kind: "Via", label: "Via ${ems_layer(v.top)}-${ems_layer(v.bottom)}", layer: ems_layer(v.top), net: v.net })
+            }
+            _ => {}
+        }
+    }
+    for it in b.items {
+        if out.len() >= 200 { return out }
+        if it.kind != .Pad { continue }
+        if lands.lookup(it.uuid) is .Some(i) {
+            let p = m.lands[i].clone()
+            out.push(EmsItem { kind: "Pad", label: if p.reference.is_empty() { "Pad ${p.number}" } else { "${p.reference}:${p.number}" }, layer: ems_layer(p.layer), net: p.net })
+        }
+    }
+    // One for each layer of a zone, however many pieces its fill has.
+    for i in 0..m.pours.len() {
+        if out.len() >= 200 { return out }
+        let p = m.pours[i].clone()
+        if i > 0 && m.pours[i - 1].uuid == p.uuid && m.pours[i - 1].layer == p.layer { continue }
+        out.push(EmsItem { kind: "Zone", label: "Zone (${p.net})", layer: ems_layer(p.layer), net: p.net })
+    }
+    out
+}
+
+priv fn ems_solver(g: pcbnew.ems.Solver) -> EmsSolver {
+    EmsSolver {
+        backend: g.backend_used(), cpu_threads: g.cpu_threads, gpu_device_index: g.gpu_index, gpu_auto_fallback: g.gpu_fallback, binary_path: g.binary.clone()
+        f_start_ghz: g.start_ghz, f_stop_ghz: g.stop_ghz, freq_points: g.points, excitation_type: g.excitation_used(), mesh_density: g.density_used()
+        custom_cell_mm: g.cell_mm, graded_mesh_ratio: g.graded_ratio, airbox_padding_mm: g.padding_mm, boundary_type: g.boundary_used()
+        end_criteria_db: g.end_db, max_timesteps: g.steps, output_sparameters: g.write_s, output_touchstone: g.write_touchstone
+        output_field_dump: g.write_field, output_csx_xml: g.write_xml
+    }
+}
+
+/// The setup a request is about, with the program's own settings where the file has none.
+priv fn ems_setup(q: EmsAsk) -> pcbnew.ems.Setup needs { std.sys.Fs, std.sys.Env } fails { pcbnew.ems.Bad } {
+    let setup = if q.setup.is_empty() { pcbnew.ems.Setup {} } else { pcbnew.ems.read_setup(q.setup)? }
+    if setup.shared {
+        let config = kicad_cli.erc.user_library_home().config
+        setup.solver = pcbnew.ems.program_solver(std.sys.Fs.read_text("$config/pcbnew.json") ?? "")
+    }
+    setup
+}
+
+priv fn ems_model(q: EmsAsk, setup: pcbnew.ems.Setup) -> (pcbnew.board.Board, pcbnew.ems.Model) fails { pcbnew.ems.Bad } {
+    let b = pcbnew.board.parse(q.board) catch { pcbnew.board.Bad { why } => fail pcbnew.ems.Bad { why } }
+    let live: Vec<u64> = []
+    if !q.chosen.is_empty() {
+        let wanted: Set<str> = Set.new()
+        for u in q.chosen { let _ = wanted.insert(u.clone()) }
+        for i in 0..b.items.len() { if wanted.contains(b.items[i].uuid) { live.push(i) } }
+    }
+    let m = pcbnew.ems.extract(b, q.path, setup, live)
+    (move b, move m)
+}
+
+priv fn ems_view(q: EmsAsk) -> EmsView needs { std.sys.Fs, std.sys.Env, pcbnew.ems.Card } {
+    let v = EmsView {}
+    v.cards = pcbnew.ems.Card.devices()
+    let setup = try { ems_setup(q)? } catch { pcbnew.ems.Bad { why } => {
+        v.error = why
+        return v
+    } }
+    v.setup = setup.text()
+    v.solver = .Some(ems_solver(setup.solver))
+    v.wrong = setup.solver.wrong()
+    if q.board.is_empty() { return v }
+    let (b, m) = try { ems_model(q, setup)? } catch { pcbnew.ems.Bad { why } => {
+        v.error = why
+        return v
+    } }
+    for p in m.ports {
+        v.ports.push(EmsPort {
+            id: p.id, name: p.name.clone(), microstrip: p.microstrip, x: p.x, y: p.y, width: p.width, length: p.length, signal: p.signal, reference: p.reference
+            ohm: p.ohm, active: p.active, net: p.net.clone(), uuid: p.uuid.clone()
+        })
+    }
+    for i in 0..m.sheets.len() {
+        let s = m.sheets[m.sheets.len() - 1 - i].clone()
+        v.sheets.push(EmsSheet { name: if s.copper { ems_layer(s.layer) } else { "" }, material: s.material, copper: s.copper, thickness: s.thickness, epsilon: s.epsilon, loss: s.loss })
+    }
+    v.items = ems_items(b, m)
+    for t in m.tracks { v.tracks.push(EmsTrack { layer: t.layer, at: [t.x0, t.y0, t.x1, t.y1, t.width] }) }
+    for t in m.barrels { v.vias.push([t.x, t.y, t.diameter]) }
+    for t in m.lands { v.lands.push(EmsLand { layer: t.layer, round: t.round, at: [t.x, t.y, t.w, t.h] }) }
+    for t in m.pours {
+        let ring: Vec<f64> = []
+        for p in t.ring {
+            ring.push(p.0)
+            ring.push(p.1)
+        }
+        v.pours.push(EmsPour { layer: t.layer, ring })
+    }
+    v.area = [m.x0, m.y0, m.x1, m.y1]
+    v.xs = m.xs.clone()
+    v.ys = m.ys.clone()
+    v.layers_z = m.zs.len()
+    v.xml = pcbnew.ems.drawing(m, setup.solver)
+    v
+}
+
+priv fn ems_run(q: EmsAsk) -> EmsRun needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card, pcbnew.ems.Watch } {
+    let out = EmsRun {}
+    let r = try {
+        let setup = ems_setup(q)?
+        let (_, m) = ems_model(q, setup)?
+        if m.cells() > 16000000 { fail pcbnew.ems.Bad { why: "FDTD grid too large. Select a coarser mesh." } }
+        let g = setup.solver.clone()
+        pcbnew.ems.solve(m, g, (if g.backend_used() == pcbnew.ems.CPU_SINGLE { 1 } else { g.threads(q.cores) }).to_u64())?
+    } catch { pcbnew.ems.Bad { why } => {
+        out.stopped = !pcbnew.ems.Watch.wanted()
+        out.error = why
+        return out
+    } }
+    let n = r.ports
+    out.on_card = r.on_card
+    out.fallback = r.fallback
+    out.threads = r.threads
+    out.nx = r.nx
+    out.ny = r.ny
+    out.nz = r.nz
+    out.steps = r.steps
+    out.dt = r.dt
+    out.energy_db = r.energy_db
+    out.ohm = r.ohm
+    out.ports = n
+    out.ghz = r.ghz.clone()
+    for v in r.s {
+        if !std.f64.is_finite(v.0) || !std.f64.is_finite(v.1) {
+            out.error = "Non-finite FDTD output"
+            return out
+        }
+        out.s.push(v.0)
+        out.s.push(v.1)
+    }
+    if n > 0 {
+        for i in 0..r.volts.len() / n {
+            out.v1.push(r.volts[i * n])
+            if n > 1 { out.v2.push(r.volts[i * n + 1]) }
+        }
+    }
+    out.field = r.field.clone()
+    out.field_z = r.field_z
+    out.touchstone = pcbnew.ems.touchstone(r.ghz, r.s, n, r.ohm)
+    out
+}
+
+priv fn ems_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card } {
+    needed = 0
+    let .Some(name) = utf8(op) else { return E_UTF8 }
+    let .Some(asked) = utf8(input) else { return E_UTF8 }
+    match (ems(name, asked) catch { std.json.Bad { .. } => return E_PARSE }) {
+        .Some(text) => copy_bytes(text, mut out, mut needed)
+        .None => E_NOT_FOUND
+    }
+}
+
+priv fn ems(op: str, input: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card } fails { std.json.Bad } {
+    let gone = r#"{"error":"The simulation is gone"}"#
+    let q = std.json.decode<EmsAsk>(input)?
+    if op == "ems.new" {
+        return match std.hot.try_box_new_shared_with_key<EmsDesk>(EmsDesk {}, EMS_KEY) {
+            .Ok(h) => .Some(std.json.encode(EmsDeskMade { desk: h }))
+            .Err(_) => .Some(gone)
+        }
+    }
+    let desk = q.desk
+    if op == "ems.free" {
+        while !std.hot.try_box_drop<EmsDesk>(desk) { if at_desk(desk, op, "").is_none() { return .Some(gone) } }
+        return .Some("{}")
+    }
+    let reply = ""
+    if op == "ems.model" || op == "ems.run" {
+        reply = provide { EmsWatch(desk) } { if op == "ems.model" { std.json.encode(ems_view(q)) } else { std.json.encode(ems_run(q)) } }
+    } else if op != "ems.stop" && op != "ems.progress" && op != "ems.reply" { return .None }
+    .Some(at_desk(desk, op, reply) ?? gone)
+}
+
+priv fn ems_answer(op: str, input: str) -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, pcbnew.ems.Card } {
+    try { ems(op, input)? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "a run is followed and ended from its desk, which is gone when freed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, pcbnew.ems.Card.None } {
+        let desk = std.json.decode<EmsDeskMade>(ems_answer("ems.new", "{}"))?.desk
+        let on = "{\"desk\":$desk}"
+        let track = "(segment (start 10 10) (end 14 10) (width 1) (layer \"F.Cu\") (net 1) (uuid \"0b7a4a5e-0000-4000-8000-000000000001\"))"
+        let via = "(via (at 14 10) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") (net 1) (uuid \"0b7a4a5e-0000-4000-8000-000000000002\"))"
+        let board = "(kicad_pcb (version 20241229) (generator \"t\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (net 0 \"\") (net 1 \"A\") $track $via)"
+        let setup = "{\"use_global_solver_settings\":false,\"solver\":{\"backend\":1,\"max_timesteps\":400,\"freq_points\":5,\"mesh_density\":0}}"
+        let whole = std.json.encode(EmsAsk { desk, board, path: "/x/a.kicad_pcb", setup, cores: 2 })
+        assert ems_answer("ems.model", whole) == "{}"
+        let v = std.json.decode<EmsView>(ems_answer("ems.reply", on))?
+        assert v.error.is_empty() && v.items.len() == 2 && v.items[0].label == "Track 1000 um" && v.items[1].label == "Via F.Cu-B.Cu"
+        assert v.sheets[0].name == "F.Cu" && v.sheets[v.sheets.len() - 1].name == "B.Cu" && !v.ports.is_empty() && v.xml.contains("ContinuousStructure")
+        assert ems_answer("ems.run", whole) == "{}"
+        let r = std.json.decode<EmsRun>(ems_answer("ems.reply", on))?
+        assert r.error.is_empty() && !r.stopped && r.steps > 0 && r.ghz.len() == 5 && r.s.len() == 5 * r.ports * r.ports * 2 && !r.v1.is_empty() && r.field.len() == r.nx * r.ny
+        let p = std.json.decode<EmsProgress>(ems_answer("ems.progress", on))?
+        assert p.done > 0 && p.of == r.ports * 400
+        assert ems_answer("ems.stop", on) == "{}" && ems_answer("ems.run", whole) == "{}"
+        let ended = std.json.decode<EmsRun>(ems_answer("ems.reply", on))?
+        assert ended.stopped && ended.error == "Simulation cancelled by user."
+        assert ems_answer("ems.free", on) == "{}" && ems_answer("ems.reply", on).contains("gone") && ems_answer("ems.free", on).contains("gone") && ems_answer("ems.x", on) == "none"
+    }
+}

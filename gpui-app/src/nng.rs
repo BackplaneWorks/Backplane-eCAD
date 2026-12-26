@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod action;
 pub(crate) mod comment;
+mod ems;
 pub mod events;
 mod plan;
 pub mod progress;
@@ -104,9 +105,10 @@ pub fn converse(
         let run = kind(&request) == Some(action::RUN);
         let comment = kind(&request) == Some(comment::COMMENT);
         let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
+        let field_sim = ems::ours(&request);
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL));
         let probe =
-            (review_cmd.is_some() || select || run || comment || reload || event || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -152,6 +154,11 @@ pub fn converse(
                 comment::select(&request, reply, &client)
             } else if reload {
                 reload::reload(&request, reply, &client)
+            } else if field_sim {
+                let Some(reply) = ems::serve(&request, reply, &client, dispatch)? else {
+                    return Ok(());
+                };
+                reply
             } else if event && plan::documents(&reply).is_some() {
                 match kind(&request) {
                     Some(events::NEXT) => events::next(&request, &reply, client.events(), false),

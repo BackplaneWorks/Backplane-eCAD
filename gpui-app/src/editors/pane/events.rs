@@ -32,6 +32,7 @@ impl KicadBloodPane {
             let path = board.doc.path();
             out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: true });
         }
+        out.extend(self.em_frame(cx));
         out
     }
 

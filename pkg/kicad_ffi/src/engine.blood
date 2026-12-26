@@ -124,7 +124,11 @@ priv fn dispatch_stateless(op: str, input: str) -> Option<str> needs { std.sys.F
 /// KB_E_UTF8 (-2) or KB_E_PARSE (-3) on malformed input.
 @export("kb_engine_dispatch")
 pub fn c_engine_dispatch(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks, kicad_opencl.OnCard } {
+        // The field simulator is the only one that needs a graphics card.
+        if op.len() > 4 && op[0] == 'e' && op[1] == 'm' && op[2] == 's' && op[3] == '.' {
+            return ems_bytes(op, input, mut out, mut needed)
+        }
         engine_bytes(op, input, mut out, mut needed)
     }
 }

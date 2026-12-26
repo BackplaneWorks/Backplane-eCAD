@@ -1565,6 +1565,7 @@ impl Document {
 
 pub mod agents;
 mod annotate;
+pub(crate) mod ems;
 pub mod steps;
 mod blood;
 pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};

@@ -71,6 +71,12 @@ mod side_panels;
 mod staged;
 #[path = "pane/statistics.rs"]
 mod statistics;
+#[path = "pane/em_sim.rs"]
+pub(crate) mod em_sim;
+#[path = "pane/em_sim_view.rs"]
+mod em_sim_view;
+#[path = "pane/em_plot.rs"]
+mod em_plot;
 #[path = "pane/sync_pins.rs"]
 mod sync_pins;
 #[path = "pane/text_variables.rs"]
@@ -2745,6 +2751,8 @@ impl KicadBloodPane {
                     .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200, &job))
                 {
                     Ok(()) => return Ok(()),
+                    // The picture was good, and its place is not: another renderer would not help.
+                    Err(e) if job.kept() => return Err(e),
                     Err(e) => e,
                 };
                 job.stop().check()?;
@@ -3801,6 +3809,12 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::EmSimulator { chosen }) => {
+                        let opened = self.open_em_sim(chosen, window, cx);
+                        self.say(opened);
+                        cx.notify();
+                        return;
+                    }
                     Some(Entry::Statistics) => {
                         let opened = self.open_statistics(cx);
                         self.say(opened);
@@ -4285,6 +4299,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "action.run") {
             return self.route_action(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd.starts_with("em.")) {
+            return self.em_request(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "comment.capture") {
             return self.route_comment(request, window, cx);
@@ -4813,6 +4830,8 @@ enum Entry {
     Assign,
     OlderVersion,
     Calculator,
+    /// The field simulator, of the whole board or of what is chosen.
+    EmSimulator { chosen: bool },
     Statistics,
     Bulk(bulk::Kind),
     Variables,
@@ -4841,6 +4860,8 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
         "file.export_older" => return Some(OlderVersion),
+        "tools.em_simulator" => return Some(EmSimulator { chosen: false }),
+        "tools.em_simulate_selected" => return Some(EmSimulator { chosen: true }),
         "tools.board_statistics" => return Some(Statistics),
         "tools.text_variables" => return Some(Variables),
         "tools.spice" | "sch.spice" | "sim.run" => return Some(Spice),

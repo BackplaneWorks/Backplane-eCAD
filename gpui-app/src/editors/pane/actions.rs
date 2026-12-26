@@ -317,6 +317,8 @@ const BOARD: &[(&str, Does)] = {
         ("GlobalEdit.editTracksAndVias", Id("edit.tracks_vias")),
         ("GlobalEdit.globalDeletions", Id("edit.global_delete")),
         ("GlobalEdit.swapLayers", Id("edit.swap_layers")),
+        ("InspectionTool.showEmSimulator", Id("tools.em_simulator")),
+        ("InspectionTool.simulateSelectedInEmSim", Id("tools.em_simulate_selected")),
         ("InspectionTool.ShowBoardStatistics", Id("tools.board_statistics")),
         ("InteractiveDrawing.barcode", Run(Barcode)),
         ("InteractiveDrawing.drawTable", Run(Table)),
