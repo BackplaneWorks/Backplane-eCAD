@@ -190,7 +190,7 @@ fn draw_pin(pen: &mut Pen, key: u64, n: &Sexpr, offset: f64, hide_names: bool, h
     }
 }
 
-fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool, heavy: f64) {
+fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool, heavy: f64, fonts: &str) {
     let names = cell.get("pin_names");
     let offset = names.and_then(|n| n.get("offset")).and_then(|o| o.num(0)).unwrap_or(0.508);
     let hide_names = names.is_some_and(|n| n.flag("hide"));
@@ -218,7 +218,7 @@ fn draw_units(pen: &mut Pen, cell: &Sexpr, unit: Unit, own: bool, heavy: f64) {
                         let Some(at) = n.xy("at").map(|p| pen.flip(p)) else { continue };
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.) / 10.;
                         let own = n.at(&["effects", "font"]).and_then(crate::engine::picked);
-                        pen.words((key, if hide { HIDDEN } else { own.unwrap_or(BODY) }), at, n, &n.arg(0), angle, heavy);
+                        pen.words_with_fonts((key, if hide { HIDDEN } else { own.unwrap_or(BODY) }), at, n, &n.arg(0), angle, heavy, fonts);
                     }
                     "pin" | "text" => {}
                     _ if pass == usize::from(!filled) => {
@@ -355,20 +355,21 @@ impl Kind for SymbolKind {
 
     fn draw(&self, doc: &LibDoc, cell: &Sexpr, unit: Unit) -> Vec<Item> {
         let mut pen = Pen { items: vec![], y: self.y() };
+        let fonts = super::library::embedded_fonts(doc, cell);
         if cell.get("extends").is_some() {
             // The body belongs to the symbol this is derived from, so it shows but cannot be picked.
             if let Some(base) = doc.base(cell) {
-                draw_units(&mut pen, &base, unit, false, doc.heavy());
+                draw_units(&mut pen, &base, unit, false, doc.heavy(), &fonts);
             }
         } else {
-            draw_units(&mut pen, cell, unit, true, doc.heavy());
+            draw_units(&mut pen, cell, unit, true, doc.heavy(), &fonts);
         }
         for (i, p) in cell.items().iter().enumerate().filter(|(_, n)| n.key() == "property") {
             let Some(at) = p.xy("at").map(|p| pen.flip(p)) else { continue };
             if !effects(p).2 {
                 let angle = p.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                 let own = p.at(&["effects", "font"]).and_then(crate::engine::picked);
-                pen.words((id(0, i), own.unwrap_or(FIELD)), at, p, &p.arg(1), angle, doc.heavy());
+                pen.words_with_fonts((id(0, i), own.unwrap_or(FIELD)), at, p, &p.arg(1), angle, doc.heavy(), &fonts);
             }
         }
         pen.items

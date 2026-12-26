@@ -1156,8 +1156,9 @@ impl Reader {
         italic: bool,
         mirror: bool,
         spacing: f64,
+        files: &str,
     ) -> Option<(Vec<Vec<XY>>, Vec<Vec<XY>>)> {
-        board_text::outline_text(at, text, face, wide_mm, high_mm, angle_deg, hjust, vjust, bold, italic, mirror, spacing)
+        board_text::outline_text(at, text, face, wide_mm, high_mm, angle_deg, hjust, vjust, bold, italic, mirror, spacing, files)
     }
 }
 

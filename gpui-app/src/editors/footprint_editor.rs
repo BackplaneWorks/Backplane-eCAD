@@ -173,6 +173,7 @@ impl Kind for FootprintKind {
 
     fn draw(&self, doc: &LibDoc, cell: &Sexpr, _: Unit) -> Vec<Item> {
         let mut pen = Pen { items: vec![], y: self.y() };
+        let fonts = super::library::embedded_fonts(doc, cell);
         let reference = cell.all("property").find(|p| p.arg(0) == "Reference").map_or("REF**".into(), |p| p.arg(1));
         // Back to front: pads lie between the back and front drawings.
         for pass in 0..3 {
@@ -193,13 +194,13 @@ impl Kind for FootprintKind {
                         let Some(at) = n.xy("at").filter(|_| !effects(n).2) else { continue };
                         let angle = n.get("at").and_then(|a| a.num(2)).unwrap_or(0.);
                         let text = n.arg(1).replace("${REFERENCE}", &reference).replace("%R", &reference);
-                        pen.words((key, color(&layer)), at, n, &text, angle, doc.heavy());
+                        pen.words_with_fonts((key, color(&layer)), at, n, &text, angle, doc.heavy(), &fonts);
                     }
                     "dimension" => {
                         let Some(d) = Dimension::read(n) else { continue };
                         d.shapes().into_iter().for_each(|s| pen.push(key, color(&layer), s));
                         if let Some(t) = n.get("gr_text").filter(|_| d.kind != dimensions::Kind::Center) {
-                            pen.words((key, color(&layer)), d.words.at, t, &d.words.text, d.words.angle, doc.heavy());
+                            pen.words_with_fonts((key, color(&layer)), d.words.at, t, &d.words.text, d.words.angle, doc.heavy(), &fonts);
                         }
                     }
                     "zone" => {

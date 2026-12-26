@@ -880,6 +880,11 @@ impl Pen {
     /// Text as the font of its item `n` has it: bold, italic, lines of another width, wide or narrow, mirrored.
     /// `heavy` is the file's `LibDoc::heavy`.
     pub fn words(&mut self, (id, color): (u64, u32), at: XY, n: &Sexpr, text: &str, angle: f64, heavy: f64) {
+        self.words_with_fonts((id, color), at, n, text, angle, heavy, "");
+    }
+
+    /// Like `words`, also supplying any `(embedded_files ...)` containing embedded fonts from the library or part.
+    pub fn words_with_fonts(&mut self, (id, color): (u64, u32), at: XY, n: &Sexpr, text: &str, angle: f64, heavy: f64, fonts: &str) {
         let (h, just, _) = effects(n);
         let just: Vec<_> = just.iter().map(String::as_str).collect();
         let font = n.at(&["effects", "font"]);
@@ -895,7 +900,7 @@ impl Pen {
             let vjust = if just.contains(&"top") { -1 } else if just.contains(&"bottom") { 1 } else { 0 };
             let spacing = font.and_then(|f| f.get("line_spacing")).and_then(|s| s.num(0)).filter(|&v| v > 0.).unwrap_or(1.);
             if let Some((rings, bars)) = crate::engine::Reader::outline_text(
-                at, text, &face, wide, h, angle, hjust, vjust, on("bold"), on("italic"), mirror, spacing,
+                at, text, &face, wide, h, angle, hjust, vjust, on("bold"), on("italic"), mirror, spacing, fonts,
             ) {
                 for ring in rings {
                     self.push(id, color, Shape::Polygon(ring.into(), 0.));
@@ -1117,6 +1122,42 @@ pub fn effects(n: &Sexpr) -> (f64, Vec<String>, bool) {
     (h, words.unwrap_or_default(), n.flag("hide") || e.is_some_and(|e| e.flag("hide")))
 }
 
+/// Collect `(embedded_files ...)` font entries from `cell`, its derived base (if any), and top-level library cells.
+/// Returns an empty string when no `(type font)` entry is present.
+pub fn embedded_fonts(doc: &LibDoc, cell: &Sexpr) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = vec![];
+    let mut collect_ef = |ef: &Sexpr| {
+        for f in ef.all("file") {
+            if f.get("type").is_some_and(|t| t.arg(0) == "font") {
+                let name = f.get("name").map(|n| n.arg(0)).unwrap_or_default();
+                if seen.insert(name) {
+                    files.push(f.clone());
+                }
+            }
+        }
+    };
+    if let Some(ef) = cell.get("embedded_files") {
+        collect_ef(ef);
+    }
+    if cell.get("extends").is_some()
+        && let Some(base) = doc.base(cell)
+        && let Some(ef) = base.get("embedded_files")
+    {
+        collect_ef(ef);
+    }
+    for top in &doc.cells {
+        if top.key() == "embedded_files" {
+            collect_ef(top);
+        }
+    }
+    if files.is_empty() {
+        String::new()
+    } else {
+        list("embedded_files", files).compact()
+    }
+}
+
 pub fn font(h: f64) -> Sexpr {
     list("effects", [list("font", [list("size", [num(h), num(h)])])])
 }
@@ -1302,4 +1343,44 @@ fn outline_font_text_renders_glyph_polygons_in_library_editor() {
     let mut pen2 = Pen { items: vec![], y: -1. };
     pen2.words((2, 0xffffffff), [10., 20.], &stroke_node, "A", 0., 1.);
     assert!(pen2.items.iter().all(|i| matches!(&i.shape, Shape::Strokes(..))));
+}
+
+#[test]
+fn embedded_fonts_collects_font_files_from_cell_base_and_library_root() {
+    let text = r#"(kicad_symbol_lib (version 20241209)
+        (symbol "Base"
+            (embedded_files
+                (file (name "shared.ttf") (type font) (data |BASE|))
+                (file (name "base.ttf") (type font) (data |ONLYBASE|))
+                (file (name "pic.png") (type other) (data |PNG|))
+            )
+        )
+        (symbol "Derived" (extends "Base")
+            (embedded_files
+                (file (name "shared.ttf") (type font) (data |CHILD|))
+            )
+        )
+        (embedded_files
+            (file (name "root.ttf") (type font) (data |ROOT|))
+        )
+    )"#;
+    let tree = sexpr::parse(text).unwrap();
+    let doc = LibDoc {
+        path: PathBuf::from("demo.kicad_sym"),
+        cells: tree.items().to_vec(),
+        symbols: true,
+        wrapped: true,
+        undo: vec![],
+        redo: vec![],
+        state: 0,
+        saved: 0,
+        next: 1,
+        on_disk: 0,
+        stamp: None,
+    };
+    let derived = doc.cells.iter().find(|c| c.key() == "symbol" && c.arg(0) == "Derived").unwrap();
+    let out = embedded_fonts(&doc, derived);
+    assert!(out.contains("shared.ttf") && out.contains("|CHILD|") && !out.contains("|BASE|"));
+    assert!(out.contains("base.ttf") && out.contains("root.ttf"));
+    assert!(!out.contains("pic.png"));
 }

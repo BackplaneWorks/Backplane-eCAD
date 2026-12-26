@@ -411,11 +411,12 @@ struct LibraryOutlineKey {
     hjust: i8,
     vjust: i8,
     flags: u8,
+    brought: u64,
 }
 
 /// Lay out a library editor text in an outline/TrueType font via Blood's `TextOutlines` helper,
-/// cached by glyph parameters so pan/zoom frames stay O(1). Returns `None` if Blood is unavailable
-/// or cannot resolve `face`, letting the caller fall back to Newstroke stroke letters.
+/// cached by glyph parameters and embedded-font digest so pan/zoom frames stay O(1). Returns `None`
+/// if Blood is unavailable or cannot resolve `face`, letting the caller fall back to Newstroke.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn outline_text(
     at: XY,
@@ -430,6 +431,7 @@ pub(super) fn outline_text(
     italic: bool,
     mirror: bool,
     spacing: f64,
+    files: &str,
 ) -> Option<(Vec<Vec<XY>>, Vec<Vec<XY>>)> {
     if text.is_empty() || face.is_empty() || face == "KiCad Font" || wide_mm <= 0. || high_mm <= 0. {
         return None;
@@ -439,6 +441,9 @@ pub(super) fn outline_text(
     let angle_u = units(angle_deg).ok()?;
     let spacing = if spacing > 0. { spacing } else { 1. };
     let spacing_u = units(spacing).ok()?;
+    let mut mark = DefaultHasher::new();
+    files.hash(&mut mark);
+    let brought = mark.finish();
     let key = LibraryOutlineKey {
         text: text.to_owned(),
         face: face.to_owned(),
@@ -449,6 +454,7 @@ pub(super) fn outline_text(
         hjust: hjust.clamp(-1, 1) as i8,
         vjust: vjust.clamp(-1, 1) as i8,
         flags: (bold as u8) | ((italic as u8) << 1) | ((mirror as u8) << 2),
+        brought,
     };
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<LibraryOutlineKey, Option<std::sync::Arc<Drawn>>>>> =
         std::sync::OnceLock::new();
@@ -474,7 +480,7 @@ pub(super) fn outline_text(
                 "mirror": mirror,
                 "spacing": spacing,
             }],
-            "files": "",
+            "files": files,
         });
         let Ok(val) = dispatch("TextOutlines", &req) else {
             return None;
