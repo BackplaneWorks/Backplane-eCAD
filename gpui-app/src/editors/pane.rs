@@ -4613,6 +4613,9 @@ impl KicadBloodPane {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.run") {
             return self.route_checks(request, window, cx);
         }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_theme") {
+            return self.route_set_theme(request, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
@@ -6505,6 +6508,36 @@ impl KicadBloodPane {
             cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_theme(theme, cx))));
         }
         cx.notify();
+    }
+    fn route_set_theme(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { return };
+        let mode = params["mode"].as_u64().unwrap_or(0);
+        let color_theme = params["color_theme"].as_str().unwrap_or_default();
+        let applied = match crate::nng::theme::resolve_theme(mode, color_theme, Theme::default().preset) {
+            Ok(applied) => applied,
+            Err(why) => {
+                request.reply_ok(serde_json::json!({ "status": 3, "error": why }));
+                return;
+            }
+        };
+        let theme = Theme::from_preset(applied.preset);
+        if self.group.main.entity_id() == self.id() {
+            self.set_theme(theme, cx);
+        } else {
+            self.set_theme(theme, cx);
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| m.set_theme(theme, cx));
+            });
+        }
+        self.events.theme_changed(applied.mode, applied.detail);
+        request.reply_ok(serde_json::json!({
+            "status": 0,
+            "mode": applied.mode,
+            "gtk_dark": applied.gtk_dark,
+            "color_theme": applied.color_theme,
+            "icon_theme": applied.icon_theme,
+        }));
     }
     fn open_board_setup(&mut self) {
         let mils = self.ui.status_bar.use_mils;

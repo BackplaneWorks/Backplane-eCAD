@@ -31,6 +31,7 @@ pub enum Kind {
     Selection = 14,
     Reloaded = 15,
     Conflict = 16,
+    ThemeChanged = 17,
     Comment = 19,
     Edited = 20,
     Progress = 24,
@@ -138,6 +139,8 @@ pub(super) struct State {
     pub(super) jobs: Vec<progress::Running>,
     /// The number of the latest job.
     pub(super) last_job: u64,
+    /// Active `ThemeMode` set via `SetTheme` (`GetFramesResponse.theme`, field 8).
+    theme_mode: u8,
 }
 
 impl State {
@@ -246,6 +249,7 @@ impl Queue {
             .flat_map(|(pane, f)| field(1, &state.encode_frame(Some(*pane), f, now)))
             .collect();
         out.extend(text(7, &state.address));
+        out.extend(count(8, state.theme_mode.into()));
         out.extend(state.progress());
         out
     }
@@ -268,6 +272,13 @@ impl Teller {
     }
     pub fn heard(&self) -> bool {
         self.queue.heard()
+    }
+    /// Notify hosts that `SetTheme` applied a theme (`ET_THEME_CHANGED`, `GetFramesResponse.theme`).
+    pub fn theme_changed(&self, mode: u8, detail: &str) {
+        let mut state = self.queue.state();
+        state.theme_mode = mode;
+        state.push(Kind::ThemeChanged, None, detail, &[]);
+        self.queue.rang.notify_all();
     }
     /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
     pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {
@@ -650,5 +661,31 @@ mod tests {
         assert_eq!(crate::engine::agents::number(&reopened[0], 14), u64::MAX);
         assert_eq!(crate::engine::agents::number(&reopened[0], 15), 0);
         assert_eq!(part(&reopened[0], 16), None);
+    }
+
+    #[test]
+    fn theme_changed_updates_get_frames_and_emits_event_each_time() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        assert_eq!(crate::engine::agents::number(&queue.frames(), 8), 0);
+
+        pane.theme_changed(2, "dark");
+        pane.theme_changed(2, "dark");
+        assert_eq!(crate::engine::agents::number(&queue.frames(), 8), 2);
+        let body = queue.next(0, Duration::ZERO, 16);
+        let (events, next, _) = read(&body);
+        assert_eq!(events, [(1, 17, String::new()), (2, 17, String::new())]);
+        let mut details = Vec::new();
+        plan::fields(&body, |k, _, data| if k == 10 {
+            details.push(String::from_utf8_lossy(part(data, 4).unwrap_or_default()).into_owned());
+        });
+        assert_eq!(details, ["dark", "dark"]);
+
+        pane.theme_changed(0, "kicad");
+        assert_eq!(crate::engine::agents::number(&queue.frames(), 8), 0);
+        let body = queue.next(next, Duration::ZERO, 16);
+        let (events, _, _) = read(&body);
+        assert_eq!(events, [(3, 17, String::new())]);
+        assert_eq!(part(part(&body, 1).unwrap(), 4), Some(&b"kicad"[..]));
     }
 }

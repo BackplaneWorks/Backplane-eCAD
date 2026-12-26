@@ -14,6 +14,7 @@ pub mod events;
 mod plan;
 pub mod progress;
 mod reload;
+pub(crate) mod theme;
 
 const MAX_FRAME: u64 = 1 << 30;
 
@@ -107,10 +108,11 @@ pub fn converse(
         let comment = kind(&request) == Some(comment::COMMENT);
         let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
         let check = kind(&request) == Some(checks::RUN);
+        let set_theme = kind(&request) == Some(theme::SET);
         let field_sim = ems::ours(&request);
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL));
         let probe =
-            (review_cmd.is_some() || select || run || comment || reload || check || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || check || set_theme || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -158,6 +160,8 @@ pub fn converse(
                 reload::reload(&request, reply, &client)
             } else if check {
                 checks::run(&request, reply, &client)
+            } else if set_theme {
+                theme::set(&request, reply, &client)
             } else if field_sim {
                 let Some(reply) = ems::serve(&request, reply, &client, dispatch)? else {
                     return Ok(());
