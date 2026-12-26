@@ -46,7 +46,8 @@ pub fn live_board_plot(move src: str, path: str, name: str, layers: Vec<str>, pd
         kicad_plot.write_svg(c, page, mut font)
     }
     if !font.trouble.is_empty() { return ("", font.trouble.clone()) }
-    warnings = move b.notes
+    warnings = b.missed.clone()
+    for note in b.notes { warnings.push(note.clone()) }
     for note in font.notes { warnings.push(note.clone()) }
     let contents = data.to_str() catch { _ => return ("", "plot is not UTF-8") }
     (move contents, "")

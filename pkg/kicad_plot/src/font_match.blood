@@ -590,12 +590,14 @@ fn FontPick.said(p: FontPick, family: str) -> Option<str> {
     .Some("Font '$family' not found; substituting '${p.name}'.")
 }
 
-/// What KiCad says about each font of `asked`, given as family, bold and italic, that this computer does not have.
-pub fn fonts_missed(asked: [(str, bool, bool)], at: FontPlaces) -> Vec<str> needs { std.sys.Fs } {
+/// What KiCad says about each font of `asked`, given as family, bold and italic, that neither this computer has nor `held`, the files a design carries.
+pub fn fonts_missed(asked: [(str, bool, bool)], at: FontPlaces, held: [(str, Vec<u8>)]) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if asked.is_empty() { return out }
     let .Some(b) = open_font_book(at) else { return out }
+    for one in held { b.add(one.0, one.1) }
     for (family, bold, italic) in asked {
+        if family.starts_with(STROKE_NAME) { continue }
         if b.pick(family, bold, italic) is .Some(p) { if p.said(family) is .Some(words) { out.push(words) } }
     }
     out

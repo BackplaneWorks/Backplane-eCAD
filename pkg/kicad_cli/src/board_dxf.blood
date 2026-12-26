@@ -412,7 +412,8 @@ pub fn live_board_dxf(move src: str, path: str, layers: Vec<str>, inches: bool, 
     if ids.is_empty() { return ("", "no layers") }
     let drawn = b.dxf(ids, false, false, false, 1, 1, Map.new()) catch { kicad_plot.Unsupported { what } => return ("", what) }
     let data = write_board_dxf(drawn, b.dxf_table(ids), inches, palette())
-    warnings = move b.notes
+    warnings = b.missed.clone()
+    for note in b.notes { warnings.push(note.clone()) }
     let contents = data.to_str() catch { _ => return ("", "a layer's name is not UTF-8") }
     (move contents, "")
 }

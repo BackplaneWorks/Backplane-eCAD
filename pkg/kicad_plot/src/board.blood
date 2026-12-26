@@ -277,6 +277,8 @@ pub struct BoardPlot {
     tight: bool
     /// What is drawn otherwise than KiCad draws it.
     pub notes: Vec<str>
+    /// What KiCad says when it reads a board that asks for a font this computer does not have.
+    pub missed: Vec<str>
     dash_ratio: f64
     gap_ratio: f64
     /// The layers, and among them the values and references, the project shows.
@@ -441,9 +443,32 @@ fn board_as_kept(move text: str, path: str, options: BoardOptions) -> BoardPlot 
     board_as_kept_nodes(move text, move nodes, path, pro, options)?
 }
 
+/// The board without the name of KiCad's own font on its texts, which are drawn like those that name none.
+fn unfaced(text: str) -> Option<str> {
+    let own = "(face \"KiCad Font"
+    if !text.contains(own) { return .None }
+    let parts = text.split(own)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let at: u64 = 0
+        while at < parts[i].len() && parts[i].byte(at) != ')' { at += 1 }
+        out.push(if at < parts[i].len() { parts[i][at + 1..parts[i].len()] } else { "" })
+    }
+    .Some(out)
+}
+
+test "a text in KiCad's own font by name is one that names no font" {
+    assert unfaced("(font (face \"KiCad Font\") (size 1 1)) (font (face \"KiCad Font Two\") (bold yes))") == .Some("(font  (size 1 1)) (font  (bold yes))")
+    assert unfaced("(font (face \"Lato\"))") is .None
+}
+
 fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, options: BoardOptions) -> BoardPlot needs { std.sys.Fs } fails { Unsupported } {
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let world = options.world.clone()
+    if unfaced(text) is .Some(plain) {
+        nodes = kicad_sexpr.parse(plain) catch { _ => fail Unsupported { what: "board file" } }
+        text = plain
+    }
     world.learn(text, path)
     world.learn(pro, path)
     let d = Source { text: move text, n: move nodes }
@@ -575,7 +600,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
                         if p.same { faces.insert(key.clone()) }
                         if p.open() is .Some(t) {
                             let _ = type_faces.insert(key.clone(), move t)
-                            if !p.same { stand_ins.push("font '$family' is not installed: drawn in ${p.name}, as KiCad does") }
+                            if !p.same { stand_ins.push("Font '$family' not found; substituting '${p.name}'.") }
                         }
                     } else {
                         if have is .None { have = .Some(installed_faces(options.fonts)) }
@@ -595,7 +620,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")
         margin_rules: rules.contains("solder_mask_expansion") || rules.contains("solder_paste"), error, fab_pen, faces: move faces, type_faces: move type_faces
-        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: stand_ins.clone()
+        embedded: d.flag(0, "embedded_fonts"), yards: [], tight: false, notes: [], missed: stand_ins.clone()
         dash_ratio: if dash > 0.0 { dash } else { 12.0 }, gap_ratio: if gap > 0.0 { gap } else { 3.0 }, drew: [], seen, values_seen, refs_seen, d: move d
         nets: Map.new(), taken: Map.new(), settled: Map.new(), wires: Map.new(), posts: Map.new()
     }
@@ -1232,7 +1257,7 @@ fn BoardPlot.pen_of(b: BoardPlot, i: u64) -> i64 {
 
 fn BoardPlot.is_stroked(b: BoardPlot, font: u64) -> bool {
     let face = b.d.string(font, "face")
-    face.is_empty() || face == "KiCad Font" || face == "Default Font"
+    face.is_empty() || face.starts_with(STROKE_NAME) || face == "Default Font"
 }
 
 // The pen a font asks for, nothing when it leaves that to the size of the text.

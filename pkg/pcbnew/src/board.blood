@@ -2398,10 +2398,13 @@ priv fn read_text(mut b: Board, d: Doc, i: u64, f: Frame, kind: Kind, value: str
     if ft != NONE {
         t.style.thick = length(d, ft, "thickness")
         t.style.italic = flag(d, ft, "italic")
-        t.outline_font = kid(d, ft, "face") != NONE
+        // KiCad's own font by name is the one of texts that name none.
+        let family = string(d,ft,"face")
+        if family.starts_with("KiCad Font") { family = "" }
+        t.outline_font = kid(d, ft, "face") != NONE && (!family.is_empty() || string(d,ft,"face").is_empty())
         bold = flag(d, ft, "bold")
         t.bold = bold
-        t.family = string(d,ft,"face")
+        t.family = family
         let ls = kid_arg(d, ft, "line_spacing")
         if ls != NONE { t.style.spacing = num_at(d, ls) }
     }

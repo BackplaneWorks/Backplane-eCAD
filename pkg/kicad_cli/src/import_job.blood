@@ -450,7 +450,7 @@ fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, ki
     }
     say("Successfully saved imported board to '$shown'\n")
     for n in b.said { std.sys.Stdio.eprintln(n) }
-    for n in pens.font.notes { std.sys.Stdio.eprintln(n.replace("font '", "Font '").replace("' is not installed: drawn in ", "' not found; substituting '").replace(", as KiCad does", "'.")) }
+    for n in pens.font.missed { std.sys.Stdio.eprintln(n) }
     let warnings: Vec<str> = []
     let errors: Vec<str> = []
     for n in b.notes { if n.weight == 1 { warnings.push(trimmed(n.text)) }; if n.weight == 2 { errors.push(trimmed(n.text)) } }

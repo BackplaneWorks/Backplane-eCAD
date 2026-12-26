@@ -63,7 +63,9 @@ pub fn drawn_letters(asked: AskedLetters, places: FontPlaces) -> DrawnLetters ne
         if !font.trouble.is_empty() { one = DrawnText { ok: false } }
         out.push(move one)
     }
-    DrawnLetters { texts: move out, notes: font.notes.clone() }
+    let notes = font.notes.clone()
+    for n in font.missed { notes.push(n.clone()) }
+    DrawnLetters { texts: move out, notes }
 }
 
 test "a text without a font to read is left to the stroke font" {

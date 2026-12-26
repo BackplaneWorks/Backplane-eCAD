@@ -95,7 +95,7 @@ board=$(python3 -c "import sys; sys.path.insert(0, '$ROOT/test/parity'); import 
 oracle=$(python3 -c "import sys; sys.path.insert(0, '$ROOT/test/parity'); import plot_diff; print(plot_diff.ORACLE)")
 hidden=(env -u BLOOD_KICAD_BRIDGE HOME="$seen" XDG_DATA_HOME="$seen" KICAD_CLI="$oracle" KICAD_CONFIG_HOME="${KICAD_CONFIG_HOME:-$HOME/.config/kicad}" PYTHONPATH="$(python3 -m site --user-site)")
 "${hidden[@]}" "$bin" pcb export svg --mode-single -l F.SilkS -o "$seen/without.svg" "$board.kicad_pcb" > /dev/null 2> "$seen/said"
-grep -q "warning: font .* is not installed: drawn in" "$seen/said"
+grep -q "Font '.*' not found; substituting '" "$seen/said"
 "${hidden[@]}" python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-back pcb-svg-clear pcb-pdf-top "$board"
 echo "PASS missing font: drawn in the font KiCad takes for it"
 # A computer without font rules, as Windows is: KiCad brings a small file of its own there.

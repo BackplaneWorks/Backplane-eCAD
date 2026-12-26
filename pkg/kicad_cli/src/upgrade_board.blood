@@ -1195,7 +1195,6 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
     }
     let font = kicad_plot.Font.new()
     let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, kicad_cli.plot.places_here(), path, .None, vars) else { return text }
-    for n in font.notes { std.sys.Stdio.eprintln(n.replace("font '", "Font '").replace("' is not installed: drawn in ", "' not found; substituting '").replace(", as KiCad does", "'.")) }
     let fresh = kicad_sexpr.tree(now) catch { _ => return text }
     let out = tree.items()
     for i in 0..out.len() {

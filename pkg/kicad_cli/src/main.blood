@@ -170,6 +170,12 @@ const RULE_VIOLATIONS: u8 = 5
 const JOBS_FAILED: u8 = 6
 
 pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let fonts: Set<str> = Set.new()
+    run_one(args, mut fonts)
+}
+
+/// Runs a command. `fonts` are the missing ones named so far, which KiCad names once in a run.
+priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "structure" {
         return kicad_cli.gerber.structure_command(args[2..args.len()])
     }
@@ -209,6 +215,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
         .Stop(rc) => return rc
         .Leave(why) => return bridge_reason(args, why)
     }
+    kicad_cli.missing_fonts.say(args, mut fonts)
     if args.len() >= 2 && args[0] == "sch" && args[1] == "erc" { return kicad_cli.erc.run(args[2..args.len()]) }
     if args.len() >= 2 && args[0] == "pcb" && args[1] == "drc" {
         let rc = kicad_cli.drc.run(args[2..args.len()])
@@ -305,7 +312,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                         } else if kind == "special_execute" {
                             kicad_cli.job_special_execute.run(argv.view_of(), dir)
                         } else {
-                            run_cli(argv.view_of())
+                            run_one(argv.view_of(), mut fonts)
                         }
                         if rc != 0 {
                             status = true

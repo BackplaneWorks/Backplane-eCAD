@@ -57,7 +57,7 @@ pub fn look(path: str, head: str) -> Seen needs { std.sys.Fs } {
 }
 
 /// The one file with `ending` a command is for; empty when that is not plain to see.
-priv fn input_of(args: [str], ending: str) -> str {
+pub fn input_of(args: [str], ending: str) -> str {
     let found = ""
     for i in 2..args.len() {
         if args[i] == "-h" || args[i] == "--help" { return "" }

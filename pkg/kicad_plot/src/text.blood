@@ -31,6 +31,8 @@ pub struct Font {
     pub trouble: str
     /// What to tell the person about the fonts.
     pub notes: Vec<str>
+    /// What KiCad says when it reads a file that asks for a font this computer does not have.
+    pub missed: Vec<str> = []
 }
 
 pub fn Font.new() -> Font { Font { at: Map.new(), glyphs: [], uses: [], asked: Map.new(), unread: Map.new(), book: [], held: [], trouble: "", notes: [] } }

@@ -2437,7 +2437,9 @@ priv fn text_flags(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> u32 {
 priv fn font_family(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> str {
     let .Some(e) = find_child(src, nodes, idx, "effects") else { return "" }
     let .Some(f) = find_child(src, nodes, e, "font") else { return "" }
-    child_arg(src, nodes, f, "face", 0)
+    let name = child_arg(src, nodes, f, "face", 0)
+    // KiCad's own font by name is the one of texts that name none.
+    if name.starts_with("KiCad Font") { "" } else { name }
 }
 
 priv fn parse_font_size(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> Pt {
@@ -2472,7 +2474,7 @@ priv fn parse_font_thickness(src: str, nodes: [kicad_sexpr.Node], idx: u64) -> i
     if thick > 1 && bold {
         // Older boards kept the pen of bold text already widened; an outline font's stays as it is.
         let face = child_arg(src, nodes, font, "face", 0)
-        if (!face.is_empty() && face != "KiCad Font") || parse_i64_loose(child_arg(src, nodes, 0, "version", 0)) < 20260826 { bold = false }
+        if (!face.is_empty() && !face.starts_with("KiCad Font")) || parse_i64_loose(child_arg(src, nodes, 0, "version", 0)) < 20260826 { bold = false }
     }
     kicad_plot.text_pen(thick, size.x, size.y, bold, 0)
 }
