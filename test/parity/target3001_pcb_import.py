@@ -257,6 +257,11 @@ edge_fp = make_component(1, "M", 1, "MECH", [
 ])
 emit("fp_edge_cuts.t3001", build_t3001(components=[edge_fp]))
 
+# Case 9: Standalone visible board text without Edge.Cuts (tests b.words in ComputeBoundingBox(false))
+emit("no_outline_text.t3001", build_t3001(board_items=[
+    make_text(10*MM, 22*MM, "REV A", int(1.5*MM), int(1.2*MM), 21),
+]))
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:
     shutil.rmtree(T)

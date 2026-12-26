@@ -1270,6 +1270,16 @@ fn t3001_shift_board(mut b: Board) {
             for d in f.drawn { r.drawing(d) }
             if f.pads.is_empty() && f.drawn.is_empty() { r.meet(f.at.x, f.at.y) }
         }
+        let font = kicad_plot.Font.new()
+        for w in b.words {
+            if w.hidden || w.text.is_empty() { continue }
+            let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+            let box = font.text_box(w.label(w.at), pen, true)
+            for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
+                let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
+                r.meet(q.x, q.y)
+            }
+        }
     }
     if !r.any { return }
     let dx = 20000000 - r.x0
