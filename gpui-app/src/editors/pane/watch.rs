@@ -160,7 +160,7 @@ impl KicadBloodPane {
             let mut file = had.remove(&path).unwrap_or_else(|| Outside::new(stamp));
             let there = elsewhere.contains(&sheet.doc.handle());
             let busy = || held || there || sheet.tools.busy();
-            match file.next(stamp, now, || sheet.doc.dirty(), busy) {
+            match file.next(stamp, now, || sheet.doc.unsaved_now(), busy) {
                 Next::Nothing => {}
                 Next::Wait => soon = true,
                 Next::Read => read.push((path.clone(), stamp)),
@@ -242,7 +242,7 @@ impl KicadBloodPane {
                     this.settle(&path, stamp);
                     let Some(asked) = asked else { return };
                     // The watcher was faster, as when a host writes the file and asks at once.
-                    let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.dirty());
+                    let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.unsaved_now());
                     return match dirty {
                         // Changed since it was asked for, so nobody agreed to lose that.
                         Some(true) => this.answer_reload(asked, &path, Ok(CONFLICT), cx),
@@ -336,14 +336,14 @@ impl KicadBloodPane {
         let read = match read {
             Ok(Some(read)) => read,
             Ok(None) => {
-                if sheet.doc.outside() == Some(stamp) && !sheet.doc.dirty() { sheet.doc.know(stamp) }
+                if sheet.doc.outside() == Some(stamp) && !sheet.doc.unsaved_now() { sheet.doc.know(stamp) }
                 self.settle(&path, stamp);
                 return Ok(UNCHANGED);
             }
             Err(e) => return Err(self.unreadable(&path, e, cx)),
         };
         // The person or an agent went on meanwhile. The next look decides anew.
-        let dirty = !lose && sheet.doc.dirty();
+        let dirty = !lose && sheet.doc.unsaved_now();
         let busy = held || elsewhere.contains(&sheet.doc.handle()) || sheet.tools.busy() && !lose && !over;
         if dirty || busy {
             give_up(read);
@@ -447,7 +447,7 @@ impl KicadBloodPane {
         let mut there = false;
         let (path, dirty, outside, library) = if let Some((_, sheet)) = found {
             there = elsewhere.contains(&sheet.doc.handle());
-            (sheet.doc.path().to_owned(), sheet.doc.dirty(), sheet.doc.outside(), None)
+            (sheet.doc.path().to_owned(), sheet.doc.unsaved_now(), sheet.doc.outside(), None)
         } else {
             let library = match &path {
                 Some(path) => self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, path)),
@@ -631,6 +631,37 @@ mod tests {
         sheet.view.fit([1., 1., 2., 2.]);
         sheet.take_over(read(None));
         assert_eq!(sheet.view.fitted(), Some([1., 1., 2., 2.]));
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn what_an_agent_saved_is_no_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, BOARD).unwrap();
+        let mut agent = Document::open_shared(&path).unwrap();
+        let mut shown = Document::open_shared(&path).unwrap();
+        let id = agent.find("11111111-1111-4111-8111-111111111111").unwrap();
+        let edit = Edit::Move { ids: vec![id], delta: [1., 0.] };
+        let next = |doc: &mut Document| {
+            let stamp = doc.outside().unwrap();
+            let start = Instant::now();
+            Outside { stamp, since: start, state: State::New }.next(stamp, start + 2 * QUIET, || doc.unsaved_now(), || false)
+        };
+        // Saved by an agent, and not shown here yet: as the file is.
+        agent.apply(&edit).unwrap();
+        agent.save().unwrap();
+        assert!(shown.behind().unwrap() && !shown.unsaved_now() && shown.outside().is_none());
+        // Then another program writes the file: read again without a question.
+        agent.apply(&edit).unwrap();
+        agent.save().unwrap();
+        std::fs::write(&path, format!("{BOARD}\n")).unwrap();
+        assert!(shown.behind().unwrap());
+        assert_eq!(next(&mut shown), Next::Read);
+        // An edit that is in no file is asked about.
+        agent.apply(&edit).unwrap();
+        assert!(shown.behind().unwrap());
+        assert_eq!(next(&mut shown), Next::Ask);
     }
 
     #[test]
