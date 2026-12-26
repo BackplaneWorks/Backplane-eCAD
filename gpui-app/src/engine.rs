@@ -809,7 +809,7 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
         // An older engine takes the last of several file names, and one with spaces around it as it is.
         let names = sheet.all("sheet").flat_map(|s| s.all("property")).filter(|p| crate::editors::sexpr::is_sheet_file(&p.arg(0)));
         for name in names {
-            left.extend(sheet_files(dir, &name.arg(1))?);
+            left.extend(sheet_files(dir, &name.arg(1)));
         }
     }
     if along.is_empty() {
@@ -817,16 +817,14 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
     }
     Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
 }
-/// What a sheet's file name can mean in this folder: as it is written, and without the spaces around it.
-fn sheet_files(dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
-    // Outside Windows an older engine takes a backslash for a letter of the name.
-    if cfg!(unix) && name.contains('\\') && dir.join(name).exists() {
-        return Err(format!("Nothing was saved. The file name {name} has a backslash"));
-    }
-    let name = name.replace('\\', "/");
-    let mut names = vec![name.as_str(), name.trim()];
+/// What a sheet's file name can mean in this folder: as it is written, without the spaces around it, and with `/`
+/// for a backslash, which an older engine takes for a letter of the name outside Windows.
+fn sheet_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let slashes = name.replace('\\', "/");
+    let mut names = vec![name, name.trim(), &slashes, slashes.trim()];
+    names.sort();
     names.dedup();
-    Ok(names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect())
+    names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect()
 }
 /// The top sheets that projects in this sheet's folder list: an older engine's save of any sheet goes through them all.
 fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
@@ -840,7 +838,7 @@ fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
             let project = jsonc::parse(&bytes).unwrap_or_default();
             let tops = project["schematic"]["top_level_sheets"].as_array().into_iter().flatten();
             for name in tops.filter_map(|t| t["filename"].as_str()) {
-                out.extend(sheet_files(dir, name)?);
+                out.extend(sheet_files(dir, name));
             }
         }
     }
@@ -2056,12 +2054,11 @@ fn live_snapshot_preserves_utf8_and_line_endings() {
 fn a_sheet_name_is_followed_as_older_engines_read_it() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let names = |name: &str| sheet_files(dir, name).map(|f| f.iter().map(|f| f.strip_prefix(dir).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>());
-    assert_eq!(names(" a b.kicad_sch ").unwrap(), [" a b.kicad_sch ", "a b.kicad_sch"]);
-    assert_eq!(names("sub\\a.kicad_sch").unwrap(), ["sub/a.kicad_sch"]);
-    assert!(names(" ").unwrap().len() == 1 && names("").unwrap().is_empty());
-    fs::write(dir.join("sub\\a.kicad_sch"), "").unwrap();
-    assert!(names("sub\\a.kicad_sch").unwrap_err().contains("backslash"));
+    let names = |name: &str| sheet_files(dir, name).iter().map(|f| f.strip_prefix(dir).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(" a b.kicad_sch "), [" a b.kicad_sch ", "a b.kicad_sch"]);
+    assert_eq!(names("sub\\a.kicad_sch"), ["sub/a.kicad_sch", "sub\\a.kicad_sch"]);
+    assert_eq!(names("a.kicad_sch"), ["a.kicad_sch"]);
+    assert!(names("").is_empty());
 }
 
 #[cfg(test)]
