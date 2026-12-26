@@ -1820,27 +1820,24 @@ pub fn reload_gerber_layers(
     extra_paths: &[PathBuf],
     existing: &[GerbLayer],
 ) -> Result<Vec<GerbLayer>, String> {
-    let vis_map: BTreeMap<PathBuf, bool> = existing
-        .iter()
-        .map(|l| (l.path.clone(), l.visible))
-        .collect();
-    let mut fresh = load_gerber_path(path)?;
-    let mut seen: BTreeSet<PathBuf> = fresh.iter().map(|l| l.path.clone()).collect();
-    for extra in extra_paths {
-        if seen.contains(extra) {
-            continue;
-        }
-        let reloaded = load_gerber_path(extra)?;
-        for l in reloaded {
-            if seen.insert(l.path.clone()) {
-                fresh.push(l);
-            }
-        }
+    let mut occ_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut vis_map: BTreeMap<(PathBuf, usize), bool> = BTreeMap::new();
+    for l in existing {
+        let occ = occ_counts.entry(l.path.clone()).or_insert(0);
+        vis_map.insert((l.path.clone(), *occ), l.visible);
+        *occ += 1;
     }
+    let mut fresh = load_gerber_path(path)?;
+    for extra in extra_paths {
+        fresh.extend(load_gerber_path(extra)?);
+    }
+    let mut replay_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
     for l in &mut fresh {
-        if let Some(&vis) = vis_map.get(&l.path) {
+        let occ = replay_counts.entry(l.path.clone()).or_insert(0);
+        if let Some(&vis) = vis_map.get(&(l.path.clone(), *occ)) {
             l.visible = vis;
         }
+        *occ += 1;
     }
     Ok(fresh)
 }
@@ -2500,9 +2497,14 @@ impl Focusable for GerbView {
     }
 }
 
+/// KiCad 17.4 `GERBER_DRAWLAYERS_COUNT` (`PCB_LAYER_ID_COUNT`, `include/layer_ids.h:167`).
+const MAX_GERBER_LAYERS: usize = 128;
+
 /// Parses a `.gbrjob` manifest and loads its members individually without recursing into
-/// nested `.gbrjob` files (matching KiCad `job_file_reader.cpp:212–225` and `files.cpp:305–326`).
-/// Returns `Err` only when the manifest itself cannot be read or parsed; otherwise returns
+/// nested `.gbrjob` files (matching KiCad `job_file_reader.cpp:136–145,212–225` and
+/// `files.cpp:305–326`).
+/// Returns `Err` when the manifest itself cannot be read, parsed, or has a malformed
+/// `FilesAttributes` entry (before clearing prior layers); otherwise returns
 /// `Ok((loaded_layers, member_errors))` so callers can clear prior layers and keep valid members
 /// even when some members are missing or invalid.
 fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>), String> {
@@ -2516,18 +2518,29 @@ fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>),
             path.display()
         ));
     };
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut layers = Vec::new();
-    let mut member_errors = Vec::new();
+    let mut entries = Vec::with_capacity(files.len());
     for (idx, entry) in files.iter().enumerate() {
         let Some(rel) = entry
             .get("Path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         else {
-            member_errors.push(format!("FilesAttributes[{idx}] is missing a string Path"));
-            continue;
+            return Err(format!(
+                "Invalid .gbrjob in {}: FilesAttributes[{idx}] is missing a string Path",
+                path.display()
+            ));
         };
+        let func = entry.get("FileFunction").and_then(|v| v.as_str());
+        entries.push((rel, func));
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut layers = Vec::new();
+    let mut member_errors = Vec::new();
+    for (rel, func) in entries {
+        if layers.len() >= MAX_GERBER_LAYERS {
+            member_errors.push(format!("{rel}: layer limit ({MAX_GERBER_LAYERS}) reached"));
+            continue;
+        }
         let child = dir.join(rel);
         if !child.is_file() {
             member_errors.push(format!("{rel}: no such file"));
@@ -2556,7 +2569,7 @@ fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>),
         };
         match parsed {
             Ok(mut layer) => {
-                if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
+                if let Some(func) = func {
                     if layer.function.is_empty() {
                         layer.function = func.to_owned();
                         layer.color_rgb = layer_color_rgb(func, &layer.name);
@@ -2572,9 +2585,9 @@ fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>),
 
 /// Loads a batch of Gerber/drill/job files for `OpenGerbers`, matching KiCad 17.4
 /// `GERBVIEW_FRAME::EmbedOpenFiles` (`gerbview/files.cpp:826–879`, `job_file_reader.cpp:212–225`):
-/// each input is tried in order; a syntactically valid `.gbrjob` clears prior layers and keeps
-/// every valid member even if another member fails (reporting the `.gbrjob` in `errors`), while
-/// an unreadable/invalid `.gbrjob` leaves prior layers intact.
+/// each input is tried in order up to `MAX_GERBER_LAYERS` (128); a syntactically valid `.gbrjob`
+/// clears prior layers and keeps every valid member even if another member fails (reporting the
+/// `.gbrjob` in `errors`), while an unreadable/invalid `.gbrjob` leaves prior layers intact.
 /// Returns `(layers, active_paths, loaded_inputs, errors)`.
 pub fn load_gerber_files_batch(
     files: &[PathBuf],
@@ -2603,9 +2616,7 @@ pub fn load_gerber_files_batch(
                         loaded.push(raw);
                     } else {
                         for l in &new_layers {
-                            if !active_paths.contains(&l.path) {
-                                active_paths.push(l.path.clone());
-                            }
+                            active_paths.push(l.path.clone());
                         }
                         errors.push((raw, member_errors.join("; ")));
                     }
@@ -2618,6 +2629,10 @@ pub fn load_gerber_files_batch(
                     ));
                 }
             }
+            continue;
+        }
+        if layers.len() >= MAX_GERBER_LAYERS {
+            errors.push((raw, format!("layer limit ({MAX_GERBER_LAYERS}) reached")));
             continue;
         }
         match load_gerber_path(path) {
@@ -2701,17 +2716,9 @@ impl GerbView {
         (loaded, errors)
     }
 
-    /// Deduplicated paths of the currently loaded Gerber/drill layers in order (`FrameInfo.files`).
+    /// Paths of the currently loaded Gerber/drill layers in order (`FrameInfo.files`, one per layer).
     pub fn loaded_files(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for layer in &self.layers {
-            let s = layer.path.display().to_string();
-            if seen.insert(s.clone()) {
-                out.push(s);
-            }
-        }
-        out
+        self.layers.iter().map(|l| l.path.display().to_string()).collect()
     }
 
     fn from_layers(path: PathBuf, layers: Vec<GerbLayer>, cx: &mut Context<Self>) -> Self {
@@ -4441,5 +4448,36 @@ M02*
         assert_eq!(errors5[0].0, nested_job.display().to_string());
         assert!(errors5[0].1.contains("nested .gbrjob"));
         assert_eq!(layers5.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![b]);
+
+        // Malformed FilesAttributes entry ({}) fails manifest parsing BEFORE clearing a.gbr.
+        let malformed_job = tmp.path().join("malformed.gbrjob");
+        std::fs::write(&malformed_job, r#"{"FilesAttributes":[{"Path":"b.gbr"},{}]}"#).unwrap();
+        let (layers6, _, loaded6, errors6) =
+            load_gerber_files_batch(&[a.clone(), malformed_job.clone()]);
+        assert_eq!(loaded6, vec![a.display().to_string()]);
+        assert_eq!(errors6.len(), 1);
+        assert_eq!(errors6[0].0, malformed_job.display().to_string());
+        assert!(errors6[0].1.contains("missing a string Path"));
+        assert_eq!(layers6.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![a.clone()]);
+
+        // Duplicate inputs keep one layer per input in order, and F5 reload preserves per-occurrence visibility.
+        let (mut dup_layers, dup_paths, dup_loaded, dup_errors) =
+            load_gerber_files_batch(&[a.clone(), a.clone()]);
+        assert!(dup_errors.is_empty());
+        assert_eq!(dup_loaded.len(), 2);
+        assert_eq!(dup_layers.len(), 2);
+        dup_layers[1].visible = false;
+        let reloaded_dup = reload_gerber_layers(&dup_paths[0], &dup_paths[1..], &dup_layers).unwrap();
+        assert_eq!(reloaded_dup.len(), 2);
+        assert!(reloaded_dup[0].visible);
+        assert!(!reloaded_dup[1].visible);
+
+        // Layer limit (128): 129 copies load 128 and fail the 129th.
+        let many = vec![a.clone(); MAX_GERBER_LAYERS + 1];
+        let (many_layers, _, many_loaded, many_errors) = load_gerber_files_batch(&many);
+        assert_eq!(many_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(many_loaded.len(), MAX_GERBER_LAYERS);
+        assert_eq!(many_errors.len(), 1);
+        assert!(many_errors[0].1.contains("layer limit"));
     }
 }
