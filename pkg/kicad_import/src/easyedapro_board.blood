@@ -255,8 +255,6 @@ fn Foot.raster_obj(mut f: Foot, layer: i64, x: f64, y: f64, wide: f64, high: f64
     if raw.is_empty() { return }
     let .Some(pic) = kicad_plot.read_loose(raw) else { return }
     if pic.k.w == 0 || pic.k.h == 0 { return }
-    let is_jpeg = raw.len() >= 2 && raw[0] == 0xff && raw[1] == 0xd8
-    if mirror && is_jpeg { fail broken("") }
     let dpi: i64 = if kicad_plot.png_facts(pic.said) is .Some(pf) { pf.2 } else { 300 }
     let ppi = if dpi > 0 { dpi.to_f64() } else { 300.0 }
     let pixel_size_iu = 25400000.0 / ppi
@@ -445,12 +443,19 @@ fn Foot.over(mut f: Foot, copper: i64) {
         f.zones[i].layers = f.zones[i].layers.over_on(copper)
         for r in 0..f.zones[i].rings.len() { for k in 0..f.zones[i].rings[r].nodes.len() { let n = f.zones[i].rings[r].nodes[k]; f.zones[i].rings[r].nodes[k] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
     }
+    for i in 0..f.images.len() {
+        f.images[i].at.y = -f.images[i].at.y
+        f.images[i].layer = other_side(f.images[i].layer, copper)
+        f.images[i].angle = turned(-f.images[i].angle)
+        if kicad_plot.read_loose(pro_decode_base64(f.images[i].data)) is .Some(pic) {
+            f.images[i].data = pro_encode_base64(kicad_plot.picture_file(kicad_plot.turned_over(move pic, false, true)))
+        }
+    }
 }
 
 /// Puts a part on the board. One that stood there before is moved.
 fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) fails { Broken } {
     if f.angle != 0.0 || f.at.x != 0 || f.at.y != 0 { fail broken("") }
-    if !f.images.is_empty() && (layer == B_CU || angle != 0.0) { fail broken("") }
     if layer == B_CU { f.over(copper) }
     let by = to_half(angle)
     f.angle = by
@@ -459,6 +464,11 @@ fn Foot.stand(mut f: Foot, layer: i64, x: f64, y: f64, angle: f64, copper: i64) 
     f.value.angle = turned(f.value.angle + by)
     for i in 0..f.more.len() { f.more[i].1.angle = turned(f.more[i].1.angle + by) }
     for i in 0..f.texts.len() { f.texts[i].angle = turned(f.texts[i].angle + by) }
+    for i in 0..f.images.len() {
+        if by != 0.0 { f.images[i].at = kicad_plot.spin_about(f.images[i].at, pt(0, 0), by) }
+        f.images[i].at = plus(f.images[i].at, f.at)
+        f.images[i].angle = turned(f.images[i].angle + by)
+    }
     // KiCad works out the places of pads on the board and back again.
     for i in 0..f.pads.len() { f.pads[i].angle = turned(f.pads[i].angle + by); f.pads[i].at = f.seen_from(f.outside(f.pads[i].at)) }
 }
@@ -523,6 +533,7 @@ fn Pro.finish(mut p: Pro, all: Foot) -> Board fails { Broken } {
     b.name_layers()
     b.settle_on_sheet()
     for i in 0..b.images.len() { b.images[i].at = plus(b.images[i].at, b.origin) }
+    for i in 0..b.foots.len() { for j in 0..b.foots[i].images.len() { b.foots[i].images[j].at = plus(b.foots[i].images[j].at, b.origin) } }
     b
 }
 

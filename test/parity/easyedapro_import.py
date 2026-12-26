@@ -127,17 +127,29 @@ g('rules', [('RULE', json.dumps(['RULE', 'SAFE', 'b']), {'ruleState': 'OTHER', '
 g('deleted', [('LINE', 'l1', {'layerId': 1, 'startX': 0, 'endX': 9, 'width': 5}), ('LINE', 'l1', None), ('LINE', 'l2', {'layerId': 1, 'endX': 90, 'width': 5}), ('LINE', 'l2', {'layerId': 2, 'endX': 190, 'width': 5})]); g('twice', [], after=doc3('PCB', 'b1', layers3() + EDGE3)); g('first', [], after=doc3('PCB', 'a0', layers3())); g('zipped', [], ending='zip'); g('nested', [], index='a/project2.json'); g('noindex', [], index='other.json'); g('noedge', [], edge=[]); g('odd', [], inner=1)
 z('v3_noboard.epro2', ('project2.json', '{}'), ('x.epru', lib3())); z('v3_nothing.epro2', ('project2.json', '{}')); z('v3_badjson.epro2', ('project2.json', '{}'), ('x.epru', doc3('PCB', 'b1', layers3()) + '{"type":"LINE"}||{"a|\n')); z('v3_nohead.epro2', ('project2.json', '{}'), ('x.epru', rows3(layers3())))
 _PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAF0lEQVR4nGP4z8DAAMb/YeT/hoYGIBMAihcKeMFcq9sAAAAASUVORK5CYII='
+_JPG_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD7z/Z88LaL4k/Z4+E93q+kWGqXf/CIaSvn3tsk0mPskZxuYE4ySfxNFFFfleef8jPEf4mfinEf/I4xX+Nn/9k='
 z('v2_raster.epro', ('project.json', json.dumps({'pcbs': {'p1': 'Board1'}, 'footprints': {}, 'devices': {}})),
-  ('BLOB/b1.eblob', lines([['BLOB', 'img1', 'image/png', 'data:image/png;base64,' + _PNG_B64], ['BLOB', 'svg1', 'image/svg+xml', 'data:image/svg+xml;base64,PHN2Zy8+']])),
+  ('BLOB/b1.eblob', lines([['BLOB', 'img1', 'image/png', 'data:image/png;base64,' + _PNG_B64], ['BLOB', 'jpg1', 'image/jpeg', 'data:image/jpeg;base64,' + _JPG_B64], ['BLOB', 'svg1', 'image/svg+xml', 'data:image/svg+xml;base64,PHN2Zy8+']])),
   ('PCB/p1.epcb', lines([['DOCTYPE', 'PCB', '1.8'], ['HEAD', {'originX': 0, 'originY': 0, 'version': '1.8'}]] + [['LAYER', n, name, name, 3, '#ff0000', on, '#ff0000', on] for n, name, on in LAYERS]
     + [['POLY', 'edge', 0, '', 11, 10, BOX, 0], ['OBJ', 'e1', 0, 3, 0, 100, 200, 400, 200, 0, 0, 'blob:img1', 0], ['OBJ', 'e2', 0, 3, 0, 100, 200, 400, 200, 90, 0, 'blob:img1', 0],
-       ['OBJ', 'e3', 0, 3, 0, 100, 200, 400, 200, 0, 1, 'blob:img1', 0], ['OBJ', 'e4', 0, 3, 0, 100, 200, 400, 200, 90, 1, 'blob:img1', 0], ['OBJ', 'e5', 0, 3, 0, 100, 200, 400, 200, 0, 0, 'blob:svg1', 0]])))
+       ['OBJ', 'e3', 0, 3, 0, 100, 200, 400, 200, 0, 1, 'blob:img1', 0], ['OBJ', 'e4', 0, 3, 0, 100, 200, 400, 200, 90, 1, 'blob:img1', 0],
+       ['OBJ', 'e5', 0, 3, 0, 100, 200, 400, 200, 0, 0, 'blob:svg1', 0], ['OBJ', 'e6', 0, 3, 0, 100, 200, 400, 200, 30, 1, 'blob:jpg1', 0]])))
 g('raster', [('OBJ', 'e1', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': False, 'path': 'blob:img1'}),
              ('OBJ', 'e2', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 90, 'mirror': False, 'path': 'blob:img1'}),
              ('OBJ', 'e3', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': True, 'path': 'blob:img1'}),
              ('OBJ', 'e4', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 90, 'mirror': True, 'path': 'blob:img1'}),
-             ('OBJ', 'e5', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': False, 'path': 'blob:svg1'})],
-  after=doc3('BLOB', 'b1', [('BLOB', 'img1', {'content': 'data:image/png;base64,' + _PNG_B64}), ('BLOB', 'svg1', {'content': 'data:image/svg+xml;base64,PHN2Zy8+'})]))
+             ('OBJ', 'e5', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': False, 'path': 'blob:svg1'}),
+             ('OBJ', 'e6', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 30, 'mirror': True, 'path': 'blob:jpg1'})],
+  after=doc3('BLOB', 'b1', [('BLOB', 'img1', {'content': 'data:image/png;base64,' + _PNG_B64}), ('BLOB', 'jpg1', {'content': 'data:image/jpeg;base64,' + _JPG_B64}), ('BLOB', 'svg1', {'content': 'data:image/svg+xml;base64,PHN2Zy8+'})]))
+z('v3_fp_raster.epro2', ('project2.json', '{}'), ('x.epru',
+  doc3('BLOB', 'b1', [('BLOB', 'img1', {'content': 'data:image/png;base64,' + _PNG_B64}), ('BLOB', 'jpg1', {'content': 'data:image/jpeg;base64,' + _JPG_B64})]) +
+  doc3('FOOTPRINT', 'fr1', [('META', 'META', {'title': 'FR1'}), pad3('1', 0, 0, 0, ['RECT', 40, 40, 0]),
+    ('OBJ', 'o1', {'layerId': 3, 'startX': 10, 'startY': 20, 'width': 100, 'height': 80, 'angle': 15, 'mirror': False, 'path': 'blob:img1'}),
+    ('OBJ', 'o2', {'layerId': 3, 'startX': -20, 'startY': 10, 'width': 80, 'height': 60, 'angle': 30, 'mirror': True, 'path': 'blob:jpg1'})]) +
+  doc3('DEVICE', 'dr1', [('META', 'META', {'title': 'dr1', 'attributes': {'Footprint': 'fr1'}})]) +
+  doc3('PCB', 'b1', layers3() + EDGE3 +
+    comp3('c1', 200, -200, 0, 1, 'dr1', 'U1') + comp3('c2', 500, -200, 90, 1, 'dr1', 'U2') +
+    comp3('c3', 200, -500, 0, 2, 'dr1', 'U3') + comp3('c4', 500, -500, 45, 2, 'dr1', 'U4'))))
 
 
 def load(cli, file, side):
