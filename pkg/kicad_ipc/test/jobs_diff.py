@@ -61,10 +61,14 @@ JOBS = [
     ("Drill", "out", "units: U_MILS"),
     ("Ps", "out/", "plot_settings { %s } page_mode: BJPM_EACH_LAYER_OWN_FILE x_scale_adjust: 1 y_scale_adjust: 1" % FULL),
     ("Ps", "out.ps", "plot_settings { %s mirror: true black_and_white: true } page_mode: BJPM_ALL_LAYERS_ONE_PAGE x_scale_adjust: 1 y_scale_adjust: 1 force_a4: true" % FULL),
-    # Of the body, the parts and the thickness of pads, KiCad takes silence for a no, ours for a yes.
     ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
     ("3D", "out.u3d", "format: B3D_U3D board_only: true export_board_body: true export_components: true extra_pad_thickness: true export_tracks_and_vias: true export_pads: true export_soldermask: true"),
     ("3D", "out.pdf", "format: B3D_PDF board_only: true export_board_body: true export_components: true extra_pad_thickness: true"),
+    ("3D", "out.u3d", "format: B3D_U3D board_only: true"),
+    ("3D", "out.wrl", "format: B3D_VRML"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_MM"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_INCH"),
+    ("3D", "out.wrl", "format: B3D_VRML vrml_units: U_TENTHS"),
 ]
 if os.environ.get("ONLY"):
     JOBS = [j for j in JOBS if j[0] in os.environ["ONLY"].split(",")]
@@ -86,11 +90,27 @@ def solids(path):
     return out
 
 
+def vrml_summary(b):
+    """Top-level unit scale and XY coordinate extents of a VRML file."""
+    txt = b.decode("latin1")
+    m = re.search(r"scale\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", txt)
+    sc = [round(float(m.group(i)), 6) for i in (1, 2, 3)] if m else []
+    xs, ys = [], []
+    for blk in re.findall(r"point\s*\[([^\]]+)\]", txt):
+        nums = [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", blk)]
+        for i in range(0, len(nums) - 2, 3):
+            xs.append(nums[i]); ys.append(nums[i + 1])
+    box = [round(min(xs), 4), round(max(xs), 4), round(min(ys), 4), round(max(ys), 4)] if xs else []
+    return [f"scale {sc}", f"xy {box}"]
+
+
 def words(path, top):
     with open(path, "rb") as f:
         b = f.read().replace(top.encode(), b"DIR")
     if path.endswith(".u3d") or b"/Subtype /U3D" in b:
         return solids(path)
+    if path.endswith(".wrl"):
+        return vrml_summary(b)
     if path.endswith(".png"):
         from PIL import Image
         with Image.open(path) as im:
@@ -150,7 +170,10 @@ def answer(side, n, job, where, settings):
     for at, _, names in os.walk(root):
         for f in names:
             files[os.path.relpath(os.path.join(at, f), root)] = words(os.path.join(at, f), side.dir)
-    if job == "3D": reply = re.sub(r'\noutput_path: "[^"]*"', "", reply)  # KiCad names no file for these.
+    if job == "3D":
+        reply = re.sub(r'\noutput_path: "[^"]*"', "", reply)  # KiCad names no file for these.
+        if "status: JS_ERROR" in reply:
+            reply = re.sub(r'\nmessage: ".*"', "", reply, flags=re.S)  # Progress lines differ on 3D failure.
     return reply.replace(root, "ROOT").replace(side.dir, "DIR"), files
 
 
