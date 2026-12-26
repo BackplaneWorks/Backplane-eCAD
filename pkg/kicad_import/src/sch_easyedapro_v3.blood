@@ -493,6 +493,7 @@ fn epro3_parse_symbol(
 
     EproSymInfo {
         title: sym_name.clone(),
+        lib_props: Set.new(),
         sym_type,
         footprint: fp_text.clone(),
         value_default: val_text,

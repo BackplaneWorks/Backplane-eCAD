@@ -254,8 +254,14 @@ struct EproSymInfo {
     sym_type: i64 = 2
     title: str = ""
     footprint: str = ""
+    ref_default: str = ""
     value_default: str = ""
+    val_x: i64 = 0
+    val_y: i64 = 0
+    val_font: EproFont = EproFont {}
+    val_hide: bool = false
     desc_default: str = ""
+    lib_props: Set<str>
     part_units: Map<str, i64>
     pins: Vec<EproPin>
     body_min_x: i64 = 0
@@ -610,8 +616,10 @@ fn epro_parse_symbol(
     if !kw_text.is_empty() {
         sym_items.push(epro_prop_tree("ki_keywords", kw_text, 0, 0, 0, false, EproFont {}, true))
     }
+    let lib_props: Set<str> = Set.new()
     for ep in extra_props {
         if ep.0 == "Datasheet" || ep.0 == "Description" || ep.0 == "Value" { continue }
+        lib_props.insert(ep.0.lower())
         sym_items.push(epro_prop_tree(ep.0, ep.1, 0, 0, 0, false, EproFont {}, true))
     }
     for u in 1..total_units + 1 {
@@ -626,8 +634,14 @@ fn epro_parse_symbol(
         sym_type,
         title: title.clone(),
         footprint: fp_field,
+        ref_default: ref_text,
         value_default: val_text,
+        val_x,
+        val_y,
+        val_font,
+        val_hide,
         desc_default: desc_text,
+        lib_props,
         part_units,
         pins: pins_out,
         body_min_x: bx0,
@@ -877,7 +891,7 @@ fn epro_parse_sheet(
 
             // Normalize rotation (KiCad rotates CCW in 90 deg steps)
             let rot = ((comp_rot % 360) + 360) % 360
-            let unit = sinfo.part_units.lookup(comp_name) ?? 1
+            let unit = sinfo.part_units.lookup(comp_name) ?? 0
 
             // NETPORT (19) -> global_label
             if sinfo.sym_type == 19 {
@@ -944,9 +958,19 @@ fn epro_parse_sheet(
                 // POWER_PORT
                 sym_items.push(epro_prop_tree("Reference", "#PWR?", comp_x, comp_y, 0, false, EproFont {}, true))
                 let val = sinfo.value_default.clone()
-                let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x, comp_y, 0i64, EproFont {}, false, false)
+                let global_net = ""
+                let (lx, ly) = (sinfo.val_x, -sinfo.val_y)
+                if comp_mirror { lx = -lx }
+                let (rx_off, ry_off) = match rot {
+                    90 => (ly, -lx),
+                    180 => (-lx, -ly),
+                    270 => (-ly, lx),
+                    _ => (lx, ly),
+                }
+                let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x + rx_off, comp_y + ry_off, 0i64, sinfo.val_font.clone(), sinfo.val_hide, false)
                 if attrs.lookup("Global Net Name") is .Some(ga) {
                     if !ga.value.is_empty() {
+                        global_net = ga.value.clone()
                         val = epro_resolve_vars(ga.value, merged)
                         vhide = !(ga.key_vis || ga.val_vis)
                         vshow = ga.key_vis
@@ -955,21 +979,22 @@ fn epro_parse_sheet(
                         vdeg = fo.0; vf = fo.1
                     }
                 } else if prj_attrs.lookup("Global Net Name") is .Some(pv) {
-                    if !pv.is_empty() { val = epro_resolve_vars(pv, merged) }
+                    if !pv.is_empty() {
+                        global_net = pv.clone()
+                        val = epro_resolve_vars(pv, merged)
+                    }
                 }
-                if !val.is_empty() {
-                    let base_id = "$lib_name:${epro_lib_id_escape(sinfo.title)}"
-                    let own_id = "${base_id}##$val"
-                    if !looks.contains(own_id) { looks.insert(own_id.clone(), epro_power_pin_rename(sinfo.tree, val)) }
-                    sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
-                }
+                let base_id = "$lib_name:${epro_lib_id_escape(sinfo.title)}"
+                let own_id = "${base_id}##$global_net"
+                if !looks.contains(own_id) { looks.insert(own_id.clone(), epro_power_pin_rename(sinfo.tree, global_net)) }
+                sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
                 sym_items.push(epro_prop_tree("Value", val, vx, vy, vdeg, vshow, vf, vhide))
                 sym_items.push(epro_prop_tree("Footprint", sinfo.footprint.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
                 sym_items.push(epro_prop_tree("Datasheet", "", comp_x, comp_y, 0, false, EproFont {}, true))
                 sym_items.push(epro_prop_tree("Description", sinfo.desc_default.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
             } else {
                 // Normal component
-                let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("U?", comp_x, comp_y, 0i64, EproFont {}, false, false)
+                let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("${sinfo.ref_default}?", comp_x, comp_y, 0i64, EproFont {}, false, false)
                 if attrs.lookup("Designator") is .Some(da) {
                     ref_val = epro_resolve_vars(da.value, merged)
                     rhide = !(da.key_vis || da.val_vis)
@@ -1029,28 +1054,42 @@ fn epro_parse_sheet(
                 }
                 sym_items.push(epro_prop_tree("Description", d_val, dx, dy, ddeg, dshow, df, dhide))
 
-                let emitted: Set<str> = Set.new()
-                for k in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { emitted.insert(k.lower()) }
+                let emitted: Map<str, u64> = Map.new()
+                for k in ["Reference", "Value", "Footprint", "Datasheet", "Description"] { emitted.insert(k.lower(), 0) }
+                let (ux, uy) = (-comp_x, -comp_y)
+                if comp_mirror { ux = -ux }
+                let (wx_off, wy_off) = match rot {
+                    90 => (uy, -ux),
+                    180 => (-ux, -uy),
+                    270 => (-uy, ux),
+                    _ => (ux, uy),
+                }
+                let (wl_x, wl_y) = (comp_x + wx_off, comp_y + wy_off)
                 for key in EPRO_DEVICE_WHITELIST {
                     if emitted.contains(key.lower()) { continue }
                     if merged.lookup(key) is .Some(raw_v) {
                         if raw_v.is_empty() { continue }
-                        emitted.insert(key.lower())
-                        sym_items.push(epro_prop_tree(key, epro_normalize_text(epro_resolve_vars(raw_v, merged)), comp_x, comp_y, 0, false, EproFont {}, true))
+                        emitted.insert(key.lower(), sym_items.len())
+                        let (px, py) = if sinfo.lib_props.contains(key.lower()) { (comp_x, comp_y) } else { (wl_x, wl_y) }
+                        sym_items.push(epro_prop_tree(key, epro_normalize_text(epro_resolve_vars(raw_v, merged)), px, py, 0, false, EproFont {}, true))
                     }
                 }
                 let akeys = attrs.keys()
                 akeys.sort()
                 for ak in akeys {
                     if ak == "Name" || ak == "Value" || ak == "Global Net Name" || ak == "Designator" || ak == "Description" || ak == "Device" || ak == "Footprint" || ak == "Symbol" || ak == "Unique ID" { continue }
-                    if emitted.contains(ak.lower()) { continue }
                     if attrs.lookup(ak) is .Some(a) {
                         if a.value.is_empty() { continue }
-                        emitted.insert(ak.lower())
                         let v = epro_resolve_vars(a.value, merged)
                         let (ax, ay) = if a.has_pos { (epro_scale(a.x), -epro_scale(a.y)) } else { (comp_x, comp_y) }
                         let fo = epro_field_orient(rot, comp_mirror, a.rot, epro_font_style(font_styles, a.font_style, v, 0, 0))
-                        sym_items.push(epro_prop_tree(ak, v, ax, ay, fo.0, a.key_vis, fo.1, !(a.key_vis || a.val_vis)))
+                        let prop = epro_prop_tree(ak, v, ax, ay, fo.0, a.key_vis, fo.1, !(a.key_vis || a.val_vis))
+                        if emitted.lookup(ak.lower()) is .Some(idx) {
+                            if idx > 0 && idx < sym_items.len() { sym_items[idx] = move prop }
+                        } else {
+                            emitted.insert(ak.lower(), sym_items.len())
+                            sym_items.push(move prop)
+                        }
                     }
                 }
             }
