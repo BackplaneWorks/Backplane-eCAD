@@ -3,7 +3,7 @@ use super::schematic_hierarchy::{HierarchyTree, SheetNode, with_page};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
 use crate::engine::Place;
-use crate::engine::agents::{canonical_path, exact_doc_key};
+use crate::engine::agents::{attached_doc_key, canonical_path, exact_doc_key};
 
 /// The sheet block with this id.
 fn block(root: &Sexpr, uuid: &str) -> Option<Sexpr> {
@@ -119,7 +119,8 @@ impl KicadBloodPane {
         let tree = HierarchyTree::read(&root, &mut |file| {
             let id = key(file);
             let changed = apart.iter().find(|f| exact_doc_key(f) == id);
-            let at = open.iter().position(|s| key(s.doc.path()) == id);
+            // An open sheet by the name it was given to the engine under, which is never that of a link.
+            let at = open.iter().position(|s| attached_doc_key(s.doc.handle(), s.doc.path()) == id);
             let at = at.or_else(|| if changed.is_some() { None } else { open.iter().position(|s| is_file(file, s.doc.path())) });
             let text = match at {
                 Some(at) => open[at].doc.text(),
@@ -197,9 +198,11 @@ mod tests {
             (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "{path}" (page "{id}")))))"#, u(id));
         let below = |id: u32| format!("/{}/{}", u(1), u(id));
         for (id, name, body) in [
-            (1, "root", format!("{} {}", sheet(11, "mid", format!("/{}", u(1))), sheet(12, "other", format!("/{}", u(1)))) + &sheet(15, "alias", format!("/{}", u(1)))),
+            (1, "root", format!("{} {}", sheet(11, "mid", format!("/{}", u(1))), sheet(12, "other", format!("/{}", u(1)))) + &sheet(15, "alias", format!("/{}", u(1))) + &sheet(17, "link", format!("/{}", u(1)))),
             (6, "real", sheet(16, "bud", below(15))),
             (7, "bud", String::new()),
+            (8, "far", sheet(18, "tip", below(17))),
+            (9, "tip", String::new()),
             (2, "mid", sheet(13, "leaf", below(11))),
             (3, "other", sheet(14, "twig", below(12))),
             (4, "leaf", String::new()),
@@ -209,6 +212,7 @@ mod tests {
         }
         std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
         std::os::unix::fs::symlink("real.kicad_sch", at("alias")).unwrap();
+        std::os::unix::fs::symlink("far.kicad_sch", at("link")).unwrap();
         let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let ended = done.clone();
         Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
@@ -225,7 +229,7 @@ mod tests {
                     }
                     pane.update(cx, |p, _| {
                         let at = |name: &str| dir.join(name).with_extension("kicad_sch");
-                        for name in ["leaf", "twig", "other", "bud", "real", "root"] {
+                        for name in ["leaf", "twig", "other", "bud", "real", "tip", "link", "root"] {
                             p.activate_schematic_sync(&at(name), None).unwrap();
                         }
                         let delete = |file: &str, id: u32| {
@@ -246,13 +250,15 @@ mod tests {
                         delete("other.kicad_sch", 14);
                         p.reread_tree().unwrap();
                         assert_eq!(has(p), [true, false, true, false]);
-                        // A link is a document of its own, also while the file it leads to is open.
-                        let bud = |p: &KicadBloodPane| super::super::tabs::on_screen(&p.hierarchy, &at("bud"));
-                        assert!(bud(p));
-                        delete("alias.kicad_sch", 16);
-                        assert!(crate::engine::unsaved_apart().unwrap().contains(&at("alias")));
-                        p.reread_tree().unwrap();
-                        assert!(!bud(p));
+                        // A link is a document of its own, also while the file it leads to is open, by either name.
+                        let shows = |p: &KicadBloodPane, f: &str| super::super::tabs::on_screen(&p.hierarchy, &at(f));
+                        for (link, id, below) in [("alias", 16, "bud"), ("link", 18, "tip")] {
+                            assert!(shows(p, below));
+                            delete(&format!("{link}.kicad_sch"), id);
+                            assert!(crate::engine::unsaved_apart().unwrap().contains(&at(link)));
+                            p.reread_tree().unwrap();
+                            assert!(!shows(p, below), "{link}");
+                        }
                         // One that cannot be read leaves the tree as it is.
                         std::fs::write(at("mid"), "(").unwrap();
                         crate::engine::agents::discard_lazy_sheet(&at("root"), &at("mid")).unwrap();
