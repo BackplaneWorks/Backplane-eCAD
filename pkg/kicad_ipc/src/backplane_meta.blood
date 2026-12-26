@@ -81,7 +81,7 @@ priv struct CompanionDoc {
     extra_top: Vec<(str, std.json.Value)> = []
     has_viewer_state: bool = false
     has_construction_state: bool = false
-    has_rigid_flex: bool = false
+    rigid_flex_changed: bool = false
 }
 
 priv fn read_companion_fields(mut doc: CompanionDoc, obj: std.json.Value) {
@@ -112,7 +112,6 @@ priv fn read_companion_fields(mut doc: CompanionDoc, obj: std.json.Value) {
     if obj.get_view("rigid_flex") is .Some(v) && v.is_object() {
         if (try std.json.decode<RfState>(std.json.encode(v.to_owned()))) is .Ok(rf) {
             doc.rigid_flex = move rf
-            doc.has_rigid_flex = true
         }
     }
 }
@@ -177,6 +176,12 @@ priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std
     }
     // Backwards compatibility: flat Blood companion JSON. Preserve every unknown top-level key.
     read_companion_fields(mut doc, parsed.clone())
+    // Carry the original value into the nested format even if this reader
+    // cannot decode a newer rigid-flex schema.
+    if parsed.get_view("rigid_flex") is .Some(rf) {
+        let root = asm_with(std.json.object().finish(), "rigid_flex", rf.to_owned())
+        doc.extensions = asm_with(std.json.object().finish(), "root", root)
+    }
     if parsed is .Object { keys, values } {
         for i in 0..keys.len() {
             let k = keys[i]
@@ -211,7 +216,9 @@ priv fn write_companion(board_path: str, doc: CompanionDoc) -> Result<(), str> n
         for b in doc.construction_vis { arr.push(std.json.Value.Bool(b)) }
         root = asm_with(root, "construction_vis", json_list(arr))
     }
-    if doc.has_rigid_flex {
+    // Only a rigid-flex edit should serialize the typed subset. Viewer and
+    // structure changes must retain unknown zone/bend fields and absent keys.
+    if doc.rigid_flex_changed {
         let rf_val = std.json.Value.parse(std.json.encode(doc.rigid_flex)) catch { _ => std.json.object().finish() }
         root = asm_with(root, "rigid_flex", rf_val)
     }
@@ -539,7 +546,7 @@ priv fn encode_rf_bend(b: RfBend) -> std.bytes.Bytes {
 
 priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) -> Result<(), str> needs { std.sys.Fs } {
     comp.rigid_flex = st.clone()
-    comp.has_rigid_flex = true
+    comp.rigid_flex_changed = true
     write_companion(bpath, comp)
 }
 
@@ -1641,6 +1648,28 @@ test "CheckAssemblyCollisions native manifest bounds and rotated transform via m
     assert std.f64.abs(b1.min_y - 5.0) < 1e-6 && std.f64.abs(b1.max_y - 25.0) < 1e-6
     let clr = asm_box_clearance(b0, b1)
     assert clr < 0.0
+}
+
+test "companion metadata retains rigid-flex extensions on viewer changes" {
+    provide { std.sys.MemFs() } {
+        let board = "/viewer.kicad_pcb"
+        let file = companion_path(board)
+        let raw = r#"{"enabled":true,"zones":[{"id":"a","future_zone":7}],"future_state":42}"#
+        let flat = r#"{"rigid_flex":STATE}"#.replace("STATE", raw)
+        let nested = r#"{"extensions":{"root":ROOT}}"#.replace("ROOT", flat)
+        for input in [flat, nested] {
+            std.sys.write_text(file, input)?
+            let .Ok(doc) = load_companion(board) else { assert false; return }
+            doc.viewer_construction_view = true
+            doc.has_viewer_state = true
+            assert write_companion(board, doc).is_ok()
+            let saved = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+            let ext = saved.get_view("extensions") ?? std.json.Value.Null
+            let root = ext.get_view("root") ?? std.json.Value.Null
+            assert (root.get_view("viewer_construction_view") ?? std.json.Value.Null).as_bool() == .Some(true)
+            assert (root.get_view("rigid_flex") ?? std.json.Value.Null).to_owned().encode() == raw
+        }
+    }
 }
 
 test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, and refuses corrupt files" {
