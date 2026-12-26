@@ -1550,6 +1550,9 @@ impl Session for Doc {
     fn class_net(&mut self, id: u64) -> R<Option<String>> {
         Doc::class_net(self, id)
     }
+    fn bus_alias_item(&mut self, id: u64) -> R<Option<super::BusAliasItem>> {
+        Doc::bus_alias_item(self, id)
+    }
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
     }

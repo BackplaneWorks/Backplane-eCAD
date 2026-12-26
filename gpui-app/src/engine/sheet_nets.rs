@@ -36,6 +36,148 @@ pub(super) struct SheetNets {
     sources: Vec<(PathBuf, Option<Stamp>)>,
     /// The classes that labels on this sheet give to nets.
     pub(super) flags: Vec<(String, String)>,
+    /// Nets that have a driver with priority >= SHEET_PIN (label, global/hier label, sheet pin, or power symbol).
+    pub(super) labeled_nets: HashSet<String>,
+    /// Stable IDs of `(bus_entry ...)` items on this sheet.
+    pub(super) bus_entries: HashSet<u64>,
+}
+
+/// Classification of a selected schematic item for `eeschema.InteractiveEdit.createBusAlias`
+/// (`sch_editor_control.cpp:1592-1639`), derived directly from `SheetNets` without wildcard
+/// or string-prefix heuristics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusAliasItem {
+    /// Item belongs to a bus (bus wire, bus label, bus sheet pin).
+    Bus,
+    /// Item has an electrical connection whose driver priority is below `SHEET_PIN`.
+    Unlabeled,
+    /// Item has a labeled non-bus connection with its raw local net name (before `UnescapeString`).
+    Labeled(String),
+}
+
+fn is_escape_token(token: &str) -> bool {
+    matches!(
+        token,
+        "dblquote"
+            | "quote"
+            | "lt"
+            | "gt"
+            | "backslash"
+            | "slash"
+            | "bar"
+            | "comma"
+            | "colon"
+            | "space"
+            | "dollar"
+            | "tab"
+            | "return"
+            | "brace"
+    )
+}
+
+/// True when `text` uses KiCad bus vector (`D[0..7]`) or bus group (`{I2C}`, `USB{DP DM}`) syntax.
+/// Formatting/escape braces (`~{RST}`, `${VAR}`, `^{sup}`, `_{sub}`, `{slash}`) are NOT buses.
+pub(crate) fn is_bus_syntax(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut prev = '\0';
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '[' {
+            let mut j = i + 1;
+            let mut inside = String::new();
+            while j < chars.len() && chars[j] != ']' {
+                inside.push(chars[j]);
+                j += 1;
+            }
+            if j < chars.len() && inside.contains("..") {
+                return true;
+            }
+        } else if ch == '{' {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            let mut inside = String::new();
+            while j < chars.len() {
+                if chars[j] == '{' {
+                    depth += 1;
+                } else if chars[j] == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                inside.push(chars[j]);
+                j += 1;
+            }
+            if depth == 0 && !matches!(prev, '$' | '~' | '^' | '_') && !is_escape_token(&inside) {
+                return true;
+            }
+            if depth == 0 {
+                prev = '}';
+                i = j + 1;
+                continue;
+            }
+        }
+        prev = ch;
+        i += 1;
+    }
+    false
+}
+
+/// Nets driven by a label, global/hierarchical label, non-bus sheet pin, or power symbol on `tree`.
+fn labeled_nets_in(
+    tree: &Sexpr,
+    ones: &HashMap<&str, String>,
+    sheet_pins: &HashMap<(u64, u64), (Vec<String>, bool)>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for key in ["label", "global_label", "hierarchical_label"] {
+        for node in tree.all(key) {
+            if let Some(u) = node.get("uuid").map(|u| u.arg(0))
+                && let Some(net) = ones.get(u.as_str())
+            {
+                out.insert(net.clone());
+            }
+        }
+    }
+    for sheet in tree.all("sheet") {
+        for pin in sheet.all("pin") {
+            if let Some(u) = pin.get("uuid").map(|u| u.arg(0))
+                && let Some(net) = ones.get(u.as_str())
+            {
+                out.insert(net.clone());
+            }
+        }
+    }
+    for (nets, is_bus) in sheet_pins.values() {
+        if !*is_bus {
+            out.extend(nets.iter().cloned());
+        }
+    }
+    let power_libs: HashSet<String> = tree
+        .get("lib_symbols")
+        .into_iter()
+        .flat_map(|ls| ls.all("symbol"))
+        .filter(|s| s.get("power").is_some())
+        .map(|s| s.arg(0))
+        .collect();
+    for sym in tree.all("symbol") {
+        let lib_id = sym.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+        let is_power = if !power_libs.is_empty() {
+            power_libs.contains(&lib_id)
+        } else {
+            sym.all("property")
+                .find(|p| p.arg(0) == "Reference")
+                .is_some_and(|p| p.arg(1).starts_with('#'))
+        };
+        if is_power
+            && let Some(u) = sym.get("uuid").map(|u| u.arg(0))
+            && let Some(net) = ones.get(u.as_str())
+        {
+            out.insert(net.clone());
+        }
+    }
+    out
 }
 
 impl SheetNets {
@@ -191,12 +333,40 @@ pub(super) fn with_aliases(mut sheets: Vec<(PathBuf, Sexpr)>, settings: &Value) 
     sheets
 }
 
-#[test]
-fn aliases_are_found_in_a_sheet() {
-    let found = aliases_in(r#"(kicad_sch (bus_alias "D)P" (members "A" "B\")")) (wire) (bus_alias "I2C" (members "SCL")))"#);
-    assert_eq!(found.iter().map(|a| a.arg(0)).collect::<Vec<_>>(), ["D)P", "I2C"]);
-    assert_eq!(found[0].get("members").unwrap().arg(0), "A");
-}
+    #[test]
+    fn aliases_are_found_in_a_sheet() {
+        let found = aliases_in(r#"(kicad_sch (bus_alias "D)P" (members "A" "B\")")) (wire) (bus_alias "I2C" (members "SCL")))"#);
+        assert_eq!(found.iter().map(|a| a.arg(0)).collect::<Vec<_>>(), ["D)P", "I2C"]);
+        assert_eq!(found[0].get("members").unwrap().arg(0), "A");
+    }
+
+    #[test]
+    fn labeled_nets_distinguishes_authored_net_prefix_and_star_from_auto_pin_net() {
+        let tree = sexpr::parse(r##"(kicad_sch
+            (lib_symbols (symbol "power:GND" (power)) (symbol "Device:R"))
+            (label "RST*" (uuid "u-star"))
+            (label "Net-(U1-Pad1)" (uuid "u-authored"))
+            (symbol (lib_id "Device:R") (uuid "u-r1") (property "Reference" "R1"))
+            (symbol (lib_id "power:GND") (uuid "u-gnd") (property "Reference" "#PWR01"))
+        )"##).unwrap();
+        let ones = HashMap::from([
+            ("u-star", "/Sub/RST*".to_owned()),
+            ("u-authored", "/Net-(U1-Pad1)".to_owned()),
+            ("u-r1", "/Net-(U1-Pad2)".to_owned()),
+            ("u-gnd", "GND".to_owned()),
+        ]);
+        let sheet_pins = HashMap::from([
+            ((1, 1), (vec!["/PIN_NET".to_owned()], false)),
+            ((2, 2), (vec!["/BUS_NET".to_owned()], true)),
+        ]);
+        let labeled = labeled_nets_in(&tree, &ones, &sheet_pins);
+        assert!(labeled.contains("/Sub/RST*"));
+        assert!(labeled.contains("/Net-(U1-Pad1)"));
+        assert!(labeled.contains("GND"));
+        assert!(labeled.contains("/PIN_NET"));
+        assert!(!labeled.contains("/Net-(U1-Pad2)"));
+        assert!(!labeled.contains("/BUS_NET"));
+    }
 
 /// Split a bus group's inner member list on whitespace or unquoted commas, honoring quoted
 /// strings and backslash-escaped characters, and rejecting literal unformatted nested `{...}`.
@@ -462,6 +632,14 @@ impl Doc {
             }
             let ones = one_each(&sheet, known.as_ref());
             self.find_buses(&tree, &sheet, &ones, known.as_ref(), &mut found);
+            found.labeled_nets = labeled_nets_in(&tree, &ones, &found.sheet_pins);
+            for entry in tree.all("bus_entry") {
+                if let Some(u) = entry.get("uuid").map(|u| u.arg(0))
+                    && let Some(id) = uuid_words(&u).and_then(|k| self.stable.get(&k)).copied()
+                {
+                    found.bus_entries.insert(id);
+                }
+            }
             for (uuid, net) in ones {
                 let Some(id) = uuid_words(uuid).and_then(|k| self.stable.get(&k)).copied() else { continue };
                 // A sheet's frame touches as many nets as it has pins.
@@ -503,6 +681,67 @@ impl Doc {
             return Ok(nets.sheet_pins.get(&(t.uuid_hi, t.uuid_lo)).filter(|p| !p.1).and_then(|p| p.0.first().cloned()));
         }
         Ok(nets.of.get(&id).or_else(|| nets.entries.iter().find(|e| e.0 == id).map(|e| &e.1)).cloned())
+    }
+    /// Exact bus/labeled/local-name classification of a schematic item for Create Bus Alias,
+    /// before `class_net` flattens buses into wildcard patterns.
+    pub(super) fn bus_alias_item(&mut self, id: u64) -> R<Option<BusAliasItem>> {
+        if self.kind != KB_DOC_SCHEMATIC {
+            return Ok(None);
+        }
+        let t = if pieces::is_piece(id) { self.raw(id)? } else { self.get(id)? };
+        if matches!(t.kind, KB_ITEM_SYMBOL | KB_ITEM_SHEET | KB_ITEM_FIELD | KB_ITEM_TEXT | KB_ITEM_IMAGE) {
+            return Ok(None);
+        }
+        let local_of = |net: &str| net.rsplit('/').next().unwrap_or(net).to_owned();
+        if t.kind == KB_ITEM_PIN {
+            let (number, owner) = (self.text_at(t.name_off, t.name_len)?.to_owned(), self.owner(id)?);
+            let symbol = self.node_of(owner)?;
+            let part = self.unit_here(&symbol).0.unwrap_or_else(|| update_pcb::said(&symbol, "Reference"));
+            let nets = self.sheet_nets()?;
+            let power = || nets.of.get(&owner).filter(|_| part.starts_with('#')).cloned();
+            let net = nets.of_pins.get(&(part.clone(), number)).cloned().or_else(power);
+            return Ok(Some(match net {
+                Some(n) if nets.labeled_nets.contains(&n) => BusAliasItem::Labeled(local_of(&n)),
+                _ => BusAliasItem::Unlabeled,
+            }));
+        }
+        let standalone_label = if t.kind == KB_ITEM_LABEL {
+            self.node_of(id).ok().map(|n| n.arg(0))
+        } else {
+            None
+        };
+        let nets = self.sheet_nets()?;
+        if t.kind == KB_ITEM_BUS || nets.buses.iter().any(|b| b.0.contains(&id)) {
+            return Ok(Some(BusAliasItem::Bus));
+        }
+        if t.kind == KB_ITEM_SHEET_PIN {
+            return Ok(Some(match nets.sheet_pins.get(&(t.uuid_hi, t.uuid_lo)) {
+                Some((_, true)) => BusAliasItem::Bus,
+                Some((v, false)) => match v.first() {
+                    Some(n) => BusAliasItem::Labeled(local_of(n)),
+                    None => BusAliasItem::Unlabeled,
+                },
+                None => BusAliasItem::Unlabeled,
+            }));
+        }
+        if matches!(t.kind, KB_ITEM_WIRE | KB_ITEM_JUNCTION | KB_ITEM_LABEL)
+            || nets.bus_entries.contains(&id)
+        {
+            let net = nets
+                .of
+                .get(&id)
+                .or_else(|| nets.entries.iter().find(|e| e.0 == id).map(|e| &e.1));
+            return Ok(Some(match net {
+                Some(n) if nets.labeled_nets.contains(n) => BusAliasItem::Labeled(local_of(n)),
+                Some(_) => BusAliasItem::Unlabeled,
+                None => match standalone_label.as_deref() {
+                    Some(lbl) if is_bus_syntax(lbl) => BusAliasItem::Bus,
+                    Some(lbl) if !lbl.trim().is_empty() => BusAliasItem::Labeled(lbl.to_owned()),
+                    _ => BusAliasItem::Unlabeled,
+                },
+            }));
+        }
+        Ok(None)
     }
     pub(super) fn all_nets(&mut self) -> R<Vec<String>> {
         let mut out: Vec<String> = if self.kind == KB_DOC_SCHEMATIC {

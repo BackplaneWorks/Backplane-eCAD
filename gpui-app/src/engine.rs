@@ -566,6 +566,7 @@ trait Session {
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
+    fn bus_alias_item(&mut self, id: u64) -> Result<Option<BusAliasItem>, String>;
     fn all_nets(&mut self) -> Result<Vec<String>, String>;
     fn pins_on(&mut self, net: &str) -> Result<Vec<(String, String)>, String>;
     fn claim(
@@ -1257,6 +1258,11 @@ impl Document {
     pub fn class_net(&mut self, id: u64) -> Result<Option<String>, String> {
         let _turn = agents::person();
         self.engine.class_net(id)
+    }
+    /// Exact bus/labeled/local-name classification of a schematic item for Create Bus Alias.
+    pub fn bus_alias_item(&mut self, id: u64) -> Result<Option<BusAliasItem>, String> {
+        let _turn = agents::person();
+        self.engine.bus_alias_item(id)
     }
     /// The nets of the board, or of the whole project of a schematic.
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
@@ -2399,7 +2405,7 @@ pub(crate) use blood::pivots::clip_angle;
 pub use blood::sheet_drag::{Pulled, Swing};
 pub use blood::track_drag::{Dragged, Held};
 pub(crate) use blood::new_copies;
-pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::{members, project_aliases}, instances::reference_unit};
+pub(crate) use blood::{text_vars::{Place, of_part as part_field, expand as expand_text, evaluate as evaluate_text, of_project, plain as net_shown}, clipboard::{part_units, references}, placement::{footprint_files, library_footprints, library_symbols}, back_nets::stacked as stacked_pins, sheet_nets::{BusAliasItem, is_bus_syntax, members, project_aliases}, instances::reference_unit};
 pub(crate) use checks::root_sheet;
 /// Where KiCad keeps its settings.
 pub(crate) fn kicad_settings() -> Option<std::path::PathBuf> {

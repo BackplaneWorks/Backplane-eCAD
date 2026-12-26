@@ -9,7 +9,9 @@ use crate::editors::board_setup::{change_project, project_of};
 use crate::editors::schematic_hierarchy::top_sheet_file;
 use crate::editors::sexpr::{self, Sexpr};
 use crate::editors::tools::LabelKind;
-use crate::engine::{is_piece, project_aliases};
+use crate::engine::{BusAliasItem, project_aliases};
+#[cfg(test)]
+use crate::engine::is_bus_syntax;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,7 +27,7 @@ pub(super) fn unescape_string(source: &str) -> String {
         return source.to_owned();
     }
     let mut out = String::with_capacity(source.len());
-    let mut prev = '\0';
+    let mut prev;
     let mut ch = '\0';
     let mut i = 0;
     while i < chars.len() {
@@ -105,161 +107,31 @@ pub(super) fn escape_bus_alias_label(name: &str) -> String {
     escaped
 }
 
-fn is_escape_token(token: &str) -> bool {
-    matches!(
-        token,
-        "dblquote"
-            | "quote"
-            | "lt"
-            | "gt"
-            | "backslash"
-            | "slash"
-            | "bar"
-            | "comma"
-            | "colon"
-            | "space"
-            | "dollar"
-            | "tab"
-            | "return"
-            | "brace"
-    )
-}
-
-/// True when `text` uses KiCad bus vector (`D[0..7]`) or bus group (`{I2C}`, `USB{DP DM}`) syntax.
-/// Formatting/escape braces (`~{RST}`, `${VAR}`, `^{sup}`, `_{sub}`, `{slash}`) are NOT buses.
-pub(super) fn is_bus_syntax(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    let mut prev = '\0';
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '[' {
-            let mut j = i + 1;
-            let mut inside = String::new();
-            while j < chars.len() && chars[j] != ']' {
-                inside.push(chars[j]);
-                j += 1;
-            }
-            if j < chars.len() && inside.contains("..") {
-                return true;
-            }
-        } else if ch == '{' {
-            let mut j = i + 1;
-            let mut depth = 1usize;
-            let mut inside = String::new();
-            while j < chars.len() {
-                if chars[j] == '{' {
-                    depth += 1;
-                } else if chars[j] == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                inside.push(chars[j]);
-                j += 1;
-            }
-            if depth == 0 && !matches!(prev, '$' | '~' | '^' | '_') && !is_escape_token(&inside) {
-                return true;
-            }
-            if depth == 0 {
-                prev = '}';
-                i = j + 1;
-                continue;
-            }
-        }
-        prev = ch;
-        i += 1;
-    }
-    false
-}
-
-/// Schematic item kinds that participate in electrical connectivity (`SCH_CONNECTION`).
-/// Non-connectable items (`text`, `text_box`, `polyline`, `symbol`, `sheet`, etc.) are skipped,
-/// matching `sch_editor_control.cpp:1619-1639`.
-fn is_connectable_key(key: &str) -> bool {
-    matches!(
-        key,
-        "wire"
-            | "bus"
-            | "bus_entry"
-            | "junction"
-            | "label"
-            | "global_label"
-            | "hierarchical_label"
-            | "pin"
-    )
-}
-
-fn is_auto_net_name(local: &str) -> bool {
-    local.is_empty() || local.starts_with("Net-(") || local.starts_with("unconnected-(")
-}
-
-/// Per-item snapshot extracted from the active schematic selection for pure member collection.
-#[derive(Clone, Debug)]
-pub(super) struct SelectedConnection {
-    /// S-expr item key (`"wire"`, `"bus"`, `"label"`, `"text"`, `"pin"`, ...).
-    pub key: String,
-    /// Own label text when the item is a label/sheet-pin, if any.
-    pub label_text: Option<String>,
-    /// Net name reported by `Document::class_net`, if any.
-    pub class_net: Option<String>,
-}
-
 /// Collect unique labeled non-bus member net names in selection order
-/// (`sch_editor_control.cpp:1592-1645`).
-pub(super) fn collect_bus_alias_members(items: &[SelectedConnection]) -> Result<Vec<String>, String> {
+/// (`sch_editor_control.cpp:1592-1645`), using exact `SheetNets` driver/bus facts
+/// rather than wildcard or string-prefix heuristics.
+pub(super) fn collect_bus_alias_members(items: &[Option<BusAliasItem>]) -> Result<Vec<String>, String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut members: Vec<String> = Vec::new();
 
     for item in items {
-        if !is_connectable_key(&item.key) {
-            continue;
-        }
-        if item.key == "bus" {
-            return Err("Select individual labeled nets, not a bus.".into());
-        }
-        if let Some(lbl) = item.label_text.as_deref()
-            && is_bus_syntax(lbl)
-        {
-            return Err("Select individual labeled nets, not a bus.".into());
-        }
-
-        let raw_local = match item.class_net.as_deref() {
-            Some(net) => {
-                // `sheet_nets::class_net` turns buses into wildcard patterns (`of_bus`), e.g. `/D*` or `/a/USB.*`.
-                let local = net.rsplit('/').next().unwrap_or(net);
-                let label_has_star = item.label_text.as_deref().is_some_and(|l| l.contains('*'));
-                if is_bus_syntax(local) || (local.ends_with('*') && !label_has_star) {
-                    return Err("Select individual labeled nets, not a bus.".into());
-                }
-                if is_auto_net_name(local) {
+        match item {
+            None => continue,
+            Some(BusAliasItem::Bus) => {
+                return Err("Select individual labeled nets, not a bus.".into());
+            }
+            Some(BusAliasItem::Unlabeled) => {
+                return Err("All selected nets must be labeled.".into());
+            }
+            Some(BusAliasItem::Labeled(raw_local)) => {
+                let clean = unescape_string(raw_local).trim().to_owned();
+                if clean.is_empty() {
                     return Err("All selected nets must be labeled.".into());
                 }
-                local
-            }
-            None => {
-                // Standalone labels still carry their own driver name; unconnected wires/junctions/pins do not.
-                if matches!(item.key.as_str(), "label" | "global_label" | "hierarchical_label") {
-                    let Some(lbl) = item.label_text.as_deref() else {
-                        return Err("All selected nets must be labeled.".into());
-                    };
-                    if is_auto_net_name(lbl) {
-                        return Err("All selected nets must be labeled.".into());
-                    }
-                    lbl
-                } else {
-                    return Err("All selected nets must be labeled.".into());
+                if seen.insert(clean.clone()) {
+                    members.push(clean);
                 }
             }
-        };
-
-        let clean = unescape_string(raw_local).trim().to_owned();
-        if clean.is_empty() {
-            return Err("All selected nets must be labeled.".into());
-        }
-        if seen.insert(clean.clone()) {
-            members.push(clean);
         }
     }
 
@@ -291,26 +163,6 @@ fn aliases_in_tree(tree: &Sexpr) -> Vec<(String, Vec<String>)> {
         out.push((name, members));
     }
     out
-}
-
-/// Map label and sheet-pin UUIDs to their text from a parsed schematic tree.
-fn label_texts_by_uuid(tree: &Sexpr) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for key in ["label", "global_label", "hierarchical_label"] {
-        for node in tree.all(key) {
-            if let Some(u) = node.get("uuid") {
-                map.insert(u.arg(0), node.arg(0));
-            }
-        }
-    }
-    for sheet in tree.all("sheet") {
-        for pin in sheet.all("pin") {
-            if let Some(u) = pin.get("uuid") {
-                map.insert(u.arg(0), pin.arg(0));
-            }
-        }
-    }
-    map
 }
 
 /// Walk the project's schematic hierarchy (root + `schematic.top_level_sheets` + child sheets),
@@ -501,37 +353,9 @@ impl KicadBloodPane {
         let sheet = self.sheet()?;
         // Use `tools.ordered()` to preserve selection order (`Z` then `A`) rather than `BTreeSet` ID order.
         let ids: Vec<u64> = sheet.tools.ordered().to_vec();
-        let tree = sexpr::parse(&sheet.doc.text()?)
-            .map_err(|e| format!("{}: {e:?}", sheet.doc.path().display()))?;
-        let labels_by_uuid = label_texts_by_uuid(&tree);
-
         let mut selected = Vec::with_capacity(ids.len());
         for id in ids {
-            // Use `doc.filed(id)` for ALL IDs (including piece IDs) so schematic symbol fields
-            // (`property`) are skipped rather than misclassified as `"pin"`.
-            let Ok(filed) = sheet.doc.filed(id) else {
-                continue;
-            };
-            let label_text = if !is_piece(id)
-                && matches!(
-                    filed.key.as_str(),
-                    "label" | "global_label" | "hierarchical_label" | "pin"
-                )
-            {
-                sheet.doc.uuid(id).ok().and_then(|u| labels_by_uuid.get(&u).cloned())
-            } else {
-                None
-            };
-            let class_net = if is_connectable_key(&filed.key) {
-                sheet.doc.class_net(id)?
-            } else {
-                None
-            };
-            selected.push(SelectedConnection {
-                key: filed.key,
-                label_text,
-                class_net,
-            });
+            selected.push(sheet.doc.bus_alias_item(id)?);
         }
 
         let members = collect_bus_alias_members(&selected)?;
@@ -600,14 +424,6 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
-    fn conn(key: &str, label_text: Option<&str>, class_net: Option<&str>) -> SelectedConnection {
-        SelectedConnection {
-            key: key.to_owned(),
-            label_text: label_text.map(str::to_owned),
-            class_net: class_net.map(str::to_owned),
-        }
-    }
-
     fn read_file(p: &Path) -> Result<String, String> {
         fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
     }
@@ -615,70 +431,49 @@ mod tests {
     #[test]
     fn collects_selection_order_skips_non_connected_and_unescapes() {
         let items = vec![
-            conn("wire", None, Some("/Sub/Z")),
-            conn("text", None, None),
-            conn("property", None, None),
-            conn("wire", None, Some("/Sub/A{slash}1")),
-            conn("wire", None, Some("/Sub/Z")),
+            Some(BusAliasItem::Labeled("Z".into())),
+            None, // text graphic / symbol Reference field
+            Some(BusAliasItem::Labeled("A{slash}1".into())),
+            Some(BusAliasItem::Labeled("Z".into())),
         ];
         assert_eq!(collect_bus_alias_members(&items).unwrap(), vec!["Z", "A/1"]);
     }
 
     #[test]
-    fn refuses_unlabeled_bus_and_too_few_nets() {
+    fn accepts_star_nets_and_authored_net_prefix_labels_and_refuses_unlabeled_or_bus() {
+        // Wire on `RST*` and deliberately authored label `Net-(U1-Pad1)` are both labeled non-buses.
         assert_eq!(
             collect_bus_alias_members(&[
-                conn("wire", None, Some("/Z")),
-                conn("wire", None, Some("/Net-(R1-Pad1)")),
+                Some(BusAliasItem::Labeled("RST*".into())),
+                Some(BusAliasItem::Labeled("Net-(U1-Pad1)".into())),
+            ])
+            .unwrap(),
+            vec!["RST*", "Net-(U1-Pad1)"]
+        );
+        assert_eq!(
+            collect_bus_alias_members(&[
+                Some(BusAliasItem::Labeled("Z".into())),
+                Some(BusAliasItem::Unlabeled),
             ])
             .unwrap_err(),
             "All selected nets must be labeled."
         );
         assert_eq!(
             collect_bus_alias_members(&[
-                conn("wire", None, Some("/Z")),
-                conn("wire", None, None),
-            ])
-            .unwrap_err(),
-            "All selected nets must be labeled."
-        );
-        assert_eq!(
-            collect_bus_alias_members(&[
-                conn("wire", None, Some("/Z")),
-                conn("bus", None, Some("/D*")),
+                Some(BusAliasItem::Labeled("Z".into())),
+                Some(BusAliasItem::Bus),
             ])
             .unwrap_err(),
             "Select individual labeled nets, not a bus."
         );
         assert_eq!(
-            collect_bus_alias_members(&[
-                conn("label", Some("D[0..7]"), Some("/D*")),
-                conn("wire", None, Some("/Z")),
-            ])
-            .unwrap_err(),
-            "Select individual labeled nets, not a bus."
-        );
-        assert_eq!(
-            collect_bus_alias_members(&[
-                conn("label", Some("{SPI}"), Some("/SPI.*")),
-                conn("wire", None, Some("/Z")),
-            ])
-            .unwrap_err(),
-            "Select individual labeled nets, not a bus."
-        );
-        assert_eq!(
-            collect_bus_alias_members(&[conn("wire", None, Some("/Z"))]).unwrap_err(),
+            collect_bus_alias_members(&[Some(BusAliasItem::Labeled("Z".into()))]).unwrap_err(),
             "Select at least two labeled nets."
         );
         // Overbar `~{RESET}` is a regular net, NOT a bus!
-        assert_eq!(
-            collect_bus_alias_members(&[
-                conn("label", Some("~{RESET}"), Some("/~{RESET}")),
-                conn("wire", None, Some("/CLK")),
-            ])
-            .unwrap(),
-            vec!["~{RESET}", "CLK"]
-        );
+        assert!(!is_bus_syntax("~{RESET}"));
+        assert!(is_bus_syntax("D[0..7]"));
+        assert!(is_bus_syntax("{SPI}"));
     }
 
     #[test]
