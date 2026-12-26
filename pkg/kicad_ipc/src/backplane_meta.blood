@@ -1236,15 +1236,13 @@ priv fn apply_physical_stack(
         z.copper_layers = move derived_cu
     } else if has_thick {
         z.layers = []
-        if !z.copper_layers.is_empty() {
-            if z.copper_layers.len() > 32 { return .Err("Specify 1..32 copper layers") }
-            if z.thickness_mm <= 0.0 { return .Err("Specify a positive stack thickness") }
-            let cu_count = z.copper_layers.len().to_i64()
-            let remaining = mm_to_nm(z.thickness_mm) - 18000 * cu_count
-            let gaps: i64 = if cu_count > 1 { cu_count - 1 } else { 1 }
-            if remaining < gaps {
-                return .Err("Thickness too small for 18 um copper. Supply explicit layers.")
-            }
+        if z.copper_layers.is_empty() || z.copper_layers.len() > 32 { return .Err("Specify 1..32 copper layers") }
+        if z.thickness_mm <= 0.0 { return .Err("Specify a positive stack thickness") }
+        let cu_count = z.copper_layers.len().to_i64()
+        let remaining = mm_to_nm(z.thickness_mm) - 18000 * cu_count
+        let gaps: i64 = if cu_count > 1 { cu_count - 1 } else { 1 }
+        if remaining < gaps {
+            return .Err("Thickness too small for 18 um copper. Supply explicit layers.")
         }
     } else if has_mask {
         z.layers = []
@@ -2795,6 +2793,16 @@ test "rigid_flex derives from board_structure and writes mutations back to board
         put_message(mut req_cz_bp, 1, spec.clone()); put_message(mut req_cz_bp, 2, cz_bad_preset)
         let r_cz_bp = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_bp.view_of())
         assert r_cz_bp.code == BAD && r_cz_bp.words.contains("Missing or incompatible stack preset")
+
+        // 4i. Maskless thickness-only create returns BAD and leaves file untouched (physicalStack:134)
+        let before_nomask = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        let cz_nomask = std.bytes.Bytes.new()
+        put_text(mut cz_nomask, 1, "G"); put_text(mut cz_nomask, 3, "flex"); put_double(mut cz_nomask, 6, 0.25)
+        let req_cz_nm = std.bytes.Bytes.new()
+        put_message(mut req_cz_nm, 1, spec.clone()); put_message(mut req_cz_nm, 2, cz_nomask)
+        let r_cz_nm = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_cz_nm.view_of())
+        assert r_cz_nm.code == BAD && r_cz_nm.words.contains("1..32 copper layers")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == before_nomask
 
         // 5. SetRigidFlexEnabled(true) refuses when new construction or non-default rules coexist with disabled_structure
         let conflict = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"new_s","name":"new_s","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[],"disabled_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}}"#
