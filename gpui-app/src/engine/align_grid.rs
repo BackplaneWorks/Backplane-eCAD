@@ -563,6 +563,83 @@ pub(crate) fn plan_schematic_align(
         }
     }
 
+    // Stage 1d: Verify moved wires/buses do not disconnect stationary connection points
+    // (unselected symbol pins, unselected sheet pins, locked labels, or selected pins on interiors).
+    for (wire_id, orig_wire) in all_items {
+        if !matches!(orig_wire.key(), "wire" | "bus") {
+            continue;
+        }
+        let old_pts = pts_of(orig_wire);
+        if old_pts.len() != 2 {
+            continue;
+        }
+        let old_seg = [old_pts[0], old_pts[1]];
+        let new_seg = final_wires.get(wire_id).copied().unwrap_or(old_seg);
+        if !moved_by(old_seg[0], new_seg[0]) && !moved_by(old_seg[1], new_seg[1]) {
+            continue;
+        }
+        for (other_id, other) in all_items {
+            match other.key() {
+                "symbol" => {
+                    if let Some(pins) = pins_by_symbol.get(other_id) {
+                        for &pin in pins {
+                            if point_on_seg(pin, old_seg) {
+                                let new_pin = if selected_set.contains(other_id) {
+                                    point_targets.get(&nm_key(pin)).copied().unwrap_or(pin)
+                                } else {
+                                    pin
+                                };
+                                if !point_on_seg(new_pin, new_seg) {
+                                    return Err(
+                                        "Align Items to Grid: moved wire would disconnect a symbol pin"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                "sheet" => {
+                    for pin in other.all("pin") {
+                        let Some(pin_at) = pin.xy("at") else { continue };
+                        if point_on_seg(pin_at, old_seg) {
+                            let new_pin = if selected_set.contains(other_id) {
+                                point_targets.get(&nm_key(pin_at)).copied().unwrap_or(pin_at)
+                            } else {
+                                pin_at
+                            };
+                            if !point_on_seg(new_pin, new_seg) {
+                                return Err(
+                                    "Align Items to Grid: moved wire would disconnect a sheet pin"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                "label" | "global_label" | "hierarchical_label" => {
+                    if other.get("locked").is_some_and(|l| l.arg(0) != "no")
+                        && let Some(at) = other.xy("at")
+                        && point_on_seg(at, old_seg)
+                    {
+                        let new_at = if selected_set.contains(other_id) {
+                            point_targets.get(&nm_key(at)).copied().unwrap_or(at)
+                        } else {
+                            at
+                        };
+                        if !point_on_seg(new_at, new_seg) {
+                            return Err(
+                                "Align Items to Grid: moved wire would disconnect a locked label"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Stage 2: Follow unselected labels (endpoint or interior of any moved wire/bus),
     // junctions, and no-connects (KiCad sch_move_tool.cpp:3122-3148).
     if !moved_points.is_empty() || !moved_wires.is_empty() {
@@ -874,6 +951,45 @@ mod tests {
             let wire = put.iter().find(|n| n.key() == "wire").unwrap();
             assert_eq!(be.xy("at"), Some([0.0, 2.0]));
             assert_eq!(pts_of(wire), vec![[1.0, 3.0], [4.0, 3.0]]);
+        }
+    }
+
+    #[test]
+    fn moved_wire_refuses_to_disconnect_stationary_symbol_pin_sheet_pin_or_locked_label() {
+        let wire = parse(r#"(wire (pts (xy 1.2 0.2) (xy 5 0.2)) (uuid "w1"))"#).unwrap();
+
+        // 1. Unselected symbol pin at (1.2, 0.2).
+        let sym_items = vec![
+            (1, wire.clone()),
+            (2, parse(r#"(symbol (lib_id "Device:R") (at 1.2 0.2 0) (uuid "s1"))"#).unwrap()),
+        ];
+        let mut pins = HashMap::new();
+        pins.insert(2, vec![[1.2, 0.2]]);
+        assert!(plan_schematic_align(&sym_items, &pins, &[1], 1.0, [0.0, 0.0]).is_err());
+        // Selecting both symbol + wire moves both to (1, 0) cleanly.
+        assert!(plan_schematic_align(&sym_items, &pins, &[1, 2], 1.0, [0.0, 0.0]).is_ok());
+
+        // 2. Unselected sheet pin at (1.2, 0.2).
+        let sheet_items = vec![
+            (1, wire.clone()),
+            (
+                2,
+                parse(
+                    r#"(sheet (at 0 0) (size 1.2 5) (uuid "sh1")
+                        (pin "P" input (at 1.2 0.2 0) (uuid "p1")))"#,
+                )
+                .unwrap(),
+            ),
+        ];
+        assert!(plan_schematic_align(&sheet_items, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
+
+        // 3. Locked label at (1.2, 0.2) (endpoint) or (3, 0.2) (interior).
+        for at in ["1.2 0.2", "3 0.2"] {
+            let lbl_items = vec![
+                (1, wire.clone()),
+                (2, parse(&format!(r#"(label "SIG" (at {at} 0) (locked yes) (uuid "l1"))"#)).unwrap()),
+            ];
+            assert!(plan_schematic_align(&lbl_items, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
         }
     }
 }
