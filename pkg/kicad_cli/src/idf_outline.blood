@@ -50,14 +50,21 @@ priv fn segments_of(b: pcbnew.board.Board, id: u64, ox: i64, oy: i64, mut out: V
             return
         }
         .Arc => {
-            let mid = sh.stored_mid ?? it.mid
-            let .Some(pair) = pcbnew.geom.arc_center(it.at, mid, it.end) else { return }
-            if pair.0 == it.at { return }
-            // KiCad keeps an arc's ends the way its angles grow, and works out the second from the first.
-            let (first, last) = if pcbnew.parts.loaded_arc(it.at, mid, it.end).0 == it.at { (it.at, it.end) } else { (it.end, it.at) }
-            let turn = -pcbnew.geom.arc_sweep(first, mid, last, pair.0) * 180.0 / PI
+            let (center, first, turn) = if sh.legacy_center is .Some(c) {
+                // SetArcAngleAndEnd already ordered the ends. CalcArcAngles
+                // measures their bearings about the original integer centre.
+                let sweep = pcbnew.geom.angle_of(c, it.end) - pcbnew.geom.angle_of(c, it.at)
+                if sweep <= 0.0 { sweep += 2.0 * PI }
+                (c, it.at, -sweep * 180.0 / PI)
+            } else {
+                let mid = sh.stored_mid ?? it.mid
+                let .Some(pair) = pcbnew.geom.arc_center(it.at, mid, it.end) else { return }
+                let (a, z) = if pcbnew.parts.loaded_arc(it.at, mid, it.end).0 == it.at { (it.at, it.end) } else { (it.end, it.at) }
+                (pair.0, a, -pcbnew.geom.arc_sweep(a, mid, z, pair.0) * 180.0 / PI)
+            }
+            if center == first { return }
             if std.f64.abs(turn) < LEAST_TURN { return }
-            let (cx, cy) = (mm_of(pair.0.x) - mm_of(ox), mm_of(oy) - mm_of(pair.0.y))
+            let (cx, cy) = (mm_of(center.x) - mm_of(ox), mm_of(oy) - mm_of(center.y))
             let (ax, ay) = (mm_of(first.x) - mm_of(ox), mm_of(oy) - mm_of(first.y))
             let r = std.f64.sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy))
             let from = degrees_to(cx, cy, ax, ay)
@@ -228,4 +235,17 @@ test "IDF outlines: the leftmost first, arcs and round cut-outs kept, the board 
     let text = out.into_str_lossy()
     assert text.contains("180.000\n") && !text.contains("-180.000\n")
     assert text.contains("1 5.00000 -5.00000 0\n1 4.00000 -5.00000 360\n")
+}
+
+test "IDF uses the original centres of angle-defined outline arcs" {
+    // issue8909: refitting through an integer middle moves the exported tips.
+    let src = r#"(kicad_pcb (version 20210807) (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+        (gr_arc (start 87.249 31.750001) (end 93.600269 31.75) (angle 91.14576302) (layer "Edge.Cuts") (width 0.1))
+        (gr_arc (start 74.548999 31.748731) (end 74.549 38.1) (angle 91.14576302) (layer "Edge.Cuts") (width 0.1)))"#
+    let b = pcbnew.board.parse(src)?
+    let lines: Vec<Seg> = []
+    for i in 0..b.items.len() { segments_of(b, i, 142875000, 44449365, mut lines) }
+    assert lines.len() == 2
+    assert std.f64.abs(lines[0].by - 6.34936487325) < 0.00000001
+    assert std.f64.abs(lines[1].by - 12.8276229199) < 0.00000001
 }

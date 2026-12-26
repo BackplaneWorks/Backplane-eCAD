@@ -307,6 +307,8 @@ pub struct Shape {
     pub bezier: u64 = NONE
     /// The middle of an arc as the file has it. KiCad outlines the arc through it, whichever way it sweeps.
     pub stored_mid: Option<pcbnew.geom.P> = .None
+    /// Angle-defined arcs have an explicit centre. Their rounded middle cannot reproduce it exactly.
+    pub legacy_center: Option<pcbnew.geom.P> = .None
     /// Where a rounded rectangle off the axes starts. Its outline starts elsewhere.
     pub corner: Option<pcbnew.geom.P> = .None
     /// The file names no net, not even the empty one.
@@ -1990,7 +1992,7 @@ priv fn draw(mut b: Board, d: Doc, i: u64, f: Frame, width: i64, fill: bool) -> 
             // Do not fit another circle through a rounded middle point.
             let q = pcbnew.geom.arc_from_center(a, start, end)
             let _ = b.geo.arc(start, q[1], q[2], r)
-            return (Shape { form: .Arc }, start, end, q[1])
+            return (Shape { form: .Arc, legacy_center: .Some(a) }, start, end, q[1])
         }
         if f.bent() {
             let p = point(d, kid(d, i, "start"))
