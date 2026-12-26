@@ -786,6 +786,12 @@ fn speaks<T: PartialEq>(id: T, main: T, of: T, open: bool) -> bool {
     if open { id == of } else { id == main }
 }
 
+/// Whether a host that asks for `asked` means this board. It goes by its path or its name, and nothing means any.
+fn meant(asked: &Path, board: &Path) -> bool {
+    asked.as_os_str().is_empty() || asked == board || board.file_name() == Some(asked.as_os_str())
+        || asked.is_absolute() && asked.canonicalize().is_ok_and(|a| board.canonicalize().is_ok_and(|b| a == b))
+}
+
 type Chosen = (Vec<String>, Vec<String>);
 impl KicadBloodPane {
     /// The board's text as it is now, and when `chosen` the uuids and nets of what is selected.
@@ -857,21 +863,19 @@ impl KicadBloodPane {
     /// file, as the engine may refuse the new settings yet. `em.changed` says that it wrote them.
     pub(super) fn em_request(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { cmd, params } = &request.command else { unreachable!() };
-        // A board goes by its path or its name. Without one all are meant.
         let board = Path::new(params["board"].as_str().unwrap_or_default());
-        let meant = |b: &Path| board.as_os_str().is_empty() || b == board || b.file_name() == Some(board.as_os_str());
-        let found: Vec<_> = self.em_sims().into_iter().filter(|v| meant(&v.read(cx).board)).collect();
+        let found: Vec<_> = self.em_sims().into_iter().filter(|v| meant(board, &v.read(cx).board)).collect();
         match cmd.as_str() {
             "em.show" => {
-                let Some(place) = self.pane_with(EditorMode::Pcb, cx) else { return request.reply_err("No board is open") };
+                let Some(place) = self.pane_of(board, cx) else { return request.reply_err("The board is not open") };
                 if let Some(peer) = place {
                     return window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.em_show(request, window, cx)));
                 }
                 self.em_show(request, window, cx);
             }
             "em.idle" if found.iter().any(|v| v.read(cx).is_running()) => request.reply_err("Settings require a saved board and an idle simulator"),
-            // A form would put the old settings back, and an edit on its way to the file would write over them.
-            "em.idle" if found.iter().any(|v| { let v = v.read(cx); v.form.is_some() || v.run_next || v.save_next }) => request.reply_err(actions::OCCUPIED),
+            // A form would put the old settings back, and an edit that is not in the file yet would be lost or write over them.
+            "em.idle" if found.iter().any(|v| { let v = v.read(cx); v.form.is_some() || v.run_next || v.save_next || v.unsaved }) => request.reply_err(actions::OCCUPIED),
             "em.changed" => {
                 request.reply_ok(json!({}));
                 cx.defer(move |cx| for v in &found {
@@ -883,6 +887,13 @@ impl KicadBloodPane {
                 request.reply_ok(json!({}));
             }
         }
+    }
+    /// As `pane_with`, among the panes that have the board a host asks for.
+    fn pane_of(&self, asked: &Path, cx: &App) -> Option<Option<Entity<Self>>> {
+        let active = self.group.active.get();
+        let rank = |pane: &Self| pane.sheets.get(&EditorMode::Pcb).is_some_and(|s| meant(asked, s.doc.path())).then(|| (pane.mode() == EditorMode::Pcb, pane.id() == active));
+        let peers = self.other_panes().into_iter().filter_map(|p| Some((rank(p.read(cx))?, Some(p))));
+        rank(self).map(|r| (r, None)).into_iter().chain(peers).max_by_key(|(r, _)| *r).map(|(_, p)| p)
     }
     fn em_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode() != EditorMode::Pcb { self.enter(EditorMode::Pcb, cx) }
@@ -956,6 +967,19 @@ mod tests {
         assert_eq!((&here["ports"], &here["solver"]["freq_points"]), (&json!([]), &json!(51)));
         take_over(&mut here, &old, &json!({"ports": [{"id": 2}]}));
         assert_eq!(here["ports"], json!([{"id": 2}]));
+    }
+
+    #[test]
+    fn a_host_means_one_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.kicad_pcb", "b.kicad_pcb"].map(|n| dir.path().join(n));
+        for f in [&a, &b] { std::fs::write(f, "").unwrap() }
+        let which = |asked: &Path| [&a, &b].map(|board| meant(asked, board));
+        assert_eq!(which(Path::new("")), [true, true]);
+        for asked in [b.clone(), "b.kicad_pcb".into(), dir.path().join(".").join("..").join(dir.path().file_name().unwrap()).join("b.kicad_pcb")] {
+            assert_eq!(which(&asked), [false, true], "{}", asked.display());
+        }
+        assert_eq!(which(&dir.path().join("c.kicad_pcb")), [false, false]);
     }
 
     #[test]
