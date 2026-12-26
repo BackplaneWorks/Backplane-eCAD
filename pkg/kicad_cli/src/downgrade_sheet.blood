@@ -10,7 +10,7 @@ struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
 struct Spot { ids: str, page: str, leaf: u64, file: str = "" }
 
-struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false }
+struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false, fonts: bool = false, places: Option<kicad_plot.FontPlaces> = .None }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -283,11 +283,14 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
         match x.head() {
             "version" => out.push(node("version", target.sheet)),
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
-            "embedded_files" => {}
+            "embedded_files" | "embedded_fonts" => {}
             "paper" => out.push(if w.v9 { short_paper(x) } else { w.plain(x, "kicad_sch", false) }),
             "group" => if !w.v9 { out.push(w.plain(x, "kicad_sch", false)) },
             "lib_symbols" => {
-                out.push(w.plain(x, "kicad_sch", true))
+                let all: Vec<kicad_sexpr.Tree> = []
+                let made = w.plain(x, "kicad_sch", true)
+                for y in made.parts() { all.push(if y.find("embedded_files") is .Some(f) { y.with("embedded_files", w.old_files(f, old_sums(y)?)) } else { y.clone() }) }
+                out.push(.List(move all))
                 if !w.v9 { continue }
                 for name in names { out.push(.List([kicad_sexpr.atom("bus_alias"), kicad_sexpr.quoted(name), kicad_sexpr.strings("members", aliases.lookup(name) ?? [])])) }
             }
@@ -308,8 +311,8 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
             _ => out.push(w.plain(x, "kicad_sch", false)),
         }
     }
-    if root { out.push(node("embedded_fonts", "no")) }
-    if t.find("embedded_files") is .Some(x) { out.push(w.old_files(x, old_sums(t)?)) }
+    if root { out.push(node("embedded_fonts", t.value("embedded_fonts", 0))) }
+    if root && t.find("embedded_files") is .Some(x) { out.push(w.old_files(x, old_sums(t)?)) }
     let done: kicad_sexpr.Tree = .List(move out)
     done.pretty()
 }
@@ -340,9 +343,12 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         if newer_text(src, v9) { h.newer = true }
         let whole = h.given.lookup(path) ?? own_sheet(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") })
         for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
+        // The sheet read last decides for the whole design.
+        if whole.find("embedded_fonts") is .Some(x) { h.fonts = x.arg(0) == "yes" }
         let early: Map<str, u64> = Map.new()
-        src = early_sheet(whole.without(["net_chain"]), v9, h.omit, h.usual, mut early)?.pretty()
+        src = early_sheet(whole.without(["net_chain", "embedded_fonts"]), v9, h.omit, h.usual, mut early)?.pretty()
         let new = kicad_cli.upgrade.upgrade_schematic(src, h.project, aliases, false, "", h.table)?
+        if kicad_cli.upgrade.wants_fonts(new) { new = kicad_cli.upgrade.symbol_fonts(new, h.places)? }
         let now = kicad_sexpr.tree(new) catch { _ => fail refuse("a file that cannot be read") }
         h.leaves.push(Leaf { rel: if path.starts_with(h.folder) { path[h.folder.len()..path.len()].clone() } else { "" }, path: path.clone(), tree: move now, early: move early })
     }
@@ -640,6 +646,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     }
     let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
     h.table = project.defined
+    h.places = a.at.places.clone()
     h.load(path, "", "1", aliases, v9)?
     if h.spots.is_empty() || !h.closed.is_empty() { return h.unread() }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
@@ -728,6 +735,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let order: Vec<str> = []
     for i in 0..h.spots.len() { known.insert(h.spots[i].ids.clone(), true); order.push(page_key(h.spots[i].page, i)) }
     order.sort()
+    let sheets: Vec<kicad_sexpr.Tree> = []
+    for l in h.leaves { sheets.push(l.tree.clone()) }
+    h.leaves[0].tree = kicad_cli.upgrade.sheets_packed(sheets, h.fonts, h.places)?
     for i in 0..h.leaves.len() {
         let here = ""
         for k in order {

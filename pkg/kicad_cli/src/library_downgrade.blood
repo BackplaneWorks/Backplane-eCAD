@@ -22,7 +22,7 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
         counts.insert(x.arg(0), move n)
     }
     let ready: kicad_sexpr.Tree = .List(move bare)
-    let whole = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(ready.pretty())?) catch { _ => fail refuse("a file that cannot be read") }
+    let whole = kicad_sexpr.tree(kicad_cli.upgrade.symbol_fonts(kicad_cli.upgrade.upgrade_symbols(ready.pretty())?, at.places)?) catch { _ => fail refuse("a file that cannot be read") }
     let rows: Map<str, Vec<Loss>> = Map.new()
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     let w = Lower { v9: v9, omit: omit, roots: [], project: "", here: "", known: Map.new() }

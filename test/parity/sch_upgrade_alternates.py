@@ -48,6 +48,7 @@ ENDDEF
 """
 FONTS = LIB.replace("(embedded_fonts no)", "(embedded_fonts yes)")
 FILES = LIB.replace("(embedded_fonts no)", '(embedded_fonts no) (embedded_files (file (name "a.txt") (type other) (data |KLUv/SAFKQAAaGVsbG8=|) (checksum "AAAA")))')
+SOUND = FILES.replace("AAAA", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
 
 def box(text, at="0 0 0", size="5 -2", more="", private=""):
     return f'(text_box {private} "{text}" (at {at}) (size {size}) (margins 1 1 1 1) (stroke (width 0) (type default)) (fill (type none)) (effects (font (size 1.27 1.27))) {more})'
@@ -92,6 +93,7 @@ CASES = {
     "relative path": (SHEET, table(row(uri="x.kicad_sym")), "", {"x.kicad_sym": LIB}, True),
     "embedded fonts": (SHEET, table(row()), "", {"x.kicad_sym": FONTS}, True),
     "embedded file": (SHEET, table(row()), "", {"x.kicad_sym": FILES}, True),
+    "sound embedded file": (SHEET, table(row()), "", {"x.kicad_sym": SOUND}, True),
     "older sheet": (SHEET.replace("20260722", "20260306"), table(row()), "", {"x.kicad_sym": LIB}, True),
     "older sheet, older library": (SHEET.replace("20260722", "20260306"), table(row()), "", {"x.kicad_sym": OLD}, True),
     "folder library, another file damaged": (SHEET, table(row(uri="${KIPRJMOD}/x.kicad_symdir")), "", {"x.kicad_symdir/R_ALT.kicad_sym": LIB, "x.kicad_symdir/B.kicad_sym": named("B")[:700]}, True),

@@ -27,7 +27,6 @@ priv fn alternates_for(path: str, src: str, home: eeschema.erc.LibraryHome) -> M
             let name = id[at + 1..id.len()].clone().replace("{slash}", "/")
             let spot = eeschema.symbol_format.find(entries, name) ?? continue
             let t = eeschema.symbol_format.flat(entries, spot) ?? continue
-            if t.find("embedded_files").is_some() { fail NoUpgrade { what: "a variant with a library symbol that holds files" } }
             found.insert(id.clone(), eeschema.symbol_format.named(t, id, id[at + 1..id.len()].clone()))
         }
     }

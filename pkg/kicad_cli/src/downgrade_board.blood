@@ -904,6 +904,11 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     let filled: Option<str> = if src.contains("(stackup_table") { kicad_plot.refreshed_charts(src, "", project) catch { kicad_plot.Unsupported { what } => fail refuse(what) } } else { .None }
     let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9)?
     if kicad_cli.upgrade.wants_letters(src) { if at.places is .Some(places) { if kicad_cli.upgrade.letters_anew(now.tree, project, at.path, places, .Some(at.world.clone()), at.hash, at.asks) is .Some(t) { now.tree = move t } } }
+    if kicad_cli.upgrade.wants_fonts(src) {
+        if at.library {
+            if now.tree.find("footprint") is .Some(f) { now.tree = now.tree.with("footprint", kicad_cli.upgrade.footprint_packed(f, at.places)?) }
+        } else { now.tree = kicad_cli.upgrade.board_packed(now.tree, at.places)? }
+    }
     let hollow = false
     if v9 && src.contains("(embedded_files") {
         // KiCad 9 cannot read a file without contents, so KiCad stops there.

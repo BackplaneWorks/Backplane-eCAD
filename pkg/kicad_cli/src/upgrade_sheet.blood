@@ -24,7 +24,7 @@ const VARIANT_BOM_RIGHT: str = "20260306"
 priv fn sheet_order(parent: str, head: str) -> Option<str> {
     .Some(match head {
         "symbol" => match parent {
-            "lib_symbols" => "extends power body_styles pin_numbers pin_names exclude_from_sim in_bom on_board in_pos_files duplicate_pin_numbers_are_jumpers jumper_pin_groups property associated_footprints pin_maps symbol embedded_fonts",
+            "lib_symbols" => "extends power body_styles pin_numbers pin_names exclude_from_sim in_bom on_board in_pos_files duplicate_pin_numbers_are_jumpers jumper_pin_groups property associated_footprints pin_maps symbol embedded_fonts embedded_files",
             "part" => "unit_name drawings",
             _ => "lib_name lib_id at mirror unit body_style exclude_from_sim in_bom on_board in_pos_files dnp pin_map_override passthrough fields_autoplaced uuid property pin instances custom_property",
         },
@@ -131,6 +131,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     let head = t.head()
     let items = t.items()
     if head == "jumper_pin_groups" { return t.clone() }
+    if head == "embedded_files" { return sound_files(t)? }
     if head == "data" {
         if items.len() < 2 || items[1].raw().starts_with("\"") { return t.clone() }
         // Pictures were written without quotes.
@@ -146,7 +147,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         let x = items[i]
         if x is .Atom(word) {
             if word == "hide" || ((word == "bold" || word == "italic") && head == "font") || (word == "fields_autoplaced" || word == "locked") && head != "members" {
-                if word == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
+                if word == "fields_autoplaced" && (head == "label" || head == "hierarchical_label" || head == "netclass_flag") && t.find("property") is .None { continue }
                 children.push(flag(word)); continue }
             if head == "uuid" || head == "project" || head == "path" || head == "page" { words.push(quoted_atom(x)); continue }
             words.push(kicad_sexpr.atom(match head { "color" | "line_spacing" | "scale" => without_zeros(word), "at" | "xy" | "start" | "mid" | "end" | "center" => if word.contains(".") { from_steps(steps(word)) } else { tidy(word) }, _ => tidy(word) }))
@@ -180,7 +181,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         // KiCad reads a polyline of two points as a line, which has no fill. An importer makes such shapes, and they stay.
         if name == "fill" && !on.fresh && head == "polyline" && parent == "kicad_sch" { if t.find("pts") is .Some(p) { if p.parts().len() == 3 { continue } } }
         if name == "lib_name" && !on.fresh && head == "symbol" && x.arg(0).replace("{slash}", "/") == t.value("lib_id", 0).replace("{slash}", "/") { continue }
-        if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
+        if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label" || head == "netclass_flag") && t.find("property") is .None { continue }
         if (name == "fields_autoplaced" || name == "hide") && x.parts().len() == 1 { children.push(flag(name)); continue }
         if name == "at" && head == "text" && parent == "kicad_sch" && !on.fresh && (number(x.arg(2)) == 180.0 || number(x.arg(2)) == 270.0) {
             // Texts read from the left or from below.
@@ -880,11 +881,12 @@ pub fn sheet_losses_at(path: str, src: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// The schematic `src`, which lies at `path`, in KiCad's newest format. With `lossy` what KiCad loses is lost.
-pub fn upgrade_schematic_at(path: str, src: str, home: eeschema.erc.LibraryHome, lossy: bool = false) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+pub fn upgrade_schematic_at(path: str, src: str, home: eeschema.erc.LibraryHome, places: kicad_plot.FontPlaces, lossy: bool = false) -> str needs { std.sys.Fs } fails { NoUpgrade } {
     let stem = path[0..path.len() - 10]
     let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
     let (aliases, table) = aliases_beside(path, src)
-    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", table, lossy, .Some(alternates_for(path, src, home)?))?
+    let text = upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", table, lossy, .Some(alternates_for(path, src, home)?))?
+    symbol_fonts(text, .Some(places.clone()))?
 }
 
 /// A bus alias with its overbars as they are written now.

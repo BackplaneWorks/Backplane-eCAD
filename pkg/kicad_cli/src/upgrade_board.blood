@@ -1728,9 +1728,17 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+/// The board file `src` as KiCad saves it, with the fonts it carries. See `redrawn_board`.
+pub fn upgrade_board_at(src: str, path: str, stored: bool = false) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
+    let text = redrawn_board(src, path, stored)?
+    if !wants_fonts(text) { return text }
+    let t = kicad_sexpr.tree(text) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+    all_copper(board_packed(t, .Some(kicad_cli.plot.places_here()))?.pretty())
+}
+
 /// File upgrades can also resolve the project's drills and outline fonts. An import keeps the charts,
 /// tables and end pads of net chains as they are `stored`.
-pub fn upgrade_board_at(src: str, path: str, stored: bool = false) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
+priv fn redrawn_board(src: str, path: str, stored: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
     let tables = src.contains("(drill_chart") || src.contains("(stackup_table")
     if !tables && !stored && !src.contains("(render_cache") && !src.contains("(padstack") { return upgrade_board(src)? }
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }

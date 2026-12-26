@@ -1,0 +1,57 @@
+/// The font files KiCad draws texts with, for the commands that pack them into a design.
+namespace kicad_plot
+
+/// A font file: its name without the folder, its contents, and whether its maker lets others pack it into a file to edit.
+pub struct PackedFont { pub name: str, pub data: Vec<u8>, pub open: bool }
+
+/// The fonts of this computer and those a design carries.
+pub struct FontShelf { book: Vec<FontBook> }
+
+/// `held` are the font files of a design, by name. Nothing on a computer whose font rules are not understood.
+pub fn font_shelf(places: FontPlaces, held: [(str, Vec<u8>)]) -> Option<FontShelf> needs { std.sys.Fs } {
+    let .Some(b) = open_font_book(places) else { return .None }
+    for one in held { b.add(one.0, one.1) }
+    .Some(FontShelf { book: [move b] })
+}
+
+/// The file KiCad takes for `family`, which is another font's where this one is not there.
+pub fn FontShelf.file(mut s: FontShelf, family: str, bold: bool, italic: bool) -> Option<PackedFont> needs { std.sys.Fs } {
+    let .Some(p) = s.book[0].pick(family, bold, italic) else { return .None }
+    let data = if p.held.is_empty() { std.sys.Fs.read(p.path) catch { _ => return .None } } else { p.held.clone() }
+    let from = p.path.rfind("/") catch { _ => return .Some(PackedFont { name: p.path.clone(), open: may_pack(data, p.index), data: move data }) }
+    .Some(PackedFont { name: p.path[from + 1..p.path.len()].clone(), open: may_pack(data, p.index), data: move data })
+}
+
+/// Whether text in `family` is drawn with a font file, and not with KiCad's own strokes.
+pub fn is_outline(family: str) -> bool { !family.is_empty() && !family.starts_with(STROKE_NAME) }
+
+/// KiCad packs a font that may be installed or edited. One that does not say, or allows its bitmaps only, stays out.
+fn may_pack(d: [u8], index: u64) -> bool {
+    let start: u64 = 0
+    if be32(d, 0) == 0x74746366 { start = be32(d, 12 + 4 * (index % 65536)) }
+    for i in 0..be16(d, start + 4) {
+        let row = start + 12 + 16 * i
+        if be32(d, row) != 0x4F532F32 { continue }
+        let at = be32(d, row + 8)
+        if at + 10 > d.len() { return false }
+        let word = be16(d, at + 8)
+        return word & 0x200 == 0 && (word & 15 == 0 || word & 8 != 0)
+    }
+    false
+}
+
+test "a font is packed when its OS/2 table allows it" {
+    let font = sample_font(0)
+    assert may_pack(font, 0) && may_pack(sample_font(8), 0) && may_pack(sample_font(0x100), 0) && may_pack(sample_font(12), 0)
+    assert !may_pack(sample_font(2), 0) && !may_pack(sample_font(4), 0) && !may_pack(sample_font(0x200), 0) && !may_pack(sample_font(0x208), 0)
+    assert !may_pack([], 0) && !may_pack(font[0..30], 0)
+    assert is_outline("Arial") && !is_outline("") && !is_outline("KiCad Font")
+}
+
+// A font of an OS/2 table alone, with `kind` as its permission.
+priv fn sample_font(kind: u64) -> Vec<u8> {
+    let d: Vec<u8> = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x4F, 0x53, 0x2F, 0x32, 0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]
+    d.push((kind / 256).to_u8())
+    d.push((kind % 256).to_u8())
+    d
+}

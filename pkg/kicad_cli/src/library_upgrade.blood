@@ -157,7 +157,7 @@ pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, s
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
     let lost = library_losses(src)
     if !lost.is_empty() && !lossy { say_losses("sym upgrade", input, lost, true); return 2 }
-    let text = upgrade_symbols(src, lossy)?
+    let text = symbol_fonts(upgrade_symbols(src, lossy)?, .Some(kicad_cli.plot.places_here()))?
     if !lost.is_empty() { say_losses("sym upgrade", input, lost, false) }
     if out_is_dir {
         let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
@@ -246,7 +246,7 @@ pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
 }
 
 /// `fp upgrade [-o OUTPUT] [--force] LIBRARY.pretty`. Every footprint is converted before the first is written.
-pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { NoUpgrade } {
+pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     while input.len() > 1 && input.ends_with("/") { input = input[0..input.len() - 1].clone() }
     if output.is_empty() && !holds_footprints(input) { return needs_output() }
@@ -263,7 +263,12 @@ pub fn run_footprints(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         let src = std.sys.Fs.read_text("$input/$n") catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
         let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
         if whole.value("version", 0) < BOARD_FORMAT { old = true }
-        made.push((n.clone(), upgrade_footprint(src, n[0..n.len() - 10])?))
+        let text = upgrade_footprint(src, n[0..n.len() - 10])?
+        if wants_fonts(text) {
+            let lib = kicad_sexpr.tree(text) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
+            if lib.find("footprint") is .Some(f) { text = all_copper(lib.with("footprint", footprint_packed(f, .Some(kicad_cli.plot.places_here()))?).pretty()) }
+        }
+        made.push((n.clone(), text))
     }
     if made.is_empty() { fail NoUpgrade { what: "library without footprints" } }
     if !old { std.sys.Stdio.eprintln("Footprint library was not updated"); return 0 }
