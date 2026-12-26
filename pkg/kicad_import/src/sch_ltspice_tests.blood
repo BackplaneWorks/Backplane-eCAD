@@ -200,3 +200,20 @@ test "LTspice simulation windows retain hidden field formatting and instance ove
         assert found==2
     }
 }
+
+test "LTspice V PWL FILE= converts data file to ngspice and rewrites symbol fields" {
+    provide { std.sys.MemFs() } {
+        let vsym = "Version 4\nSymbolType CELL\nPIN 0 16 NONE 0\nPINATTR PinName +\nPINATTR SpiceOrder 1\nPIN 0 96 NONE 0\nPINATTR PinName -\nPINATTR SpiceOrder 2\nSYMATTR Prefix V\n"
+        std.sys.Fs.write("/voltage.asy", std.bytes.of_str(vsym))?
+        std.sys.Fs.write("/My Data.TXT", std.bytes.of_str("* comment\n0 0\n+100n 0\n300n 1\n1.5u 5\n"))?
+        let root = "Version 4\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value PWL FILE=\"/My Data.TXT\"\nSYMATTR Value2 extra\n"
+        let d = read_ltspice(std.bytes.of_str(root), "", "root")?
+        let t = d.sheets[0].items[2]
+        assert lt_prop(t, "Value") == "pwl_file file=\\\"/my_data_ngspice.txt\\\" timerelative=1"
+        assert lt_prop(t, "Sim.Device") == "SPICE"
+        assert lt_prop(t, "Sim.Params") == "type=\"X\" model=\"$${VALUE}\" "
+        assert lt_prop(t, "Value2").is_empty()
+        let conv = std.sys.Fs.read_text("/my_data_ngspice.txt")?
+        assert conv == "# comment\n0\t0\n100e-9\t0\n200e-9\t1\n1.2e-6\t5\n\n"
+    }
+}
