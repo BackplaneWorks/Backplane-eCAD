@@ -161,7 +161,9 @@ def compare_merge(blood_cli, kicad_cli, pcb, sch):
 
 
 def check_altium_roots(cli, qa):
-    """Blood extension. KiCad 17.4 itself refuses the second schematic."""
+    """KiCad's command line refuses the second schematic; the answers are those of its editor (sch_altium_project_cases.py).
+
+    Children read before their parent leave the list of roots, and the last root takes the first one's place."""
     data = Path(qa).resolve()
     sch = data / "eeschema/plugins/altium"
     ticket = sch / "ticket1303"
@@ -169,7 +171,8 @@ def check_altium_roots(cli, qa):
     board = data / "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc"
     overview = ticket / "overview.SchDoc"
     children = [ticket / "pagea.SchDoc", ticket / "pageb.SchDoc"]
-    for inputs in ([overview, cover], [board, *children, overview, cover], [overview, cover, *children, board]):
+    for first, inputs in enumerate(([overview, cover], [board, *children, overview, cover], [overview, cover, *children, board])):
+        early = first == 1
         with tempfile.TemporaryDirectory(prefix="altium_roots_") as td:
             out = Path(td)
             # Split the foreign source files as a PrjPcb can. The overview
@@ -189,12 +192,13 @@ def check_altium_roots(cli, qa):
             assert result.returncode == 0, (inputs, result.stdout, result.stderr)
             project = json.loads((out / "demo.kicad_pro").read_text())
             roots = project["schematic"]["top_level_sheets"]
-            assert [r["filename"] for r in roots] == ["demo.kicad_sch", "1_cover.kicad_sch"], roots
-            assert [r["name"] for r in roots] == ["overview", "1_cover"], roots
+            assert [r["filename"] for r in roots] == ["demo.kicad_sch", "overview.kicad_sch" if early else "1_cover.kicad_sch"], roots
+            assert [r["name"] for r in roots] == (["1_cover", "overview"] if early else ["overview", "1_cover"]), roots
             sheets = dict(project["sheets"])
             # Independent 17.4 imports write two files for overview (stacked
             # pages A+B) and eight for cover (seven child sheet references).
-            expected = {"demo", "pagea", "1_cover", "2_cubesat_bus", "3_mpcie", "4_mcu",
+            pages = "pagea_1" if early else "pagea"
+            expected = {"demo", pages, "overview" if early else "1_cover", "2_cubesat_bus", "3_mpcie", "4_mcu",
                         "5_rf_path", "6_power", "7_power_prot_mon", "8_ports"}
             assert len(sheets) == len(project["sheets"]) == len(expected), sheets
             assert {f.stem for f in out.glob("*.kicad_sch")} == expected
@@ -207,9 +211,9 @@ def check_altium_roots(cli, qa):
             for root in roots:
                 assert sheets[root["uuid"]] == root["name"]
                 assert root["uuid"] in (out / root["filename"]).read_text()
-            child = (out / "pagea.kicad_sch").read_text()
+            child = (out / f"{pages}.kicad_sch").read_text()
             assert "ONLY_A" in child and "ONLY_B" in child
-            assert "pagea.kicad_sch" in (out / "demo.kicad_sch").read_text()
+            assert f"{pages}.kicad_sch" in (out / ("overview.kicad_sch" if early else "demo.kicad_sch")).read_text()
             assert bool(project["boards"]) == (board in inputs) == (out / "demo.kicad_pcb").is_file()
 
 
