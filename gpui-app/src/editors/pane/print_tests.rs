@@ -4,7 +4,7 @@ use core::prelude::v1::test;
 
 fn printing(board: bool, parts: &[(&str, bool)]) -> Printing {
     let parts = parts.iter().map(|(n, on)| (n.to_string(), format!("sheet {n}"), *on)).collect();
-    Printing { board, path: "/x/a.kicad_pcb".into(), files: vec!["/x/a.kicad_sch".into(), "/x/b.kicad_sch".into()], themes: themes(None), parts, shown: vec!["F.Cu".into()], copper: vec!["F.Cu".into(), "B.Cu".into()], wide: true, own_scale: TextBox::line("2,5".into()), printers: None, busy: false, note: String::new(), scroll: ScrollHandle::new() }
+    Printing { board, path: "/x/a.kicad_pcb".into(), files: vec!["/x/a.kicad_sch".into(), "/x/b.kicad_sch".into()], themes: themes_in(None, None), parts, shown: vec!["F.Cu".into()], copper: vec!["F.Cu".into(), "B.Cu".into()], wide: true, own_scale: TextBox::line("2,5".into()), printers: None, busy: false, note: String::new(), scroll: ScrollHandle::new() }
 }
 fn words(job: &Job) -> String {
     job.args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")
@@ -73,10 +73,21 @@ fn colours_come_from_kicads_themes() {
     std::fs::create_dir(dir.path().join("colors")).unwrap();
     std::fs::write(dir.path().join("colors/mine.json"), r#"{"meta":{"name":"Mine"},"board":{"background":"rgb(1, 2, 3)"}}"#).unwrap();
     std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"mine"}}"#).unwrap();
-    let all = themes(Some(dir.path()));
+    let all = themes_in(Some(dir.path()), None);
     let told: Vec<_> = all.iter().map(|t| (t.key.as_str(), t.name.as_str(), t.ground.as_str())).collect();
-    assert_eq!(told, [("", "As in KiCad", "rgb(1, 2, 3)"), ("_builtin_default", "KiCad Default", GROUND), ("_builtin_classic", "KiCad Classic", "rgb(0, 0, 0)"), ("mine", "Mine", "rgb(1, 2, 3)")]);
-    assert_eq!(themes(None).len(), 3);
+    assert_eq!(
+        told,
+        [
+            ("", "As in KiCad", "rgb(1, 2, 3)"),
+            ("_builtin_default", "KiCad Default", GROUND),
+            ("_builtin_classic", "KiCad Classic", "rgb(0, 0, 0)"),
+            ("_builtin_backplane_dark", "KiCad Default (_builtin_backplane_dark)", "rgb(18, 18, 20)"),
+            ("mine", "Mine", "rgb(1, 2, 3)"),
+            ("/american-embedded-dark.json", "American Embedded Dark", "rgb(30, 30, 30)"),
+            ("/american-embedded-light.json", "American Embedded Light", "rgb(245, 245, 245)"),
+        ]
+    );
+    assert_eq!(themes_in(None, None).len(), 6);
     let p = Printing { themes: all, ..printing(true, &[("F.Cu", true)]) };
     let c = Choice { colour: true, background: true, theme: "_builtin_classic".into(), ..Choice::default() };
     let said = words(&p.job(&c, saved(BOARD)).unwrap());
@@ -84,6 +95,50 @@ fn colours_come_from_kicads_themes() {
     // On white paper without colours.
     let said = words(&p.job(&Choice { colour: false, ..c }, saved(BOARD)).unwrap());
     assert!(!said.contains("--theme") && !said.contains("--bg-color"), "{said}");
+}
+
+#[test]
+fn commented_user_plugin_and_stock_themes_resolve_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("colors")).unwrap();
+    std::fs::create_dir_all(installed.path().join("colors/org.example.pack")).unwrap();
+    // Commented user theme with BOM, line & block comments, and a string containing "//".
+    std::fs::write(
+        dir.path().join("colors/redboard.json"),
+        "\u{FEFF}// user theme\n{\n  /* metadata */\n  \"meta\": { \"name\": \"Red // Board\" },\n  \"board\": { \"background\": \"rgb(200, 10, 20)\" }\n}\n",
+    ).unwrap();
+    // Duplicate built-in name gets file key suffix; unterminated block comment is skipped.
+    std::fs::write(dir.path().join("colors/clone.json"), r#"{"meta":{"name":"KiCad Default"},"board":{"background":"rgb(9, 9, 9)"}}"#).unwrap();
+    std::fs::write(dir.path().join("colors/broken.json"), "/* unterminated {\"meta\":{\"name\":\"Broken\"}}").unwrap();
+    // Plugin theme in nested 3rdparty folder with comments.
+    let plugin_path = installed.path().join("colors/org.example.pack/ocean.json");
+    std::fs::write(&plugin_path, "// plugin\n{\"meta\":{\"name\":\"Ocean\"},\"board\":{\"background\":\"rgb(10, 20, 80)\"}}").unwrap();
+    std::fs::write(dir.path().join("pcbnew.json"), "// active theme\n{\"appearance\":{\"color_theme\":\"redboard\"}}").unwrap();
+
+    let all = themes_in(Some(dir.path()), Some(installed.path()));
+    assert_eq!(all[0].ground, "rgb(200, 10, 20)");
+    assert!(all.iter().any(|t| t.key == "redboard" && t.name == "Red // Board" && t.ground == "rgb(200, 10, 20)"));
+    assert!(all.iter().any(|t| t.key == "clone" && t.name == "KiCad Default (clone)" && t.ground == "rgb(9, 9, 9)"));
+    assert!(!all.iter().any(|t| t.key == "broken"));
+    let plugin_key = plugin_path.to_string_lossy().replace('\\', "/");
+    assert!(all.iter().any(|t| t.key == plugin_key && t.name == "Ocean" && t.ground == "rgb(10, 20, 80)"));
+
+    // "As in KiCad" supplies the commented user theme's red board background.
+    let p = Printing { themes: all, ..printing(true, &[("F.Cu", true)]) };
+    let c = Choice { colour: true, background: true, theme: String::new(), ..Choice::default() };
+    let said = words(&p.job(&c, saved(BOARD)).unwrap());
+    assert!(said.contains("--bg-color rgb(200, 10, 20)"), "{said}");
+
+    // Selecting American Embedded Light by display name in pcbnew.json resolves its background.
+    std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"American Embedded Light"}}"#).unwrap();
+    let light = themes_in(Some(dir.path()), Some(installed.path()));
+    assert_eq!(light[0].ground, "rgb(245, 245, 245)");
+
+    // Selecting a plugin theme by display name in pcbnew.json resolves its background.
+    std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"ocean"}}"#).unwrap();
+    let ocean = themes_in(Some(dir.path()), Some(installed.path()));
+    assert_eq!(ocean[0].ground, "rgb(10, 20, 80)");
 }
 #[test]
 fn copies_lie_as_the_files_do() {
