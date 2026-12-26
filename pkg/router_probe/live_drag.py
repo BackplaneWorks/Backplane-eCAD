@@ -6,7 +6,8 @@ live_drag.py curves PROBE KICAD_CLI OUT.json...                 room made by our
 
 KICAD is the folder with bin/pcbnew of the version to compare with, PROBE a build of router_probe.live_drag.main. CASES is a
 file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at odd angles too), up to 299 with other copper
-in the way, up to 399 next to a rounded corner (for `curves`), from 400 on right onto other copper. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right onto other copper,
+up to 599 onto arcs, from 600 on onto rule areas. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
 home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
@@ -183,13 +184,20 @@ def run(kicad, d, cases, router, screen):
         time.sleep(1.5)
         s.place(w[-1][0], 0, 0, W, H); s.focus(w[-1][0]); time.sleep(1)
         s.move(900, 700); s.key('home', wait=1)
-        ox, oy, k = find(s)
-        at = lambda p: (ox + p[0] * k, oy + p[1] * k)
+        # A message over the canvas, as when nothing was there to drag, moves the board down.
+        def bar(): v = s.grab()[122][4 * 1000:4 * 1000 + 3]; return min(v) > 200
+        spots = {}
         for i, c in enumerate(cases):
             a, b = (place(i, q) for q in (c['pts'][c['seg']], c['pts'][c['seg'] + 1]))
             m = c.get('grab') and place(i, c['grab']) or ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
             e = place(i, c['to']) if 'to' in c else (m[0] + c['by'][0], m[1] + c['by'][1])
-            s.key('esc'); s.move(*at(m), wait=0.12); s.key('d', wait=0.12)
+            for _ in range(3):
+                s.key('esc'); now = bar()
+                if now not in spots: s.move(900, 700, wait=0.2); spots[now] = find(s)
+                ox, oy, k = spots[now]
+                at = lambda p: (ox + p[0] * k, oy + p[1] * k)
+                s.move(*at(m), wait=0.12); s.key('d', wait=0.12)
+                if bar() == now: break
             for t in (0.3, 0.7, 1, 1): s.move(*at((m[0] + (e[0] - m[0]) * t, m[1] + (e[1] - m[1]) * t)), wait=0.05)
             s.click(); time.sleep(0.1)
         s.move(900, 700); s.key('esc'); s.png(d + '/end.png')
@@ -287,6 +295,42 @@ def walled(seed):
     return out
 
 
+def bent(seed):
+    """dragged right onto arcs of another net, or onto rule areas without tracks"""
+    r = random.Random(seed); out = []; area = seed >= 600
+    for c in make(seed + 5000, 400):
+        if len(out) == 70: break
+        obs = []; x, y = c['to']
+        for t in range(60):
+            if len(obs) == 1 + seed % 2: break
+            near = 0.5 if not obs else 2
+            m = (x + r.uniform(-near, near), y + r.uniform(-near, near)); t0 = r.uniform(0, 2 * math.pi)
+            if area:
+                k = r.randrange(4); w, h = r.uniform(0.3, 1.1), r.uniform(0.3, 1.1)
+                q = ([(-w, -h), (w, -h), (w, h), (-w, h)] if k == 0 else [(-w, -h), (w, -h), (w, 0), (0, 0), (0, h), (-w, h)] if k == 1 else
+                     [(w * math.cos(t0 + i * 2 * math.pi / 3), h * math.sin(t0 + i * 2 * math.pi / 3)) for i in range(3)] if k == 2 else
+                     [(w * math.cos(t0 + i * math.pi / 3), w * math.sin(t0 + i * math.pi / 3)) for i in range(6)])
+                edge = [(round(m[0] + a, 3), round(m[1] + b, 3)) for a, b in q]; edge.append(edge[0]); room = 0.4
+            else:
+                R = r.uniform(0.4, 1.8); turn = r.choice([math.pi / 2, math.pi / 2, math.pi, r.uniform(0.5, 5.5)]) * r.choice([1, -1])
+                if r.random() < 0.5: t0 = r.randrange(8) * math.pi / 4
+                o = (m[0] - R * math.cos(t0 + turn / 2), m[1] - R * math.sin(t0 + turn / 2))
+                edge = [(round(o[0] + R * math.cos(t0 + turn * i / 16), 6), round(o[1] + R * math.sin(t0 + turn * i / 16), 6)) for i in range(17)]; room = 0.95
+            if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for v in edge): continue
+            if any(gap(a, b, p, q) < room for a, b in zip(edge, edge[1:]) for p, q in zip(c['pts'], c['pts'][1:])): continue
+            if area and any(holds(edge, p) for p in c['pts']): continue
+            if area: obs.append('(zone (net 0) (net_name "") (layer "F.Cu") (uuid "UUID") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts %s)))' % ' '.join('(xy %%%.3f,%.3f%%)' % v for v in edge[:-1]))
+            else: obs.append('(arc (start %%%.6f,%.6f%%) (mid %%%.6f,%.6f%%) (end %%%.6f,%.6f%%) (width %g) (layer "F.Cu") (net 0) (uuid "UUID"))' % (*edge[0], *edge[8], *edge[16], r.choice([0.2, 0.25, 0.4])))
+        if obs: c['extra'] += obs; out.append(c)
+    return out
+
+
+def holds(ring, p):
+    n = 0
+    for a, b in zip(ring, ring[1:]): n += (a[1] > p[1]) != (b[1] > p[1]) and p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+    return n % 2 == 1
+
+
 def gap(a, b, c, d):
     def pt(p, a, b):
         x, y = b[0] - a[0], b[1] - a[1]; l = x * x + y * y; t = 0 if l == 0 else max(0, min(1, ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / l))
@@ -324,29 +368,52 @@ def corners(seed):
 def drags(probe, files):
     for f in files:
         d = json.load(open(f)); cases = d['cases']; text = board(cases)
-        was = tracks(text); ok = 0; bad = []
+        was = tracks(text); ok = near = still = 0; bad = []
         with tempfile.TemporaryDirectory() as t:
             open(t + '/b.kicad_pcb', 'w').write(text)
-            mv = []
+            def go(moves):
+                json.dump(moves, open(t + '/m.json', 'w'))
+                return subprocess.run([probe, t + '/b.kicad_pcb', t + '/m.json'], capture_output=True, text=True)
+            mv = []; paths = []
             for i, c in enumerate(cases):
                 e = place(i, c['to']); mv.append({'seed': uid(i, c['seg']), 'x': round(e[0] * 1e6), 'y': round(e[1] * 1e6)})
-            json.dump(mv, open(t + '/m.json', 'w'))
-            r = subprocess.run([probe, t + '/b.kicad_pcb', t + '/m.json'], capture_output=True, text=True)
+            r = go(mv)
+            # The mouse as it went in KiCad, on its grid of half a millimetre: halfway places could have gone either way,
+            # and KiCad passes over places when it is behind.
+            for down, stops in [(d, s) for d in (0, 1) for s in ((0, 0.3, 0.7, 1), (0, 0.7, 1), (0, 0.3, 1), (0, 1))]:
+                more = []
+                for i, c in enumerate(cases):
+                    a, b = c['pts'][c['seg']:c['seg'] + 2]; m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+                    grid = lambda p: [round(1e6 * v) for v in place(i, [(math.ceil(2 * v - 0.5 - 1e-9) if down else math.floor(2 * v + 0.5 + 1e-9)) / 2 for v in p])]
+                    more.append(dict(mv[i], mouse=[grid([m[k] + (c['to'][k] - m[k]) * t for k in (0, 1)]) for t in stops]))
+                paths.append(go(more))
         if r.returncode: print(f, 'exit', r.returncode, r.stderr[-500:]); continue
-        out = {}
-        for l in r.stdout.splitlines(): k, *w = l.split(); out.setdefault(int(k), []).append(w)
+        def rows(r):
+            o = {}
+            for l in r.stdout.splitlines(): k, *w = l.split(); o.setdefault(int(k), []).append(w)
+            return o
+        out = rows(r); paths = [rows(p) for p in paths]
         # by index in the saved file a net without its name is by number
         key = lambda k: str(k) if str(k) in d['after'] else str(k + 1)
         for i, c in enumerate(cases):
-            mine = [(tuple(a), tuple(b), tuple(m), w, u) for a, b, m, w, u in was[str(i + 1)]]
-            for w in out.get(i, []):
-                if w[0] == '-': mine = [x for x in mine if x[4] != w[1]]
-                if w[0] == '+': n = list(map(int, w[1:])); mine.append((*sorted([(n[0], n[1]), (n[2], n[3])]), (), n[4], ''))
+            def after(ws):
+                mine = [(tuple(a), tuple(b), tuple(m), w, u) for a, b, m, w, u in was[str(i + 1)]]
+                for w in ws:
+                    if w[0] == '-': mine = [x for x in mine if x[4] != w[1]]
+                    if w[0] == '+': n = list(map(int, w[1:])); mine.append((*sorted([(n[0], n[1]), (n[2], n[3])]), (), n[4], ''))
+                return mine
+            mine = after(out.get(i, []))
             S = lambda v: sorted((tuple(x[0]), tuple(x[1]), x[3]) for x in v)
             a, b = S(mine), S(d['after'].get(str(i), []))
-            if a == b: ok += 1
+            if a == b: ok += 1; continue
+            # Where the way on is blocked KiCad halves back from the last place that worked, so where it ends depends on how
+            # the mouse went there. Ours looks for the farthest place. The same way there must give the same line, but
+            # for a few nanometres: what halving rounds off grows along the legs of a hull that are neither straight nor at 45 degrees.
+            def close(v): return len(v) == len(b) and all(math.dist(p, q) <= 10 for x, y in zip(v, b) for p, q in zip(x[:2], y[:2]))
+            if any(close(S(after(p.get(i, [])))) for p in paths): near += 1; continue
+            if b == S([(tuple(p), tuple(q), tuple(m), w, u) for p, q, m, w, u in was[str(i + 1)]]): still += 1; bad.append((i, c, a, b, 'KiCad left it'))
             else: bad.append((i, c, a, b, out.get(i, [['?']])[0][0]))
-        print(f, ok, 'of', len(cases))
+        print(f, ok, 'of', len(cases), 'the same,', near, 'the same by the way of the mouse,', still, 'not moved by KiCad')
         for i, c, a, b, how in bad[:int(os.environ.get('MAX', 8))]:
             ox, oy = place(i, (0, 0)); sh = lambda s: ' '.join('(%g,%g)-(%g,%g)' % (p[0] / 1e6 - ox, p[1] / 1e6 - oy, q[0] / 1e6 - ox, q[1] / 1e6 - oy) for p, q, w in s)
             print('  ', i, c.get('name', ''), c['pts'], 'seg', c['seg'], 'to', c['to'], how, len(c.get('extra', [])), '\n      kicad', sh(b), '\n      ours ', sh(a))
@@ -400,7 +467,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent)(n)
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])

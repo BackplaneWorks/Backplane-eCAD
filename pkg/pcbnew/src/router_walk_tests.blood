@@ -33,6 +33,27 @@ test "drag onto a pad goes around the hull of its shape as KiCad does" {
         .Some([pt(4500000,7000000),pt(4500000,6555908),pt(6243000,4812908),pt(6243000,4257000),pt(7500000,3000000),pt(8500000,3000000)])
 }
 
+priv fn no_tracks(ring: str) -> str {
+    "(zone (net 0) (layer \"F.Cu\") (uuid \"o\") (hatch edge 0.5) (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (polygon (pts ${ring})))"
+}
+
+test "drag onto an arc goes around its hull as KiCad does" {
+    assert dragged_past("(start 8 2.5) (end 4.5 2.5)",
+        r#"(arc (start 8.444661 1.50199) (mid 8.072377 1.347785) (end 7.700092 1.50199) (width 0.4) (layer "F.Cu") (net "") (uuid "o"))"#,pt(8000000,1000000)) ==
+        .Some([pt(8000000,2500000),pt(7525450,2025450),pt(7459627,2022827),pt(7161771,1700243),pt(7163245,1663245),pt(6500000,1000000),pt(6000000,1000000),pt(4500000,2500000)])
+    assert dragged_past("(start 7.5 8) (end 7.5 4.5)",
+        r#"(arc (start 5.28629 6.854929) (mid 5.808349 6.332871) (end 6.330407 6.854929) (width 0.4) (layer "F.Cu") (net "") (uuid "o"))"#,pt(6000000,6000000)) ==
+        .Some([pt(7500000,8000000),pt(6867589,7367589),pt(6867589,6403486),pt(6648797,6184694),pt(6274761,5886412),pt(6274761,5725239),pt(7500000,4500000)])
+}
+
+test "drag onto a rule area goes around it as KiCad does" {
+    assert dragged_past("(start 4 4) (end 1.5 6.5)",no_tracks("(xy 1.059 3.463) (xy 2.791 3.371) (xy 2.025 4.613)"),pt(2000000,4000000)) ==
+        .Some([pt(4000000,4000000),pt(2814778,4000000),pt(2076778,4738000),pt(1973222,4738000),pt(1617611,4382389),pt(1500000,4500000),pt(1500000,6500000)])
+    // The notch of an L is not filled up.
+    assert dragged_past("(start 7 2) (end 3 2)",no_tracks("(xy 2.216 2.629) (xy 3.578 2.629) (xy 3.578 3.689) (xy 2.897 3.689) (xy 2.897 4.75) (xy 2.216 4.75)"),pt(2500000,4000000)) ==
+        .Some([pt(7000000,2000000),pt(5000000,4000000),pt(3703000,2703000),pt(3703000,2577222),pt(3629778,2504000),pt(3504000,2504000),pt(3000000,2000000)])
+}
+
 test "a path that crosses itself is found and one that only bends is not" {
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(2000,4000),pt(2000,-4000)]) == .Some(pt(2000,0))
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(0,4000)]).is_none()

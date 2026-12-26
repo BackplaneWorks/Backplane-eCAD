@@ -18,7 +18,7 @@ test "drag follows diagonal flanks through reversed segments and commits in one 
     assert kicad_doc.render(doc)? == text
 }
 
-test "drag passes over thin copper to a clear place and stops short of a rule area" {
+test "drag passes over thin copper to a clear place and goes around a rule area" {
     let text = r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (segment (start 0 2) (end 1 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
@@ -40,8 +40,18 @@ test "drag passes over thin copper to a clear place and stops short of a rule ar
         r#"(zone (net 0) (layer "F.Cu") (uuid "d") (hatch edge 0.5) (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed))
             (polygon (pts (xy 3 4) (xy 4 4) (xy 4 6) (xy 3 6))))"#))?
     let areas = board_index(kept,clearance())
+    let sizes = (kept.geo.prims.len(),kept.geo.pts.len(),kept.geo.grids.len())
     let .Some(plan) = drag_segment(mut kept,areas,1,pt(3500000,2000000)) else { assert false; return }
-    assert plan.changed[1].a == pt(2900001,2000000) && plan.changed[1].b == pt(2900001,8000000)
+    let round = vertices(plan.changed)
+    assert round.len() > 4 && round[0] == pt(0,2000000) && round[round.len()-1] == pt(0,8000000)
+    // Half the track's width from the area, as it has no clearance of its own.
+    for i in 1..round.len() {
+        for c in [pt(3000000,4000000),pt(4000000,4000000),pt(4000000,6000000),pt(3000000,6000000)] {
+            assert apart_squared(c,round[i-1],round[i]) >= 10000000000.0
+        }
+        assert round[i].x < 2900000 || round[i].x > 4100000 || round[i].y < 3900000 || round[i].y > 6100000
+    }
+    assert (kept.geo.prims.len(),kept.geo.pts.len(),kept.geo.grids.len()) == sizes
 }
 
 test "drag leads back to a locked neighbour and never drops a branch" {

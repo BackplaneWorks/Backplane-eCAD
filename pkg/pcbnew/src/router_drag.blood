@@ -300,8 +300,19 @@ priv fn drops_branch(mut b: pcbnew.board.Board,idx: BoardIndex,old: Vec<Segment>
 /// Drag one straight track as the editor does with "Drag 45 Degree Mode":
 /// one replacement of its line against the original board. Tracks the drag
 /// leaves alone keep their ids. Reuse the seed slot and index for the next
-/// cursor position. Where the line would hit other copper, it stops short.
-pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point) -> Option<LineChanges> {
+/// cursor position. Where the line would hit other copper, it stops short,
+/// or without `short` there is no result.
+pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point,short: bool = true) -> Option<LineChanges> {
+    // The walk around rule areas puts their triangles behind the board's shapes.
+    let (prims,pts,grids) = (b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len())
+    let out = dragged(mut b,idx,seed,cursor,short)
+    b.geo.prims.truncate(prims)
+    b.geo.pts.truncate(pts)
+    b.geo.grids.truncate(grids)
+    move out
+}
+
+priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point,short: bool) -> Option<LineChanges> {
     if seed >= b.items.len() { return .None }
     let it = b.items[seed]
     if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
@@ -377,6 +388,7 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
             good = good && !drops_branch(mut b,idx,old,legs,around.gone)
             if good { found = way.clone(); target = p }
         }
+        if !good && !short { return .None }
         tries += 1
         if good { lo = step } else { hi = step-1 }
         step = lo+(hi-lo+1)/2

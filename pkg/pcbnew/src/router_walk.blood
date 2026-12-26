@@ -84,11 +84,14 @@ priv fn shape_hull(points: Vec<Point>,gap: i64) -> Option<Vec<Point>> {
     let slant: Vec<(Point,Point)> = []
     // From each corner of the box outwards; moved in until it is `gap` away.
     for line in [(spot(l,t),spot(l-h,t+h)),(spot(r+h,t+h),spot(r,t)),(spot(r,b),spot(r+h,b-h)),(spot(l-h,b-h),spot(l,b))] {
+        // SEG::LineDistance, from the line as it goes on beyond the box.
         let near = std.i64.MAX
-        for p in points {
-            near = std.num.min(near,near_edge(p,line.0,line.1).to_f64().sqrt().to_i64())
-        }
         let v = between(line.1,line.0)
+        for p in points {
+            let w = between(line.1,p)
+            let off = v.x*w.y-v.y*w.x
+            near = std.num.min(near,kicad_geom.clip.rescale(off,off,v.x*v.x+v.y*v.y).to_f64().sqrt().floor().to_i64())
+        }
         let by = resized(spot(-v.y,v.x),near-gap)
         slant.push((shift(line.0,by.x,by.y),shift(line.1,by.x,by.y)))
     }
@@ -104,16 +107,112 @@ priv fn shape_hull(points: Vec<Point>,gap: i64) -> Option<Vec<Point>> {
     .Some(move out)
 }
 
+const DEGREES: f64 = 57.29577951308232
+
+// SHAPE_ARC::ConvertToPolyline with the coarse error the hulls use.
+priv fn arc_line(a: Point,m: Point,z: Point,width: i64) -> Option<Vec<Point>> {
+    let .Some((c,radius)) = pcbnew.geom.arc_center(plane(a),plane(m),plane(z)) else { return .None }
+    let r = far_away(spot(c.x,c.y),a)
+    let sweep = arc_sweep(a,m,z,spot(c.x,c.y))
+    let whole = r+width.to_f64()/2.0
+    if whole < 10000.0 || sweep == 0.0 || apart_squared(m,a,z).sqrt() < 10000.0 { return .Some([a,z]) }
+    let big = std.num.max(1,whole.to_i64())
+    let least = std.f64.min(45.0,DEGREES*(1.0-20000.0/big.to_f64()).acos()*2.0)
+    let n = std.num.max(2,(sweep.abs()/least).round().to_i64())
+    let full = std.num.max(3,(n.to_f64()*360.0/sweep.abs()).to_i64())
+    let more = (big.to_f64()*(1.0-1.0/(180.0/DEGREES/full.to_f64()).cos())).abs().round()
+    let far = r+more/2.0
+    let from = (a.y-c.y).to_f64().atan2((a.x-c.x).to_f64())*DEGREES
+    let out: Vec<Point> = [a]
+    for k in 0..n {
+        let way = (from+sweep*(2*k+1).to_f64()/(2*n).to_f64())/DEGREES
+        out.push(spot((c.x.to_f64()+far*way.cos()).round().to_i64(),(c.y.to_f64()+far*way.sin()).round().to_i64()))
+    }
+    out.push(z)
+    .Some(move out)
+}
+
+priv fn far_away(a: Point,b: Point) -> f64 { let d = between(a,b); (d.x.to_f64()*d.x.to_f64()+d.y.to_f64()*d.y.to_f64()).sqrt() }
+
+// SHAPE_ARC::GetCentralAngle, 0 for an arc that is a line.
+priv fn arc_sweep(a: Point,m: Point,z: Point,c: Point) -> f64 {
+    if a == z { return 360.0 }
+    let u = between(a,m)
+    let v = between(m,z)
+    if turn(u,v) == 0.0 && u.x.to_f64()*v.x.to_f64()+u.y.to_f64()*v.y.to_f64() > 0.0 { return 0.0 }
+    let by = ((z.y-c.y).to_f64().atan2((z.x-c.x).to_f64())-(a.y-c.y).to_f64().atan2((a.x-c.x).to_f64()))*DEGREES
+    if turn(between(m,z),between(m,a)) > 0.0 { if by < 0.0 { by+360.0 } else { by } }
+    else if by > 0.0 { by-360.0 } else { by }
+}
+
+// The perpendicular of leg `i`, `far` long, on the other side if negative.
+priv fn leg_side(line: Vec<Point>,i: u64,far: i64) -> Point {
+    let v = between(line[i],line[i+1])
+    let out = resized(spot(-v.y,v.x),abs_nm(far))
+    if far < 0 { spot(-out.x,-out.y) } else { out }
+}
+
+// PNS::ArcHull.
+priv fn arc_hull(a: Point,m: Point,z: Point,width: i64,clearance: i64,walk: i64) -> Option<Vec<Point>> {
+    let gap = clearance+(walk+1)/2
+    let .Some((q,radius)) = pcbnew.geom.arc_center(plane(a),plane(m),plane(z)) else { return .None }
+    let c = spot(q.x,q.y)
+    if arc_sweep(a,m,z,c) > 180.0 && far_away(a,z) < gap.to_f64() {
+        // No way through its mouth: a circle, as KiCad has it only for arcs turning this way.
+        let r = far_away(c,a).to_i64()
+        return .Some(box_hull(shift(c,-r,-r),2*r,2*r,gap,(2.0*(1.0-DIAGONAL)*(r+gap).to_f64()).to_i64()))
+    }
+    let d = width/2+gap+5000
+    let x = (2.0/(1.0+std.f64.sqrt(2.0))*d.to_f64()).to_i64()/2
+    let .Some(line) = arc_line(a,m,z,width) else { return .None }
+    let last = line.len()-1
+    let out: Vec<Point> = []
+    let dir = between(line[0],line[1])
+    let p = leg_side(line,0,-d)
+    let s = leg_side(line,0,-x)
+    let along = resized(dir,x)
+    let ahead = resized(dir,d)
+    out.push(shift(line[0],p.x-along.x,p.y-along.y))
+    out.push(shift(line[0],s.x-ahead.x,s.y-ahead.y))
+    out.push(shift(line[0],-ahead.x-s.x,-ahead.y-s.y))
+    out.push(shift(line[0],-p.x-along.x,-p.y-along.y))
+    let inner: Vec<Point> = []
+    for i in 1..last {
+        let u = leg_side(line,i-1,d)
+        let v = leg_side(line,i,d)
+        let .Some(over) = rays_meet((shift(line[i-1],u.x,u.y),shift(line[i],u.x,u.y)),(shift(line[i],v.x,v.y),shift(line[i+1],v.x,v.y))) else { return .None }
+        let .Some(under) = rays_meet((shift(line[i-1],-u.x,-u.y),shift(line[i],-u.x,-u.y)),(shift(line[i],-v.x,-v.y),shift(line[i+1],-v.x,-v.y))) else { return .None }
+        out.push(over)
+        inner.push(under)
+    }
+    dir = between(line[last-1],line[last])
+    p = leg_side(line,last-1,-d)
+    s = leg_side(line,last-1,-x)
+    along = resized(dir,x)
+    ahead = resized(dir,d)
+    out.push(shift(line[last],along.x-p.x,along.y-p.y))
+    out.push(shift(line[last],ahead.x-s.x,ahead.y-s.y))
+    out.push(shift(line[last],ahead.x+s.x,ahead.y+s.y))
+    out.push(shift(line[last],p.x+along.x,p.y+along.y))
+    for i in 0..inner.len() { out.push(inner[inner.len()-1-i]) }
+    if turn(between(out[0],out[1]),between(out[0],line[0])) < 0.0 { out.reverse() }
+    .Some(without_repeats(out))
+}
+
 priv fn copper_parts(b: pcbnew.board.Board,e: Obstacle) -> u64 {
     for q in b.items[e.item].shapes { if (q.mask & e.layers) != 0 { return q.span.len } }
     0
 }
 
 // The hull of one obstacle for a track `walk` wide. None for a shape that
-// is not taken around here: long arcs and rule areas.
+// is not taken around here. A rule area comes as one of its triangles.
 priv fn hull_of(b: pcbnew.board.Board,e: Obstacle,gap: i64,walk: i64) -> Option<Vec<Point>> {
     let p = b.geo.prims[e.prim]
-    if p.bow != pcbnew.board.NONE || e.exact { return .None }
+    if p.bow != pcbnew.board.NONE {
+        let it = b.items[e.item]
+        if it.kind != .Arc { return .None }
+        return arc_hull(spot(it.at.x,it.at.y),spot(it.mid.x,it.mid.y),spot(it.end.x,it.end.y),it.width,gap,walk)
+    }
     let up = gap+(walk+1)/2
     if b.items[e.item].kind == .Pad && e.kind == .Clearance && ((p.len > 2 && p.r > 0) || copper_parts(b,e) > 1) {
         // Anything but one plain shape is a polygon there.
@@ -408,6 +507,10 @@ priv fn in_the_way(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: 
             let kept: Vec<(u64,i64)> = []
             for hit in all {
                 let e = idx.entries[hit.0]
+                if e.exact {
+                    for j in pieces(mut w,mut b,idx,hit.0) { if leg_touches(mut b,s,part(w,idx,j)) { kept.push((j,0)) } }
+                    continue
+                }
                 if (e.net == 0 || e.net != t.net) && !gone.contains(e.item) { kept.push(hit) }
             }
             w.hits.insert(key,move kept)
@@ -422,6 +525,8 @@ priv fn in_the_way(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: 
 }
 
 priv fn clearance_to(mut b: pcbnew.board.Board,idx: BoardIndex,i: u64,t: Trace) -> i64 {
+    // The edge of a rule area is the limit itself.
+    if i >= idx.entries.len() { return 0 }
     let e = idx.entries[i]
     let p = b.geo.pts[b.geo.prims[e.prim].first]
     let s = Segment { a:spot(p.x,p.y),b:spot(p.x+1000,p.y),trace:t }
@@ -448,6 +553,55 @@ priv struct Walks {
     groups: Vec<Vec<u64>> = [],
     group_of: Map<(u64,i64),u64> = Map.new(),
     left: u64 = 300,
+    /// Rule areas as KiCad's router has them, in triangles, each an obstacle
+    /// numbered on from the entries of the index. `parts` tells which are an entry's.
+    cut: Vec<Obstacle> = [],
+    parts: Map<u64,Vec<u64>> = Map.new(),
+}
+
+priv fn part(w: Walks,idx: BoardIndex,i: u64) -> Obstacle {
+    if i < idx.entries.len() { idx.entries[i] } else { w.cut[i-idx.entries.len()] }
+}
+
+// The triangles of a rule area. Their shapes lie behind those of the board: `drag_segment` takes them off again.
+priv fn pieces(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,i: u64) -> Vec<u64> {
+    if w.parts.lookup(i) is .Some(known) { return known.clone() }
+    let out: Vec<u64> = []
+    let p = b.geo.prims[idx.entries[i].prim]
+    let ring: Vec<pcbnew.geom.P> = []
+    for k in 0..p.len { ring.push(b.geo.pts[p.first+k]) }
+    for m in pcbnew.triangles.cut_set([[move ring]]).meshes {
+        for k in 0..m.corners.len()/3 {
+            let first = b.geo.pts.len()
+            for c in 0..3u64 { b.geo.pts.push(m.spots[m.corners[3*k+c]]) }
+            let one = idx.entries[i]
+            one.prim = b.geo.seal(first,0,true,true)
+            out.push(idx.entries.len()+w.cut.len())
+            w.cut.push(one)
+        }
+    }
+    w.parts.insert(i,out.clone())
+    move out
+}
+
+priv fn leg_touches(mut b: pcbnew.board.Board,s: Segment,e: Obstacle) -> bool {
+    let n = b.geo.pts.len()
+    let i = b.geo.seg(plane(s.a),plane(s.b),s.trace.width/2)
+    let hit = strikes(b,b.geo.prims[i],e,0)
+    let _ = try b.geo.prims.pop()
+    b.geo.pts.truncate(n)
+    hit
+}
+
+// PNS_PCBNEW_RULE_RESOLVER::IsKeepout: whether the rule area `area` keeps out the item of `e`.
+priv fn keeps_out(b: pcbnew.board.Board,area: Obstacle,e: Obstacle) -> bool {
+    let z = b.zones[b.items[area.item].sub]
+    match b.items[e.item].kind {
+        .Track | .Arc => z.no_tracks,
+        .Via => z.no_vias,
+        .Pad => z.no_pads || z.no_footprints,
+        _ => false,
+    }
 }
 
 priv fn kept_hull(mut w: Walks,b: pcbnew.board.Board,e: Obstacle,gap: i64,walk: i64) -> Option<u64> {
@@ -462,14 +616,14 @@ priv fn kept_hull(mut w: Walks,b: pcbnew.board.Board,e: Obstacle,gap: i64,walk: 
 priv fn wide_hull(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,j: u64,t: Trace) -> Option<u64> {
     if w.wide.lookup(j) is .Some(k) { return .Some(k) }
     let gap = clearance_to(mut b,idx,j,t)
-    let .Some(k) = kept_hull(mut w,b,idx.entries[j],gap,t.width) else { return .None }
+    let .Some(k) = kept_hull(mut w,b,part(w,idx,j),gap,t.width) else { return .None }
     w.wide.insert(j,k)
     .Some(k)
 }
 
 priv fn thin_hull(mut w: Walks,b: pcbnew.board.Board,idx: BoardIndex,hit: (u64,i64),t: Trace) -> Option<u64> {
     if w.thin.lookup(hit.0) is .Some(k) { return .Some(k) }
-    let .Some(k) = kept_hull(mut w,b,idx.entries[hit.0],hit.1+t.width/2,0) else { return .None }
+    let .Some(k) = kept_hull(mut w,b,part(w,idx,hit.0),hit.1+t.width/2,0) else { return .None }
     w.thin.insert(hit.0,k)
     .Some(k)
 }
@@ -486,24 +640,35 @@ const MOST_MEMBERS: u64 = 2048
 
 // TOPOLOGY::AssembleCluster: all copper without room for the track between.
 // None when it is too much.
-priv fn cluster(b: pcbnew.board.Board,idx: BoardIndex,start: u64,t: Trace,margin: i64,gone: Set<u64>) -> Option<Vec<u64>> {
+priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u64,t: Trace,margin: i64,gone: Set<u64>) -> Option<Vec<u64>> {
     let out: Vec<u64> = [start]
     let known: Set<u64> = Set.new()
     let _ = known.insert(start)
     let at: u64 = 0
     while at < out.len() {
-        let top = idx.entries[out[at]]
+        let top = part(w,idx,out[at])
         at += 1
         let more: Vec<(u64,[i64; 6])> = []
-        for j in live_entries(idx,rect_of(b.geo.prims[top.prim].bb,margin)) {
-            let e = idx.entries[j]
-            if (e.layers & t.layers) == 0 || known.contains(j) || gone.contains(e.item) || e.exact { continue }
-            if e.kind != .Clearance && e.kind != .Edge { continue }
-            if e.net > 0 && e.net == t.net { continue }
-            if e.net != top.net && b.items[e.item].kind == .Track && b.items[top.item].kind == .Track { continue }
-            if pcbnew.geom.prim_gap(b.geo,b.geo.prims[top.prim],b.geo.prims[e.prim],margin).d >= (margin-1).to_f64() { continue }
-            let _ = known.insert(j)
-            more.push((j,cluster_key(b,e)))
+        for i in live_entries(idx,rect_of(b.geo.prims[top.prim].bb,margin)) {
+            let whole = idx.entries[i]
+            if (whole.layers & t.layers) == 0 || gone.contains(whole.item) { continue }
+            let these: Vec<u64> = [i]
+            if whole.exact { these = pieces(mut w,mut b,idx,i) }
+            for j in these {
+                let e = part(w,idx,j)
+                if known.contains(j) || (!e.exact && e.kind != .Clearance && e.kind != .Edge) { continue }
+                if e.net > 0 && e.net == t.net { continue }
+                if top.exact || e.exact {
+                    // Only what a rule area keeps out goes with it, and only where it lies on it.
+                    if top.exact == e.exact || !(if top.exact { keeps_out(b,top,e) } else { keeps_out(b,e,top) }) { continue }
+                    if !(if top.exact { strikes(b,b.geo.prims[e.prim],top,0) } else { strikes(b,b.geo.prims[top.prim],e,0) }) { continue }
+                } else {
+                    if e.net != top.net && b.items[e.item].kind == .Track && b.items[top.item].kind == .Track { continue }
+                    if pcbnew.geom.prim_gap(b.geo,b.geo.prims[top.prim],b.geo.prims[e.prim],margin).d >= (margin-1).to_f64() { continue }
+                }
+                let _ = known.insert(j)
+                more.push((j,cluster_key(b,e)))
+            }
         }
         more.sort_by { x,y =>
             let order: Ordering = .Equal
@@ -516,12 +681,12 @@ priv fn cluster(b: pcbnew.board.Board,idx: BoardIndex,start: u64,t: Trace,margin
     .Some(move out)
 }
 
-priv fn group(mut w: Walks,b: pcbnew.board.Board,idx: BoardIndex,hit: (u64,i64),t: Trace,gone: Set<u64>) -> Option<u64> {
+priv fn group(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,hit: (u64,i64),t: Trace,gone: Set<u64>) -> Option<u64> {
     let key = hit
     if w.group_of.lookup(key) is .Some(k) { return .Some(k) }
     // Too dense for the track's own room: only what the rule keeps together.
-    let members = cluster(b,idx,hit.0,t,2*hit.1+t.width,gone)
-    if members.is_none() { members = cluster(b,idx,hit.0,t,hit.1,gone) }
+    let members = cluster(mut w,mut b,idx,hit.0,t,2*hit.1+t.width,gone)
+    if members.is_none() { members = cluster(mut w,mut b,idx,hit.0,t,hit.1,gone) }
     let .Some(m) = members else { return .None }
     w.groups.push(m.clone())
     w.group_of.insert(key,w.groups.len()-1)
@@ -565,7 +730,7 @@ priv fn walk_past(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: V
                 if d < least { least = d; first = hit }
             }
         }
-        let .Some(g) = group(mut w,b,idx,first,t,around.gone) else { return .None }
+        let .Some(g) = group(mut w,mut b,idx,first,t,around.gone) else { return .None }
         let right = past_cluster(mut w,mut b,idx,now,g,t,true)
         let left = past_cluster(mut w,mut b,idx,now,g,t,false)
         let choice: Vec<Vec<Point>> = []

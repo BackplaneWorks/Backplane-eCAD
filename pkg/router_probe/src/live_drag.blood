@@ -1,7 +1,27 @@
 namespace router_probe.live_drag;
 
 @derive(std.Json)
-priv struct Move { seed: str, x: i64, y: i64 }
+priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [] }
+
+// VECTOR2I rounds what it divides.
+priv fn half(v: i64) -> i64 { if v < 0 { -((1-v)/2) } else { (v+1)/2 } }
+
+// DRAGGER in its mode that walks around: to each place of the mouse, or
+// halving back from there to the last place that worked, eight times.
+priv fn followed(mut snap: pcbnew.router.Snapshot,seed: u64,mouse: Vec<Vec<i64>>) -> Option<pcbnew.router.LineChanges> {
+    let last = pcbnew.router.Point { x:mouse[0][0],y:mouse[0][1] }
+    let out: Option<pcbnew.router.LineChanges> = .None
+    for m in mouse {
+        let to = pcbnew.router.Point { x:m[0],y:m[1] }
+        if pcbnew.router.preview_segment_drag(mut snap,seed,to,"","",false) is .Some(p) { out = .Some(p); last = to; continue }
+        for _ in 0..8u64 {
+            let mid = pcbnew.router.Point { x:last.x+half(to.x-last.x),y:last.y+half(to.y-last.y) }
+            if mid == last { break }
+            if pcbnew.router.preview_segment_drag(mut snap,seed,mid,"","",false) is .Some(p) { out = .Some(p); last = mid } else { to = mid }
+        }
+    }
+    move out
+}
 
 priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
 
@@ -49,7 +69,7 @@ pub fn main() -> u8 {
         let k = 0u64
         for m in moves {
             let .Some(seed) = slots.lookup(m.seed) else { return 4 }
-            let plan = pcbnew.router.preview_segment_drag(mut snap,seed,pcbnew.router.Point { x:m.x,y:m.y },"","")
+            let plan = if m.mouse.is_empty() { pcbnew.router.preview_segment_drag(mut snap,seed,pcbnew.router.Point { x:m.x,y:m.y },"","") } else { followed(mut snap,seed,m.mouse) }
             if plan is .Some(p) {
                 say("$k moved")
                 for id in p.removed { say("$k - $id") }
