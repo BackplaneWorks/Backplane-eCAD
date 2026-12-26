@@ -63,6 +63,8 @@ pub struct SchProject {
     pub divider: i64 = 0
     /// Whether the parts of a sheet that is there several times are told apart by its suffixes.
     pub suffixes: bool = false
+    /// Whether labels name nets ahead of power ports, which `sch import` then sees to.
+    pub labels_first: bool = false
     /// The drawing sheet, where that is not an empty one.
     pub frame: str = ""
     /// Every place of every sheet, as id and name in the order of their numbers. `sch import` fills it.

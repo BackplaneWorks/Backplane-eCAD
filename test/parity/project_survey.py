@@ -45,10 +45,17 @@ def loose(pro, folder):
     return [i for i, _ in pro.get("sheets", []) if i not in have]
 
 
+def repeats(pro):
+    """Which rows have the same id, by the order the ids first come in: comparing with KiCad's shows a sheet that took the id of another."""
+    seen = {}
+    rows = [t["uuid"] for t in pro.get("schematic", {}).get("top_level_sheets", [])] + [i for i, _ in pro.get("sheets", [])]
+    return [seen.setdefault(i, len(seen)) for i in rows]
+
+
 def one(job):
     ours, file = job
     env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(KICAD).resolve().parent.parent))
-    got, bad = [], []
+    got, bad, same_ids = [], [], []
     with tempfile.TemporaryDirectory(prefix="survey-") as t:
         for i, cli in enumerate((KICAD, ours)):
             to = Path(t, str(i), "p.kicad_pro")
@@ -60,6 +67,7 @@ def one(job):
                 kept = Path(os.environ["SURVEY_CACHE"], hashlib.sha256(f"{KICAD}\n{file.resolve()}\n{beside}".encode()).hexdigest() + ".json")
                 if kept.exists():
                     code, pro = json.loads(kept.read_text())
+                    same_ids.append(repeats(pro) if pro else None)
                     got.append((code, clean(pro) if pro else None))
                     continue
             try:
@@ -70,6 +78,7 @@ def one(job):
             if kept and code != "time":
                 kept.parent.mkdir(parents=True, exist_ok=True)
                 kept.write_text(json.dumps([code, pro]))
+            same_ids.append(repeats(pro) if pro else None)
             got.append((code, clean(pro) if pro else None))
             if i == 1 and pro:
                 bad = loose(pro, to.parent)
@@ -78,6 +87,8 @@ def one(job):
         return file, "left to KiCad" if b in (254, 2) else "exit", [f"exit {a} / {b}"]
     if bad:
         return file, "loose ids", [f"no sheet in the files has the id {i}" for i in bad]
+    if x == y and same_ids[0] != same_ids[1]:
+        return file, "loose ids", [f"rows with the same id: {same_ids[0]} / {same_ids[1]}"]
     if x == y:
         return file, "same" if x else "refused", []
     x, y = flat(x or {}), flat(y or {})

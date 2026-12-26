@@ -217,7 +217,7 @@ fn AltLook.text(k: AltLook) -> str {
 }
 
 /// A symbol on a sheet; `look` is its number among the design's looks.
-struct AltPart { pose: AltPose, id: str, look: u64, unit: i64 = 1, style: i64 = 1, fields: Vec<AltField>, ways: str = "" }
+struct AltPart { pose: AltPose, id: str, look: u64, unit: i64 = 1, style: i64 = 1, fields: Vec<AltField>, ways: str = "", mark: str = "", fits: str = "" }
 
 fn alt_part(at: kicad_plot.P, id: str, look: u64) -> AltPart {
     let fields: Vec<AltField> = []
@@ -238,7 +238,7 @@ fn AltPart.text(p: AltPart, look: AltLook, measuring: bool = false) -> str {
         } else { out.push(f.text_of()) }
     }
     for q in look.pins { if q.style == 0 || q.style == p.style { out.push("(pin ${kicad_sexpr.quote(q.number)})") } }
-    out.push("${p.ways})")
+    out.push("${p.fits}${p.ways})")
     out
 }
 

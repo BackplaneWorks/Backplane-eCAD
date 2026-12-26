@@ -1,0 +1,118 @@
+namespace kicad_cli.label_nets
+
+// In Altium a label names its net ahead of a power port, unless the project says otherwise; in KiCad only a global label
+// does. So KiCad makes such labels global, as SCH_IO_ALTIUM::NameNetsAfterNetLabels, where that joins or parts nothing.
+
+/// The nets by number: what each item of each place of a sheet belongs to.
+fn numbers(m: eeschema.erc.Model) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for c in 0..m.components.len() { for i in m.components[c].islands { for k in m.islands[i].items {
+        out.insert("${m.sheets[m.facts[k].sheet].uuid_path} ${m.facts[k].id}", c)
+    } } }
+    out
+}
+
+fn alike(a: Map<str, u64>, b: Map<str, u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let (there, back): (Map<u64, u64>, Map<u64, u64>) = (Map.new(), Map.new())
+    for k in a.keys() {
+        let (x, y) = (a.lookup(k) ?? 0, b.lookup(k) ?? return false)
+        if (there.lookup(x) ?? y) != y || (back.lookup(y) ?? x) != x { return false }
+        there.insert(x, y)
+        back.insert(y, x)
+    }
+    true
+}
+
+/// The labels to make global, by id.
+fn chosen(m: eeschema.erc.Model) -> Set<str> {
+    let ids: Set<str> = Set.new()
+    // The nets that have a global name, and those that a label is on in one place or another.
+    let global: Map<str, Vec<u64>> = Map.new()
+    let label_nets: Map<str, Vec<u64>> = Map.new()
+    let nets: Vec<(bool, bool, Vec<str>, Vec<str>)> = []
+    for c in 0..m.components.len() {
+        let (flagged, powered) = (false, false)
+        let (texts, labels): (Vec<str>, Vec<str>) = ([], [])
+        for i in m.components[c].islands { for k in m.islands[i].items {
+            let f = m.facts[k]
+            let power = if f.pin is .Some(p) { p.global_power } else { false }
+            if f.kind == eeschema.erc.Kind.GlobalLabel || power {
+                if power { powered = true } else { flagged = true }
+                let row = global.remove(f.name) ?? []
+                if !row.contains(c) { row.push(c) }
+                global.insert(f.name.clone(), move row)
+            } else if f.kind == eeschema.erc.Kind.Label && !f.raw_text.trim().is_empty() {
+                if !texts.contains(f.raw_text) { texts.push(f.raw_text.clone()) }
+                if !labels.contains(f.id) { labels.push(f.id.clone()) }
+                let row = label_nets.remove(f.id) ?? []
+                if !row.contains(c) { row.push(c) }
+                label_nets.insert(f.id.clone(), move row)
+            }
+        } }
+        nets.push((flagged, powered, move texts, move labels))
+    }
+    let able: Map<str, Vec<u64>> = Map.new()
+    for c in 0..nets.len() {
+        // Which of several labels Altium takes is not known.
+        if nets[c].0 || !nets[c].1 || nets[c].2.len() != 1 { continue }
+        let text = nets[c].2[0].clone()
+        let name = eeschema.erc.escape_net(text)
+        if name == m.components[c].name || text.contains(r"${") { continue }
+        if (global.lookup(name) ?? []).any({ o => o != c }) { continue }
+        if !nets[c].3.all({ id => (label_nets.lookup(id) ?? []).len() == 1 }) { continue }
+        let row = able.remove(name) ?? []
+        row.push(c)
+        able.insert(name, move row)
+    }
+    // Two nets with one label would become one.
+    for row in able.values() { if row.len() == 1 { for id in nets[row[0]].3 { ids.insert(id.clone()) } } }
+    ids
+}
+
+/// The label as a global one: its text stays on the same side of the wire.
+fn made_global(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let parts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("global_label"), kicad_sexpr.quoted(t.arg(0)), kicad_sexpr.atoms("shape", ["passive"])]
+    for q in t.parts() { if q.is("at") || q.is("effects") || q.is("uuid") { parts.push(q.clone()) } }
+    let way = (std.text.parse_i64(t.value("at", 2)) ?? 0) + 180
+    let at = t.find("at") ?? return t.clone()
+    let out = kicad_sexpr.Tree.List(move parts).with("at", kicad_sexpr.atoms("at", [at.arg(0), at.arg(1), "${way % 360}"]))
+    let look = t.find("effects") ?? return out
+    let e = look.without(["justify"]).items()
+    e.push(kicad_sexpr.atoms("justify", [if way % 360 == 180 || way % 360 == 270 { "right" } else { "left" }]))
+    out.with("effects", .List(move e))
+}
+
+fn model_of(d: kicad_import.SchDesign, texts: [str], folder: str, stem: str) -> Option<eeschema.erc.Model> needs { std.sys.Fs } {
+    let files: Map<str, str> = Map.new()
+    let settings = eeschema.erc.Settings.new()
+    for s in 0..texts.len() {
+        files.insert(kicad_cli.paths.join(folder, d.sheets[s].file), texts[s].clone())
+        if s == 0 || d.sheets[s].top {
+            let id = ""
+            for x in d.sheets[s].items { if x.is("uuid") { id = x.arg(0) } }
+            settings.top_level_sheets.push(eeschema.erc.TopLevelSheet { filename: d.sheets[s].file.clone(), name: d.sheets[s].name.clone(), uuid: id })
+        }
+    }
+    for k in d.project.more_words.keys() { settings.text_vars.insert(k.clone(), d.project.more_words.lookup(k) ?? "") }
+    for k in d.project.words.keys() { settings.text_vars.insert(k.clone(), d.project.words.lookup(k) ?? "") }
+    let screens = eeschema.erc.load_screens_with_settings(kicad_cli.paths.join(folder, d.sheets[0].file), files, settings) catch { _ => return .None }
+    .Some(eeschema.erc.Model.build(move screens, settings, stem))
+}
+
+/// `texts` are the sheets of `d` as they would be written. Whether `d` is another now. KiCad says nothing of it either.
+pub fn put_first(mut d: kicad_import.SchDesign, texts: [str], folder: str, stem: str, seed: str) -> bool needs { std.sys.Fs } {
+    let before = model_of(d, texts, folder, stem) ?? return false
+    let ids = chosen(before)
+    if ids.is_empty() { return false }
+    let new = d.clone()
+    for s in 0..new.sheets.len() { for i in 0..new.sheets[s].items.len() {
+        let t = new.sheets[s].items[i]
+        if t.is("label") && ids.contains(t.value("uuid", 0)) { new.sheets[s].items[i] = made_global(t) }
+    } }
+    let written = (try kicad_cli.sch_import.written(new, stem, seed)).ok() ?? return false
+    let after = model_of(new, written.0.view_of(), folder, stem) ?? return false
+    if !alike(numbers(before), numbers(after)) { return false }
+    d = move new
+    true
+}

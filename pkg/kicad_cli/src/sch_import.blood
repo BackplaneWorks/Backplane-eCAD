@@ -182,9 +182,9 @@ fn settle(mut d: kicad_import.SchDesign, out_leaf: str, stem: str, seed: str) {
         for i in 0..d.sheets[s].items.len() {
             let t = with_ids(d.sheets[s].items[i], seed)
             if t.is("uuid") { known = true }
-            if t.is("sheet") && t.find("uuid") is .None {
+            if (t.is("sheet") || (t.is("label") && d.project.labels_first)) && t.find("uuid") is .None {
                 let items = t.items()
-                items.push(kicad_sexpr.strings("uuid", [kicad_cli.upgrade.id_from("$seed\n$s/sheet/$i")]))
+                items.push(kicad_sexpr.strings("uuid", [kicad_cli.upgrade.id_from("$seed\n$s/${t.head()}/$i")]))
                 t = .List(move items)
             }
             d.sheets[s].items[i] = t
@@ -279,7 +279,7 @@ fn times_in(d: kicad_import.SchDesign, s: u64, deep: u64) -> u64 {
 fn sheet_count(d: kicad_import.SchDesign) -> u64 { let n: u64 = 0; for s in 0..d.sheets.len() { n += times_in(d, s, 0) }; n }
 
 /// The texts of all sheet files, and how many symbols are in the design.
-fn written(d: kicad_import.SchDesign, stem: str, seed: str) -> (Vec<str>, u64) fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn written(d: kicad_import.SchDesign, stem: str, seed: str) -> (Vec<str>, u64) fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<str> = []
     let symbols: u64 = 0
     for s in 0..d.sheets.len() {
@@ -444,6 +444,9 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     settle(mut d, kicad_cli.paths.leaf(out), stem, seed)
     let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return (254, empty, kicad_import.SchProject {}) }
     let (texts, symbols) = written(d, stem, seed) catch { _ => return (254, empty, kicad_import.SchProject {}) }
+    if d.project.labels_first && kicad_cli.label_nets.put_first(mut d, texts.view_of(), folder, stem, seed) {
+        texts = (written(d, stem, seed) catch { _ => return (254, empty, kicad_import.SchProject {}) }).0
+    }
 
     kicad_cli.import_job.say(start)
     if kind == "LTspice" { lt_models(kicad_cli.paths.parent(path),folder) }

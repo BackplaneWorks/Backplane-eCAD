@@ -152,3 +152,14 @@ test "Altium looks in the project after the local folder even for a missing rela
         assert alt_find("/", "power", docs) == .Some("/power.SchDoc")
     }
 }
+
+test "an Altium project gives words, variants and what names a net" {
+    let p = read_altium_project(std.bytes.of_str("[Design]\r\nPowerPortNamesTakePriority=0\r\n[Parameter1]\r\nName=Rev Code\r\nValue=B2 \r\n[Parameter2]\r\nName=Title\r\nValue=no\r\n[ProjectVariant1]\r\nDescription=Lite\r\nVariationCount=2\r\nVariation1=Designator=R1|UniqueId=\\AAA\\BBB|Kind=1|AlternatePart=\r\nVariation2=Designator=R2|UniqueId=\\CCC|Kind=0|AlternatePart=|Description=other\r\n"))
+    assert !p.ports_first
+    assert p.words.len() == 1 && p.words.lookup("REV CODE") == .Some("B2 ")
+    assert p.fitted("BBB", "R1") == "(variant (name \"Lite\")(dnp yes)(in_bom no)(in_pos_files no))"
+    assert p.fitted("", "R2").contains("(field (name \"Description\")(value \"other\"))")
+    assert p.fitted("ZZZ", "R9") == ""
+    assert read_altium_project(std.bytes.of_str("[Design]\nPowerPortNamesTakePriority=1\n")).ports_first
+    assert AltProject {}.ports_first
+}

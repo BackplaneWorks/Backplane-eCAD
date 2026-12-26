@@ -27,6 +27,7 @@ struct AltState {
     documents: Vec<str> = []
     /// Parameters of the sheets read so far, and whether the first has its title.
     told: Map<str, str>, titled: bool = false
+    project: AltProject = AltProject {}
 }
 
 fn AltState.tell(mut a: AltState, text: str, weight: i64) {
@@ -43,22 +44,30 @@ pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { st
 
 /// Project import can receive all documents in a PrjPcb, including children
 /// before their parent. Load into one symbol cache and one filename namespace.
+/// The PrjPcb itself can be among `others`: it gives parameters and variants.
 pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
-    let docs: Vec<str> = []
-    if !others.is_empty() {
-        docs.push(alt_path("/", path))
-        for f in others { docs.push(f.clone()) }
+    let project = AltProject {}
+    let more: Vec<str> = []
+    for f in others {
+        if !lower(f).ends_with(".prjpcb") { more.push(f.clone()); continue }
+        let text = std.sys.Fs.read(f) catch { _ => fail broken("Cannot read $f") }
+        project = read_altium_project(text)
     }
-    alt_roots(d, path, stem, others, docs.view_of())?
+    let docs: Vec<str> = []
+    if !more.is_empty() {
+        docs.push(alt_path("/", path))
+        for f in more { docs.push(f.clone()) }
+    }
+    alt_roots(d, path, stem, more, docs.view_of(), project)?
 }
 
 // Keep the complete document list even when re-reading just the roots.
 // A child can be named without its folder by any other project sheet.
-fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str], project: AltProject) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let a = AltState {
         documents: docs.to_vec(),
         stem: stem.clone(), folder: "", offset: pt(0, 0), notes: Map.new(), powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(),
-        boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(),
+        boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(), project: project.clone(),
     }
     a.taken.insert(lower(stem))
     a.source = path.clone()
@@ -90,7 +99,7 @@ fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> Sc
         if tops.is_empty() { fail broken("No top-level Altium schematic") }
         if tops.len() < sources.len() {
             let first = std.sys.Fs.read(tops[0]) catch { _ => fail broken("Cannot read ${tops[0]}") }
-            return alt_roots(first, tops[0], stem, tops[1..tops.len()], docs)?
+            return alt_roots(first, tops[0], stem, tops[1..tops.len()], docs, project)?
         }
         a.now = 0
         a.page = numbers[0].clone()
@@ -99,7 +108,12 @@ fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> Sc
     a.drop_unknown_values()
     let orders: Vec<Vec<u64>> = []
     let boxes: Vec<Vec<u64>> = []
+    for s in 0..a.pages.len() { for i in 0..a.pages[s].parts.len() {
+        let p = a.pages[s].parts[i]
+        if p.ways.is_empty() { a.pages[s].parts[i].fits = a.project.fitted(p.mark, p.fields[0].text) }
+    } }
     a.name_words()
+    for w in a.project.words.keys() { if !a.ruler.words.contains(w) { a.ruler.words.insert(w.clone(), a.project.words.lookup(w) ?? "") } }
     // By now all that nothing is known about says nothing.
     for n in a.known.items() { if !a.ruler.words.contains(n) { a.ruler.words.insert(n.clone(), "") } }
     for i in 0..a.pages.len() {
@@ -142,7 +156,10 @@ fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> Sc
     out.project.aliases = a.aliases.clone()
     out.project.suffixes = a.pages.any({ q => q.boxes.any({ b => !b.gone && !b.suffix.is_empty() }) })
     out.project.words = a.told.clone()
-    for n in a.known.items() { out.project.more_words.insert(n.clone(), "") }
+    out.project.labels_first = !a.project.ports_first
+    for w in a.project.words.keys() { out.project.more_words.insert(w.clone(), a.project.words.lookup(w) ?? "") }
+    for n in a.known.items() { if !out.project.more_words.contains(n) { out.project.more_words.insert(n.clone(), "") } }
+    for v in a.project.variants { if !out.project.variants.contains(v.name) { out.project.variants.push(v.name.clone()) } }
     for n in alt_hashed(a.note_order) { if a.notes.lookup(n) == .Some(1) { out.warnings.push(n.clone()) } else { out.errors.push(n.clone()) } }
     out
 }
@@ -502,6 +519,7 @@ fn AltState.component(mut a: AltState, index: i64, p: Props) fails { Broken } {
     if units > 1 { part.unit = std.num.max(1, p.int("CURRENTPARTID", -1)) }
     if styles > 1 { part.style = p.int("DISPLAYMODE", 0) + 1 }
     part.fields[4].text = about
+    part.mark = p.text("UNIQUEID", "")
     a.comps.insert(index, AltComp { part: a.pages[a.now].parts.len(), look, styles, current: p.int("CURRENTPARTID", -1) })
     a.pages[a.now].parts.push(part)
 }
@@ -1036,7 +1054,8 @@ fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
                 let text = "(instances (project ${kicad_sexpr.quote(a.stem)}"
                 for r in row {
                     let b = a.pages[s].boxes[r.2]
-                    text.push("(path \"/page-$s/${b.word}\" (reference ${kicad_sexpr.quote(if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" })})(unit ${p.unit}))")
+                    let mark = if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" }
+                    text.push("(path \"/page-$s/${b.word}\" (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
                 }
                 a.pages[to].parts[k].ways = "$text))"
             }
@@ -1061,7 +1080,7 @@ fn AltState.drop_unknown_values(mut a: AltState) {
             let text = a.pages[s].parts[i].fields[1].text.clone()
             if !text.starts_with(r"${") || find_from(text, '}', 2) != text.len() - 1 || text[2..text.len()].contains(r"${") { continue }
             let name = text[2..text.len() - 1].clone()
-            if all.contains(name) || a.known.contains(name) || a.pages[s].parts[i].fields.any({ f => same_word(f.name, name) }) { continue }
+            if all.contains(name) || a.known.contains(name) || a.project.words.contains(name) || a.pages[s].parts[i].fields.any({ f => same_word(f.name, name) }) { continue }
             a.pages[s].parts[i].fields[1].text = ""
         }
     }
