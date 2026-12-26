@@ -350,8 +350,8 @@ impl EmSim {
         self.scrolls[3].scroll_to_bottom();
         (self.status, self.wrong) = (text, wrong);
     }
-    fn frame() -> Frame {
-        Frame { kind: 9, document: String::new(), title: TITLE.into(), modified: false, shown: true, ..Default::default() }
+    fn frame(shown: bool) -> Frame {
+        Frame { kind: 9, document: String::new(), title: TITLE.into(), modified: false, shown, ..Default::default() }
     }
 
     /// Reads the board as it is in the editor, saved or not. With `chosen` also what is selected there.
@@ -421,7 +421,7 @@ impl EmSim {
         }
     }
     fn start(&mut self, q: Question, cx: &mut Context<Self>) {
-        let job = self.events.job(Some(Self::frame()), TITLE, true);
+        let job = self.events.job(Some(Self::frame(true)), TITLE, true);
         let reached = Arc::new(Mutex::new(Reached::default()));
         let cells = self.model.as_ref().map_or(0, |m| m.xs.len() * m.ys.len() * m.layers_z);
         self.running = Some(Running { stop: job.stop(), reached: reached.clone() });
@@ -815,7 +815,13 @@ impl KicadBloodPane {
         Ok((sheet.doc.text()?, picked))
     }
     pub(super) fn em_sims(&self) -> Vec<Entity<EmSim>> {
-        self.group.guests().iter().filter_map(|g| g.view().downcast().ok()).collect()
+        let mut all: Vec<Entity<EmSim>> = self.group.guests().iter().filter_map(|g| g.view().downcast().ok()).collect();
+        for parked in self.group.parked_em_sims() {
+            if !all.iter().any(|v| v.entity_id() == parked.entity_id()) {
+                all.push(parked);
+            }
+        }
+        all
     }
     /// The simulator of the open board, new or brought to the front. With `only` it takes what is chosen
     /// as what to simulate.
@@ -857,10 +863,15 @@ impl KicadBloodPane {
     /// What the hosts are told of it, as KiCad tells of its window.
     pub(super) fn em_frame(&self, cx: &App) -> Option<Frame> {
         let open: Vec<_> = self.group.editors().iter().map(|p| p.entity_id()).collect();
-        self.em_sims().iter().any(|v| {
+        let owns = |v: &Entity<EmSim>| {
             let of = v.read(cx).pane.entity_id();
             speaks(self.id(), self.group.main.entity_id(), of, open.contains(&of))
-        }).then(EmSim::frame)
+        };
+        let shown = self.group.guests().iter().filter_map(|g| g.view().downcast::<EmSim>().ok()).any(|v| owns(&v));
+        if shown {
+            return Some(EmSim::frame(true));
+        }
+        self.group.parked_em_sims().iter().any(owns).then(|| EmSim::frame(false))
     }
     /// `em.show` opens it and answers with its frame. `em.idle` is refused while one runs, and changes no
     /// file, as the engine may refuse the new settings yet. `em.changed` says that it wrote them.
@@ -901,7 +912,7 @@ impl KicadBloodPane {
     fn em_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode() != EditorMode::Pcb { self.enter(EditorMode::Pcb, cx) }
         match self.open_em_sim(false, window, cx) {
-            Ok(()) => request.reply_ok(json!(EmSim::frame())),
+            Ok(()) => request.reply_ok(json!(EmSim::frame(true))),
             Err(e) => request.reply_err(e),
         }
     }

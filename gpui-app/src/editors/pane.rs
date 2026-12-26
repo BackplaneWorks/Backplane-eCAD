@@ -1104,6 +1104,8 @@ pub struct KicadBloodPane {
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     studio_generation: u64,
+    /// True once the 3D viewer has been opened on this pane, even if hidden before first load finishes.
+    viewer_3d_opened: bool,
     message: Option<String>,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
@@ -1419,6 +1421,7 @@ impl KicadBloodPane {
             reading: false,
             stale_3d: false,
             studio_generation: 0,
+            viewer_3d_opened: false,
             message,
             loading: None,
             load_seq: 0,
@@ -1964,6 +1967,7 @@ impl KicadBloodPane {
             self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
+            self.viewer_3d_opened = true;
             self.open_3d(cx);
         }
         self.sync();
@@ -6715,6 +6719,9 @@ impl KicadBloodPane {
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
             if let Some(parked) = self.group.parked_gerbview() {
+                parked.update(cx, |v, cx| v.set_theme(theme, cx));
+            }
+            for parked in self.group.parked_em_sims() {
                 parked.update(cx, |v, cx| v.set_theme(theme, cx));
             }
             let peers = self.other_panes();

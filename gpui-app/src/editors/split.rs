@@ -378,6 +378,8 @@ pub struct Group {
     pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
     /// Hidden `GerbView` created by `OpenGerbers{show: false}` before it is shown.
     parked_gerbview: RefCell<Option<Entity<GerbView>>>,
+    /// Hidden `EmSim` windows parked by `HideFrame(FK_EM_SIMULATOR)` without stopping runs.
+    parked_em_sims: RefCell<Vec<Entity<EmSim>>>,
 }
 
 impl Node {
@@ -432,6 +434,7 @@ impl Group {
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
             keys: RefCell::new(None),
             parked_gerbview: RefCell::new(None),
+            parked_em_sims: RefCell::new(Vec::new()),
         })
     }
     /// Returns the first open `GerbView` and whether it is currently shown in the layout.
@@ -455,6 +458,15 @@ impl Group {
     }
     pub fn take_parked_gerbview(&self) -> Option<Entity<GerbView>> {
         self.parked_gerbview.borrow_mut().take()
+    }
+    pub fn parked_em_sims(&self) -> Vec<Entity<EmSim>> {
+        self.parked_em_sims.borrow().clone()
+    }
+    pub fn park_em_sim(&self, view: Entity<EmSim>) {
+        let mut parked = self.parked_em_sims.borrow_mut();
+        if !parked.iter().any(|v| v.entity_id() == view.entity_id()) {
+            parked.push(view);
+        }
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
         match leaf {
@@ -494,6 +506,7 @@ impl Group {
             if self.parked_gerbview.borrow().as_ref().is_some_and(|g| g.entity_id() == new.id()) {
                 self.parked_gerbview.borrow_mut().take();
             }
+            self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
             let path = new.path(cx);
             if !path.as_os_str().is_empty()
                 && let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path))

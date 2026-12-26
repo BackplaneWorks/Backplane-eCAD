@@ -323,13 +323,16 @@ impl KicadBloodPane {
         best(mode).or_else(|| best(partner)).flatten()
     }
 
-    /// All open frames across this pane and its split peers.
-    fn all_frames(&mut self, cx: &mut Context<Self>) -> Vec<Frame> {
-        let mut all = self.frames(cx);
+    /// Updates the events teller with fresh frames from this pane and its split peers.
+    fn sync_all_frames(&mut self, cx: &mut Context<Self>) {
+        let own = self.frames(cx);
+        self.events.frames(own);
         for peer in self.other_panes() {
-            all.extend(peer.update(cx, |p, cx| p.frames(cx)));
+            peer.update(cx, |p, cx| {
+                let frames = p.frames(cx);
+                p.events.frames(frames);
+            });
         }
-        all
     }
 
     fn hide_local(&mut self, kind: u64, cx: &mut Context<Self>) -> bool {
@@ -347,7 +350,7 @@ impl KicadBloodPane {
             EditorMode::Pcb | EditorMode::Schematic => self.sheets.contains_key(&mode),
             EditorMode::Symbol | EditorMode::Footprint => self.libraries.contains_key(&mode),
             EditorMode::Viewer3D => {
-                (self.mode() == EditorMode::Viewer3D || self.viewer.is_some())
+                (self.mode() == EditorMode::Viewer3D || self.viewer_3d_opened || self.viewer.is_some())
                     && self.sheets.contains_key(&EditorMode::Pcb)
             }
             EditorMode::Project => false,
@@ -359,6 +362,7 @@ impl KicadBloodPane {
             let target = if mode == EditorMode::Viewer3D { EditorMode::Pcb } else { EditorMode::Project };
             self.keep_focus = true;
             self.enter(target, cx);
+            self.refocus = false;
             self.keep_focus = false;
             cx.notify();
         }
@@ -376,8 +380,26 @@ impl KicadBloodPane {
                 self.group.park_gerbview(view.clone(), cx);
                 self.group.take(view.entity_id(), cx);
             }
-            let frames = self.all_frames(cx);
-            return request.reply_ok(json!({"status": 0, "frames": frames}));
+            self.sync_all_frames(cx);
+            return request.reply_ok(json!({"status": 0}));
+        }
+        if kind == 9 {
+            let all = self.em_sims();
+            if all.is_empty() {
+                return refuse(request, (3, "no such frame".into()));
+            }
+            let shown: Vec<_> = self
+                .group
+                .guests()
+                .into_iter()
+                .filter_map(|g| g.view().downcast::<super::em_sim::EmSim>().ok())
+                .collect();
+            for view in shown {
+                self.group.park_em_sim(view.clone());
+                self.group.take(view.entity_id(), cx);
+            }
+            self.sync_all_frames(cx);
+            return request.reply_ok(json!({"status": 0}));
         }
         if page(kind).is_none() {
             return refuse(request, (3, "no such frame".into()));
@@ -389,8 +411,8 @@ impl KicadBloodPane {
         if !found {
             return refuse(request, (3, "no such frame".into()));
         }
-        let frames = self.all_frames(cx);
-        request.reply_ok(json!({"status": 0, "frames": frames}));
+        self.sync_all_frames(cx);
+        request.reply_ok(json!({"status": 0}));
     }
 
     pub(super) fn route_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {

@@ -131,13 +131,8 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
         }
         Some(0) if hiding => {
             let mut body = Vec::new();
-            if let Some(frames) = answer["frames"].as_array() {
-                for raw_frame in frames {
-                    if let Ok(frame) = serde_json::from_value::<events::Frame>(raw_frame.clone()) {
-                        body.extend(field(1, &frame.encode()));
-                    }
-                }
-            }
+            // All frames from Teller, preserving fields 14–16 (canvas_input_ago_ms, tool_busy, tool_name).
+            _ = plan::fields(&client.events().frames(), |key, _, data| if key == 10 { body.extend(field(1, data)) });
             plan::response(&probe, "kiapi.backplane.embed.HideFrameResponse", &body)
         }
         Some(0) => {
@@ -206,8 +201,10 @@ mod tests {
         }
         let frame = events::Frame { kind: 5, document: "/a.kicad_pcb".into(), title: "a".into(), modified: false, shown: true, ..Default::default() };
         let hidden = events::Frame { kind: 7, document: "/a.gbr".into(), title: "a.gbr — Gerber Viewer".into(), modified: false, shown: false, files: vec!["/a.gbr".into()] };
+        let untouched_pcb = events::Frame { kind: 1, document: "/a.kicad_pcb".into(), title: "a — PCB Editor".into(), modified: false, shown: true, ..Default::default() };
+        let teller = events::Teller::new(bridge.events().clone());
+        teller.frames(vec![untouched_pcb.clone(), hidden.clone()]);
         let sent = frame.clone();
-        let sent_hidden = hidden.clone();
         let worker = std::thread::spawn(move || {
             let reply = serve(&ask(SHOW, &[8, 5]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
@@ -217,7 +214,13 @@ mod tests {
             let reply = serve(&ask(HIDE, &[8, 7]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
             assert!(part(any, 1).unwrap().ends_with(b"embed.HideFrameResponse"));
-            assert_eq!(part(part(any, 2).unwrap(), 1).unwrap(), sent_hidden.encode());
+            let mut hide_frames = Vec::new();
+            plan::fields(part(any, 2).unwrap(), |key, _, data| if key == 10 { hide_frames.push(data.to_vec()); }).unwrap();
+            assert_eq!(hide_frames.len(), 2);
+            // Untouched PCB frame preserves field 14 (canvas_input_ago_ms = u64::MAX).
+            let mut idle = None;
+            plan::fields(&hide_frames[0], |key, value, _| if key == (14 << 3) { idle = Some(value); }).unwrap();
+            assert_eq!(idle, Some(u64::MAX));
             assert_eq!(status(&serve(&ask(HIDE, &[8, 0]), probe.clone(), &client)), 3);
             let reply = serve(&ask(SELECT, &[8, 2]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
@@ -228,7 +231,7 @@ mod tests {
         for (name, reply) in [
             ("frame.show", json!({"status": 0, "frame": frame})),
             ("frame.show", json!({"status": 7, "error": "busy"})),
-            ("frame.hide", json!({"status": 0, "frames": [hidden]})),
+            ("frame.hide", json!({"status": 0})),
             ("frame.hide", json!({"status": 3, "error": "no such frame"})),
             ("items.select", json!({"status": 0, "kind": 2, "found": {"references": ["R1"], "pins": ["U1.2"]}, "not_found": {"nets": ["X"]}, "ids_not_found": ["id"]})),
         ] {

@@ -28,7 +28,7 @@ impl KicadBloodPane {
             let (path, modified) = (&library.doc.path, library.dirty());
             out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode, ..Default::default() });
         }
-        if (on == EditorMode::Viewer3D || self.viewer.is_some()) && let Some(board) = self.sheets.get(&EditorMode::Pcb) {
+        if (on == EditorMode::Viewer3D || self.viewer_3d_opened || self.viewer.is_some()) && let Some(board) = self.sheets.get(&EditorMode::Pcb) {
             let path = board.doc.path();
             out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: on == EditorMode::Viewer3D, ..Default::default() });
         }
