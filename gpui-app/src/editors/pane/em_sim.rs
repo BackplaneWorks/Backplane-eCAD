@@ -786,9 +786,9 @@ fn speaks<T: PartialEq>(id: T, main: T, of: T, open: bool) -> bool {
     if open { id == of } else { id == main }
 }
 
-/// Whether a host that asks for `asked` means this board. It goes by its path or its name, and nothing means any.
+/// Whether a host that asks for the board at `asked` means this one. Nothing means any.
 fn meant(asked: &Path, board: &Path) -> bool {
-    asked.as_os_str().is_empty() || asked == board || board.file_name() == Some(asked.as_os_str())
+    asked.as_os_str().is_empty() || asked == board
         || asked.is_absolute() && asked.canonicalize().is_ok_and(|a| board.canonicalize().is_ok_and(|b| a == b))
 }
 
@@ -976,10 +976,11 @@ mod tests {
         for f in [&a, &b] { std::fs::write(f, "").unwrap() }
         let which = |asked: &Path| [&a, &b].map(|board| meant(asked, board));
         assert_eq!(which(Path::new("")), [true, true]);
-        for asked in [b.clone(), "b.kicad_pcb".into(), dir.path().join(".").join("..").join(dir.path().file_name().unwrap()).join("b.kicad_pcb")] {
+        for asked in [b.clone(), dir.path().join(".").join("..").join(dir.path().file_name().unwrap()).join("b.kicad_pcb")] {
             assert_eq!(which(&asked), [false, true], "{}", asked.display());
         }
-        assert_eq!(which(&dir.path().join("c.kicad_pcb")), [false, false]);
+        // A name alone could mean several. The socket finds the path first.
+        for asked in [dir.path().join("c.kicad_pcb"), "b.kicad_pcb".into()] { assert_eq!(which(&asked), [false, false]) }
     }
 
     #[test]

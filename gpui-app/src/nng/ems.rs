@@ -1,7 +1,7 @@
 //! The field simulator's window over the socket: `OpenOpenEmsFrame` and `ShowFrame` open it, and
 //! `SetOpenEmsSettings` waits for no run in it and is taken over by it. The engine does the rest.
 use super::*;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 const OPEN: &str = "kiapi.backplane.openems.OpenOpenEmsFrame";
 const SET: &str = "kiapi.backplane.openems.SetOpenEmsSettings";
@@ -35,12 +35,31 @@ fn renamed(request: &[u8], name: &str) -> Vec<u8> {
     let any = [field(1, format!("type.googleapis.com/{name}").as_bytes()), field(2, body)].concat();
     [field(1, part(request, 1).unwrap_or_default()), field(2, &any)].concat()
 }
-/// The board a request names: its path when the folder is told too, else its name, or nothing.
-fn board(request: &[u8]) -> String {
-    let spec = part(request, 2).and_then(|any| part(any, 2)).and_then(|body| part(body, 1)).unwrap_or_default();
-    let text = |from: &[u8], n| part(from, n).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
-    let (name, dir) = (text(spec, 4), part(spec, 5).map(|p| text(p, 2)).unwrap_or_default());
-    if name.is_empty() || dir.is_empty() { name } else { std::path::Path::new(&dir).join(name).display().to_string() }
+/// The request with the full path of the board it names, and that path. As in the engine a name alone means the
+/// first board of `list`, its open documents, so that the window and the engine never take different ones.
+fn settled(request: &[u8], list: &[u8]) -> Option<(Vec<u8>, String)> {
+    let (name, body) = (kind(request)?, part(part(request, 2)?, 2)?);
+    let spec = part(body, 1)?;
+    let text = |from, n| part(from, n).map_or(Some(""), |t| std::str::from_utf8(t).ok());
+    let project = part(spec, 5).unwrap_or_default();
+    let (file, stem, dir) = (text(spec, 4)?, text(project, 1)?, text(project, 2)?);
+    if file.is_empty() { return None }
+    let open: Value = serde_json::from_slice(list).ok()?;
+    let board = open["documents"].as_array()?.iter().filter(|d| d["kind"] == "pcb").filter_map(|d| d["doc_id"].as_str()).find(|&d| {
+        let path = Path::new(d);
+        (d == file || path.file_name().is_some_and(|f| f == file))
+            && (stem.is_empty() || path.file_stem().is_some_and(|f| f == stem))
+            && (dir.is_empty() || path.parent() == Some(Path::new(dir)))
+    })?;
+    let (old, mut kind) = (spec, 0);
+    plan::fields(old, |key, value, _| if key == 8 { kind = value })?;
+    let mut spec = if kind == 0 { vec![] } else { vec![8, u8::try_from(kind).ok().filter(|k| *k < 128)?] };
+    spec.extend(field(4, board.as_bytes()));
+    if part(old, 5).is_some() { spec.extend(field(5, project)) }
+    let mut whole = field(1, &spec);
+    plan::fields(body, |key, _, data| if key & 7 == 2 && key != 10 { whole.extend(field(key >> 3, data)) })?;
+    let any = [field(1, format!("type.googleapis.com/{name}").as_bytes()), field(2, &whole)].concat();
+    Some(([field(1, part(request, 1).unwrap_or_default()), field(2, &any)].concat(), board.to_owned()))
 }
 /// `OK` of a reply's status.
 fn good(reply: &[u8]) -> bool {
@@ -52,10 +71,11 @@ fn good(reply: &[u8]) -> bool {
 /// `probe` is the engine's answer to a harmless question by the same client: its refusal stands.
 /// `engine` answers a request, or nothing when the program ends.
 pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient, engine: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>) -> io::Result<Option<Vec<u8>>> {
-    if plan::documents(&probe).is_none() {
-        return Ok(Some(probe));
-    }
-    let ask = |cmd: &str| client.call_with(IpcCommand::Raw { cmd: cmd.into(), params: json!({"board": board(request)}) }, IpcContext::default(), Duration::from_secs(10));
+    let Some(list) = plan::documents(&probe) else { return Ok(Some(probe)) };
+    // One that is not open is refused by the engine.
+    let (request, board) = settled(request, list).unwrap_or_else(|| (request.to_vec(), String::new()));
+    let request = request.as_slice();
+    let ask = |cmd: &str| client.call_with(IpcCommand::Raw { cmd: cmd.into(), params: json!({"board": board}) }, IpcContext::default(), Duration::from_secs(10));
     let refused = |why: String| Ok(Some(action::refusal(&probe, if why.starts_with("KiCad is busy") { 7 } else { 3 }, &why)));
     match kind(request) {
         Some(SET) => {
@@ -94,11 +114,27 @@ mod tests {
     }
 
     #[test]
-    fn a_request_names_its_board() {
-        let spec = [field(4, b"a.kicad_pcb"), field(5, &[field(1, b"a"), field(2, b"/x")].concat())].concat();
-        assert_eq!(board(&request(SET, &field(1, &spec))), std::path::Path::new("/x").join("a.kicad_pcb").display().to_string());
-        assert_eq!(board(&request(SET, &field(1, &field(4, b"a.kicad_pcb")))), "a.kicad_pcb");
-        assert_eq!(board(&request(SET, b"")), "");
+    fn a_request_names_one_board() {
+        let list = json!({"documents": [{"kind": "sch", "doc_id": "/a/main.kicad_pcb"}, {"kind": "pcb", "doc_id": "/a/main.kicad_pcb"}, {"kind": "pcb", "doc_id": "/b/main.kicad_pcb"}]}).to_string();
+        let ask = |file: &str, stem: &str, dir: &str| {
+            let project = [field(1, stem.as_bytes()), field(2, dir.as_bytes())].concat();
+            let spec = [vec![8, 3], field(4, file.as_bytes()), field(5, &project)].concat();
+            let request = request(SET, &[field(1, &spec), field(2, b"\x08\x01")].concat());
+            let (sent, board) = settled(&request, list.as_bytes())?;
+            // The rest is as it was.
+            let body = part(part(&sent, 2).unwrap(), 2).unwrap();
+            let now = part(body, 1).unwrap();
+            assert_eq!((kind(&sent), part(&sent, 1), part(body, 2)), (Some(SET), part(&request, 1), Some(&b"\x08\x01"[..])));
+            assert_eq!((&now[..2], part(now, 4), part(now, 5)), (&[8, 3][..], Some(board.as_bytes()), Some(&project[..])));
+            Some(board)
+        };
+        let [a, b] = ["/a/main.kicad_pcb", "/b/main.kicad_pcb"].map(|p| Some(p.to_owned()));
+        assert_eq!(ask("main.kicad_pcb", "", ""), a);
+        assert_eq!(ask("main.kicad_pcb", "main", "/b/"), b);
+        assert_eq!(ask("/b/main.kicad_pcb", "", ""), b);
+        for (file, stem, dir) in [("main.kicad_pcb", "", "/c"), ("main.kicad_pcb", "other", ""), ("other.kicad_pcb", "", ""), ("", "", "")] {
+            assert_eq!(ask(file, stem, dir), None);
+        }
     }
 
     #[test]
