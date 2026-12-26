@@ -202,3 +202,42 @@ test "target3001 JPEG_PICTURE decodes PNG, stretches, rotates, and falls back on
     e_jpg_same.rect = T3001Rect { width: 10000000, height: 10000000, direction: 0.0 }
     assert (try t3001_make_picture(e_jpg_same)).is_err()
 }
+
+test "target3001 writes symbol-library text angles in decidegrees" {
+    let e = t3001_empty_elem()
+    e.tag = T3001_TAG_TEXT
+    e.base = T3001Base { x: 0, y: 0, layer: 101, props: [] }
+    e.text = T3001Text { text: "U1", height: 1270000, width: 100, weight: 10, direction: 90.0 }
+    let proj = T3001Project { signals: [], components: [], sch_items: [], sheet_names: [], properties: [] }
+    let fonts = T3001SchFonts { font: kicad_plot.Font.new(), faces: Map.new(), avg_widths: Map.new() }
+    let .Some(sym_txt) = t3001_make_graphic(mut fonts, proj, e, 0, 0, true)? else { assert false }
+    let .Some(sh_txt) = t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? else { assert false }
+    assert sym_txt.value("at", 2) == "900"
+    assert sh_txt.value("at", 2) == "90"
+}
+
+test "target3001 separates overlapping and touching wires of different signals" {
+    let sigs: Vec<u8> = [16]; t3001_w_i32(mut sigs, 2)
+    // Signal 1: (0, 0) -> (10.16 mm, 0)
+    sigs.push(13); t3001_w_base(mut sigs, 0, 1, 0, 0, 101, 13); t3001_w_lstr(mut sigs, "N1")
+    sigs.push(16); t3001_w_i32(mut sigs, 1)
+    sigs.push(1); t3001_w_base(mut sigs, 0, 1, 0, 0, 101, 1)
+    t3001_w_i32(mut sigs, 10160000); t3001_w_i32(mut sigs, 0); t3001_w_i32(mut sigs, 152400); t3001_w_i32(mut sigs, 0)
+    sigs.push(0); sigs.push(0)
+    sigs.push(255); t3001_w_i32(mut sigs, 0); t3001_w_i32(mut sigs, 0); t3001_w_lstr(mut sigs, ""); t3001_w_lstr(mut sigs, ""); t3001_w_zeros(mut sigs, 48); t3001_w_lstr(mut sigs, "")
+    // Signal 2: overlapping (2.54 mm, 0) -> (7.62 mm, 0) -> steps aside with 2 stubs (total 4 wires)
+    sigs.push(13); t3001_w_base(mut sigs, 0, 2, 0, 0, 101, 13); t3001_w_lstr(mut sigs, "N2")
+    sigs.push(16); t3001_w_i32(mut sigs, 1)
+    sigs.push(1); t3001_w_base(mut sigs, 0, 2, 2540000, 0, 101, 1)
+    t3001_w_i32(mut sigs, 7620000); t3001_w_i32(mut sigs, 0); t3001_w_i32(mut sigs, 152400); t3001_w_i32(mut sigs, 0)
+    sigs.push(0); sigs.push(0)
+    sigs.push(255); t3001_w_i32(mut sigs, 0); t3001_w_i32(mut sigs, 0); t3001_w_lstr(mut sigs, ""); t3001_w_lstr(mut sigs, ""); t3001_w_zeros(mut sigs, 48); t3001_w_lstr(mut sigs, "")
+
+    let comps: Vec<u8> = [16]; t3001_w_i32(mut comps, 0)
+    let sch: Vec<u8> = [16]; t3001_w_i32(mut sch, 0)
+    let data = t3001_make_minimal(sigs, comps, sch, ["Overlap"])
+    let d = read_sch_target3001("overlap.t3001", data, "overlap")?
+    let wires: u64 = 0
+    for it in d.sheets[0].items { if it.is("wire") { wires += 1 } }
+    assert wires == 4
+}

@@ -8,6 +8,7 @@ const T3001_PAGE_MARGIN_IU: i64 = 100000 // 10 mm in 100 nm units
 const T3001_GRID_IU: i64 = 12700         // 1.27 mm (50 mil)
 const T3001_BUS_SIGNAL: i64 = 65502
 const T3001_SIGNAL_GAP: i64 = 254        // 1 mil in 100 nm units
+const T3001_MAX_DIAGONAL_STEPS: i64 = 8
 const T3001_MAX_DIAG_STEPS: i64 = 8
 const T3001_NEAR_MISS: i64 = 1000
 const T3001_LABEL_REACH: i64 = 50800     // 200 mil in 100 nm units
@@ -565,10 +566,11 @@ fn t3001_make_graphic(mut fonts: T3001SchFonts, p: T3001Project, e: T3001Elem, o
             let (st, ax, ay) = t3001_configure_text(mut fonts, e, content, true)?
             let (bsx, bsy) = t3001_baseline_shift(mut fonts, st)
             let (tx, ty) = (ax - ox + bsx, ay - oy + bsy)
+            let ang = if in_sym { st.angle_deg * 10 } else { st.angle_deg }
             .Some(.List([
                 kicad_sexpr.atom("text"),
                 kicad_sexpr.quoted(content),
-                kicad_sexpr.atoms("at", [sch_mm(tx), sch_mm(ty * y_sign), "${st.angle_deg}"]),
+                kicad_sexpr.atoms("at", [sch_mm(tx), sch_mm(ty * y_sign), "$ang"]),
                 t3001_effects_tree(st, false),
             ]))
         }
@@ -642,12 +644,150 @@ fn t3001_on_seg_iu(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool
     px >= std.num.min(ax, bx) && px <= std.num.max(ax, bx) && py >= std.num.min(ay, by) && py <= std.num.max(ay, by)
 }
 
+fn t3001_resize(dx: i64, dy: i64, new_len: i64) -> (i64, i64) {
+    if dx == 0 && dy == 0 { return (0, 0) }
+    let (new_x, new_y) = if dx.abs() == dy.abs() {
+        let v = new_len.abs().to_f64() * 0.70710678118654752440
+        (v, v)
+    } else {
+        let x2 = dx.to_f64() * dx.to_f64()
+        let y2 = dy.to_f64() * dy.to_f64()
+        let l2 = x2 + y2
+        let nl2 = new_len.to_f64() * new_len.to_f64()
+        (std.f64.sqrt(nl2 * x2 / l2), std.f64.sqrt(nl2 * y2 / l2))
+    }
+    let rx = if dx < 0 { -t3001_round(new_x) } else { t3001_round(new_x) }
+    let ry = if dy < 0 { -t3001_round(new_y) } else { t3001_round(new_y) }
+    let sgn: i64 = if new_len < 0 { -1 } else if new_len > 0 { 1 } else { 0 }
+    (rx * sgn, ry * sgn)
+}
+
 fn t3001_step_in(ax: i64, ay: i64, bx: i64, by: i64) -> (i64, i64) {
-    let (dx, dy) = ((bx - ax).to_f64(), (by - ay).to_f64())
-    let len = std.f64.sqrt(dx * dx + dy * dy)
+    let (dx, dy) = (bx - ax, by - ay)
+    let len = std.f64.sqrt(dx.to_f64() * dx.to_f64() + dy.to_f64() * dy.to_f64())
     if len <= (2 * T3001_SIGNAL_GAP).to_f64() { return (ax, ay) }
-    let s = T3001_SIGNAL_GAP.to_f64() / len
-    (ax + t3001_round(dx * s), ay + t3001_round(dy * s))
+    let (rx, ry) = t3001_resize(dx, dy, T3001_SIGNAL_GAP)
+    (ax + rx, ay + ry)
+}
+
+fn t3001_passes_through(w: T3001NetWire, px: i64, py: i64) -> bool {
+    if (px == w.ax && py == w.ay) || (px == w.bx && py == w.by) { return false }
+    t3001_on_seg_iu(px, py, w.ax, w.ay, w.bx, w.by)
+}
+
+fn t3001_overlaps(a: T3001NetWire, b: T3001NetWire) -> bool {
+    let (dx, dy) = (a.bx - a.ax, a.by - a.ay)
+    if dx * (b.ay - a.ay) - dy * (b.ax - a.ax) != 0 { return false }
+    if dx * (b.by - a.ay) - dy * (b.bx - a.ax) != 0 { return false }
+    let aa: i64 = 0
+    let ab = dx * (a.bx - a.ax) + dy * (a.by - a.ay)
+    let ac = dx * (b.ax - a.ax) + dy * (b.ay - a.ay)
+    let ad = dx * (b.bx - a.ax) + dy * (b.by - a.ay)
+    std.num.min(std.num.max(aa, ab), std.num.max(ac, ad)) > std.num.max(std.num.min(aa, ab), std.num.min(ac, ad))
+}
+
+fn t3001_wire_len(w: T3001NetWire) -> f64 {
+    let (dx, dy) = ((w.bx - w.ax).to_f64(), (w.by - w.ay).to_f64())
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+fn t3001_set_at(t: kicad_sexpr.Tree, x: i64, y: i64) -> kicad_sexpr.Tree {
+    match t {
+        .List(items) => {
+            let out: Vec<kicad_sexpr.Tree> = []
+            for it in items {
+                match it {
+                    .List(sub) if it.is("at") && sub.len() >= 3 => {
+                        let nat: Vec<kicad_sexpr.Tree> = [
+                            kicad_sexpr.atom("at"),
+                            kicad_sexpr.atom(sch_mm(x)),
+                            kicad_sexpr.atom(sch_mm(y)),
+                        ]
+                        for k in 3..sub.len() { nat.push(sub[k].clone()) }
+                        out.push(.List(move nat))
+                    }
+                    _ => out.push(it.clone()),
+                }
+            }
+            .List(move out)
+        }
+        _ => t,
+    }
+}
+
+fn t3001_is_free(px: i64, py: i64, at_keys: Set<str>, wires: Vec<T3001NetWire>, buses: Vec<T3001NetWire>) -> bool {
+    if at_keys.contains(t3001_pt_key(px, py)) { return false }
+    for b in buses { if t3001_on_seg_iu(px, py, b.ax, b.ay, b.bx, b.by) { return false } }
+    for w in wires { if t3001_on_seg_iu(px, py, w.ax, w.ay, w.bx, w.by) { return false } }
+    true
+}
+
+fn t3001_bend_around(
+    sig: i64,
+    px: i64,
+    py: i64,
+    mut wires: Vec<T3001NetWire>,
+    buses: Vec<T3001NetWire>,
+    at_keys: Set<str>,
+) -> Option<(i64, i64)> {
+    let lines: Vec<u64> = []
+    for wi in 0..wires.len() {
+        if wires[wi].sig == sig && t3001_passes_through(wires[wi], px, py) {
+            lines.push(wi)
+        }
+    }
+    if lines.is_empty() { return .None }
+    let w0 = wires[lines[0]]
+    let (dir_x, dir_y) = (w0.bx - w0.ax, w0.by - w0.ay)
+    for wi in lines {
+        let w = wires[wi]
+        let (sx, sy) = (w.bx - w.ax, w.by - w.ay)
+        if sx * dir_y - sy * dir_x != 0 { return .None }
+        let d1 = std.f64.sqrt((px - w.ax).to_f64() * (px - w.ax).to_f64() + (py - w.ay).to_f64() * (py - w.ay).to_f64())
+        let d2 = std.f64.sqrt((w.bx - px).to_f64() * (w.bx - px).to_f64() + (w.by - py).to_f64() * (w.by - py).to_f64())
+        if d1 <= (2 * T3001_SIGNAL_GAP).to_f64() || d2 <= (2 * T3001_SIGNAL_GAP).to_f64() { return .None }
+    }
+    let (nx, ny) = t3001_resize(-dir_y, dir_x, T3001_SIGNAL_GAP)
+    let (side_x, side_y) = (nx, ny)
+    let mults: Vec<i64> = [1, -1, 2, -2, 3, -3]
+    for k in mults {
+        if t3001_is_free(px + nx * k, py + ny * k, at_keys, wires, buses) {
+            side_x = nx * k
+            side_y = ny * k
+            break
+        }
+    }
+    for wi in lines {
+        let w = wires[wi]
+        let (ax_s, ay_s) = t3001_resize(w.bx - w.ax, w.by - w.ay, T3001_SIGNAL_GAP)
+        let (bfx, bfy) = (px - ax_s, py - ay_s)
+        let (afx, afy) = (px + ax_s, py + ay_s)
+        let (ex, ey) = (w.bx, w.by)
+        wires[wi] = T3001NetWire { sig: w.sig, ax: w.ax, ay: w.ay, bx: bfx, by: bfy }
+        wires.push(T3001NetWire { sig, ax: bfx, ay: bfy, bx: bfx + side_x, by: bfy + side_y })
+        wires.push(T3001NetWire { sig, ax: bfx + side_x, ay: bfy + side_y, bx: afx + side_x, by: afy + side_y })
+        wires.push(T3001NetWire { sig, ax: afx + side_x, ay: afy + side_y, bx: afx, by: afy })
+        wires.push(T3001NetWire { sig, ax: afx, ay: afy, bx: ex, by: ey })
+    }
+    .Some((side_x, side_y))
+}
+
+@derive(Copy)
+struct T3001NetPoint {
+    sig: i64
+    is_label: bool
+    x: i64
+    y: i64
+    sh_idx: u64
+}
+
+@derive(Copy)
+struct T3001SepMember {
+    sig: i64
+    kind: i64  // 0 = wire, 1 = point, 2 = pin/bus-end (pinned), 3 = bus-pass
+    idx: u64
+    end_i: i64 // 0 or 1 for wire end, -1 otherwise
+    fixed: bool
 }
 
 fn t3001_uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
@@ -739,6 +879,8 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
 
     let power_sheets: Map<i64, Set<i64>> = Map.new()
     let pin_ends: Map<i64, Vec<T3001PinEnd>> = Map.new()
+    let sheet_pins: Map<i64, Vec<(i64, i64, i64)>> = Map.new()
+    for sh in sheets { sheet_pins.insert(sh, []) }
     let power_count: i64 = 0
     let free_sym_count: i64 = 0
 
@@ -965,6 +1107,9 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                         let pe = pin_ends.lookup(sig_id) ?? []
                         pe.push(T3001PinEnd { sheet: sh, x: px, y: py, dir: ch.pin.direction, power: is_power })
                         pin_ends.insert(sig_id, move pe)
+                        let sp = sheet_pins.lookup(sh) ?? []
+                        sp.push((px, py, sig_id))
+                        sheet_pins.insert(sh, move sp)
                     }
                 }
             }
@@ -976,10 +1121,12 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
     let global_signals: Set<i64> = Set.new()
     let sheet_wires: Map<i64, Vec<T3001NetWire>> = Map.new()
     let sheet_buses: Map<i64, Vec<T3001NetWire>> = Map.new()
+    let sheet_points: Map<i64, Vec<T3001NetPoint>> = Map.new()
     let sheet_labels: Map<i64, Vec<T3001NetLabel>> = Map.new()
     for sh in sheets {
         sheet_wires.insert(sh, [])
         sheet_buses.insert(sh, [])
+        sheet_points.insert(sh, [])
         sheet_labels.insert(sh, [])
     }
 
@@ -1023,12 +1170,16 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                 7 => { // DISC -> junction
                     let (jx, jy) = t3001_to_sch_pt(e.base.x, e.base.y)
                     let diam = t3001_to_sch(2 * e.disc_radius)
+                    let sh_idx = sh_list.len()
                     sh_list.push(.List([
                         kicad_sexpr.atom("junction"),
                         kicad_sexpr.atoms("at", [sch_mm(jx), sch_mm(jy)]),
                         kicad_sexpr.atoms("diameter", [sch_mm(diam)]),
                         kicad_sexpr.atoms("color", ["0", "0", "0", "0"]),
                     ]))
+                    let pts = sheet_points.lookup(sh) ?? []
+                    pts.push(T3001NetPoint { sig: sig_id, is_label: false, x: jx, y: jy, sh_idx })
+                    sheet_points.insert(sh, move pts)
                 }
                 8 => { // TEXT -> signal label or graphic text
                     let is_sig_name = e.text.function == 4
@@ -1059,10 +1210,11 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                     }
                     if has_anchor {
                         let (st, _, _) = t3001_configure_text(mut fonts, e, sig.sig_name, false)?
+                        let sh_idx = sh_list.len()
                         sh_list.push(t3001_label_tree(is_global, sig.sig_name, best_x, best_y, st.angle_deg, .Some(st)))
-                        let ll = sheet_labels.lookup(sh) ?? []
-                        ll.push(T3001NetLabel { sig: sig_id, x: best_x, y: best_y })
-                        sheet_labels.insert(sh, move ll)
+                        let pts = sheet_points.lookup(sh) ?? []
+                        pts.push(T3001NetPoint { sig: sig_id, is_label: true, x: best_x, y: best_y, sh_idx })
+                        sheet_points.insert(sh, move pts)
                     } else if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) {
                         sh_list.push(gt)
                     }
@@ -1075,16 +1227,19 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
         }
     }
 
-    // 2b. Separate wire ends leaving a bus (step inward by 1 mil and attach signal label)
+    // 2b. Separate touching items of different signals (matches TARGET3001_SCH_BUILDER::separateSignals)
     for sh in sheets {
         let buses = sheet_buses.lookup(sh) ?? []
         let wires = sheet_wires.lookup(sh) ?? []
-        let labels = sheet_labels.lookup(sh) ?? []
+        let points = sheet_points.lookup(sh) ?? []
+        let pins_sh = sheet_pins.lookup(sh) ?? []
         let sh_list = pending.lookup(sh) ?? []
+
+        // 2b.1 Bus separation: wire ends leaving a bus step inward by 1 mil and attach signal label
         if !buses.is_empty() {
             for wi in 0..wires.len() {
-                let w = wires[wi]
                 for end_i in 0..2 {
+                    let w = wires[wi]
                     let (px, py, ox, oy) = if end_i == 0 { (w.ax, w.ay, w.bx, w.by) } else { (w.bx, w.by, w.ax, w.ay) }
                     let on_bus = false
                     for b in buses { if t3001_on_seg_iu(px, py, b.ax, b.ay, b.bx, b.by) { on_bus = true; break } }
@@ -1094,21 +1249,242 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                     if end_i == 0 { w.ax = mx; w.ay = my } else { w.bx = mx; w.by = my }
                     wires[wi] = w
                     let labeled = false
-                    for lb in labels {
-                        if lb.sig == w.sig && t3001_on_seg_iu(lb.x, lb.y, w.ax, w.ay, w.bx, w.by) { labeled = true; break }
+                    for pi in 0..points.len() {
+                        if points[pi].sig != w.sig { continue }
+                        if points[pi].x == px && points[pi].y == py {
+                            points[pi].x = mx
+                            points[pi].y = my
+                            let sidx = points[pi].sh_idx
+                            sh_list[sidx] = t3001_set_at(sh_list[sidx].clone(), mx, my)
+                        }
+                        if points[pi].is_label && t3001_on_seg_iu(points[pi].x, points[pi].y, w.ax, w.ay, w.bx, w.by) {
+                            labeled = true
+                        }
                     }
                     let sname = t3001_find_signal_name(proj, w.sig)
                     if !labeled && !sname.is_empty() {
                         let deg = t3001_spin_along(ox - mx, oy - my)
+                        let sidx = sh_list.len()
                         sh_list.push(t3001_label_tree(global_signals.contains(w.sig), sname, mx, my, deg, .None))
-                        labels.push(T3001NetLabel { sig: w.sig, x: mx, y: my })
+                        points.push(T3001NetPoint { sig: w.sig, is_label: true, x: mx, y: my, sh_idx: sidx })
                     }
                 }
             }
-            sheet_wires.insert(sh, move wires)
-            sheet_labels.insert(sh, move labels)
         }
-        // Emit all wires on this sheet
+
+        // 2b.2 Overlapping wires of different signals step aside with stubs
+        let drawn = wires.len()
+        for i in 0..drawn {
+            for j in (i + 1)..drawn {
+                if wires[i].sig == wires[j].sig || !t3001_overlaps(wires[i], wires[j]) { continue }
+                let first_shorter = t3001_wire_len(wires[i]) <= t3001_wire_len(wires[j])
+                let pick_idx = if first_shorter { i } else { j }
+                let has_br = false
+                for pt in points {
+                    if pt.sig == wires[pick_idx].sig && t3001_passes_through(wires[pick_idx], pt.x, pt.y) { has_br = true; break }
+                }
+                if has_br {
+                    pick_idx = if first_shorter { j } else { i }
+                    has_br = false
+                    for pt in points {
+                        if pt.sig == wires[pick_idx].sig && t3001_passes_through(wires[pick_idx], pt.x, pt.y) { has_br = true; break }
+                    }
+                }
+                if has_br || t3001_wire_len(wires[pick_idx]) <= (2 * T3001_SIGNAL_GAP).to_f64() { continue }
+                let w = wires[pick_idx]
+                let (sx, sy) = t3001_resize(w.ay - w.by, w.bx - w.ax, T3001_SIGNAL_GAP)
+                wires.push(T3001NetWire { sig: w.sig, ax: w.ax, ay: w.ay, bx: w.ax + sx, by: w.ay + sy })
+                wires.push(T3001NetWire { sig: w.sig, ax: w.bx + sx, ay: w.by + sy, bx: w.bx, by: w.by })
+                wires[pick_idx] = T3001NetWire { sig: w.sig, ax: w.ax + sx, ay: w.ay + sy, bx: w.bx + sx, by: w.by + sy }
+            }
+        }
+
+        // 2b.3 Part items of different signals meeting at a point
+        if !wires.is_empty() || !points.is_empty() || !buses.is_empty() {
+            let at_map: Map<str, Vec<T3001SepMember>> = Map.new()
+            let at_pts: Vec<(i64, i64)> = []
+            let at_keys: Set<str> = Set.new()
+            let bus_ends: Set<str> = Set.new()
+
+            for wi in 0..wires.len() {
+                let w = wires[wi]
+                for end_i in 0..2 {
+                    let (px, py) = if end_i == 0 { (w.ax, w.ay) } else { (w.bx, w.by) }
+                    let k = t3001_pt_key(px, py)
+                    if !at_keys.contains(k) { at_keys.insert(k.clone()); at_pts.push((px, py)) }
+                    let ms = at_map.lookup(k) ?? []
+                    ms.push(T3001SepMember { sig: w.sig, kind: 0, idx: wi, end_i: end_i.to_i64(), fixed: false })
+                    at_map.insert(k, move ms)
+                }
+            }
+            for pin in pins_sh {
+                let (px, py, psig) = pin
+                let k = t3001_pt_key(px, py)
+                if !at_keys.contains(k) { at_keys.insert(k.clone()); at_pts.push((px, py)) }
+                let ms = at_map.lookup(k) ?? []
+                ms.push(T3001SepMember { sig: psig, kind: 2, idx: 0, end_i: -1, fixed: true })
+                at_map.insert(k, move ms)
+            }
+            for pi in 0..points.len() {
+                let pt = points[pi]
+                let k = t3001_pt_key(pt.x, pt.y)
+                if !at_keys.contains(k) { at_keys.insert(k.clone()); at_pts.push((pt.x, pt.y)) }
+                let ms = at_map.lookup(k) ?? []
+                ms.push(T3001SepMember { sig: pt.sig, kind: 1, idx: pi, end_i: -1, fixed: false })
+                at_map.insert(k, move ms)
+            }
+            for b in buses {
+                bus_ends.insert(t3001_pt_key(b.ax, b.ay))
+                bus_ends.insert(t3001_pt_key(b.bx, b.by))
+            }
+
+            // Sort at_pts in ascending (x, y) order to match std::map<VECTOR2I, ...>
+            let si_a: u64 = 1
+            while si_a < at_pts.len() {
+                let cur = at_pts[si_a]
+                let sj_a = si_a
+                while sj_a > 0 && (at_pts[sj_a - 1].0 > cur.0 || (at_pts[sj_a - 1].0 == cur.0 && at_pts[sj_a - 1].1 > cur.1)) {
+                    at_pts[sj_a] = at_pts[sj_a - 1]
+                    sj_a -= 1
+                }
+                at_pts[sj_a] = cur
+                si_a += 1
+            }
+
+            // Add passing-through wires/buses and bus ends to each point's members
+            for pos in at_pts {
+                let (px, py) = pos
+                let k = t3001_pt_key(px, py)
+                let ms = at_map.lookup(k) ?? []
+                let joins_bus = false
+                for m in ms { if m.end_i < 0 { joins_bus = true; break } }
+                if joins_bus && bus_ends.contains(k) {
+                    ms.push(T3001SepMember { sig: T3001_BUS_SIGNAL, kind: 2, idx: 0, end_i: -1, fixed: true })
+                }
+                for wi in 0..wires.len() {
+                    if t3001_passes_through(wires[wi], px, py) {
+                        ms.push(T3001SepMember { sig: wires[wi].sig, kind: 0, idx: wi, end_i: -1, fixed: true })
+                    }
+                }
+                if joins_bus {
+                    for bi in 0..buses.len() {
+                        if t3001_passes_through(buses[bi], px, py) {
+                            ms.push(T3001SepMember { sig: T3001_BUS_SIGNAL, kind: 3, idx: bi, end_i: -1, fixed: true })
+                        }
+                    }
+                }
+                at_map.insert(k, move ms)
+            }
+
+            // Part conflicting signals at each point
+            for pos in at_pts {
+                let (px, py) = pos
+                let k = t3001_pt_key(px, py)
+                let ms = at_map.lookup(k) ?? []
+                let groups: Map<i64, Vec<T3001SepMember>> = Map.new()
+                let fixed_sigs: Set<i64> = Set.new()
+                let pinned_sigs: Set<i64> = Set.new()
+                for m in ms {
+                    let g = groups.lookup(m.sig) ?? []
+                    g.push(m)
+                    groups.insert(m.sig, move g)
+                    if m.fixed { fixed_sigs.insert(m.sig) }
+                    if m.fixed && m.kind == 2 { pinned_sigs.insert(m.sig) }
+                }
+                if groups.len() < 2 || pinned_sigs.len() > 1 { continue }
+                let gsigs = groups.keys()
+                gsigs.sort()
+                let keeper = gsigs[0]
+                for sig in gsigs {
+                    let fk: i64 = if fixed_sigs.contains(keeper) { 1 } else { 0 }
+                    let fs: i64 = if fixed_sigs.contains(sig) { 1 } else { 0 }
+                    let gk_len = (groups.lookup(keeper) ?? []).len()
+                    let gs_len = (groups.lookup(sig) ?? []).len()
+                    if fs > fk || (fs == fk && gs_len > gk_len) { keeper = sig }
+                }
+                if !pinned_sigs.is_empty() {
+                    for sig in gsigs { if pinned_sigs.contains(sig) { keeper = sig; break } }
+                }
+
+                let step: i64 = 0
+                for sig in gsigs {
+                    if sig == keeper { continue }
+                    let group = groups.lookup(sig) ?? []
+                    let (mx, my) = (px, py)
+                    if fixed_sigs.contains(sig) {
+                        if t3001_bend_around(sig, px, py, mut wires, buses, at_keys) is .Some(side) {
+                            mx = px + side.0
+                            my = py + side.1
+                        } else {
+                            continue
+                        }
+                    } else {
+                        let end_cnt: u64 = 0
+                        let end_m = T3001SepMember { sig: 0, kind: 0, idx: 0, end_i: -1, fixed: false }
+                        for m in group {
+                            if m.end_i >= 0 { end_cnt += 1; end_m = m }
+                        }
+                        if end_cnt == 1 {
+                            let (lwi, lend) = (end_m.idx, end_m.end_i)
+                            let lw = wires[lwi]
+                            let (ex, ey) = if lend == 0 { (lw.ax, lw.ay) } else { (lw.bx, lw.by) }
+                            if ex != px || ey != py {
+                                let found_e = false
+                                for wi2 in 0..wires.len() {
+                                    if wires[wi2].sig != end_m.sig { continue }
+                                    if wires[wi2].ax == px && wires[wi2].ay == py { lwi = wi2; lend = 0; found_e = true; break }
+                                    if wires[wi2].bx == px && wires[wi2].by == py { lwi = wi2; lend = 1; found_e = true; break }
+                                }
+                                let _ = found_e
+                            }
+                            let lw2 = wires[lwi]
+                            let (sx, sy) = if lend == 0 { t3001_step_in(lw2.ax, lw2.ay, lw2.bx, lw2.by) } else { t3001_step_in(lw2.bx, lw2.by, lw2.ax, lw2.ay) }
+                            mx = sx; my = sy
+                        }
+                        if mx == px && my == py {
+                            loop {
+                                step += 1
+                                mx = px + step * T3001_SIGNAL_GAP
+                                my = py + step * T3001_SIGNAL_GAP
+                                if t3001_is_free(mx, my, at_keys, wires, buses) || step >= T3001_MAX_DIAGONAL_STEPS { break }
+                            }
+                        }
+                    }
+
+                    for m in group {
+                        if m.end_i >= 0 {
+                            let (lwi, lend) = (m.idx, m.end_i)
+                            let lw = wires[lwi]
+                            let (ex, ey) = if lend == 0 { (lw.ax, lw.ay) } else { (lw.bx, lw.by) }
+                            if ex != px || ey != py {
+                                for wi2 in 0..wires.len() {
+                                    if wires[wi2].sig != m.sig { continue }
+                                    if wires[wi2].ax == px && wires[wi2].ay == py { lwi = wi2; lend = 0; break }
+                                    if wires[wi2].bx == px && wires[wi2].by == py { lwi = wi2; lend = 1; break }
+                                }
+                            }
+                            if lend == 0 { wires[lwi].ax = mx; wires[lwi].ay = my }
+                            else { wires[lwi].bx = mx; wires[lwi].by = my }
+                        } else if !m.fixed && m.kind == 1 {
+                            points[m.idx].x = mx
+                            points[m.idx].y = my
+                            let sidx = points[m.idx].sh_idx
+                            sh_list[sidx] = t3001_set_at(sh_list[sidx].clone(), mx, my)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sync sheet_labels from points (for 2c) and emit all wires on this sheet
+        let labels_out: Vec<T3001NetLabel> = []
+        for pt in points {
+            if pt.is_label { labels_out.push(T3001NetLabel { sig: pt.sig, x: pt.x, y: pt.y }) }
+        }
+        sheet_labels.insert(sh, move labels_out)
+        sheet_points.insert(sh, move points)
+        sheet_wires.insert(sh, move wires)
+
         for w in sheet_wires.lookup(sh) ?? [] {
             sh_list.push(.List([
                 kicad_sexpr.atom("wire"),
@@ -1148,25 +1524,36 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
             for w in sheet_wires.lookup(sh) ?? [] { if w.sig == sig_id { wires.push(w) } }
             let labels: Vec<T3001NetLabel> = []
             for lb in sheet_labels.lookup(sh) ?? [] { if lb.sig == sig_id { labels.push(lb) } }
+            let junc_pts: Vec<(i64, i64)> = []
+            for pt in sheet_points.lookup(sh) ?? [] { if pt.sig == sig_id && !pt.is_label { junc_pts.push((pt.x, pt.y)) } }
 
             let idx_map: Map<str, u64> = Map.new()
             let pts: Vec<(i64, i64)> = []
             let parent: Vec<u64> = []
             let pin_keys: Set<str> = Set.new()
+            let end_pts: Vec<(i64, i64)> = []
+            let end_keys: Set<str> = Set.new()
             for pe in pins {
                 if pe.sheet != sh { continue }
                 let k = t3001_pt_key(pe.x, pe.y)
                 pin_keys.insert(k.clone())
-                if !idx_map.contains(k) { idx_map.insert(k, pts.len()); parent.push(pts.len()); pts.push((pe.x, pe.y)) }
+                if !idx_map.contains(k) { idx_map.insert(k.clone(), pts.len()); parent.push(pts.len()); pts.push((pe.x, pe.y)) }
+                if !end_keys.contains(k) { end_keys.insert(k); end_pts.push((pe.x, pe.y)) }
             }
             for w in wires {
                 let ka = t3001_pt_key(w.ax, w.ay)
                 if !idx_map.contains(ka) { idx_map.insert(ka.clone(), pts.len()); parent.push(pts.len()); pts.push((w.ax, w.ay)) }
+                if !end_keys.contains(ka) { end_keys.insert(ka.clone()); end_pts.push((w.ax, w.ay)) }
                 let kb = t3001_pt_key(w.bx, w.by)
                 if !idx_map.contains(kb) { idx_map.insert(kb.clone(), pts.len()); parent.push(pts.len()); pts.push((w.bx, w.by)) }
+                if !end_keys.contains(kb) { end_keys.insert(kb.clone()); end_pts.push((w.bx, w.by)) }
                 let ra = t3001_uf_find(mut parent, idx_map.lookup(ka) ?? 0)
                 let rb = t3001_uf_find(mut parent, idx_map.lookup(kb) ?? 0)
                 if ra != rb { parent[ra] = rb }
+            }
+            for jp in junc_pts {
+                let k = t3001_pt_key(jp.0, jp.1)
+                if !idx_map.contains(k) { idx_map.insert(k, pts.len()); parent.push(pts.len()); pts.push(jp) }
             }
             for lb in labels {
                 let k = t3001_pt_key(lb.x, lb.y)
@@ -1183,27 +1570,44 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                     }
                 }
             }
-            // Bridge near-miss endpoints (< T3001_NEAR_MISS)
+            // Sort end_pts in ascending (x, y) order and bridge near-miss endpoints (< T3001_NEAR_MISS)
+            let ei_s: u64 = 1
+            while ei_s < end_pts.len() {
+                let cur = end_pts[ei_s]
+                let ej_s = ei_s
+                while ej_s > 0 && (end_pts[ej_s - 1].0 > cur.0 || (end_pts[ej_s - 1].0 == cur.0 && end_pts[ej_s - 1].1 > cur.1)) {
+                    end_pts[ej_s] = end_pts[ej_s - 1]
+                    ej_s -= 1
+                }
+                end_pts[ej_s] = cur
+                ei_s += 1
+            }
             let sh_list = pending.lookup(sh) ?? []
-            for i in 0..pts.len() {
-                for j in (i + 1)..pts.len() {
-                    let r1 = t3001_uf_find(mut parent, i)
-                    let r2 = t3001_uf_find(mut parent, j)
+            let all_w = sheet_wires.lookup(sh) ?? []
+            for i in 0..end_pts.len() {
+                for j in (i + 1)..end_pts.len() {
+                    if end_pts[j].0 - end_pts[i].0 >= T3001_NEAR_MISS { break }
+                    let id1 = idx_map.lookup(t3001_pt_key(end_pts[i].0, end_pts[i].1)) ?? 0
+                    let id2 = idx_map.lookup(t3001_pt_key(end_pts[j].0, end_pts[j].1)) ?? 0
+                    let r1 = t3001_uf_find(mut parent, id1)
+                    let r2 = t3001_uf_find(mut parent, id2)
                     if r1 == r2 { continue }
-                    if t3001_dist2(pts[i].0, pts[i].1, pts[j].0, pts[j].1) < T3001_NEAR_MISS * T3001_NEAR_MISS {
+                    if t3001_dist2(end_pts[i].0, end_pts[i].1, end_pts[j].0, end_pts[j].1) < T3001_NEAR_MISS * T3001_NEAR_MISS {
                         parent[r1] = r2
+                        all_w.push(T3001NetWire { sig: sig_id, ax: end_pts[i].0, ay: end_pts[i].1, bx: end_pts[j].0, by: end_pts[j].1 })
                         sh_list.push(.List([
                             kicad_sexpr.atom("wire"),
                             .List([
                                 kicad_sexpr.atom("pts"),
-                                kicad_sexpr.atoms("xy", [sch_mm(pts[i].0), sch_mm(pts[i].1)]),
-                                kicad_sexpr.atoms("xy", [sch_mm(pts[j].0), sch_mm(pts[j].1)]),
+                                kicad_sexpr.atoms("xy", [sch_mm(end_pts[i].0), sch_mm(end_pts[i].1)]),
+                                kicad_sexpr.atoms("xy", [sch_mm(end_pts[j].0), sch_mm(end_pts[j].1)]),
                             ]),
                             t3001_stroke_tree(0, "default"),
                         ]))
                     }
                 }
             }
+            sheet_wires.insert(sh, move all_w)
             pending.insert(sh, move sh_list)
 
             let named_roots: Set<u64> = Set.new()
@@ -1217,21 +1621,92 @@ fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001Sch
                     named_roots.insert(t3001_uf_find(mut parent, id))
                 }
             }
+
+            // Collect open wire ends and their outward direction (sorted by (x, y) to match std::map<VECTOR2I, int>)
+            let end_count: Map<str, i64> = Map.new()
+            let outward: Map<str, (i64, i64)> = Map.new()
+            let wend_pts: Vec<(i64, i64)> = []
+            for w in wires {
+                let ka = t3001_pt_key(w.ax, w.ay)
+                if !end_count.contains(ka) { wend_pts.push((w.ax, w.ay)) }
+                end_count.insert(ka.clone(), (end_count.lookup(ka) ?? 0) + 1)
+                outward.insert(ka, (w.ax - w.bx, w.ay - w.by))
+                let kb = t3001_pt_key(w.bx, w.by)
+                if !end_count.contains(kb) { wend_pts.push((w.bx, w.by)) }
+                end_count.insert(kb.clone(), (end_count.lookup(kb) ?? 0) + 1)
+                outward.insert(kb, (w.bx - w.ax, w.by - w.ay))
+            }
+            let wi_s: u64 = 1
+            while wi_s < wend_pts.len() {
+                let cur = wend_pts[wi_s]
+                let wj_s = wi_s
+                while wj_s > 0 && (wend_pts[wj_s - 1].0 > cur.0 || (wend_pts[wj_s - 1].0 == cur.0 && wend_pts[wj_s - 1].1 > cur.1)) {
+                    wend_pts[wj_s] = wend_pts[wj_s - 1]
+                    wj_s -= 1
+                }
+                wend_pts[wj_s] = cur
+                wi_s += 1
+            }
+
             let seen_roots: Set<u64> = Set.new()
             for pe in pins {
                 if pe.sheet != sh { continue }
                 let root = t3001_uf_find(mut parent, idx_map.lookup(t3001_pt_key(pe.x, pe.y)) ?? 0)
                 if named_roots.contains(root) { any_named = true; continue }
                 if !seen_roots.insert(root) { continue }
+                let lx = pe.x
+                let ly = pe.y
                 let spin = match t3001_pin_orient_deg(pe.dir) { 0 => 180i64, 90 => 270i64, 270 => 90i64, _ => 0i64 }
-                unnamed.push((sh, pe.x, pe.y, spin))
+                // Prefer the first free open wire end of this connected component
+                let all_wires_sh = sheet_wires.lookup(sh) ?? []
+                let all_buses_sh = sheet_buses.lookup(sh) ?? []
+                let all_pts_sh = sheet_points.lookup(sh) ?? []
+                let all_pins_sh = sheet_pins.lookup(sh) ?? []
+                for wp in wend_pts {
+                    let wk = t3001_pt_key(wp.0, wp.1)
+                    if (end_count.lookup(wk) ?? 0) != 1 || pin_keys.contains(wk) { continue }
+                    let wroot = t3001_uf_find(mut parent, idx_map.lookup(wk) ?? 0)
+                    if wroot != root { continue }
+                    // isFree(sh, wp) against other signals
+                    let free = true
+                    for op in all_pins_sh {
+                        if op.0 == wp.0 && op.1 == wp.1 && op.2 != sig_id { free = false; break }
+                    }
+                    if free {
+                        for opt in all_pts_sh {
+                            if opt.sig != sig_id && opt.x == wp.0 && opt.y == wp.1 { free = false; break }
+                        }
+                    }
+                    if free {
+                        for ow in all_wires_sh {
+                            if ow.sig != sig_id && t3001_on_seg_iu(wp.0, wp.1, ow.ax, ow.ay, ow.bx, ow.by) { free = false; break }
+                        }
+                    }
+                    if free {
+                        for ob in all_buses_sh {
+                            if t3001_on_seg_iu(wp.0, wp.1, ob.ax, ob.ay, ob.bx, ob.by) { free = false; break }
+                        }
+                    }
+                    if free {
+                        lx = wp.0
+                        ly = wp.1
+                        let od = outward.lookup(wk) ?? (1, 0)
+                        spin = t3001_spin_along(od.0, od.1)
+                        break
+                    }
+                }
+                unnamed.push((sh, lx, ly, spin))
             }
         }
         if unnamed.len() + (if any_named { 1 } else { 0 }) >= 2 && !sname.is_empty() && (sig_name_counts.lookup(sname) ?? 0) == 1 {
             for u in unnamed {
                 let sh_list = pending.lookup(u.0) ?? []
+                let sidx = sh_list.len()
                 sh_list.push(t3001_label_tree(is_global, sname, u.1, u.2, u.3, .None))
                 pending.insert(u.0, move sh_list)
+                let pts_u = sheet_points.lookup(u.0) ?? []
+                pts_u.push(T3001NetPoint { sig: sig_id, is_label: true, x: u.1, y: u.2, sh_idx: sidx })
+                sheet_points.insert(u.0, move pts_u)
             }
         }
     }
