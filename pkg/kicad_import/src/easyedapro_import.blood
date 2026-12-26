@@ -12,18 +12,14 @@ fn pro_bad_type(expected: str, v: std.json.Value) -> Broken {
     broken("[json.exception.type_error.302] type must be $expected, but is $actual")
 }
 
-// Only diagnose a truncated record when completing the token makes a
-// valid object. Other parse failures still need the reference parser.
-fn pro_json_error(text: str) -> str {
-    if !text.starts_with("{") || text.contains("\n") || text.contains("\r") { return "" }
-    let prefix = "[json.exception.parse_error.101] parse error at line 1, column ${text.len()+1}: syntax error while parsing"
-    if text.ends_with(":") && (try std.json.Value.parse("${text}null}")).ok() is .Some(_) {
-        return "$prefix value - unexpected end of input; expected '[', '{', or a literal"
-    }
-    if text.starts_with("{\"") && !(text[2..text.len()].contains("\"")) && (try std.json.Value.parse("${text}\" :null}")).ok() is .Some(_) {
-        return "$prefix object key - invalid string: missing closing quote; last read: '${text[1..text.len()]}'; expected string literal"
-    }
-    ""
+/// What KiCad's JSON reader says of a text that is no JSON; nothing when it reads it.
+fn pro_json_error(text: str) -> str { pcbnew.ems.json_error(std.bytes.of_str(text)) ?? "" }
+
+/// The JSON of a text. KiCad's reader refuses some that ours takes: numbers too large, half a surrogate pair.
+fn pro_json(text: str, place: str) -> std.json.Value fails { Broken } {
+    let why = pro_json_error(text)
+    if !why.is_empty() { fail broken("$place: $why") }
+    std.json.Value.parse(text) catch { _ => fail broken("") }
 }
 
 fn cell(r: std.json.Value, i: u64) -> std.json.Value fails { Broken } {
@@ -59,7 +55,7 @@ fn json_blocks(data: [u8]) -> Vec<Vec<std.json.Value>> fails { Broken } {
     let out: Vec<Vec<std.json.Value>> = [[]]
     for l in text.split("\n") {
         if l.is_empty() { out.push([]); continue }
-        if (try std.json.Value.parse(l)).ok() is .Some(v) { out[out.len() - 1].push(v) }
+        if (try pro_json(l, "")).ok() is .Some(v) { out[out.len() - 1].push(v) }
     }
     out
 }
@@ -86,10 +82,7 @@ fn Project.item(p: Project, kind: str, id: str) -> std.json.Value fails { Broken
 
 fn read_project(data: [u8]) -> Project fails { Broken } {
     let text = std.text.from_utf8_slice(data) ?? fail broken("")
-    let p = Project { whole: std.json.Value.parse(text) catch { _ => {
-        let why = pro_json_error(text)
-        fail broken(if why.is_empty() { "" } else { "JSON error reading 'project.json': $why" })
-    } }, bodies: Map.new() }
+    let p = Project { whole: pro_json(text, "JSON error reading 'project.json'")?, bodies: Map.new() }
     // Of the devices with one footprint the first has its body.
     if p.whole.get_view("devices") is .Some(all) {
         for id in sorted_keys(all) {
@@ -194,7 +187,7 @@ struct Files { data: Vec<u8>, places: Map<str, u64>, members: Vec<Member>, proje
 fn Files.part(mut a: Files, id: str) -> Option<Foot> fails { Broken } {
     if a.made.lookup(id) is .Some(f) { return .Some(f) }
     let at = a.places.lookup(id) ?? return .None
-    let title = match a.project.item("footprints", id)?.get_view("title") { .Some(.Str { value }) => value.clone(), _ => fail broken("") }
+    let title = match a.project.item("footprints", id)?.get_view("title") { .Some(.Str { value }) => value.clone(), .Some(v) => fail pro_bad_type("string", v.to_owned()), .None => fail lost_key("title") }
     let rows: Vec<std.json.Value> = []
     for block in json_blocks(a.members[at].open(a.data)?)? { for r in block { rows.push(r.clone()) } }
     let f = read_part(a.project, a.lib, id, title, rows)?
@@ -437,7 +430,11 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     let blobs: Map<str, str> = Map.new()
     for i in 0..a.members.len() {
         let id = bare_stem(a.members[i].name)
-        if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) { a.places.insert(id.clone(), i) }
+        if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) {
+            a.places.insert(id.clone(), i)
+            // KiCad reads them all before the board, also those that no part uses.
+            let _ = a.part(id) catch { Broken { what } => fail epro_said(a.members[i].name, what) }
+        }
         if a.members[i].name.ends_with(".epcb") && id == target && sheet.is_none() { sheet = .Some(i) }
         if a.members[i].name.ends_with(".eblob") {
             let bmember = a.members[i].name.clone()

@@ -115,7 +115,7 @@ fn epro_rows(data: [u8]) -> Vec<std.json.Value> fails { Broken } {
     let out: Vec<std.json.Value> = []
     for l in text.split("\n") {
         if l.is_empty() { out.push(.Null); continue }
-        if (try std.json.Value.parse(l)).ok() is .Some(v) { out.push(v) }
+        if (try pro_json(l, "")).ok() is .Some(v) { out.push(v) }
     }
     out
 }
@@ -1501,7 +1501,7 @@ pub fn read_sch_easyeda_pro(name: str, data: [u8], mut heard: EsHeard) -> SchDes
     }
     let .Some(proj_m) = index else { fail broken("") }
     let proj_text = std.text.from_utf8_slice(proj_m.open(data)?) ?? fail broken("")
-    let project = std.json.Value.parse(proj_text) catch { _ => fail broken("") }
+    let project = pro_json(proj_text, "JSON error reading 'project.json'")?
     let schs_v = project.get_view("schematics") ?? fail broken("")
     let sch_keys = sorted_keys(schs_v.to_owned())
     if sch_keys.is_empty() { fail broken("") }

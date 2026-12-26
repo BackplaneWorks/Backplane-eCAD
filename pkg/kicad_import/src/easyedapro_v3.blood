@@ -63,14 +63,9 @@ fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails {
         let cut = (try trimmed.find("||")).ok() ?? continue
         let outer_str = trimmed[0..cut]
         let inner_str = trimmed[cut + 2..trimmed.len()]
-        let head = std.json.Value.parse(outer_str) catch { _ => {
-            let why = pro_json_error(outer_str)
-            fail broken(if why.is_empty() { "" } else { "JSON error in '$name' at line $at_line: $why" })
-        } }
-        let body = if inner_str.is_empty() { std.json.Value.Null } else { std.json.Value.parse(inner_str) catch { _ => {
-            let why = pro_json_error(inner_str)
-            fail broken(if why.is_empty() { "" } else { "JSON error in '$name' at line $at_line: $why" })
-        } } }
+        let place = "JSON error in '$name' at line $at_line"
+        let head = pro_json(outer_str, place)?
+        let body = if inner_str.is_empty() { std.json.Value.Null } else { pro_json(inner_str, place)? }
         let kind = word3(head, "type")
         if kind == "DOCHEAD" {
             let (what, id) = (word3(body, "docType"), word3(body, "uuid"))

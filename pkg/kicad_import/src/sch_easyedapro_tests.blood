@@ -301,7 +301,8 @@ test "EasyEDA distinguishes malformed board shapes and non-board archives" {
 test "EasyEDA Pro reports damaged records with the member name and JSON location" {
     assert pro_json_error("{\"key\":").contains("column 8:")
     assert pro_json_error("{\"pin").contains("column 6:")
-    assert pro_json_error("{\"pin\":bad}").is_empty()
+    assert pro_json_error("{\"pin\":bad}") == "[json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - invalid literal; last read: '\"pin\":b'"
+    assert pro_json_error("{\"pin\":1}").is_empty()
     let raw = epro_make_zip([("project.json","{\"list\":")])
     let message = ""
     let _ = read_easyeda_pro("broken.epro",raw) catch { Broken { what } => { message=what; Board.new() } }
