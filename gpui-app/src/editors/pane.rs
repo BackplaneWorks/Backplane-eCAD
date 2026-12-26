@@ -1060,6 +1060,9 @@ pub struct KicadBloodPane {
     /// Optional exit callback installed by the standalone app (`main.rs`) for `Close(FK_UNKNOWN)`.
     /// Left `None` in embedded panes so whole-app `Close` never quits the host application.
     on_exit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    /// True only when `enable_standalone_exit` was called by standalone `main.rs`, allowing
+    /// `Close(FK_UNKNOWN)` to hold the agents' turn until process exit.
+    standalone_exit: bool,
     /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
     ime_marked_utf16: usize,
     watching_plan: bool,
@@ -1397,6 +1400,7 @@ impl KicadBloodPane {
             refocus: false,
             keep_focus: false,
             on_exit: None,
+            standalone_exit: false,
             ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
@@ -1491,9 +1495,15 @@ impl KicadBloodPane {
         self.ipc.in_process_client()
     }
     /// Installs an explicit exit handler for `kiapi.backplane.embed.Close(FK_UNKNOWN)`.
-    /// Only the standalone app (or an embedder that handles its own close) should set this.
+    /// Embedders that handle their own project close should use this (never leaks `TURNS`).
     pub fn set_exit_handler(&mut self, handler: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_exit = Some(Rc::new(handler));
+        self.standalone_exit = false;
+    }
+    /// Enables standalone process exit on `kiapi.backplane.embed.Close(FK_UNKNOWN)` (called only by `main.rs`).
+    pub fn enable_standalone_exit(&mut self) {
+        self.on_exit = Some(Rc::new(|_, cx| cx.quit()));
+        self.standalone_exit = true;
     }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()

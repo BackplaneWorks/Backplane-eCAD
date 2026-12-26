@@ -784,15 +784,23 @@ impl KicadBloodPane {
                 em.read(cx).stop();
             }
             let modified_raw: Vec<Vec<u8>> = modified.into_iter().map(|(_, raw)| raw).collect();
+            let standalone = self.standalone_exit;
             self.group.exiting.set(true);
-            // Exiting is irreversible once CloseResponse{exiting: true} goes out: never release
-            // the agents' turn so socket threads cannot confirm edits between cx.quit() and process exit.
-            std::mem::forget(turn);
             request.reply_ok(json!({"status": 0, "modified_raw": modified_raw, "exiting": true}));
             // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting.
+            // Hold `turn` across the flush; only in standalone mode (when `cx.quit()` actually runs) keep it
+            // permanently so socket threads cannot confirm edits before process termination.
             cx.spawn_in(window, async move |this, cx| {
+                let mut turn = Some(turn);
                 cx.background_executor().timer(Duration::from_millis(50)).await;
-                let _ = this.update_in(cx, |_, window, cx| exit(window, cx));
+                let _ = this.update_in(cx, |_, window, cx| {
+                    if standalone {
+                        if let Some(t) = turn.take() {
+                            std::mem::forget(t);
+                        }
+                    }
+                    exit(window, cx);
+                });
             })
             .detach();
             return;

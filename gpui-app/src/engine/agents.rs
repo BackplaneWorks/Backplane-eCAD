@@ -123,7 +123,7 @@ struct Desk {
     /// The client name that means the person. No one else can know it.
     person: String,
     docs: Vec<Entry>,
-    closed: Vec<u64>,
+    closed: Vec<(u64, PathBuf)>,
     open_commits: Vec<OpenCommit>,
 }
 static DESK: Mutex<Desk> = Mutex::new(Desk {
@@ -139,46 +139,49 @@ pub(crate) fn has_any_open_commit() -> bool {
     !lock(&DESK).open_commits.is_empty()
 }
 
-/// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
-pub(crate) fn has_open_commit(path: &Path) -> bool {
+fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
+    // KiCad `DocumentType`: DOCTYPE_SCHEMATIC = 1, DOCTYPE_PCB = 3.
     let want = match path.extension().and_then(|e| e.to_str()) {
         Some("kicad_pcb") => 3,
-        Some("kicad_sch") => 2,
+        Some("kicad_sch") => 1,
         _ => return false,
     };
+    if c.doc_type != 0 && c.doc_type != want {
+        return false;
+    }
     let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-    lock(&DESK).open_commits.iter().any(|c| {
-        if c.doc_type != 0 && c.doc_type != want {
-            return false;
-        }
-        if c.filename.is_empty() {
-            return true;
-        }
-        let p = Path::new(&c.filename);
-        let direct = if p.is_absolute() {
-            canonical_path(p).unwrap_or_else(|_| p.to_path_buf()) == canon
-        } else if !c.project_path.is_empty() {
-            let full = Path::new(&c.project_path).join(p);
-            canonical_path(&full).unwrap_or(full) == canon
+    if c.filename.is_empty() {
+        return true;
+    }
+    let p = Path::new(&c.filename);
+    let direct = if p.is_absolute() {
+        canonical_path(p).unwrap_or_else(|_| p.to_path_buf()) == canon
+    } else if !c.project_path.is_empty() {
+        let full = Path::new(&c.project_path).join(p);
+        canonical_path(&full).unwrap_or(full) == canon
+    } else {
+        canon.file_name() == p.file_name()
+    };
+    if direct {
+        return true;
+    }
+    if want == 1 {
+        let dir = if !c.project_path.is_empty() {
+            Some(PathBuf::from(&c.project_path))
         } else {
-            canon.file_name() == p.file_name()
+            p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
         };
-        if direct {
-            return true;
+        if let Some(d) = dir {
+            let cd = canonical_path(&d).unwrap_or(d);
+            return canon.starts_with(&cd);
         }
-        if want == 2 {
-            let dir = if !c.project_path.is_empty() {
-                Some(PathBuf::from(&c.project_path))
-            } else {
-                p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
-            };
-            if let Some(d) = dir {
-                let cd = canonical_path(&d).unwrap_or(d);
-                return canon.starts_with(&cd);
-            }
-        }
-        false
-    })
+    }
+    false
+}
+
+/// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
+pub(crate) fn has_open_commit(path: &Path) -> bool {
+    lock(&DESK).open_commits.iter().any(|c| commit_matches_path(c, path))
 }
 
 fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
@@ -194,15 +197,25 @@ fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
             else {
                 return;
             };
+            // `BeginCommit` wraps `header: ItemHeader` (field 1) -> `document: DocumentSpecifier` (field 1).
             let spec = part(request, 2)
                 .and_then(|any| part(any, 2))
                 .and_then(|body| part(body, 1))
+                .and_then(|header| part(header, 1))
                 .unwrap_or_default();
             let doc_type = number(spec, 1);
-            let filename = part(spec, 4)
+            let board_filename = part(spec, 4)
                 .and_then(|b| std::str::from_utf8(b).ok())
-                .unwrap_or_default()
-                .to_owned();
+                .unwrap_or_default();
+            let sheet_name = part(spec, 3)
+                .and_then(|sp| part(sp, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default();
+            let filename = if !board_filename.is_empty() {
+                board_filename.to_owned()
+            } else {
+                sheet_name.to_owned()
+            };
             let project_path = part(spec, 5)
                 .and_then(|p| part(p, 2))
                 .and_then(|b| std::str::from_utf8(b).ok())
@@ -276,8 +289,9 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
 }
 pub(super) fn withdraw(doc: u64) {
     let mut desk = lock(&DESK);
-    if desk.docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached)) {
-        desk.closed.push(doc);
+    if let Some(d) = desk.docs.iter().find(|d| d.doc == doc && matches!(d.state, State::Attached)) {
+        let path = d.path.clone();
+        desk.closed.push((doc, path));
     }
     desk.docs.retain(|d| d.doc != doc);
 }
@@ -288,12 +302,13 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
     let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else { return };
     let attached = matches!(d.state, State::Attached);
     let moved = attached && d.path != path;
+    let old_path = d.path.clone();
     if moved || !attached {
         d.state = State::Waiting;
     }
     (d.path, d.stamp, d.compare) = (path, stamp, true);
     if moved {
-        desk.closed.push(doc);
+        desk.closed.push((doc, old_path));
     }
 }
 pub(super) fn saved_stamp(doc: u64) -> Option<Stamp> {
@@ -548,10 +563,12 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         }
         (desk.server, desk.closed.clone())
     };
-    let detach = |doc| {
+    let detach = |(doc, path): (u64, PathBuf)| {
         let done = unsafe { a.kb_ipc_detach(server, doc) } != KB_E_BUSY;
         if done {
-            lock(&DESK).closed.retain(|d| *d != doc);
+            let mut desk = lock(&DESK);
+            desk.closed.retain(|(d, _)| *d != doc);
+            desk.open_commits.retain(|c| !commit_matches_path(c, &path));
         }
         done
     };
@@ -586,7 +603,7 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
             }
             let mut desk = lock(&DESK);
             let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else {
-                desk.closed.push(doc);
+                desk.closed.push((doc, path));
                 continue;
             };
             d.state = State::Attached;
@@ -603,9 +620,9 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         if now.is_none() || now != d.stamp {
             d.state = State::Changed;
             d.claims.clear();
-            desk.closed.push(doc);
+            desk.closed.push((doc, path.clone()));
             drop(desk);
-            if !detach(doc) {
+            if !detach((doc, path)) {
                 return Ok(false);
             }
         }
@@ -1127,8 +1144,10 @@ mod takeover_tests {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("board.kicad_pcb");
         let other = dir.path().join("other.kicad_pcb");
+        let sch = dir.path().join("sheet.kicad_sch");
         std::fs::write(&board, "").unwrap();
         std::fs::write(&other, "").unwrap();
+        std::fs::write(&sch, "").unwrap();
 
         let spec = [
             vec![8, 3],
@@ -1136,7 +1155,12 @@ mod takeover_tests {
             field(5, &field(2, dir.path().to_str().unwrap().as_bytes())),
         ]
         .concat();
-        let begin_req = call("agent:tx", "kiapi.common.commands.BeginCommit", &field(1, &spec));
+        // Real `BeginCommit` wraps `header: ItemHeader` (field 1) -> `document: DocumentSpecifier` (field 1).
+        let begin_req = call(
+            "agent:tx",
+            "kiapi.common.commands.BeginCommit",
+            &field(1, &field(1, &spec)),
+        );
         let ok_reply = |ty: &str, body: &[u8]| {
             [
                 field(2, &[8, 1]),
@@ -1150,6 +1174,7 @@ mod takeover_tests {
         assert!(has_any_open_commit());
         assert!(has_open_commit(&board));
         assert!(!has_open_commit(&other));
+        assert!(!has_open_commit(&sch));
 
         let end_req = call(
             "agent:tx",

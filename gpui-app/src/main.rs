@@ -47,7 +47,7 @@ fn main() {
         let opened = cx.open_window(window, |window, cx| {
             let pane = cx.new(|cx| KicadBloodPane::preloaded(options, early, window, cx));
             pane.read(cx).ask_for_notes();
-            pane.update(cx, |p, _| p.set_exit_handler(|_, cx| cx.quit()));
+            pane.update(cx, |p, _| p.enable_standalone_exit());
             let editor = pane.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 let Some(pane) = editor.upgrade() else { return true };
