@@ -112,7 +112,7 @@ fn BoardPlot.pad_spread(mut b: BoardPlot, k: u64, x: u64, layer: u64, more: i64,
     b.error = coarse
     let angle = b.d.real(b.d.kid(i, "at"), 2)
     one.place(angle, plus(b.parts[k].world(b.d.spot(i, "at")), spin_about(f.offset, P { x: 0, y: 0 }, angle)))
-    if more > 0 { one = one.grown(more, .Round, coarse).fractured() }
+    if more != 0 { one = one.grown(more, if more > 0 { .Round } else { .Miter }, coarse).fractured() }
     out.append(one)
 }
 

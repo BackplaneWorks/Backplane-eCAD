@@ -429,6 +429,28 @@ test "names with wildcards" {
     assert !name_fits("GNDA", "GND") && !name_fits("NET", "NET?") && name_fits("abcabd", "*ab?") && !name_fits("gnd", "GND")
 }
 
+test "a negative mask margin shrinks the opening of a custom pad, and thin arms close" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        // A square of 2 mm with an arm 0.2 mm wide: 4 mm² and 1 mm² of pad.
+        for (margin, low_, high_) in [("0", 4.95f64, 5.05f64), ("-0.15", 2.88, 2.9), ("0.15", 7.6, 7.9)] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (25 "Edge.Cuts" user))
+              (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 10 10)
+                (pad "1" smd custom (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask") (solder_mask_margin XX) (options (clearance outline) (anchor rect))
+                  (primitives (gr_poly (pts (xy 0 -0.1) (xy 6 -0.1) (xy 6 0.1) (xy 0 0.1)) (width 0) (fill yes)))
+                  (uuid "00000000-0000-4000-8000-000000000006"))))"#.replace("XX", margin)
+            let b = board_from(src, "/a.kicad_pcb", BoardOptions { frame: false, drill: 0 })?
+            let edge = PolySet.new()
+            edge.add([P { x: 0, y: 0 }, P { x: 20000000, y: 0 }, P { x: 20000000, y: 20000000 }, P { x: 0, y: 20000000 }])
+            let got = b.solid_layers(SolidWish { layers: [F_MASK], pads: true, mask: true, outline: edge })?
+            assert got.areas.len() == 1
+            let left = 0.0f64
+            for poly in got.areas[0].area.polys { for ring in poly { left += twice_area(ring).to_f64() / 2e12 } }
+            let open = 400.0 - left
+            assert open > low_ && open < high_
+        }
+    }
+}
+
 /// The hole of a pad: its middle line, its width, and whether its wall is plated.
 @derive(Copy)
 pub struct PadBore { pub a: P, pub b: P, pub width: i64, pub plated: bool }
