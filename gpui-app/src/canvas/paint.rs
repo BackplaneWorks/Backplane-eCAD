@@ -890,6 +890,17 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         batch.arc(marker.color, [a, b], 7., 0., 360., 2.);
         batch.disk(marker.color, [a, b], 2.);
     }
+    // Host review markers (SetHostMarkers): fixed screen-size halo + ring + dot in host colours,
+    // independent of DRC/ERC markers and `class::MARKERS` (KiCad `host_markers_item.cpp`).
+    for marker in &scene.host_markers {
+        let [a, b] = t.project(marker.at);
+        if a < x - 14. || a > x + width + 14. || b < y - 14. || b > y + height + 14. {
+            continue;
+        }
+        batch.disk((marker.color & 0xffffff00) | 0x38, [a, b], 9.);
+        batch.arc(marker.color, [a, b], 9., 0., 360., 2.5);
+        batch.disk(marker.color, [a, b], 3.);
+    }
     if let Some(review) = &scene.review {
         super::review::notes(batch, review, t, [x, y, x + width, y + height], picture);
     }
@@ -1424,6 +1435,14 @@ fn snapshot_tracks_camera_visibility_highlights_and_markers() {
         color: 0xff0000ff,
     });
     assert_eq!(capture(&scene).get_pixel(40, 30).0, [255, 0, 0]);
+    // Host review markers render independently of DRC/ERC markers and `class::MARKERS`.
+    scene.veiled |= super::class::MARKERS;
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [16, 22, 30]);
+    scene.host_markers.push(super::Marker {
+        at: [15., 4.],
+        color: 0xed459eff,
+    });
+    assert_eq!(capture(&scene).get_pixel(40, 30).0, [0xed, 0x45, 0x9e]);
     assert!(capture_png(&scene, ([0., 0.], 1.), u32::MAX, u32::MAX).is_err());
 }
 

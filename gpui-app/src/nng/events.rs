@@ -35,6 +35,7 @@ pub enum Kind {
     Comment = 19,
     Edited = 20,
     Progress = 24,
+    MarkerClicked = 26,
     ChecksDone = 27,
     Notice = 29,
     ReservedKey = 30,
@@ -418,6 +419,18 @@ impl Teller {
     pub fn checks_done(&self, frame: Option<&Frame>, checks: &Checks) {
         self.queue.state().push_for(Some(self.pane), Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
         self.queue.rang.notify_all();
+    }
+    /// The person clicked a host review marker (field 8 `MarkerRef`) or DRC/ERC marker (field 10 `Marker`)
+    /// on the canvas (`ET_MARKER_CLICKED = 26`). Returns the posted event sequence number.
+    pub fn marker_clicked(&self, frame: Option<&Frame>, set: &str, id: &str, drc_marker: Option<&[u8]>) -> u64 {
+        let more = match drc_marker {
+            Some(bytes) => field(10, bytes),
+            None => field(8, &[text(1, set), text(2, id)].concat()),
+        };
+        let mut state = self.queue.state();
+        state.push_for(Some(self.pane), Kind::MarkerClicked, frame, "", &more);
+        self.queue.rang.notify_all();
+        state.last
     }
     /// Record the latest monotonic canvas input timestamp for `(this pane, kind)` (`FrameInfo.canvas_input_ago_ms`).
     pub fn canvas_input(&self, kind: u8, at: Instant) {
@@ -1045,5 +1058,47 @@ mod tests {
         main.frames(vec![b_plain]);
         let (evs, _, _) = read(&queue.next(after_show, Duration::ZERO, 64));
         assert_eq!(evs.iter().filter(|e| e.1 == Kind::Closed as u64).count(), 1);
+    }
+
+    #[test]
+    fn marker_clicked_encodes_host_ref_and_drc_marker_events() {
+        let queue = Arc::new(Queue::default());
+        let teller = Teller::new(queue.clone());
+        let pcb = Frame {
+            kind: 1,
+            document: "/p/board.kicad_pcb".into(),
+            title: "board — PCB Editor".into(),
+            modified: false,
+            shown: true,
+            files: vec![],
+            guest_id: 0,
+        };
+        let seq1 = teller.marker_clicked(Some(&pcb), "review", "f-9", None);
+        let drc_bytes = checks::encode_marker(&json!({
+            "type": "clearance",
+            "severity": "error",
+            "message": "Clearance",
+            "x_nm": 1000,
+            "y_nm": 2000,
+        }));
+        let seq2 = teller.marker_clicked(Some(&pcb), "", "", Some(&drc_bytes));
+        assert!(seq2 > seq1);
+
+        let body = queue.next(0, Duration::ZERO, 16);
+        let mut raw_events = vec![];
+        plan::fields(&body, |k, _, d| if k == 10 { raw_events.push(d.to_vec()) }).unwrap();
+        assert_eq!(raw_events.len(), 2);
+
+        assert_eq!(crate::engine::agents::number(&raw_events[0], 2), Kind::MarkerClicked as u64);
+        let href = part(&raw_events[0], 8).unwrap();
+        assert_eq!(part(href, 1).unwrap(), b"review");
+        assert_eq!(part(href, 2).unwrap(), b"f-9");
+        assert!(part(&raw_events[0], 10).is_none());
+
+        assert_eq!(crate::engine::agents::number(&raw_events[1], 2), Kind::MarkerClicked as u64);
+        assert!(part(&raw_events[1], 8).is_none());
+        let dm = part(&raw_events[1], 10).unwrap();
+        assert_eq!(part(dm, 1).unwrap(), b"clearance");
+        assert_eq!(part(dm, 2).unwrap(), b"error");
     }
 }

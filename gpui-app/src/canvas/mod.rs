@@ -228,6 +228,8 @@ pub struct Scene {
     // A probe comes from another view. It never changes the local selection or routing highlight.
     probe: Option<Arc<Probe>>,
     pub markers: Vec<Marker>,
+    /// Host review markers (`SetHostMarkers`): independent of DRC/ERC markers and never veiled by `class::MARKERS`.
+    pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
     /// What someone is asked to look at. Everything else is dimmed.

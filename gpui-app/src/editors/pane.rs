@@ -1021,6 +1021,199 @@ enum MarkerKey {
     Schematic(PathBuf),
 }
 
+/// Key for `SetHostMarkers` overlay state shared across split panes on `self.group.main`.
+/// Uses canonical document paths so host review markers survive board reloads and sheet switches
+/// (matching KiCad `HOST_MARKERS_TOOL::Reset`), while remaining isolated per board/project.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum HostMarkerKey {
+    Pcb(PathBuf),
+    Schematic(PathBuf),
+}
+
+/// One resolved host review marker (`kiapi.backplane.embed.HostMarker`).
+#[derive(Clone, Debug, PartialEq)]
+struct HostMarkerEntry {
+    set: String,
+    id: String,
+    title: String,
+    detail: String,
+    severity: u8,
+    at_nm: [i64; 2],
+    at_mm: XY,
+    items: Vec<String>,
+    sheet_path: String,
+    layer: String,
+}
+
+impl HostMarkerEntry {
+    fn to_embed_json(&self, mode: EditorMode) -> Value {
+        let severity = match self.severity {
+            2 => "error",
+            1 => "warning",
+            _ => "info",
+        };
+        let mut obj = serde_json::json!({
+            "type": "host",
+            "severity": severity,
+            "message": self.title,
+            "x_nm": self.at_nm[0],
+            "y_nm": self.at_nm[1],
+            "items": self.items,
+            "host": {
+                "set": self.set,
+                "id": self.id,
+            },
+        });
+        if mode == EditorMode::Pcb && !self.layer.is_empty() {
+            obj["layer"] = Value::String(self.layer.clone());
+        }
+        if mode == EditorMode::Schematic && !self.sheet_path.is_empty() {
+            obj["sheet_path"] = Value::String(self.sheet_path.clone());
+        }
+        obj
+    }
+}
+
+fn host_marker_color(severity: u8) -> u32 {
+    match severity {
+        2 => 0xed459eff, // error: magenta (0.93, 0.27, 0.62)
+        1 => 0xfaa82eff, // warning: amber (0.98, 0.66, 0.18)
+        _ => 0x40b3faff, // info: sky (0.25, 0.70, 0.98)
+    }
+}
+
+fn host_sheet_matches(marker_path: &str, active_kicad_path: &str, root_uuid: &str) -> bool {
+    if marker_path.is_empty() {
+        return true;
+    }
+    if marker_path == "/" {
+        if active_kicad_path == "/" {
+            return true;
+        }
+        return !root_uuid.is_empty()
+            && active_kicad_path
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(&format!("/{root_uuid}"));
+    }
+    marker_path
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(active_kicad_path.trim_end_matches('/'))
+}
+
+fn parse_xy_pair(node: &super::sexpr::Sexpr) -> Option<XY> {
+    let x: f64 = node.arg(0).parse().ok()?;
+    let y: f64 = node.arg(1).parse().ok()?;
+    Some([x, y])
+}
+
+/// Extract a best-effort world-space (mm) bounding box for a schematic item by UUID from a parsed `Sexpr`.
+fn sexpr_item_bounds(sheet: &super::sexpr::Sexpr, uuid: &str) -> Option<canvas::Rect> {
+    let mut bounds: Option<canvas::Rect> = None;
+    let merge_pt = |acc: &mut Option<canvas::Rect>, [x, y]: XY| {
+        let r = [x, y, x, y];
+        *acc = Some(match *acc {
+            Some(prev) => shared::union(prev, r),
+            None => r,
+        });
+    };
+    for child in sheet.items().iter().skip(1) {
+        let key = child.key();
+        if matches!(
+            key,
+            "version" | "generator" | "generator_version" | "uuid" | "paper" | "title_block" | "lib_symbols" | "sheet_instances" | "symbol_instances"
+        ) {
+            continue;
+        }
+        let matches_self = child
+            .get("uuid")
+            .is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid));
+        if matches_self {
+            if let Some(pts) = child.get("pts") {
+                for xy in pts.all("xy") {
+                    if let Some(p) = parse_xy_pair(xy) {
+                        merge_pt(&mut bounds, p);
+                    }
+                }
+            }
+            for tag in ["start", "mid", "end"] {
+                if let Some(node) = child.get(tag) && let Some(p) = parse_xy_pair(node) {
+                    merge_pt(&mut bounds, p);
+                }
+            }
+            if let Some(at) = child.get("at") && let Some([x, y]) = parse_xy_pair(at) {
+                merge_pt(&mut bounds, [x, y]);
+                if let Some(sz) = child.get("size") && let Some([w, h]) = parse_xy_pair(sz) {
+                    merge_pt(&mut bounds, [x + w, y + h]);
+                }
+            }
+            continue;
+        }
+        if key == "sheet" {
+            for pin in child.all("pin") {
+                if pin.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid))
+                    && let Some(at) = pin.get("at")
+                    && let Some(p) = parse_xy_pair(at)
+                {
+                    merge_pt(&mut bounds, p);
+                }
+            }
+        }
+    }
+    bounds
+}
+
+fn hit_host_marker<'a>(
+    sets: &'a std::collections::BTreeMap<String, Vec<HostMarkerEntry>>,
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    at: XY,
+    radius: f64,
+) -> Option<&'a HostMarkerEntry> {
+    let mut best: Option<(&HostMarkerEntry, f64)> = None;
+    for markers in sets.values() {
+        for m in markers {
+            if mode == EditorMode::Schematic && !host_sheet_matches(&m.sheet_path, active_kicad_path, root_uuid) {
+                continue;
+            }
+            let dist = (m.at_mm[0] - at[0]).hypot(m.at_mm[1] - at[1]);
+            if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+                best = Some((m, dist));
+            }
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+fn hit_drc_marker<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    at: XY,
+    radius: f64,
+) -> Option<&'a Value> {
+    let mut best: Option<(&Value, f64)> = None;
+    for m in markers {
+        if m["excluded"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        if mode == EditorMode::Schematic {
+            let sp = m["sheet_path"].as_str().unwrap_or_default();
+            if !sp.is_empty() && !host_sheet_matches(sp, active_kicad_path, root_uuid) {
+                continue;
+            }
+        }
+        let x_mm = m["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let y_mm = m["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let dist = (x_mm - at[0]).hypot(y_mm - at[1]);
+        if dist <= radius && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((m, dist));
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
 pub struct KicadBloodPane {
     options: Options,
     me: WeakEntity<KicadBloodPane>,
@@ -1099,6 +1292,9 @@ pub struct KicadBloodPane {
     checking: bool,
     /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
     last_markers: HashMap<MarkerKey, Vec<Value>>,
+    /// Host review markers (`SetHostMarkers`) stored on `self.group.main`, keyed by canonical board/root path
+    /// and then by independent named set (`BTreeMap` for deterministic `GetMarkers` ordering).
+    host_markers: HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1423,6 +1619,7 @@ impl KicadBloodPane {
             fill_job: None,
             checking: false,
             last_markers: HashMap::new(),
+            host_markers: HashMap::new(),
             expiring: false,
             behind: false,
             reviewed: None,
@@ -2741,6 +2938,58 @@ impl KicadBloodPane {
             _ => None,
         }
     }
+    fn host_marker_key(&self, mode: EditorMode) -> Option<HostMarkerKey> {
+        let sheet = self.sheets.get(&mode)?;
+        match mode {
+            EditorMode::Pcb => {
+                let p = sheet.doc.path().to_path_buf();
+                Some(HostMarkerKey::Pcb(p.canonicalize().unwrap_or(p)))
+            }
+            EditorMode::Schematic => {
+                let root = self.schematic_root_path().unwrap_or_else(|| sheet.doc.path().to_path_buf());
+                let canon = root.canonicalize().unwrap_or(root);
+                Some(HostMarkerKey::Schematic(canon))
+            }
+            _ => None,
+        }
+    }
+    fn active_kicad_sheet_path(&self) -> (String, String) {
+        let Some(tree) = self.hierarchy.tree.as_ref() else {
+            return (String::new(), String::new());
+        };
+        let active = tree
+            .find_by_path(&self.hierarchy.active_path)
+            .map(|n| tree.kicad_instance_path(n))
+            .unwrap_or_else(|| format!("/{}", tree.root_uuid));
+        (active, tree.root_uuid.clone())
+    }
+    fn sync_host_markers_overlay(
+        &mut self,
+        map: &HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
+    ) {
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        for mode in [EditorMode::Pcb, EditorMode::Schematic] {
+            let key = self.host_marker_key(mode);
+            let Some(sheet) = self.sheets.get_mut(&mode) else { continue };
+            let mut overlay = Vec::new();
+            if let Some(sets) = key.and_then(|k| map.get(&k)) {
+                for markers in sets.values() {
+                    for m in markers {
+                        if mode == EditorMode::Schematic
+                            && !host_sheet_matches(&m.sheet_path, &active_kicad, &root_uuid)
+                        {
+                            continue;
+                        }
+                        overlay.push(canvas::Marker {
+                            at: m.at_mm,
+                            color: host_marker_color(m.severity),
+                        });
+                    }
+                }
+            }
+            sheet.scene.host_markers = overlay;
+        }
+    }
     pub(super) fn forget_markers_for(&mut self, mode: EditorMode, path: &Path, old_handle: Option<u64>, cx: &mut Context<Self>) {
         let mut keys = Vec::new();
         match mode {
@@ -2833,7 +3082,174 @@ impl KicadBloodPane {
         Ok(count)
     }
 
-    fn route_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+    fn resolve_host_markers(&mut self, mode: EditorMode, set: &str, raw_markers: &[Value]) -> Vec<HostMarkerEntry> {
+        let mut resolved = Vec::new();
+        let sch_sheets = if mode == EditorMode::Schematic {
+            self.sheets_now().ok().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (active_kicad, _) = self.active_kicad_sheet_path();
+        let tree_copies: Vec<(String, &super::sexpr::Sexpr)> = if mode == EditorMode::Schematic {
+            self.hierarchy
+                .tree
+                .as_ref()
+                .map(|tree| {
+                    tree.nodes
+                        .iter()
+                        .filter_map(|n| {
+                            let (_, sexpr) = sch_sheets.iter().find(|s| s.0 == n.file)?;
+                            Some((tree.kicad_instance_path(n), sexpr))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for m in raw_markers {
+            let id = m["id"].as_str().unwrap_or_default().to_owned();
+            let title = m["title"].as_str().unwrap_or_default().to_owned();
+            let detail = m["detail"].as_str().unwrap_or_default().to_owned();
+            let severity = m["severity"].as_u64().unwrap_or(0).min(2) as u8;
+            let has_at_nm = m["has_at_nm"].as_bool().unwrap_or(false);
+            let mut sheet_path = m["sheet_path"].as_str().unwrap_or_default().to_owned();
+            let layer = m["layer"].as_str().unwrap_or_default().to_owned();
+            let items: Vec<String> = m["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+
+            let mut item_bounds: Option<canvas::Rect> = None;
+            let merge = |acc: &mut Option<canvas::Rect>, r: canvas::Rect| {
+                *acc = Some(match *acc {
+                    Some(prev) => shared::union(prev, r),
+                    None => r,
+                });
+            };
+            if mode == EditorMode::Pcb {
+                if !has_at_nm && !items.is_empty() && let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
+                    let mut ids = Vec::new();
+                    for uuid in &items {
+                        if let Ok(item_id) = sheet.doc.find(uuid)
+                            && sheet.doc.uuid(item_id).is_ok_and(|u| u.eq_ignore_ascii_case(uuid))
+                        {
+                            ids.push(item_id);
+                        } else if !uuid.contains('.') && let Ok(child) = sheet.doc.child(uuid) {
+                            merge(&mut item_bounds, child.bounds);
+                        }
+                    }
+                    if let Some(b) = sheet.scene.bounds_of(&ids) {
+                        merge(&mut item_bounds, b);
+                    }
+                }
+            } else if !items.is_empty() && (!has_at_nm || sheet_path.is_empty()) {
+                // First check the currently loaded schematic sheet for exact rendered bounds.
+                if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+                    let mut ids = Vec::new();
+                    let mut found_here = false;
+                    for uuid in &items {
+                        if let Ok(item_id) = sheet.doc.find(uuid)
+                            && sheet.doc.uuid(item_id).is_ok_and(|u| u.eq_ignore_ascii_case(uuid))
+                        {
+                            ids.push(item_id);
+                            found_here = true;
+                        } else if !uuid.contains('.') && let Ok(child) = sheet.doc.child(uuid) {
+                            merge(&mut item_bounds, child.bounds);
+                            found_here = true;
+                        }
+                    }
+                    if let Some(b) = sheet.scene.bounds_of(&ids) {
+                        merge(&mut item_bounds, b);
+                    }
+                    if found_here && sheet_path.is_empty() && !active_kicad.is_empty() {
+                        sheet_path = active_kicad.clone();
+                    }
+                }
+                // Also scan the full hierarchy (for items on other sheets or when sheet_path is inferred).
+                for uuid in &items {
+                    for (copy_path, sexpr) in &tree_copies {
+                        if let Some(b) = sexpr_item_bounds(sexpr, uuid) {
+                            if !has_at_nm && copy_path != &active_kicad {
+                                merge(&mut item_bounds, b);
+                            } else if !has_at_nm && item_bounds.is_none() {
+                                merge(&mut item_bounds, b);
+                            }
+                            if sheet_path.is_empty() {
+                                sheet_path = copy_path.clone();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (at_nm, at_mm) = if has_at_nm {
+                let x_nm = m["x_nm"].as_i64().unwrap_or(0);
+                let y_nm = m["y_nm"].as_i64().unwrap_or(0);
+                ([x_nm, y_nm], [x_nm as f64 / 1e6, y_nm as f64 / 1e6])
+            } else if let Some([x0, y0, x1, y1]) = item_bounds {
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                ([(cx * 1e6).round() as i64, (cy * 1e6).round() as i64], [cx, cy])
+            } else {
+                // Nowhere to draw it (matches KiCad `api_handler_pcb.cpp:3733` / `api_handler_sch.cpp:3506`).
+                continue;
+            };
+
+            resolved.push(HostMarkerEntry {
+                set: set.to_owned(),
+                id,
+                title,
+                detail,
+                severity,
+                at_nm,
+                at_mm,
+                items,
+                sheet_path,
+                layer,
+            });
+        }
+        resolved
+    }
+
+    fn apply_host_markers_store(
+        &mut self,
+        host_key: HostMarkerKey,
+        set: String,
+        entries: Vec<HostMarkerEntry>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let count = entries.len();
+        if entries.is_empty() {
+            if let Some(sets) = self.host_markers.get_mut(&host_key) {
+                sets.remove(&set);
+                if sets.is_empty() {
+                    self.host_markers.remove(&host_key);
+                }
+            }
+        } else {
+            self.host_markers.entry(host_key).or_default().insert(set, entries);
+        }
+        let snapshot = self.host_markers.clone();
+        self.sync_host_markers_overlay(&snapshot);
+        cx.notify();
+        let peers = self.other_panes();
+        if !peers.is_empty() {
+            cx.defer(move |cx| {
+                for peer in peers {
+                    peer.update(cx, |p, cx| {
+                        p.sync_host_markers_overlay(&snapshot);
+                        cx.notify();
+                    });
+                }
+            });
+        }
+        count
+    }
+
+    fn route_set_host_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let kind = params["kind"].as_u64().unwrap_or(0) as u8;
         let mode = match kind {
@@ -2841,24 +3257,88 @@ impl KicadBloodPane {
             2 => EditorMode::Schematic,
             _ => return request.reply_ok(json!({"status": 5, "error": ""})),
         };
-        let key = match self.pane_with(mode, cx) {
+        let set = params["set"].as_str().unwrap_or_default().to_owned();
+        let raw_markers = params["markers"].as_array().cloned().unwrap_or_default();
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(None) => {
+                let Some(host_key) = self.host_marker_key(mode) else {
+                    return request.reply_ok(json!({"status": 5, "error": ""}));
+                };
+                let entries = self.resolve_host_markers(mode, &set, &raw_markers);
+                if self.group.main.entity_id() == self.id() {
+                    let count = self.apply_host_markers_store(host_key, set, entries, cx);
+                    request.reply_ok(json!({"status": 0, "count": count}));
+                } else {
+                    let main = self.group.main.clone();
+                    window.defer(cx, move |_, cx| {
+                        let count = main
+                            .upgrade()
+                            .map(|m| m.update(cx, |m, cx| m.apply_host_markers_store(host_key, set, entries, cx)))
+                            .unwrap_or(0);
+                        request.reply_ok(json!({"status": 0, "count": count}));
+                    });
+                }
+            }
+            Some(Some(peer)) => {
+                let main = self.group.main.clone();
+                window.defer(cx, move |_, cx| {
+                    let resolved = peer.update(cx, |p, _| {
+                        let host_key = p.host_marker_key(mode)?;
+                        let entries = p.resolve_host_markers(mode, &set, &raw_markers);
+                        Some((host_key, entries))
+                    });
+                    let Some((host_key, entries)) = resolved else {
+                        return request.reply_ok(json!({"status": 5, "error": ""}));
+                    };
+                    let count = main
+                        .upgrade()
+                        .map(|m| m.update(cx, |m, cx| m.apply_host_markers_store(host_key, set, entries, cx)))
+                        .unwrap_or(0);
+                    request.reply_ok(json!({"status": 0, "count": count}));
+                });
+            }
+        }
+    }
+
+    fn route_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let include_host = params["include_host"].as_bool().unwrap_or(false);
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        let (key, host_key) = match self.pane_with(mode, cx) {
             None => return request.reply_ok(json!({"status": 5, "error": ""})),
-            Some(Some(peer)) => peer.read(cx).marker_key(mode),
-            Some(None) => self.marker_key(mode),
+            Some(Some(peer)) => {
+                let p = peer.read(cx);
+                (p.marker_key(mode), p.host_marker_key(mode))
+            }
+            Some(None) => (self.marker_key(mode), self.host_marker_key(mode)),
         };
         let Some(key) = key else {
             return request.reply_ok(json!({"status": 5, "error": ""}));
         };
+        let collect = move |m: &KicadBloodPane| {
+            let mut markers = m.last_markers.get(&key).cloned().unwrap_or_default();
+            if include_host && let Some(sets) = host_key.as_ref().and_then(|k| m.host_markers.get(k)) {
+                for entries in sets.values() {
+                    for entry in entries {
+                        markers.push(entry.to_embed_json(mode));
+                    }
+                }
+            }
+            markers
+        };
         if self.group.main.entity_id() == self.id() {
-            let markers = self.last_markers.get(&key).cloned().unwrap_or_default();
+            let markers = collect(self);
             request.reply_ok(json!({"status": 0, "markers": markers}));
         } else {
             let main = self.group.main.clone();
             window.defer(cx, move |_, cx| {
-                let markers = main
-                    .upgrade()
-                    .and_then(|m| m.read(cx).last_markers.get(&key).cloned())
-                    .unwrap_or_default();
+                let markers = main.upgrade().map(|m| collect(m.read(cx))).unwrap_or_default();
                 request.reply_ok(json!({"status": 0, "markers": markers}));
             });
         }
@@ -4488,6 +4968,55 @@ impl KicadBloodPane {
         })
         .detach();
     }
+    fn emit_marker_click_at(&mut self, raw: XY, cx: &App) {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return;
+        }
+        // In plan view a click belongs to the plan: no marker under it is clicked as well.
+        if mode == EditorMode::Pcb && self.ui.plan.is_open && self.ui.plan.alone {
+            return;
+        }
+        let Some(sheet) = self.sheets.get(&mode) else { return };
+        let radius = 10.0 / sheet.view.px_per_mm().max(1e-6);
+        let drc_visible = sheet.scene.review.as_ref().is_none_or(|r| r.markers)
+            && sheet.scene.veiled & canvas::class::MARKERS == 0;
+        let path = sheet.doc.path().to_path_buf();
+        let host_key = self.host_marker_key(mode);
+        let marker_key = self.marker_key(mode);
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let main = (self.group.main.entity_id() != self.id())
+            .then(|| self.group.main.upgrade())
+            .flatten();
+        let host_hit = {
+            let host_map = main.as_ref().map_or(&self.host_markers, |m| &m.read(cx).host_markers);
+            host_key
+                .as_ref()
+                .and_then(|k| host_map.get(k))
+                .and_then(|sets| hit_host_marker(sets, mode, &active_kicad, &root_uuid, raw, radius))
+                .map(|m| (m.set.clone(), m.id.clone()))
+        };
+        if let Some((set, id)) = host_hit {
+            let frame = self.frame_at(&path, cx);
+            self.events.marker_clicked(frame.as_ref(), &set, &id, None);
+            return;
+        }
+        if !drc_visible {
+            return;
+        }
+        let drc_hit = {
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            marker_key
+                .as_ref()
+                .and_then(|k| drc_map.get(k))
+                .and_then(|ms| hit_drc_marker(ms, mode, &active_kicad, &root_uuid, raw, radius))
+                .map(crate::nng::checks::encode_marker)
+        };
+        if let Some(encoded) = drc_hit {
+            let frame = self.frame_at(&path, cx);
+            self.events.marker_clicked(frame.as_ref(), "", "", Some(&encoded));
+        }
+    }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.note_canvas_input();
         self.focus.focus(window);
@@ -4513,6 +5042,7 @@ impl KicadBloodPane {
         if self.click_plan(raw, at, mods.shift, e.click_count) {
             return self.sync();
         }
+        self.emit_marker_click_at(raw, cx);
         let Ok((sheet, filter)) = self.picked() else { return };
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
@@ -4803,6 +5333,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.markers") {
             return self.route_markers(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.set_host_markers") {
+            return self.route_set_host_markers(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
             return self.route_show(request, window, cx);
@@ -6033,6 +6566,15 @@ impl KicadBloodPane {
         self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         // The main pane answers for all.
         let answers = if self.group.main.entity_id() == self.id() { None } else { self.group.main.upgrade() };
+        let has_any_host = answers
+            .as_ref()
+            .map_or(!self.host_markers.is_empty(), |m| !m.read(cx).host_markers.is_empty());
+        if has_any_host || self.sheets.values().any(|s| !s.scene.host_markers.is_empty()) {
+            let map = answers
+                .as_ref()
+                .map_or_else(|| self.host_markers.clone(), |m| m.read(cx).host_markers.clone());
+            self.sync_host_markers_overlay(&map);
+        }
         self.ui.status_bar.ipc = match answers.as_ref().map_or(&self.ipc, |p| &p.read(cx).ipc).socket_path() {
             Some(p) => ui::status_bar::IpcStatus::Listening {
                 socket: p.display().to_string(),
@@ -7727,5 +8269,85 @@ mod run_checks_idle_tests {
         assert!(canvas_in_use(&[Some(old), Some(recent)], now, 1000).is_some());
         // Once all panes exceed the idle window (or have no input), the check passes.
         assert_eq!(canvas_in_use(&[None, Some(old)], now, 1000), None);
+    }
+
+    #[test]
+    fn host_marker_sheet_matching_hit_testing_and_sexpr_bounds() {
+        use super::{
+            EditorMode, HostMarkerEntry, hit_drc_marker, hit_host_marker, host_sheet_matches,
+            sexpr_item_bounds,
+        };
+        use crate::editors::sexpr;
+        use std::collections::BTreeMap;
+
+        let root = "11111111-2222-3333-4444-555555555555";
+        let child = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(host_sheet_matches("", &format!("/{root}/{child}"), root));
+        assert!(host_sheet_matches("/", &format!("/{root}"), root));
+        assert!(!host_sheet_matches("/", &format!("/{root}/{child}"), root));
+        assert!(host_sheet_matches(&format!("/{root}/{child}/"), &format!("/{root}/{child}"), root));
+        assert!(!host_sheet_matches(&format!("/{root}/{child}"), &format!("/{root}"), root));
+
+        let mut sets: BTreeMap<String, Vec<HostMarkerEntry>> = BTreeMap::new();
+        sets.insert(
+            "review".into(),
+            vec![
+                HostMarkerEntry {
+                    set: "review".into(),
+                    id: "m-root".into(),
+                    title: "Root issue".into(),
+                    detail: String::new(),
+                    severity: 2,
+                    at_nm: [10_000_000, 20_000_000],
+                    at_mm: [10.0, 20.0],
+                    items: vec![],
+                    sheet_path: format!("/{root}"),
+                    layer: String::new(),
+                },
+                HostMarkerEntry {
+                    set: "review".into(),
+                    id: "m-child".into(),
+                    title: "Child issue".into(),
+                    detail: String::new(),
+                    severity: 1,
+                    at_nm: [10_100_000, 20_000_000],
+                    at_mm: [10.1, 20.0],
+                    items: vec![],
+                    sheet_path: format!("/{root}/{child}"),
+                    layer: String::new(),
+                },
+            ],
+        );
+        // On root sheet, only m-root is hit even though m-child is closer to [10.1, 20.0].
+        let hit = hit_host_marker(&sets, EditorMode::Schematic, &format!("/{root}"), root, [10.1, 20.0], 1.0).unwrap();
+        assert_eq!(hit.id, "m-root");
+        // On child sheet, only m-child is hit.
+        let hit = hit_host_marker(&sets, EditorMode::Schematic, &format!("/{root}/{child}"), root, [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(hit.id, "m-child");
+        // Outside radius returns None.
+        assert!(hit_host_marker(&sets, EditorMode::Pcb, "", "", [50.0, 50.0], 1.0).is_none());
+
+        // Excluded DRC markers are not hit.
+        let drc = vec![
+            serde_json::json!({"type": "clearance", "severity": "exclusion", "excluded": true, "x_nm": 10_000_000, "y_nm": 20_000_000}),
+            serde_json::json!({"type": "clearance", "severity": "error", "excluded": false, "x_nm": 10_200_000, "y_nm": 20_000_000}),
+        ];
+        let dh = hit_drc_marker(&drc, EditorMode::Pcb, "", "", [10.0, 20.0], 1.0).unwrap();
+        assert_eq!(dh["severity"], "error");
+
+        // Schematic S-expr bounds resolution for symbol, wire, and sheet pin.
+        let sch = sexpr::parse(
+            r#"(kicad_sch
+                (symbol (lib_id "Device:R") (at 25.4 50.8 0) (uuid "11111111-1111-1111-1111-111111111111"))
+                (wire (pts (xy 10 20) (xy 30 40)) (uuid "22222222-2222-2222-2222-222222222222"))
+                (sheet (at 100 200) (size 20 10) (uuid "33333333-3333-3333-3333-333333333333")
+                    (pin "VCC" input (at 100 205 180) (uuid "44444444-4444-4444-4444-444444444444")))
+            )"#,
+        )
+        .unwrap();
+        assert_eq!(sexpr_item_bounds(&sch, "11111111-1111-1111-1111-111111111111"), Some([25.4, 50.8, 25.4, 50.8]));
+        assert_eq!(sexpr_item_bounds(&sch, "22222222-2222-2222-2222-222222222222"), Some([10.0, 20.0, 30.0, 40.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "33333333-3333-3333-3333-333333333333"), Some([100.0, 200.0, 120.0, 210.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "44444444-4444-4444-4444-444444444444"), Some([100.0, 205.0, 100.0, 205.0]));
     }
 }
