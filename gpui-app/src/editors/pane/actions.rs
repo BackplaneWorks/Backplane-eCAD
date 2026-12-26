@@ -4,6 +4,7 @@
 //! `api_handler_board.cpp`, `api_handler_sch.cpp`). An action without a counterpart here is one
 //! that this editor does not have.
 use super::*;
+use crate::editors::tools::{self, Way};
 
 /// `ApiStatusCode`
 const BAD_REQUEST: u8 = 3;
@@ -19,6 +20,34 @@ enum Does {
     Unselect,
     /// No net stands out any more.
     Dim,
+    Shape(GraphicKind),
+    Measures(dimensions::Kind),
+    /// What a track does about what is in its way, or the next of these.
+    Way(Option<Way>),
+    /// An inner copper layer, from 1.
+    Inner(u8),
+    /// Shows or hides these, by their name in the panel.
+    Object(&'static str),
+    Panel(ui::PanelId),
+    Mils(bool),
+    /// Closer or further about the middle of the window.
+    Zoom(bool),
+    Redraw,
+    /// To another sheet.
+    Go(Where),
+    /// The next finding of the last check, or the one before.
+    Finding(bool),
+    PlanNote,
+    PlanSplit,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Where {
+    Into,
+    Out,
+    Back,
+    Forward,
+    Next,
+    Previous,
 }
 #[derive(Debug, PartialEq)]
 struct Refusal(u8, String);
@@ -71,8 +100,24 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.findNext", Run(FindNext)),
         ("Interactive.findAndReplace", Run(Replace)),
         ("Interactive.measureTool", Run(Measure)),
+        ("InteractiveSelection.selectionTool", Run(Cancel)),
+        ("Control.zoomInCenter", Zoom(true)),
+        ("Control.zoomOutCenter", Zoom(false)),
+        ("Control.zoomRedraw", Redraw),
+        ("Control.toggleGrid", Object("Grid")),
+        ("Control.showProperties", Panel(ui::PanelId::Properties)),
+        ("Control.metricUnits", Mils(false)),
+        ("Control.mils", Mils(true)),
+        ("Checker.nextMarker", Finding(true)),
+        ("Checker.prevMarker", Finding(false)),
     ]
 };
+
+/// Common ones that only the board has here.
+const BOARD_COMMON: &[(&str, Does)] = &[
+    ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
+    ("Control.gridResetOrigin", Does::Id("board.grid_origin_reset")),
+];
 
 const SCHEMATIC: &[(&str, Does)] = {
     use Command::*;
@@ -153,6 +198,24 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InteractiveSelection.SelectConnection", Run(SelectConnection)),
         ("PointEditor.addCorner", Run(AddCorner)),
         ("PointEditor.removeCorner", Run(RemoveCorner)),
+        ("EditorControl.showSimulator", Id("tools.spice")),
+        ("InteractiveDrawing.drawCircle", Shape(GraphicKind::Circle)),
+        ("InteractiveDrawing.drawRectangle", Shape(GraphicKind::Rect)),
+        ("InteractiveDrawing.drawArc", Shape(GraphicKind::Arc)),
+        ("InteractiveDrawing.drawArcCenter", Shape(GraphicKind::Arc)),
+        ("InteractiveDrawing.drawBezier", Shape(GraphicKind::Curve)),
+        ("InteractiveDrawing.drawEllipse", Shape(GraphicKind::Ellipse)),
+        ("InteractiveDrawing.drawEllipseArc", Shape(GraphicKind::EllipseArc)),
+        ("InteractiveEdit.changeSymbols", Run(ChangeSymbol)),
+        ("InteractiveEdit.updateSymbol", Run(UpdateSymbols)),
+        ("InteractiveEdit.symbolProperties", Run(Properties)),
+        ("NavigateTool.enterSheet", Go(Where::Into)),
+        ("NavigateTool.leaveSheet", Go(Where::Out)),
+        ("NavigateTool.up", Go(Where::Out)),
+        ("NavigateTool.back", Go(Where::Back)),
+        ("NavigateTool.forward", Go(Where::Forward)),
+        ("NavigateTool.next", Go(Where::Next)),
+        ("NavigateTool.previous", Go(Where::Previous)),
     ]
 };
 
@@ -282,13 +345,44 @@ const BOARD: &[(&str, Does)] = {
         ("ZoneFiller.zoneFillAll", Run(FillZones)),
         ("ZoneFiller.zoneUnfill", Id("zone.unfill")),
         ("ZoneFiller.zoneUnfillAll", Run(UnfillAll)),
+        ("AlignAndDistribute.distributeHorizontallyCenters", Id("distribute.h")),
+        ("AlignAndDistribute.distributeVerticallyCenters", Id("distribute.v")),
+        ("Control.showLayersManager", Panel(ui::PanelId::Layers)),
+        ("Control.showRatsnest", Object("Ratsnest")),
+        ("EditorControl.drillOrigin", Id("board.drill_origin")),
+        ("Generator.makeViaStack", Run(StackFrom)),
+        ("GlobalEdit.changeFootprints", Run(ChangeFootprint)),
+        ("GlobalEdit.updateFootprint", Run(UpdateFootprints)),
+        ("InteractiveDrawing.circle", Shape(GraphicKind::Circle)),
+        ("InteractiveDrawing.rectangle", Shape(GraphicKind::Rect)),
+        ("InteractiveDrawing.arc", Shape(GraphicKind::Arc)),
+        ("InteractiveDrawing.arcCenter", Shape(GraphicKind::Arc)),
+        ("InteractiveDrawing.bezier", Shape(GraphicKind::Curve)),
+        ("InteractiveDrawing.ellipse", Shape(GraphicKind::Ellipse)),
+        ("InteractiveDrawing.ellipseArc", Shape(GraphicKind::EllipseArc)),
+        ("InteractiveDrawing.graphicPolygon", Shape(GraphicKind::Poly)),
+        ("InteractiveDrawing.alignedDimension", Measures(dimensions::Kind::Aligned)),
+        ("InteractiveDrawing.orthogonalDimension", Measures(dimensions::Kind::Orthogonal)),
+        ("InteractiveDrawing.radialDimension", Measures(dimensions::Kind::Radial)),
+        ("InteractiveDrawing.leader", Measures(dimensions::Kind::Leader)),
+        ("InteractiveDrawing.centerDimension", Measures(dimensions::Kind::Center)),
+        ("InteractiveRouter.HighlightMode", Way(Some(tools::Way::Free))),
+        ("InteractiveRouter.ShoveMode", Way(Some(tools::Way::Shove))),
+        ("InteractiveRouter.WalkaroundMode", Way(Some(tools::Way::Walk))),
+        ("InteractiveRouter.CycleRouterMode", Way(None)),
+        ("Plan.addNote", PlanNote),
+        ("Plan.splitGroup", PlanSplit),
     ]
 };
 
 /// What `action` does in the editor of `mode`. KiCad's two editors share the common ones.
 fn does(action: &str, mode: EditorMode) -> Option<Does> {
     let (family, name) = action.split_once('.')?;
+    if let (Some(n), "pcbnew", EditorMode::Pcb) = (name.strip_prefix("Control.layerInner"), family, mode) {
+        return n.parse().ok().filter(|i: &u8| (1..=30).contains(i) && i.to_string() == n).map(Does::Inner);
+    }
     let list = match (family, mode) {
+        ("common", EditorMode::Pcb) if BOARD_COMMON.iter().any(|(n, _)| *n == name) => BOARD_COMMON,
         ("common", _) => COMMON,
         ("eeschema", EditorMode::Schematic) => SCHEMATIC,
         ("pcbnew", EditorMode::Pcb) => BOARD,
@@ -389,6 +483,41 @@ impl KicadBloodPane {
             Does::Id(id) => self.act(UiAction::ExecuteCommand(id.into()), window, cx),
             Does::Run(Command::Page(to)) if to == self.mode() => {}
             Does::Run(command) => self.run(command, window, cx),
+            Does::Inner(n) => {
+                let name = format!("In{n}.Cu");
+                if self.sheets.get(&mode).is_some_and(|s| s.layers.iter().any(|l| l.name == name)) {
+                    self.act(UiAction::SetActiveLayer(name), window, cx);
+                }
+            }
+            Does::Object(name) => self.act(UiAction::ToggleObjectVisibility(name.into()), window, cx),
+            Does::Panel(panel) => self.act(UiAction::TogglePanel(panel), window, cx),
+            Does::Mils(on) => if self.ui.status_bar.use_mils != on { self.act(UiAction::ToggleUnits, window, cx) },
+            Does::PlanNote => self.act(UiAction::AddPlanNote, window, cx),
+            Does::PlanSplit => self.act(UiAction::SplitPlanGroup, window, cx),
+            Does::Redraw => cx.notify(),
+            Does::Go(to) => self.go_to_sheet(to, window, cx),
+            Does::Finding(next) => self.step_finding(mode, next, window, cx),
+            Does::Shape(kind) => {
+                // It takes the board's sizes for lines first.
+                self.run(Command::Line, window, cx);
+                self.hand(|t| t.set_mode(Mode::Graphic(kind)), cx);
+            }
+            Does::Measures(kind) => {
+                self.run(Command::Dimension, window, cx);
+                self.hand(|t| t.set_mode(Mode::Dimension(kind)), cx);
+            }
+            Does::Way(way) => self.hand(|t| t.way = way.unwrap_or(match t.way {
+                Way::Free => Way::Shove,
+                Way::Shove => Way::Walk,
+                Way::Walk => Way::Free,
+            }), cx),
+            Does::Zoom(closer) => {
+                if let Ok(sheet) = self.sheet() {
+                    let (at, scale) = sheet.view.camera();
+                    sheet.view.set_camera(at, if closer { scale * 1.3 } else { scale / 1.3 });
+                }
+                cx.notify();
+            }
             Does::Unselect | Does::Dim => {
                 let done = self.sheet().and_then(|sheet| {
                     if does == Does::Dim {
@@ -404,6 +533,58 @@ impl KicadBloodPane {
         }
         answer(request, Ok(()));
     }
+    /// Changes the tools of the editor that is shown.
+    fn hand(&mut self, change: impl FnOnce(&mut Tools), cx: &mut Context<Self>) {
+        if let Ok(sheet) = self.sheet() {
+            change(&mut sheet.tools);
+        }
+        self.sync();
+        cx.notify();
+    }
+    /// At the end of the way it stays where it is, as KiCad does.
+    fn go_to_sheet(&mut self, to: Where, window: &mut Window, cx: &mut Context<Self>) {
+        let action = match to {
+            Where::Out => HierarchyAction::LeaveSheet,
+            Where::Back => HierarchyAction::GoBack,
+            Where::Forward => HierarchyAction::GoForward,
+            Where::Into | Where::Next | Where::Previous => {
+                let chosen = self.sheets.get_mut(&EditorMode::Schematic).and_then(|s| match s.tools.ordered()[..] {
+                    [one] => s.doc.uuid(one).ok(),
+                    _ => None,
+                });
+                let Some(node) = self.hierarchy.tree.as_ref().and_then(|t| beside(t, &self.hierarchy.active_path, to, chosen.as_deref())) else { return };
+                HierarchyAction::NavigateTo { instance_path: node.instance_path.clone(), file: node.file.clone() }
+            }
+        };
+        self.handle_hierarchy_action(action, window, cx);
+    }
+    fn step_finding(&mut self, mode: EditorMode, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = check_kind(mode) else { return };
+        self.ui.show_check(kind);
+        let panel = &self.ui.erc_drc;
+        let shown: Vec<_> = panel.violations.iter().filter(|v| panel.filter.matches(v.severity)).collect();
+        let at = shown.iter().position(|v| Some(v.id) == panel.selected_id);
+        let to = match at {
+            Some(i) if next => i + 1,
+            Some(i) => i.wrapping_sub(1),
+            None if next => 0,
+            None => shown.len().wrapping_sub(1),
+        };
+        if let Some(v) = shown.get(to) {
+            let to = UiAction::FocusViolation { id: v.id, x_mm: v.x_mm, y_mm: v.y_mm };
+            self.act(to, window, cx);
+        }
+    }
+}
+
+/// The sheet inside this one that is `chosen`, or the page after or before it.
+fn beside<'a>(tree: &'a schematic_hierarchy::HierarchyTree, now: &str, to: Where, chosen: Option<&str>) -> Option<&'a schematic_hierarchy::SheetNode> {
+    if to == Where::Into {
+        return tree.children_of(now).into_iter().find(|n| !n.looped && Some(n.sheet_uuid.as_str()) == chosen);
+    }
+    let pages: Vec<_> = tree.in_page_order().into_iter().filter(|n| !n.looped).collect();
+    let at = pages.iter().position(|n| n.instance_path == now)?;
+    pages.get(if to == Where::Next { at + 1 } else { at.wrapping_sub(1) }).copied()
 }
 
 #[cfg(test)]
@@ -455,16 +636,50 @@ mod tests {
 
     #[test]
     fn every_action_leads_somewhere_once() {
-        for list in [COMMON, SCHEMATIC, BOARD] {
+        for list in [COMMON, BOARD_COMMON, SCHEMATIC, BOARD] {
             let mut seen = HashSet::new();
             for (name, does) in list {
                 assert!(seen.insert(name), "{name} twice");
                 if let Does::Id(id) = does {
                     assert!(palette(id).is_some() || matches!(*id, "sch.hierarchy" | "sch.place_power"), "{id}");
                 }
+                if let Does::Object(object) = does {
+                    for board in [true, false].into_iter().filter(|b| *b || list == COMMON) {
+                        assert!(ui::layers_panel::objects(board, 0).iter().any(|o| o.name == *object), "{object}");
+                    }
+                }
             }
         }
         assert!(BOARD.iter().all(|(n, _)| !PERSONS.iter().any(|p| n.strip_prefix("Plan.") == Some(p))));
+    }
+
+    #[test]
+    fn inner_layers_and_the_grid_origin_are_the_boards() {
+        let find = |action: &str| choose(action, 0, BOTH).map(|f| f.1).map_err(|r| r.0);
+        assert_eq!(find("pcbnew.Control.layerInner1"), Ok(Does::Inner(1)));
+        assert_eq!(find("pcbnew.Control.layerInner30"), Ok(Does::Inner(30)));
+        for none in ["0", "01", "31", "", "x", "+1"] {
+            assert_eq!(find(&format!("pcbnew.Control.layerInner{none}")), Err(5), "{none}");
+        }
+        assert_eq!(find("common.Control.gridSetOrigin"), Ok(Does::Id("board.grid_origin")));
+        assert_eq!(refused("common.Control.gridSetOrigin", 2, BOTH).0, 3);
+    }
+
+    #[test]
+    fn sheets_follow_by_page_and_the_chosen_one_is_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = |id: &str, file: &str, page: &str| format!(r#"(sheet (at 0 0) (size 9 9) (uuid "{id}") (property "Sheetname" "{file}") (property "Sheetfile" "{file}.kicad_sch") (instances (project "a" (path "/r" (page "{page}")))))"#);
+        std::fs::write(dir.path().join("a.kicad_sch"), format!(r#"(kicad_sch (version 20250114) (uuid "r") {} {} (sheet_instances (path "/" (page "1"))))"#, sheet("s1", "late", "3"), sheet("s2", "early", "2"))).unwrap();
+        for file in ["late", "early"] {
+            std::fs::write(dir.path().join(file).with_extension("kicad_sch"), format!(r#"(kicad_sch (version 20250114) (uuid "{file}"))"#)).unwrap();
+        }
+        let tree = schematic_hierarchy::HierarchyTree::from_root(&dir.path().join("a.kicad_sch")).unwrap();
+        let go = |now: &str, to, chosen| beside(&tree, now, to, chosen).map(|n| n.instance_path.as_str());
+        let (root, late) = ("/", go("/", Where::Into, Some("s1")).unwrap());
+        let early = go(root, Where::Into, Some("s2")).unwrap();
+        assert_eq!((go(root, Where::Into, None), go(root, Where::Into, Some("x"))), (None, None));
+        assert_eq!([root, early, late].map(|now| go(now, Where::Next, None)), [Some(early), Some(late), None]);
+        assert_eq!([root, early, late].map(|now| go(now, Where::Previous, None)), [None, Some(root), Some(early)]);
     }
 
     /// Against the names in KiCad's own sources: `KICAD_SOURCE=… cargo test -- --ignored`.
@@ -474,7 +689,7 @@ mod tests {
         let root = PathBuf::from(std::env::var("KICAD_SOURCE").unwrap());
         let text: String = ["common/tool/actions.cpp", "pcbnew/tools/pcb_actions.cpp", "eeschema/tools/sch_actions.cpp"]
             .map(|f| std::fs::read_to_string(root.join(f)).unwrap()).concat();
-        for (family, list) in [("common", COMMON), ("eeschema", SCHEMATIC), ("pcbnew", BOARD)] {
+        for (family, list) in [("common", COMMON), ("common", BOARD_COMMON), ("eeschema", SCHEMATIC), ("pcbnew", BOARD)] {
             for (name, _) in list.iter().filter(|(n, _)| *n != "InteractiveSelection.ClearSelection") {
                 assert!(text.contains(&format!("\"{family}.{name}\"")), "{family}.{name}");
             }

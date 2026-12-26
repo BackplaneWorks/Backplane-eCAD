@@ -7,7 +7,6 @@ use std::time::Duration;
 
 pub(super) const NEXT: &str = "kiapi.backplane.embed.NextEvents";
 pub(super) const FRAMES: &str = "kiapi.backplane.embed.GetFrames";
-const CANCEL: &str = "kiapi.backplane.embed.CancelProgress";
 const GEOMETRY: &str = "kiapi.backplane.embed.SetHostGeometry";
 
 /// KiCad's `MAX_EVENTS`.
@@ -34,6 +33,7 @@ pub enum Kind {
     Conflict = 16,
     Comment = 19,
     Edited = 20,
+    Progress = 24,
     Notice = 29,
 }
 
@@ -56,7 +56,7 @@ pub struct Names {
     pub pins: Vec<String>,
 }
 
-fn count(number: u64, value: u64) -> Vec<u8> {
+pub(super) fn count(number: u64, value: u64) -> Vec<u8> {
     let (mut out, mut left) = (vec![(number << 3) as u8], value);
     if value == 0 { return vec![] }
     while left > 127 {
@@ -66,7 +66,7 @@ fn count(number: u64, value: u64) -> Vec<u8> {
     out.push(left as u8);
     out
 }
-fn text(number: u64, value: &str) -> Vec<u8> {
+pub(super) fn text(number: u64, value: &str) -> Vec<u8> {
     if value.is_empty() { vec![] } else { field(number, value.as_bytes()) }
 }
 
@@ -82,7 +82,7 @@ impl Names {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// Each with its number, the oldest first.
     events: VecDeque<(u64, Vec<u8>)>,
     last: u64,
@@ -93,11 +93,14 @@ struct State {
     shut: bool,
     /// Where the socket is, "ipc://….events"; empty without one.
     address: String,
+    pub(super) jobs: Vec<progress::Running>,
+    /// The number of the latest job.
+    pub(super) last_job: u64,
 }
 
 impl State {
     /// `more` holds the fields that only this kind of event has.
-    fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
+    pub(super) fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
         self.last += 1;
         let mut event = [count(1, self.last), count(2, kind as u64)].concat();
         event.extend(frame.map(|f| field(3, &f.encode())).unwrap_or_default());
@@ -131,8 +134,11 @@ pub struct Queue {
 }
 
 impl Queue {
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(super) fn ring(&self) {
+        self.rang.notify_all();
     }
     pub(crate) fn at(&self, address: String) {
         self.state().address = address;
@@ -146,7 +152,7 @@ impl Queue {
     fn heard(&self) -> bool {
         self.state().polled.is_some_and(|at| at.elapsed() < LISTENING)
     }
-    fn next(&self, since: u64, wait: Duration, most: usize) -> Vec<u8> {
+    pub(super) fn next(&self, since: u64, wait: Duration, most: usize) -> Vec<u8> {
         let mut state = self.state();
         state.polled = Some(Instant::now());
         if !wait.is_zero() {
@@ -167,6 +173,7 @@ impl Queue {
         let state = self.state();
         let mut out: Vec<u8> = state.frames.iter().flat_map(|(_, f)| field(1, &f.encode())).collect();
         out.extend(text(7, &state.address));
+        out.extend(state.progress());
         out
     }
 }
@@ -188,6 +195,10 @@ impl Teller {
     }
     pub fn heard(&self) -> bool {
         self.queue.heard()
+    }
+    /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
+    pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {
+        self.queue.begin(frame, title, cancellable)
     }
     /// These editors are open now, one of a kind. Tells what changed.
     pub fn frames(&self, now: Vec<Frame>) {
@@ -303,8 +314,7 @@ fn answer(request: &[u8], queue: &Queue) -> Vec<u8> {
     match kind(request) {
         None => action::refusal(&base, BAD_REQUEST, "request could not be parsed"),
         Some(NEXT) => next(request, &base, queue, true),
-        // No job here can be called off by its number.
-        Some(CANCEL) => action::refusal(&base, BAD_REQUEST, "no running cancellable job with that id"),
+        Some(progress::CANCEL) => progress::cancel(request, &base, queue),
         // Only a KiCad with windows of its own has to be told where the host is.
         Some(GEOMETRY) => plan::response(&base, "kiapi.backplane.embed.SetHostGeometryResponse", &[]),
         Some(_) => action::refusal(&base, UNHANDLED, "this socket serves only kiapi.backplane.embed.NextEvents, CancelProgress and SetHostGeometry"),
@@ -429,7 +439,7 @@ mod tests {
         let queue = Queue::default();
         let status = |request: &[u8]| part(&answer(request, &queue), 2).unwrap()[1];
         assert_eq!(status(&ask(GEOMETRY, &[])), 1);
-        assert_eq!(status(&ask(CANCEL, &[])), 3);
+        assert_eq!(status(&ask(progress::CANCEL, &[])), 3);
         assert_eq!(status(&ask(FRAMES, &[])), 5);
         assert_eq!(status(b"\x07"), 3);
         assert_eq!(status(&ask(NEXT, &[8])), 3);

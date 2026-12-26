@@ -21,6 +21,7 @@ use crate::editors::pair::{PairLead, PairLeg, PairStart, Two};
 use crate::engine::{BoardUpdate, Child, Document, FILL_STALE, is_pad, is_sheet_field, LayerInfo, Numbering, Loose, Pivot, dimensions, Report, Unrouted, agents::{self, Claim}};
 use crate::coedit::{ActorPresence, HUMAN_ACTOR_ID, actor_color_rgb};
 use crate::ipc::{Address, IpcBridge, IpcClient, IpcCommand, IpcEnvelope};
+use crate::nng::progress::{self, Job};
 use crate::theme::Theme;
 use crate::ui::{self, EditorMode, ToolKind, UiAction, UiCallback, UiState};
 use crate::viewer3d;
@@ -66,6 +67,8 @@ mod symbol_fields;
 mod print;
 #[path = "pane/side_panels.rs"]
 mod side_panels;
+#[path = "pane/staged.rs"]
+mod staged;
 #[path = "pane/statistics.rs"]
 mod statistics;
 #[path = "pane/sync_pins.rs"]
@@ -1061,6 +1064,8 @@ pub struct KicadBloodPane {
     transactions: HashMap<u64, Transaction>,
     /// Zones are being poured on another thread.
     filling: bool,
+    /// The same as the hosts see it.
+    fill_job: Option<Job>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1369,6 +1374,7 @@ impl KicadBloodPane {
             ipc,
             transactions: HashMap::new(),
             filling: false,
+            fill_job: None,
             expiring: false,
             behind: false,
             reviewed: None,
@@ -2464,6 +2470,7 @@ impl KicadBloodPane {
             Ok(started) => started,
             Err(e) => {
                 self.filling &= tries == 0;
+                if tries > 0 { self.fill_job = None }
                 return match reply {
                     Some(reply) => reply.reply_err(e),
                     None => self.message = Some(e),
@@ -2473,6 +2480,10 @@ impl KicadBloodPane {
         self.filling = true;
         self.message = Some(FILLING.into());
         cx.notify();
+        if tries == 0 {
+            let frame = self.frame_at(&path, cx);
+            self.fill_job = Some(self.events.job(frame, "Fill All Zones", true));
+        }
         let task = cx.background_executor().spawn(async move { fill.run() });
         cx.spawn(async move |this, cx| {
             let filled = task.await;
@@ -2481,7 +2492,9 @@ impl KicadBloodPane {
                     this.message = None;
                 }
                 let ruled = filled.as_ref().is_ok_and(|f| f.ruled);
-                let result = filled.and_then(|filled| {
+                // The engine pours to the end. What was cancelled meanwhile is not used.
+                let job = this.fill_job.take();
+                let result = if job.as_ref().is_none_or(Job::keep) { filled } else { Err("Filling the zones was cancelled".into()) }.and_then(|filled| {
                     let open = this.sheets.get_mut(&EditorMode::Pcb).filter(|s| s.doc.path() == path);
                     let sheet = open.ok_or("The board was closed while its zones were being filled")?;
                     may(sheet, &actor)?;
@@ -2489,6 +2502,8 @@ impl KicadBloodPane {
                 });
                 // Someone was quicker. Pour what the board is now.
                 if result.as_ref().is_err_and(|e| e == FILL_STALE) && tries < 3 {
+                    job.iter().for_each(Job::again);
+                    this.fill_job = job;
                     return this.fill_zones(actor, reply, tries + 1, cx);
                 }
                 this.filling = false;
@@ -2541,14 +2556,17 @@ impl KicadBloodPane {
         };
         self.message = Some(CHECKING.into());
         cx.notify();
-        let task = cx.background_executor().spawn(async move { check.run() });
+        let frame = self.frame_at(&path, cx);
+        let job = self.events.job(frame, if mode == EditorMode::Pcb { "Running DRC" } else { "Running ERC" }, true);
+        let stop = job.stop();
+        let task = cx.background_executor().spawn(async move { check.run_until(&stop) });
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.message.as_deref() == Some(CHECKING) {
                     this.message = None;
                 }
-                let result = report.and_then(|report| {
+                let result = if job.keep() { report } else { Err("The check was cancelled".into()) }.and_then(|report| {
                     let open = this.sheets.get(&mode).filter(|s| s.doc.path() == path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
                     let count = this.show_report(mode, &report)?;
@@ -2693,6 +2711,9 @@ impl KicadBloodPane {
         self.ui.export_dialog.busy = true;
         self.ui.export_dialog.last_status = None;
         let made = out.clone();
+        let shown = self.sheets.get(&if domain == "pcb" { EditorMode::Pcb } else { EditorMode::Schematic }).map(|s| s.doc.path().to_owned());
+        let frame = shown.and_then(|p| self.frame_at(&p, cx));
+        let job = self.events.job(frame, &format!("Export {}", format.label()), true);
         let task = cx.background_executor().spawn(async move {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             if verb == "render" {
@@ -2709,25 +2730,27 @@ impl KicadBloodPane {
                             .capture_png(&staged, 1920, 1200)
                             .map_err(|e| e.to_string())
                     })
-                    .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200))
+                    .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200, &job))
                 {
                     Ok(()) => return Ok(()),
                     Err(e) => e,
                 };
+                job.stop().check()?;
                 let cli = find_blood_cli().ok_or_else(|| {
                     format!(
                         "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
                     )
                 })?;
-                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200).map_err(|cli_err| {
+                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job).map_err(|cli_err| {
+                    if job.stop().asked() {
+                        return cli_err;
+                    }
                     format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
                 });
             }
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
             let export_to = |out: &Path| {
-                let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-                let before = export_snapshot(out, is_dir_output, format);
                 let mut cmd = std::process::Command::new(&cli);
                 #[cfg(windows)]
                 {
@@ -2735,17 +2758,15 @@ impl KicadBloodPane {
                     cmd.creation_flags(0x08000000);
                 }
                 let extra = export_cli_extra_args(domain, verb, &layers);
-                let run = cmd
-                    .args([domain, "export", verb, "-o"])
+                cmd.args([domain, "export", verb, "-o"])
                     .arg(out)
                     .args(extra)
                     .arg(&path)
-                    .env("BLOOD_KICAD_NO_BRIDGE", "1")
-                    .output()
-                    .map_err(|e| format!("{}: {e}", cli.display()))?;
+                    .env("BLOOD_KICAD_NO_BRIDGE", "1");
+                let run = run_until(&mut cmd, &cli, &job.stop())?;
                 // The exporter reports a failure on stderr but can still exit 0, so ask for the output too.
                 let said = String::from_utf8_lossy(&run.stderr);
-                let written = fresh_export_written(out, is_dir_output, format, &before, began);
+                let written = export_written(out, is_dir_output, format);
                 if run.status.success() && !said.contains("exited with status") && written {
                     Ok(())
                 } else {
@@ -2753,9 +2774,14 @@ impl KicadBloodPane {
                 }
             };
             if verb == "idf" {
-                idf::export(&out, export_to)
+                idf::export(&out, |to| {
+                    export_to(to)?;
+                    if job.keep() { Ok(()) } else { Err(progress::STOPPED.into()) }
+                })
+            } else if is_dir_output {
+                staged::export(&out, &job, export_to)
             } else {
-                export_to(&out)
+                staged::export(&dir, &job, |to| export_to(&to.join(out.file_name().unwrap_or_default())))
             }
         });
         cx.spawn(async move |this, cx| {
@@ -5129,9 +5155,6 @@ fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&
     }
 }
 
-type ExportSnapshot =
-    std::collections::BTreeMap<std::ffi::OsString, (u64, Option<std::time::SystemTime>)>;
-
 fn export_matches_ext(format: ui::ExportFormat, path: &Path) -> bool {
     let ext = path
         .extension()
@@ -5155,48 +5178,18 @@ fn export_matches_ext(format: ui::ExportFormat, path: &Path) -> bool {
     }
 }
 
-fn export_snapshot(out: &Path, is_dir: bool, format: ui::ExportFormat) -> ExportSnapshot {
-    let mut snap = ExportSnapshot::new();
+/// Whether an export wrote a file of its kind. `out` was not there before it ran, or was empty.
+fn export_written(out: &Path, is_dir: bool, format: ui::ExportFormat) -> bool {
     if !is_dir {
-        if let Ok(m) = std::fs::metadata(out) {
-            if m.is_file() {
-                if let Some(name) = out.file_name() {
-                    snap.insert(name.to_os_string(), (m.len(), m.modified().ok()));
-                }
-            }
-        }
-        return snap;
+        return out.is_file();
     }
-    if let Ok(entries) = std::fs::read_dir(out) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !export_matches_ext(format, &path) {
-                continue;
-            }
-            if let Ok(m) = entry.metadata() {
-                if m.is_file() {
-                    snap.insert(entry.file_name(), (m.len(), m.modified().ok()));
-                }
-            }
-        }
-    }
-    snap
+    let files = std::fs::read_dir(out).into_iter().flatten().flatten().map(|e| e.path());
+    files.into_iter().any(|p| p.is_file() && export_matches_ext(format, &p))
 }
 
-fn fresh_export_written(
-    out: &Path,
-    is_dir: bool,
-    format: ui::ExportFormat,
-    before: &ExportSnapshot,
-    began: std::time::SystemTime,
-) -> bool {
-    let after = export_snapshot(out, is_dir, format);
-    after.iter().any(|(name, &(len, mtime))| match before.get(name) {
-        None => true,
-        Some(&(old_len, old_mtime)) => {
-            len != old_len || (mtime != old_mtime && mtime.is_some_and(|t| t >= began))
-        }
-    })
+/// Runs the exporter until it ends or its job is cancelled.
+fn run_until(cmd: &mut std::process::Command, cli: &Path, stop: &progress::Stop) -> Result<std::process::Output, String> {
+    progress::output(cmd, stop).map_err(|e| if stop.asked() { e } else { format!("{}: {e}", cli.display()) })
 }
 
 fn validate_and_persist_png(
@@ -5204,6 +5197,7 @@ fn validate_and_persist_png(
     out: &Path,
     width: u32,
     height: u32,
+    job: &Job,
 ) -> Result<(), String> {
     let bytes = std::fs::read(staged)
         .map_err(|_| "render failed: no output PNG was written".to_string())?;
@@ -5217,6 +5211,9 @@ fn validate_and_persist_png(
             width,
             height
         ));
+    }
+    if !job.keep() {
+        return Err(progress::STOPPED.into());
     }
     #[cfg(windows)]
     if out.exists() {
@@ -5232,6 +5229,7 @@ fn run_blood_pcb_render(
     out: &Path,
     width: u32,
     height: u32,
+    job: &Job,
 ) -> Result<(), String> {
     let parent = out.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -5249,14 +5247,12 @@ fn run_blood_pcb_render(
     }
     let w = width.to_string();
     let h = height.to_string();
-    let run = cmd
-        .args(["pcb", "render", "-o"])
+    cmd.args(["pcb", "render", "-o"])
         .arg(&staged)
         .args(["--width", &w, "--height", &h])
         .arg(board)
-        .env("BLOOD_KICAD_NO_BRIDGE", "1")
-        .output()
-        .map_err(|e| format!("{}: {e}", cli.display()))?;
+        .env("BLOOD_KICAD_NO_BRIDGE", "1");
+    let run = run_until(&mut cmd, cli, &job.stop())?;
     let said = String::from_utf8_lossy(&run.stderr);
     if !run.status.success() || said.contains("exited with status") {
         return Err(format!(
@@ -5264,7 +5260,7 @@ fn run_blood_pcb_render(
             said.lines().next().unwrap_or("non-zero exit")
         ));
     }
-    validate_and_persist_png(&staged, out, width, height)
+    validate_and_persist_png(&staged, out, width, height, job)
 }
 
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
@@ -6758,23 +6754,11 @@ mod tests {
         assert!(!has_dirty_schematic_in_target(&targets, &[other_sch.clone()]));
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
-        let began = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-        // Preexisting Gerber and unchanged recent drill file must NOT satisfy a zero-output drill run
         std::fs::write(tmp.path().join("amp-F_Cu.gbr"), "%FSLAX46Y46*%\n").unwrap();
-        std::fs::write(tmp.path().join("amp.drl"), "M48\nM30\n").unwrap();
-        let before_drill = export_snapshot(tmp.path(), true, ui::ExportFormat::ExcellonDrill);
-        assert!(
-            !fresh_export_written(tmp.path(), true, ui::ExportFormat::ExcellonDrill, &before_drill, began),
-            "unchanged preexisting drill and unrelated Gerber must not count as a fresh drill export"
-        );
+        let drill = || export_written(tmp.path(), true, ui::ExportFormat::ExcellonDrill);
+        assert!(!drill(), "a Gerber must not count as a drill export");
         std::fs::write(tmp.path().join("amp-NPTH.drl"), "M48\nT1C0.8\nM30\n").unwrap();
-        assert!(fresh_export_written(
-            tmp.path(),
-            true,
-            ui::ExportFormat::ExcellonDrill,
-            &before_drill,
-            began
-        ));
+        assert!(drill());
     }
 
     #[cfg(unix)]
@@ -6783,6 +6767,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::Builder::new().prefix("kb-render-fb-").tempdir().unwrap();
+        let job = crate::nng::events::Teller::new(Default::default()).job(None, "Export", true);
         let board = tmp.path().join("board.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)\n").unwrap();
         let out_png = tmp.path().join("board.png");
@@ -6806,7 +6791,7 @@ mod tests {
 
         // 1. Zero-exit CLI that writes nothing must fail and leave out_png intact
         let noop_cli = make_cli("noop-cli.sh", "#!/bin/sh\nexit 0\n");
-        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 32, 24).is_err());
+        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 32, 24, &job).is_err());
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 2. Truncated PNG (signature + FAKE) must fail and leave out_png intact
@@ -6814,7 +6799,7 @@ mod tests {
             "trunc-cli.sh",
             "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
         );
-        assert!(run_blood_pcb_render(&trunc_cli, &board, &out_png, 32, 24).is_err());
+        assert!(run_blood_pcb_render(&trunc_cli, &board, &out_png, 32, 24, &job).is_err());
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 3. Valid PNG with wrong dimensions (1x1 instead of 32x24) must fail and leave out_png intact
@@ -6829,7 +6814,7 @@ mod tests {
                 wrong_size.display()
             ),
         );
-        assert!(run_blood_pcb_render(&wrong_cli, &board, &out_png, 32, 24).is_err());
+        assert!(run_blood_pcb_render(&wrong_cli, &board, &out_png, 32, 24, &job).is_err());
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 4. Positive control: CLI verifies `pcb render`, `--width 32`, `--height 24`, and writes a real 32x24 PNG
@@ -6845,7 +6830,7 @@ mod tests {
                 good_src.display()
             ),
         );
-        run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24).unwrap();
+        run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24, &job).unwrap();
         assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
     }
 }

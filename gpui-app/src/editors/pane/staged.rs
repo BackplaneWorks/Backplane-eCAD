@@ -1,0 +1,115 @@
+//! Exports are written to a folder beside their destination and moved into place when they are
+//! whole: one that fails or is cancelled leaves the earlier files as they were.
+use crate::nng::progress::Job;
+use std::{fs, io, path::{Path, PathBuf}, sync::Mutex};
+
+/// Lets `make` write into an empty folder in `dir`, then puts its files into `dir`, all or none.
+/// Others in `dir` stay as they are.
+pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let stage = tempfile::Builder::new().prefix(".kb-export-").tempdir_in(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (new, old) = (stage.path().join("new"), stage.path().join("old"));
+    for d in [&new, &old] {
+        fs::create_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    // What the exporter says names the folder that is about to go.
+    make(&new).map_err(|e| e.replace(&*new.to_string_lossy(), &dir.to_string_lossy()))?;
+    let mut names = vec![];
+    for one in fs::read_dir(&new).map_err(|e| e.to_string())? {
+        names.push(PathBuf::from(one.map_err(|e| e.to_string())?.file_name()));
+    }
+    names.sort();
+    // Two panes may export to one folder.
+    static PUBLISH: Mutex<()> = Mutex::new(());
+    let _turn = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    if !job.keep() {
+        return Err(crate::nng::progress::STOPPED.into());
+    }
+    for name in &names {
+        let to = dir.join(name);
+        match to.symlink_metadata() {
+            Ok(m) if m.is_dir() => return Err(format!("{} is a folder", to.display())),
+            Ok(_) => fs::copy(&to, old.join(name)).map(drop).map_err(|e| format!("{}: {e}", to.display()))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", to.display())),
+        }
+    }
+    for (i, name) in names.iter().enumerate() {
+        let Err(why) = fs::rename(new.join(name), dir.join(name)) else { continue };
+        let undo = |name: &PathBuf| if old.join(name).exists() { fs::rename(old.join(name), dir.join(name)) } else { fs::remove_file(dir.join(name)) };
+        let lost: Vec<_> = names[..i].iter().filter(|n| undo(n).is_err()).map(|n| n.display().to_string()).collect();
+        let why = format!("{}: {why}", dir.join(name).display());
+        if lost.is_empty() {
+            return Err(why);
+        }
+        return Err(format!("{why}. Could not put back {}; the earlier files are in {}", lost.join(", "), stage.keep().join("old").display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nng::{events::{Queue, Teller}, progress::STOPPED};
+    use std::sync::Arc;
+
+    fn job() -> Job {
+        Teller::new(Arc::new(Queue::default())).job(None, "Export", true)
+    }
+    fn write(names: &'static [&'static str], text: &'static str) -> impl FnOnce(&Path) -> Result<(), String> {
+        move |to| names.iter().try_for_each(|n| fs::write(to.join(n), text)).map_err(|e| e.to_string())
+    }
+    /// The files there and what is in them.
+    fn holds(dir: &Path) -> Vec<(String, String)> {
+        let mut all: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name().into_string().unwrap(), fs::read_to_string(e.path()).unwrap_or("folder".into()))).collect();
+        all.sort();
+        all
+    }
+    fn is(dir: &Path, want: &[(&str, &str)]) {
+        assert_eq!(holds(dir), want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn exports_that_share_a_folder_leave_each_other_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.kicad_pcb"), "board").unwrap();
+        export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "1")).unwrap();
+        export(dir.path(), &job(), write(&["a.drl"], "2")).unwrap();
+        export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "3")).unwrap();
+        is(dir.path(), &[("a.drl", "2"), ("a.gbr", "3"), ("a.kicad_pcb", "board"), ("b.gbr", "3")]);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_export_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.pdf"), "good").unwrap();
+        let before = [("a.pdf", "good")];
+        let failed = export(dir.path(), &job(), |to| { fs::write(to.join("a.pdf"), "ha").unwrap(); Err(format!("no {}", to.join("a.pdf").display())) });
+        assert_eq!(failed.unwrap_err(), format!("no {}", dir.path().join("a.pdf").display()));
+        is(dir.path(), &before);
+        let queue = Arc::new(Queue::default());
+        let job = Teller::new(queue.clone()).job(None, "Export", true);
+        // It was asked while the last bytes were written.
+        let stopped = export(dir.path(), &job, |to| { fs::write(to.join("a.pdf"), "new").unwrap(); assert!(queue.cancel(1)); Ok(()) });
+        assert_eq!(stopped.unwrap_err(), STOPPED);
+        is(dir.path(), &before);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_placed_takes_the_others_back() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("b.gbr"), "old").unwrap();
+        // The third cannot be placed, after a new file and a replaced one.
+        let late = |to: &Path| {
+            write(&["a.gbr", "b.gbr"], "new")(to)?;
+            fs::create_dir(to.join("c.gbr")).map_err(|e| e.to_string())?;
+            fs::write(dir.path().join("c.gbr"), "old").map_err(|e| e.to_string())
+        };
+        // A folder can't take a file's place.
+        assert!(export(dir.path(), &job(), late).unwrap_err().contains("c.gbr"));
+        is(dir.path(), &[("b.gbr", "old"), ("c.gbr", "old")]);
+        fs::remove_file(dir.path().join("c.gbr")).unwrap();
+        fs::create_dir(dir.path().join("c.gbr")).unwrap();
+        assert!(export(dir.path(), &job(), write(&["b.gbr", "c.gbr"], "new")).unwrap_err().ends_with("is a folder"));
+        is(dir.path(), &[("b.gbr", "old"), ("c.gbr", "folder")]);
+    }
+}

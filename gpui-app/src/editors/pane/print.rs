@@ -4,6 +4,7 @@
 use super::*;
 use crate::editors::sexpr::quote;
 use board_setup::TextBox;
+use crate::nng::progress::{STOPPED, Stop, output};
 use std::ffi::OsString;
 use std::process::Command as Program;
 use ui::{Icon, icon, tooltip};
@@ -355,12 +356,11 @@ fn settled(p: &Path) -> PathBuf {
     out
 }
 /// Draws the pages into `dir`.
-fn draw(cli: &Path, job: &Job, path: &Path, dir: &Path) -> Result<PathBuf, String> {
-    let shown = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+fn draw(cli: &Path, job: &Job, path: &Path, dir: &Path, stop: &Stop) -> Result<PathBuf, String> {
     let stem = path.file_stem().unwrap_or_default();
     let from = if job.copies.is_empty() { path.to_owned() } else { copied(&job.copies, path, dir)? };
     let out = dir.join(stem).with_extension("pdf");
-    let run = program(cli).args(&job.args).arg("-o").arg(&out).arg(&from).output().map_err(|e| shown(cli, e))?;
+    let run = output(program(cli).args(&job.args).arg("-o").arg(&out).arg(&from), stop).map_err(|e| if stop.asked() { e } else { format!("{}: {e}", cli.display()) })?;
     let said = String::from_utf8_lossy(&run.stderr);
     if run.status.success() && std::fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0) {
         Ok(out)
@@ -523,8 +523,15 @@ impl KicadBloodPane {
             p.note = "Drawing the pages…".into();
         }
         let place = dir.path().to_owned();
+        let shown = self.sheets.get(&mode).map(|s| s.doc.path().to_owned());
+        let frame = shown.and_then(|p| self.frame_at(&p, cx));
+        let told = self.events.job(frame, "Print", true);
         let work = cx.background_executor().spawn(async move {
-            let pdf = draw(&cli, &job, &path, &place)?;
+            let pdf = draw(&cli, &job, &path, &place, &told.stop())?;
+            // What the printer or the viewer was given stays there.
+            if !told.keep() {
+                return Err(STOPPED.into());
+            }
             let said = args.map(|a| send(&pdf, &a)).transpose()?;
             Ok::<_, String>((pdf, said))
         });

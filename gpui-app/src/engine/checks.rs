@@ -3,6 +3,7 @@
 use super::*;
 use crate::editors::symbol_browser::{HostPlatform, managed_cli, managed_runtimes};
 use crate::editors::{library::uuid, sexpr::parse};
+use crate::nng::progress::{self, Stop};
 use serde_json::json;
 use std::{collections::HashSet, path::Component, process::Command};
 
@@ -601,7 +602,11 @@ impl Document {
 
 impl Check {
     pub fn run(self) -> Result<Report, String> {
-        run(self)
+        self.run_until(&Stop::default())
+    }
+    /// Ends with "Cancelled" soon after `stop` is asked. KiCad's CLI is ended with it.
+    pub fn run_until(self, stop: &Stop) -> Result<Report, String> {
+        run(self, stop)
     }
 }
 
@@ -796,7 +801,7 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
     Some(json!({ "sheets": sheets }))
 }
 
-fn run(check: Check) -> Result<Report, String> {
+fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let Check {
         text,
         path,
@@ -832,6 +837,7 @@ fn run(check: Check) -> Result<Report, String> {
             project_dir,
         });
     }
+    stop.check()?;
     let root_text = if root == live {
         None
     } else {
@@ -912,13 +918,12 @@ fn run(check: Check) -> Result<Report, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd
-        .args(args)
+    cmd.args(args)
         .args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
         .arg(&report)
-        .arg(&input)
-        .output()
-        .map_err(|e| format!("Cannot run kicad-cli (set KICAD_CLI): {e}"))?;
+        .arg(&input);
+    let output = progress::output(&mut cmd, stop)
+        .map_err(|e| if stop.asked() { e } else { format!("Cannot run kicad-cli (set KICAD_CLI): {e}") })?;
     if !output.status.success() {
         return Err(format!(
             "KiCad {} {}: {} {}",

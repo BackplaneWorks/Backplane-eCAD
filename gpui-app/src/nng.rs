@@ -10,6 +10,7 @@ mod action;
 pub(crate) mod comment;
 pub mod events;
 mod plan;
+pub mod progress;
 mod reload;
 
 const MAX_FRAME: u64 = 1 << 30;
@@ -103,7 +104,7 @@ pub fn converse(
         let run = kind(&request) == Some(action::RUN);
         let comment = kind(&request) == Some(comment::COMMENT);
         let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
-        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES));
+        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL));
         let probe =
             (review_cmd.is_some() || select || run || comment || reload || event || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
@@ -152,10 +153,11 @@ pub fn converse(
             } else if reload {
                 reload::reload(&request, reply, &client)
             } else if event && plan::documents(&reply).is_some() {
-                if kind(&request) == Some(events::NEXT) {
-                    events::next(&request, &reply, client.events(), false)
-                } else {
-                    plan::response(&reply, "kiapi.backplane.embed.GetFramesResponse", &client.events().frames())
+                match kind(&request) {
+                    Some(events::NEXT) => events::next(&request, &reply, client.events(), false),
+                    // The editor may be busy with that very job, so it is not asked.
+                    Some(progress::CANCEL) => progress::cancel(&request, &reply, client.events()),
+                    _ => plan::response(&reply, "kiapi.backplane.embed.GetFramesResponse", &client.events().frames()),
                 }
             } else {
                 plan::capabilities(&request, reply)

@@ -144,7 +144,7 @@ fn prints_a_real_board_into_a_file() {
         p.path = board.clone();
         let job = p.job(&Choice { one_each, frame: [true, frame], scale, turn, colour: name == "ground", background: true, ..Choice::default() }, vec![]).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let pdf = draw(&cli, &job, &board, dir.path()).unwrap();
+        let pdf = draw(&cli, &job, &board, dir.path(), &Default::default()).unwrap();
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"));
         if let Some(out) = &out {
             std::fs::copy(&pdf, out.join(format!("{name}.pdf"))).unwrap();
@@ -166,7 +166,7 @@ fn prints_sheets_that_are_not_saved() {
     let c = Choice::default();
     let job = p.job(&c, vec![(at("shared1"), new)]).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let pdf = draw(&find_blood_cli().unwrap(), &job, &p.path, dir.path()).unwrap();
+    let pdf = draw(&find_blood_cli().unwrap(), &job, &p.path, dir.path(), &Default::default()).unwrap();
     std::fs::copy(&pdf, PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap()).join("unsaved.pdf")).unwrap();
     assert!(std::fs::read_to_string(at("shared1")).unwrap() == was);
 }
