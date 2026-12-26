@@ -127,11 +127,17 @@ fn unique_top_project(
     sheet: &Path,
     candidates: impl IntoIterator<Item = (PathBuf, serde_json::Value)>,
 ) -> Option<PathBuf> {
+    let canonical = sheet.canonicalize().ok();
     let mut matches = candidates.into_iter().filter_map(|(root, settings)| {
         let tops = settings["schematic"]["top_level_sheets"].as_array()?;
         let dir = root.parent()?;
         tops.iter().any(|top| top["filename"].as_str()
-            .is_some_and(|file| dir.join(file) == sheet)).then_some(root)
+            .is_some_and(|file| {
+                let listed = dir.join(file);
+                listed == sheet || canonical.as_ref().is_some_and(|target| {
+                    listed.canonicalize().as_ref().ok() == Some(target)
+                })
+            })).then_some(root)
     });
     let only = matches.next()?;
     matches.next().is_none().then_some(only)
@@ -145,6 +151,14 @@ fn drawing_only_sheet_requires_unambiguous_registration() {
         json!({"schematic": {"top_level_sheets": [{"filename": file}]}}),
     );
     let first = candidate("first", "./cover.kicad_sch");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("sub")).unwrap();
+    let cover = dir.join("cover");
+    fs::File::create(&cover).unwrap();
+    let project = dir.join("first.kicad_sch");
+    let alias = (project.clone(), candidate("first", "sub/../cover").1);
+    assert_eq!(unique_top_project(&cover, [alias]), Some(project));
     let second = candidate("second", "cover.kicad_sch");
     let unrelated = candidate("other", "elsewhere/cover.kicad_sch");
     assert_eq!(unique_top_project(sheet, [unrelated.clone()]), None);

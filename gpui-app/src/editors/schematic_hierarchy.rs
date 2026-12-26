@@ -387,7 +387,14 @@ impl HierarchyTree {
     }
 
     pub fn find_by_file(&self, file: &Path) -> Vec<&SheetNode> {
-        self.nodes.iter().filter(|n| n.file == file).collect()
+        // Batch callers iterate unique_files by spelling. Keep those groups
+        // disjoint, falling back to disk identity only for a new spelling.
+        let exact: Vec<_> = self.nodes.iter().filter(|n| n.file == file).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        let Ok(target) = file.canonicalize() else { return exact };
+        self.nodes.iter().filter(|n| n.canonical_file == target).collect()
     }
 
     /// Update live in-memory symbol and wire counts for every sheet instance referencing `file`.
@@ -651,7 +658,7 @@ impl HierarchyNavState {
         };
         if tree
             .find_by_path(&self.active_path)
-            .is_some_and(|n| n.file == file)
+            .is_some_and(|n| n.file == file || file.canonicalize().is_ok_and(|f| f == n.canonical_file))
         {
             return;
         }
@@ -1273,6 +1280,24 @@ mod tests {
         alias_tree.update_counts(&dir.join("sub/../channel.kicad_sch"), 5, 2);
         assert_eq!((alias_tree.nodes[1].symbol_count, alias_tree.nodes[1].wire_count), (5, 2));
         assert_eq!((alias_tree.nodes[2].symbol_count, alias_tree.nodes[2].wire_count), (5, 2));
+
+        // The editor opens a normalized path even when the hierarchy
+        // entered a specific instance via a different spelling.
+        let direct = dir.join("channel.kicad_sch");
+        let other = dir.join("sub/../sub/../channel.kicad_sch");
+        assert_eq!(alias_tree.find_by_file(&direct).len(), 1);
+        assert_eq!(alias_tree.find_by_file(&other).len(), 2);
+        let mut copies = HierarchyNavState::default();
+        copies.tree = Some(alias_tree);
+        copies.enter_sheet("/a2").unwrap();
+        copies.sync_open_file(&direct);
+        assert_eq!(copies.active_path, "/a2");
+        copies.sync_open_file(&other);
+        assert_eq!(copies.active_path, "/a2");
+        copies.sync_open_file(&alias_root);
+        assert_eq!(copies.active_path, "/");
+        copies.sync_open_file(&other);
+        assert_eq!(copies.active_path, "/a1");
 
         let ch1_file = nav.enter_sheet("/ch1-uuid").unwrap();
         assert_eq!(ch1_file, dir.join("channel.kicad_sch"));
