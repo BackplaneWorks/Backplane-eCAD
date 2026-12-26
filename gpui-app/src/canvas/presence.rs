@@ -48,6 +48,7 @@ pub(super) fn layout(actors: &[Presence], t: Transform, [x, y, w, h]: Rect) -> V
         }
         let [a, b] = t.project([x1.min(x2), y1.min(y2)]);
         let [r, d] = t.project([x1.max(x2), y1.max(y2)]);
+        let (a, r) = (a.min(r), a.max(r));
         if a > x + w || b > y + h || r < x || d < y {
             continue;
         }
@@ -121,6 +122,7 @@ mod tests {
                 Transform {
                     scale,
                     offset: [20., 40.],
+                    flipped: false,
                 },
                 [0., 0., 300., 200.],
             )
@@ -135,7 +137,8 @@ mod tests {
                 &peers,
                 Transform {
                     scale: 1.,
-                    offset: [500.; 2]
+                    offset: [500.; 2],
+                    flipped: false,
                 },
                 [0., 0., 300., 200.]
             )

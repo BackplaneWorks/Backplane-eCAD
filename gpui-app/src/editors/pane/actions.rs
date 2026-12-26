@@ -135,6 +135,10 @@ const COMMON: &[(&str, Does)] = {
         ("Control.zoomOutCenter", Zoom(false)),
         ("Control.zoomRedraw", Redraw),
         ("Control.toggleGrid", Object("Grid")),
+        ("Control.toggleCursor", Run(ToggleCursor)),
+        ("Control.cursorSmallCrosshairs", Run(CursorSmall)),
+        ("Control.cursorFullCrosshairs", Run(CursorFull)),
+        ("Control.cursor45Crosshairs", Run(Cursor45)),
         ("Control.showProperties", Panel(ui::PanelId::Properties)),
         ("Control.metricUnits", Mils(false)),
         ("Control.mils", Mils(true)),
@@ -155,6 +159,8 @@ const COMMON: &[(&str, Does)] = {
 
 /// Common ones that only the board has here.
 const BOARD_COMMON: &[(&str, Does)] = &[
+    ("Control.highContrastMode", Does::Run(Command::HighContrastMode)),
+    ("Control.highContrastModeCycle", Does::Run(Command::HighContrastModeCycle)),
     ("Control.saveCopy", Does::Run(Command::SaveCopy)),
     ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
     ("Control.editGridOrigin", Does::Id("board.grid_origin")),
@@ -289,6 +295,7 @@ const BOARD: &[(&str, Does)] = {
         ("Control.layerNext", Run(LayerNext)),
         ("Control.layerPrev", Run(LayerPrevious)),
         ("Control.layerToggle", Run(LayerToggle)),
+        ("Control.flipBoard", Run(FlipBoard)),
         ("Control.showNetInspector", Id("view.nets")),
         ("Convert.convertToArc", Id("shape.to_arc")),
         ("Convert.convertToKeepout", Id("shape.to_rule_area")),
@@ -833,6 +840,13 @@ mod tests {
         assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));
         assert_eq!(find("pcbnew.InteractiveSelection.unrouteSegment"), Ok(Does::UnrouteSegment));
         assert_eq!(find("pcbnew.Plan.edit"), Ok(Does::Run(Command::PlanView)));
+        assert_eq!(find("common.Control.highContrastMode"), Ok(Does::Run(Command::HighContrastMode)));
+        assert_eq!(find("common.Control.highContrastModeCycle"), Ok(Does::Run(Command::HighContrastModeCycle)));
+        assert_eq!(find("pcbnew.Control.flipBoard"), Ok(Does::Run(Command::FlipBoard)));
+        assert_eq!(find("common.Control.toggleCursor"), Ok(Does::Run(Command::ToggleCursor)));
+        assert_eq!(find("common.Control.cursorSmallCrosshairs"), Ok(Does::Run(Command::CursorSmall)));
+        assert_eq!(find("common.Control.cursorFullCrosshairs"), Ok(Does::Run(Command::CursorFull)));
+        assert_eq!(find("common.Control.cursor45Crosshairs"), Ok(Does::Run(Command::Cursor45)));
     }
 
     #[test]

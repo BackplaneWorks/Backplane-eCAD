@@ -167,6 +167,13 @@ pub enum Command {
     ViaPrevious,
     LayerNext,
     LayerPrevious,
+    HighContrastMode,
+    HighContrastModeCycle,
+    FlipBoard,
+    ToggleCursor,
+    CursorSmall,
+    CursorFull,
+    Cursor45,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
@@ -221,6 +228,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "l") if kind == Schematic => Label,
         (true, false, false, "l") if kind == Schematic => GlobalLabel,
         (false, false, false, "h") if kind == Schematic => HierLabel,
+        (false, false, false, "h") if kind == Pcb => HighContrastModeCycle,
         (false, false, false, "s") if kind == Schematic => Sheet,
         (false, false, false, "j") if kind == Schematic => Junction,
         (false, false, false, "q") if kind == Schematic => NoConnect,
@@ -334,6 +342,8 @@ mod tests {
         assert_eq!(at(Kind::Pcb, "w"), Some(Command::WidthNext));
         assert_eq!(at(Kind::Pcb, "l"), Some(Command::ToggleLock));
         assert_eq!(at(Kind::Schematic, "l"), Some(Command::Label));
+        assert_eq!(at(Kind::Pcb, "h"), Some(Command::HighContrastModeCycle));
+        assert_eq!(at(Kind::Schematic, "h"), Some(Command::HierLabel));
         assert_eq!(at(Kind::Schematic, "u"), None);
         // One zooms, the other changes the layer.
         assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));

@@ -513,7 +513,7 @@ fn overview(batch: &mut Batch, view: &View, frame: Rect) {
         let power = view.plan.layers.iter().any(|l| l.name == name && l.power);
         let words = if r - x < 60. { name.to_owned() } else { format!("{name} {}", if power { "power" } else { "signal" }) };
         batch.text(if active { INK } else { DIM }, [x + text_width(&words) * 4.5, y - 13.5], &words, 9., 0.);
-        let t = Transform { scale, offset: [x - left * scale, y - top * scale] };
+        let t = Transform { scale, offset: [x - left * scale, y - top * scale], flipped: false };
         let inside = [x - 4., y - 4., r + 4., b + 4.];
         let mut planes: Vec<&Plane> = view.plan.planes.iter().filter(|p| p.layer == name && p.outline.first().is_some_and(|o| o.len() > 2)).collect();
         planes.sort_by_key(|p| p.priority);

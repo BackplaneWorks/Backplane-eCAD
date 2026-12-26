@@ -3134,7 +3134,9 @@ impl KicadBloodPane {
         if mode == EditorMode::Pcb {
             self.ui.layers.active_layer = sheet.tools.layer.clone();
             status.active_layer = sheet.tools.layer.clone();
+            sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
         }
+        sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select);
         status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.magnet.unwrap_or(sheet.view.snap(c)));
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
@@ -5153,6 +5155,49 @@ impl KicadBloodPane {
             FindPrevious => self.find_prev(cx)?,
             GroupItems => self.run_group_op(0)?,
             UngroupItems => self.run_group_op(1)?,
+            HighContrastMode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("High contrast mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
+                sheet.scene.high_contrast = sheet.scene.high_contrast.toggle();
+                self.message = Some(format!("High contrast: {}", sheet.scene.high_contrast.label()));
+            }
+            HighContrastModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("High contrast mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
+                sheet.scene.high_contrast = sheet.scene.high_contrast.cycle();
+                self.message = Some(format!("High contrast: {}", sheet.scene.high_contrast.label()));
+            }
+            FlipBoard => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Flip board view is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.view.flipped = !sheet.view.flipped;
+                self.message = Some(if sheet.view.flipped { "Board view: flipped" } else { "Board view: normal" }.into());
+            }
+            ToggleCursor => {
+                let sheet = self.sheet()?;
+                sheet.view.force_cursor = !sheet.view.force_cursor;
+                self.message = Some(
+                    if sheet.view.force_cursor { "Crosshairs: always shown" } else { "Crosshairs: active tool only" }.into(),
+                );
+            }
+            CursorSmall | CursorFull | Cursor45 => {
+                let mode = match command {
+                    CursorSmall => canvas::CrosshairMode::Small,
+                    Cursor45 => canvas::CrosshairMode::Diag45,
+                    _ => canvas::CrosshairMode::Full,
+                };
+                let sheet = self.sheet()?;
+                sheet.view.crosshair = mode;
+                self.message = Some(format!("Crosshairs: {}", mode.label()));
+            }
             AddToGroup => self.run_group_op(2)?,
             RemoveFromGroup => self.run_group_op(3)?,
             EnterGroup => self.enter_group()?,
@@ -6724,6 +6769,13 @@ fn palette(id: &str) -> Option<Entry> {
         "view.theme" => return Some(Act(UiAction::NextTheme)),
         "view.units" => Command::Units,
         "view.grid_style" => return Some(Act(UiAction::ToggleGridStyle)),
+        "view.high_contrast" => Command::HighContrastMode,
+        "view.high_contrast_cycle" => Command::HighContrastModeCycle,
+        "view.flip_board" => Command::FlipBoard,
+        "view.toggle_cursor" => Command::ToggleCursor,
+        "view.cursor_small" => Command::CursorSmall,
+        "view.cursor_full" => Command::CursorFull,
+        "view.cursor_45" => Command::Cursor45,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

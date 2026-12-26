@@ -4,6 +4,24 @@ use std::{cell::Cell, rc::Rc};
 pub type XY = [f64; 2];
 pub type Rect = [f64; 4];
 
+/// Crosshair cursor style (`common.Control.cursor*Crosshairs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrosshairMode {
+    Small,
+    #[default]
+    Full,
+    Diag45,
+}
+impl CrosshairMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Full => "Full-window",
+            Self::Diag45 => "45-degree",
+        }
+    }
+}
+
 /// Measurements are shared with the deferred GPUI canvas prepaint callback.
 /// Screen coordinates are window-relative logical pixels, model coordinates
 /// are millimetres in KiCad's +Y down convention.
@@ -29,6 +47,14 @@ pub struct Viewport {
     pub drill_at: XY,
     /// Where a click goes when that is not the nearest grid point.
     pub magnet: Option<XY>,
+    /// Mirror X around the viewport center (`pcbnew.Control.flipBoard`).
+    pub flipped: bool,
+    /// Crosshair style (`common.Control.cursor*Crosshairs`).
+    pub crosshair: CrosshairMode,
+    /// Always show crosshairs even when idle (`common.Control.toggleCursor`).
+    pub force_cursor: bool,
+    /// Whether an interactive drawing/editing tool is currently active.
+    pub tool_active: bool,
 }
 
 impl Default for Viewport {
@@ -50,6 +76,10 @@ impl Default for Viewport {
             grid_at: [0.; 2],
             drill_at: [0.; 2],
             magnet: None,
+            flipped: false,
+            crosshair: CrosshairMode::Full,
+            force_cursor: true,
+            tool_active: false,
         }
     }
 }
@@ -62,18 +92,21 @@ fn xy(p: Point<Pixels>) -> XY {
 pub(super) struct Transform {
     pub scale: f64,
     pub offset: XY,
+    pub flipped: bool,
 }
 
 impl Transform {
     pub fn project(self, [x, y]: XY) -> XY {
+        let sx = if self.flipped { -self.scale } else { self.scale };
         [
-            x * self.scale + self.offset[0],
+            x * sx + self.offset[0],
             y * self.scale + self.offset[1],
         ]
     }
     pub fn inverse(self, [x, y]: XY) -> XY {
+        let sx = if self.flipped { -self.scale } else { self.scale };
         [
-            (x - self.offset[0]) / self.scale,
+            (x - self.offset[0]) / sx,
             (y - self.offset[1]) / self.scale,
         ]
     }
@@ -174,9 +207,11 @@ impl Viewport {
     pub(super) fn transform(&self) -> Transform {
         let [x, y, w, h] = self.frame.get();
         let ([cx, cy], scale) = self.camera();
+        let sx = if self.flipped { -scale } else { scale };
         Transform {
             scale,
-            offset: [x + w * 0.5 - cx * scale, y + h * 0.5 - cy * scale],
+            offset: [x + w * 0.5 - cx * sx, y + h * 0.5 - cy * scale],
+            flipped: self.flipped,
         }
     }
     /// Where a point of the document is drawn, from the top left of the view.
@@ -215,9 +250,10 @@ impl Viewport {
     }
     pub fn pan(&mut self, [dx, dy]: XY) {
         let ([x, y], s) = self.camera();
+        let sx = if self.flipped { -s } else { s };
         self.auto_fit = None;
         self.scale = s;
-        self.center = [x - dx / s, y - dy / s];
+        self.center = [x - dx / sx, y - dy / s];
     }
     pub fn zoom(&mut self, p: Point<Pixels>, factor: f64) {
         if !factor.is_finite() || factor <= 0. {
@@ -276,6 +312,27 @@ mod tests {
         v.zoom(p, 2.);
         v.pan([36., -72.]);
         assert_eq!(v.world(point(px(366.), px(130.))), q);
+    }
+    #[test]
+    fn flipped_viewport_mirrors_x_and_preserves_pan_and_zoom() {
+        let mut v = Viewport::default();
+        v.measure([100., 50., 800., 600.]);
+        v.set_camera([10., 20.], 10.);
+        // Center [10, 20] maps to screen center [500, 350] whether flipped or not.
+        assert_eq!(v.transform().project([10., 20.]), [500., 350.]);
+        assert_eq!(v.transform().project([12., 20.]), [520., 350.]);
+        v.flipped = true;
+        assert_eq!(v.transform().project([10., 20.]), [500., 350.]);
+        assert_eq!(v.transform().project([12., 20.]), [480., 350.]);
+        // Zoom keeps world point under cursor fixed; pan shifts it by the drag delta.
+        let p = point(px(330.), px(202.));
+        let q = v.world(p);
+        v.zoom(p, 2.);
+        let after_zoom = v.world(p);
+        assert!((after_zoom[0] - q[0]).abs() < 1e-9 && (after_zoom[1] - q[1]).abs() < 1e-9);
+        v.pan([36., -72.]);
+        let after_pan = v.world(point(px(366.), px(130.)));
+        assert!((after_pan[0] - q[0]).abs() < 1e-9 && (after_pan[1] - q[1]).abs() < 1e-9);
     }
     #[test]
     fn collapsed_frame_never_fits_to_one_pixel() {

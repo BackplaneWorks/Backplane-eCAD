@@ -16,7 +16,40 @@ pub use review::{Review, ReviewCallout, ReviewNet};
 pub use text::{letter_lines, text_width};
 mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
-pub use view::{FrameStats, Rect, Viewport, XY};
+pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
+
+/// High-contrast inactive-layer display mode (`common.Control.highContrastMode*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HighContrastMode {
+    #[default]
+    Normal,
+    Dimmed,
+    Hidden,
+}
+impl HighContrastMode {
+    /// Two-state toggle (`common.Control.highContrastMode`): Normal <-> Dimmed (Hidden also returns to Normal).
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Normal => Self::Dimmed,
+            Self::Dimmed | Self::Hidden => Self::Normal,
+        }
+    }
+    /// Three-state cycle (`common.Control.highContrastModeCycle`, hotkey `H`): Normal -> Dimmed -> Hidden -> Normal.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Normal => Self::Dimmed,
+            Self::Dimmed => Self::Hidden,
+            Self::Hidden => Self::Normal,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Dimmed => "Dimmed",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
 
 pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
     surface(view, scene, 0x10161e, false)
@@ -237,6 +270,10 @@ pub struct Scene {
     /// The routing plan, over the board and under what is selected.
     pub plan: Option<Arc<crate::plan::View>>,
     pub colors: HashMap<i32, u32>,
+    /// High-contrast inactive-layer display mode.
+    pub high_contrast: HighContrastMode,
+    /// Active layer ID for high-contrast dimming/hiding.
+    pub active_layer: Option<i32>,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -363,7 +400,13 @@ impl Scene {
     }
     /// Whether item `i` is on a visible layer and of a visible class.
     pub(crate) fn shows(&self, i: usize) -> bool {
-        !self.veils(i) && self.items.get(i).is_some_and(|item| !self.hidden.contains(&item.layer))
+        !self.veils(i)
+            && self.items.get(i).is_some_and(|item| {
+                !self.hidden.contains(&item.layer)
+                    && (self.high_contrast != HighContrastMode::Hidden
+                        || item.layer < 0
+                        || self.active_layer.is_none_or(|a| item.layer == a))
+            })
     }
     /// Merge the confirmed display list for this same document, preserving
     /// camera-independent state. Do not pass a router's speculative world.

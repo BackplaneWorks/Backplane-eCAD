@@ -179,12 +179,16 @@ impl Mesh {
     }
     /// Whether this shows all there is of `scene` in the frame: the frame is within what was drawn, or the scene is.
     fn covers(&self, t: Transform, [x, y, w, h]: Rect, scene: &Scene) -> bool {
+        if self.transform.flipped != t.flipped {
+            return false;
+        }
         let (z, [a, b]) = self.placement(t);
         let [right, bottom] = self.size.map(|v| v + MARGIN);
         z == 1.
             && (a - MARGIN <= x && b - MARGIN <= y && a + right >= x + w && b + bottom >= y + h
                 || scene.bounds.is_none_or(|[l, u, r, d]| {
                     let ([l, u], [r, d]) = (self.transform.project([l, u]), self.transform.project([r, d]));
+                    let (l, r) = (l.min(r), l.max(r));
                     l >= -MARGIN && u >= -MARGIN && r <= right && d <= bottom
                 }))
     }
@@ -239,6 +243,8 @@ impl Cache {
             // What is drawn over the document is not in the mesh.
             && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
             && scene.colors == self.scene.colors
+            && scene.high_contrast == self.scene.high_contrast
+            && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
     }
     /// Only reuse geometry when its projection, clipping and style are
     /// unchanged. The active cache retains its revision keys until lookup
@@ -596,6 +602,7 @@ fn ensure_mesh(
         let mut transform = Transform {
             scale: t.scale,
             offset: [t.offset[0] - x, t.offset[1] - y],
+            flipped: t.flipped,
         };
         let mut size = [width, height];
         let mut reuse = Vec::new();
@@ -606,7 +613,11 @@ fn ensure_mesh(
                 size = c.mesh.size;
                 reuse = c.reuse(scene);
             }
-            c.retire(scene)
+            if c.mesh.transform.flipped == t.flipped {
+                c.retire(scene)
+            } else {
+                None
+            }
         });
         let dirty = if reuse.is_empty() {
             scene.items.len()
@@ -635,6 +646,8 @@ fn ensure_mesh(
             nets: scene.nets.clone(),
             veiled: scene.veiled,
             colors: scene.colors.clone(),
+            high_contrast: scene.high_contrast,
+            active_layer: scene.active_layer,
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
@@ -655,6 +668,8 @@ fn ensure_mesh(
                 hidden: base.hidden,
                 veiled: base.veiled,
                 colors: base.colors,
+                high_contrast: base.high_contrast,
+                active_layer: base.active_layer,
                 ..Scene::default()
             },
             mesh,
@@ -734,10 +749,25 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         batch.line(color, [a - u, b - v], [a + u, b + v], 1.25);
         batch.line(color, [a - v, b + u], [a + v, b - u], 1.25);
     }
-    if let Some(cursor) = view.cursor {
+    if let Some(cursor) = view.cursor.filter(|_| view.force_cursor || view.tool_active) {
         let [a, b] = t.project(view.magnet.unwrap_or(view.snap(cursor))).map(f64::floor);
-        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [x, b, x + width, b + 1.]);
-        batch.rect(if light { 0x164f63c0 } else { 0xcbf1ffa0 }, [a, y, a + 1., y + height]);
+        let color = if light { 0x164f63c0 } else { 0xcbf1ffa0 };
+        match view.crosshair {
+            super::CrosshairMode::Small => {
+                // KiCad 17.4 opengl_gal.cpp / cairo_gal.cpp: 80 px across (±40 px).
+                batch.rect(color, [a - 40., b, a + 41., b + 1.]);
+                batch.rect(color, [a, b - 40., a + 1., b + 41.]);
+            }
+            super::CrosshairMode::Full => {
+                batch.rect(color, [x, b, x + width, b + 1.]);
+                batch.rect(color, [a, y, a + 1., y + height]);
+            }
+            super::CrosshairMode::Diag45 => {
+                let span = width.max(height).max(1.);
+                batch.line(color, [a - span, b - span], [a + span, b + span], 1.);
+                batch.line(color, [a - span, b + span], [a + span, b - span], 1.);
+            }
+        }
     }
     batch.flush();
     batch.paint(w, [0.; 2]);
@@ -1097,12 +1127,18 @@ fn shapes<'a>(
         }
         let [x0, y0] = t.project([l, u]);
         let [x1, y1] = t.project([h, v]);
+        let (x0, x1) = (x0.min(x1), x0.max(x1));
         if x0 > r + 1. || x1 < x - 1. || y0 > b + 1. || y1 < y - 1. {
             continue;
         }
-        let color = if item.layer == super::PAD_NUMBER_LAYER
-            && (lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id))
-        {
+        let standing_out = lit || chosen || scene.selected.contains(&item.id) || scene.highlighted.contains(&item.id);
+        let inactive = !standing_out
+            && item.layer >= 0
+            && scene.active_layer.is_some_and(|active| item.layer != active);
+        if inactive && scene.high_contrast == super::HighContrastMode::Hidden {
+            continue;
+        }
+        let color = if item.layer == super::PAD_NUMBER_LAYER && standing_out {
             0x10161eff
         } else if item.layer == super::PAD_HOLE_LAYER && (chosen || scene.selected.contains(&item.id)) {
             CHOSEN_HOLE
@@ -1117,7 +1153,13 @@ fn shapes<'a>(
         } else if item.color == super::pictures::FRAME {
             continue;
         } else {
-            scene.colors.get(&item.layer).copied().unwrap_or(item.color)
+            let base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                // KiCad default m_hiContrastFactor = 0.2 (80% dimmed).
+                (base & 0xffffff00) | ((base & 0xff) / 5).max(0x18)
+            } else {
+                base
+            }
         };
         match &item.shape {
             Shape::Line(a, b, w) => batch.stroke(color, t.project(*a), t.project(*b), width(*w)),
@@ -1128,11 +1170,18 @@ fn shapes<'a>(
                     batch.arc(color, t.project(*p), r * s, 0., 360., width(*w))
                 }
             }
-            Shape::Arc(p, r, a, d, w) => batch.arc(color, t.project(*p), r * s, *a, *d, width(*w)),
-            Shape::Rect(p, size, angle, r) => {
-                batch.pad(color, t.project(*p), size.map(|a| a * s), *angle, r * s)
+            Shape::Arc(p, r, a, d, w) => {
+                let (a, d) = if t.flipped { (180. - *a, -*d) } else { (*a, *d) };
+                batch.arc(color, t.project(*p), r * s, a, d, width(*w));
             }
-            Shape::Text(p, text, h, a) => batch.text(color, t.project(*p), text, h * s, *a),
+            Shape::Rect(p, size, angle, r) => {
+                let angle = if t.flipped { -*angle } else { *angle };
+                batch.pad(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+            }
+            Shape::Text(p, text, h, a) => {
+                let a = if t.flipped { -*a } else { *a };
+                batch.text(color, t.project(*p), text, h * s, a)
+            }
             // Letters too small to read are left out.
             Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
             Shape::Strokes(lines, w, ..) => {
@@ -1216,6 +1265,7 @@ fn highlighted_pad_keeps_a_contrasting_number() {
             Transform {
                 offset: [20., 20.],
                 scale: 10.,
+                flipped: false,
             },
             [0., 0., 40., 40.],
             false,
@@ -1243,7 +1293,7 @@ fn probe_paints_only_the_named_pad_and_yields_to_selection() {
     scene.pieces = [(0, pad), (1, pad + 1)].into();
     let colors = |scene: &Scene| {
         let mut batch = Batch::default();
-        let t = Transform { offset: [2., 2.], scale: 10. };
+        let t = Transform { offset: [2., 2.], scale: 10., flipped: false };
         overlays(&mut batch, scene, t, [0., 0., 40., 40.], false, false);
         batch.flush();
         batch.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>()
@@ -1290,6 +1340,7 @@ fn geometry_culls_and_batches_while_preserving_layer_order() {
         Transform {
             offset: [0., 0.],
             scale: 10.,
+            flipped: false,
         },
         [-10., -10., 50., 50.],
         false,
@@ -1329,6 +1380,7 @@ pub fn capture_png(
     let t = Transform {
         offset: [frame[2] * 0.5 - cx * scale, frame[3] * 0.5 - cy * scale],
         scale,
+        flipped: false,
     };
     let mut batch = Batch {
         capture: Some(image::RgbImage::from_pixel(
@@ -1477,6 +1529,7 @@ fn chunking_retains_order_and_observes_cancellation() {
     let t = Transform {
         scale: 1.,
         offset: [0., 0.],
+        flipped: false,
     };
     let mut seen = Vec::new();
     tessellate(&scene, t, [100.; 2], vec![], |batch, last| {
@@ -1682,6 +1735,7 @@ fn cached_zoom_matches_new_projection() {
         transform: Transform {
             scale: 5.,
             offset: [6., 3.],
+            flipped: false,
         },
         size: [800., 600.],
         chunks: Vec::new(),
@@ -1689,6 +1743,7 @@ fn cached_zoom_matches_new_projection() {
     let t = Transform {
         scale: 12.,
         offset: [-8., 66.],
+        flipped: false,
     };
     let (zoom, delta) = mesh.placement(t);
     let p = [-10., 3.];
@@ -1716,6 +1771,7 @@ fn inserted_and_removed_tracks_reuse_shifted_meshes() {
     let transform = Transform {
         scale: 4.,
         offset: [5., 5.],
+        flipped: false,
     };
     let size = [100., 100.];
     let mut chunks = Vec::new();
@@ -1796,8 +1852,8 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     let line = |id, a, b| super::Item { id, layer: 1, color: 0xffffffff, shape: Shape::Line(a, b, 0.01) };
     let mut scene = Scene::new(vec![line(1, [0., 0.], [10., 5.])]);
     let frame = [44., 32., 800., 600.];
-    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.] }, size: [800., 600.], chunks: Vec::new() };
-    let at = |scale, x| Transform { scale, offset: [x, 42.] };
+    let mesh = Mesh { transform: Transform { scale: 20., offset: [10., 10.], flipped: false }, size: [800., 600.], chunks: Vec::new() };
+    let at = |scale, x| Transform { scale, offset: [x, 42.], flipped: false };
     assert!(mesh.covers(at(20., 54.), frame, &scene));
     assert!(mesh.covers(at(20., -5000.), frame, &scene), "nothing was left out that the pan could bring in");
     assert!(!mesh.covers(at(21., 54.), frame, &scene), "another scale needs its own curves");
@@ -1805,6 +1861,40 @@ fn a_picture_with_the_whole_scene_serves_any_pan() {
     scene.apply_delta(&[], vec![line(2, [100., 0.], [101., 0.])]);
     assert!(mesh.covers(at(20., 0.), frame, &scene));
     assert!(!mesh.covers(at(20., -900.), frame, &scene));
+    assert!(!mesh.covers(Transform { scale: 20., offset: [54., 42.], flipped: true }, frame, &scene));
+}
+
+#[test]
+fn high_contrast_dims_hides_and_flipped_shapes_survive_culling() {
+    use super::{HighContrastMode, Item};
+    assert_eq!(HighContrastMode::Normal.toggle(), HighContrastMode::Dimmed);
+    assert_eq!(HighContrastMode::Dimmed.toggle(), HighContrastMode::Normal);
+    assert_eq!(HighContrastMode::Hidden.toggle(), HighContrastMode::Normal);
+    assert_eq!(HighContrastMode::Normal.cycle(), HighContrastMode::Dimmed);
+    assert_eq!(HighContrastMode::Dimmed.cycle(), HighContrastMode::Hidden);
+    assert_eq!(HighContrastMode::Hidden.cycle(), HighContrastMode::Normal);
+
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [4., 0.], 0.25) },
+        Item { id: 2, layer: 2, color: 0x3464c8ff, shape: Shape::Line([0., 2.], [4., 2.], 0.25) },
+    ]);
+    scene.active_layer = Some(0);
+    let collect_colors = |scene: &Scene, flipped: bool| {
+        let mut batch = Batch::default();
+        let t = Transform { scale: 10., offset: [50., 50.], flipped };
+        let frame = [0., 0., 100., 100.];
+        geometry(&mut batch, scene, t, frame, false, scene.items.iter().enumerate().map(|(i, item)| (item, scene.boxes[i])));
+        batch.flush();
+        batch.paths.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
+    };
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff, 0x3464c8ff]);
+    assert_eq!(collect_colors(&scene, true), vec![0xc83434ff, 0x3464c8ff]);
+    scene.high_contrast = HighContrastMode::Dimmed;
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff, 0x3464c833]);
+    assert!(scene.shows(0) && scene.shows(1));
+    scene.high_contrast = HighContrastMode::Hidden;
+    assert_eq!(collect_colors(&scene, false), vec![0xc83434ff]);
+    assert!(scene.shows(0) && !scene.shows(1));
 }
 
 #[test]
@@ -1894,7 +1984,7 @@ fn where_the_vertices_go() {
             let scene = &scene;
             threads.spawn(move || {
                 let scale = fit * zoom;
-                let t = Transform { scale, offset: [size[0] * 0.5 - (l + r) * 0.5 * scale, size[1] * 0.5 - (u + d) * 0.5 * scale] };
+                let t = Transform { scale, offset: [size[0] * 0.5 - (l + r) * 0.5 * scale, size[1] * 0.5 - (u + d) * 0.5 * scale], flipped: false };
                 let mut all = std::collections::BTreeMap::<String, (usize, usize)>::new();
                 for (i, item) in scene.items.iter().enumerate() {
                     let mut batch = Batch::default();
