@@ -1627,9 +1627,48 @@ priv fn push_for_pair(mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<P
     move out
 }
 
+// Whether a half is still where the caller has it.
+priv fn lies(p: Push,b: pcbnew.board.Board,l: PairHalf) -> bool {
+    for i in 1..l.line.len() {
+        let there = l.line[i-1] == l.line[i]
+        for k in p.added {
+            let it = b.items[k]
+            let (s,e) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
+            if it.kind == .Track && it.net == l.net && ((s == l.line[i-1] && e == l.line[i]) || (e == l.line[i-1] && s == l.line[i])) { there = true; break }
+        }
+        if !there { return false }
+    }
+    true
+}
+
+priv fn gives_way(b: pcbnew.board.Board,k: u64) -> bool {
+    let kind = b.items[k].kind
+    kind == .Track || kind == .Arc || kind == .Via
+}
+
+// Whether a half keeps clear of everything but tracks and vias.
+priv fn off_solids(mut p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,l: PairHalf) -> bool {
+    if l.via > 0 {
+        let via = put_end_via(mut p,mut b,l)
+        let _ = try p.added.pop()
+        for hit in via_hits(mut b,idx,via,.None) { if !gives_way(b,idx.entries[hit.0].item) { return false } }
+    }
+    let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+    for s in as_line(l.line,l.trace) {
+        for hit in query_blockers(mut b,idx,s,false,0,false) ?? [] {
+            let k = idx.entries[hit.0].item
+            if gives_way(b,k) { let _ = around.gone.insert(k) }
+        }
+    }
+    points_clear(mut b,idx,l.line,l.trace,mut around)
+}
+
 priv fn pushing_pair(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,lanes: Vec<PairHalf>) -> Option<ShoveChanges> {
+    // Neither half may touch what cannot move. Nothing is pushed for one that does.
+    for l in lanes { if !off_solids(mut p,mut b,idx,l) { return .None } }
     let steps: u64 = 0
-    for l in lanes {
+    for n in 0..lanes.len() {
+        let l = lanes[n].clone()
         let like = sample(mut b,l)
         let head = Rope { line:l.line.clone(),trace:l.trace,like }
         p.ranks = Map.new()
@@ -1651,21 +1690,12 @@ priv fn pushing_pair(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,l
         while !p.stack.is_empty() {
             steps += 1
             if steps >= PUSH_STEPS || push_on(mut p,mut b,mut idx) != .Done { return .None }
+            // A half that gave way does not come back, and the rest can take seconds.
+            for h in lanes[..n+1] { if !lies(p,b,h) { return .None } }
         }
     }
     tidy_pushed(mut p,mut b,mut idx)
-    // The halves stay where the caller has them.
-    for l in lanes {
-        for i in 1..l.line.len() {
-            let there = l.line[i-1] == l.line[i]
-            for k in p.added {
-                let it = b.items[k]
-                let (s,e) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
-                if it.kind == .Track && it.net == l.net && ((s == l.line[i-1] && e == l.line[i]) || (e == l.line[i-1] && s == l.line[i])) { there = true; break }
-            }
-            if !there { return .None }
-        }
-    }
+    for l in lanes { if !lies(p,b,l) { return .None } }
     let kept: Vec<u64> = []
     let laid: Vec<u64> = []
     for k in p.added { if p.pair.contains(b.items[k].net) { laid.push(k) } else { kept.push(k) } }

@@ -40,6 +40,46 @@ priv fn describe_shove(r: Request) -> Option<BoardShove> {
 // The answer where `shove_past` has none: a pair of tracks pushes as in the
 // editor. An arc that is cut stays the same item with another shape, so one
 // that falls apart in two is refused.
+// The caller hears where vias went, not which: it takes the nearest one of
+// the net that is not taken yet. That has to be the right one.
+priv fn vias_told_apart(b: pcbnew.board.Board,moved: Vec<MovedVia>) -> bool {
+    let left: Vec<(str,i64,Point)> = []
+    for v in moved {
+        for i in 0..b.items.len() {
+            let it = b.items[i]
+            if it.kind == .Via && it.uuid == v.id { left.push((v.id.clone(),v.net,spot(it.at.x,it.at.y))) }
+        }
+    }
+    for v in moved {
+        let best: Option<u64> = .None
+        for i in 0..left.len() {
+            if left[i].1 != v.net { continue }
+            if best is .Some(k) { if far_away(left[k].2,v.to) <= far_away(left[i].2,v.to) { continue } }
+            best = .Some(i)
+        }
+        let .Some(k) = best else { return false }
+        if left[k].0 != v.id { return false }
+        let _ = try left.remove(k)
+    }
+    true
+}
+
+// The arc that this one is cut from. None also where two would do.
+priv fn arc_before(b: pcbnew.board.Board,removed: Vec<str>,c: CutArc) -> Option<str> {
+    let from: Option<str> = .None
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind != .Arc || !removed.contains(it.uuid) { continue }
+        let was = track_trace(it)
+        if was.net != c.trace.net || was.width != c.trace.width || was.layers != c.trace.layers { continue }
+        let (at,end) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
+        if at != c.a && at != c.b && end != c.a && end != c.b { continue }
+        if from is .Some(_) { return .None }
+        from = .Some(it.uuid.clone())
+    }
+    move from
+}
+
 priv fn describe_pair_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: BoardQuery) -> Option<BoardShove> {
     let r = Request { op:"shove",path:[],world:[],margin:q.margin,budget:q.budget,drill:q.drill }
     if q.net == q.mate_net || !append_lane(mut r,mut b,idx,q.net,q.path,q.drill) || !append_lane(mut r,mut b,idx,q.mate_net,q.mate_path,q.drill) { return .None }
@@ -54,18 +94,12 @@ priv fn describe_pair_push(mut b: pcbnew.board.Board,mut idx: BoardIndex,q: Boar
     let out = BoardShove { replaced:[],path:r.path.clone(),displaced:s.tracks.changed.clone(),ids_required:r.path.len()+s.tracks.changed.len() }
     let same: Set<str> = Set.new()
     for c in s.tracks.arcs {
-        let from: Option<str> = .None
-        for i in 0..b.items.len() {
-            let it = b.items[i]
-            if it.kind != .Arc || it.net.to_i64() != c.trace.net || !s.tracks.removed.contains(it.uuid) { continue }
-            let (at,end) = (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y))
-            if at == c.a || at == c.b || end == c.a || end == c.b { from = .Some(it.uuid.clone()); break }
-        }
-        let .Some(id) = from else { return .None }
+        let .Some(id) = arc_before(b,s.tracks.removed,c) else { return .None }
         if !same.insert(id.clone()) { return .None }
         out.reshaped.push(Reshaped { uuid:move id,a:c.a,mid:.Some(c.mid),b:c.b,trace:c.trace })
     }
     for id in s.tracks.removed { if !same.contains(id) { out.replaced.push(id.clone()) } }
+    if !vias_told_apart(b,s.vias) { return .None }
     for v in s.vias {
         out.replaced.push(v.id.clone())
         for i in 0..b.items.len() {

@@ -782,3 +782,35 @@ test "a pair pushes a track with rounded corners as the editor does" {
     let held = snapshot(pcbnew.board.parse(source.replace("(uuid \"a4\")","(locked yes) (uuid \"a4\")"))?)
     assert snapshot_preview(mut held,false,std.json.encode(q))?.is_none()
 }
+
+priv fn cut_piece(net: i64,width: i64,layers: u64) -> CutArc {
+    CutArc { a:pt(2000000,1000000),mid:pt(2100000,1050000),b:pt(2200000,1100000),trace:Trace { net,width,layers } }
+}
+priv fn via_to(net: i64,id: str,x: i64) -> MovedVia { MovedVia { id:id.clone(),net,from:pt(0,0),to:pt(x,10000000) } }
+
+// The caller has only places to go by, so an answer that it could read two
+// ways is none.
+test "a pair push says which arc and which via" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A")
+        (arc (start 1 0) (mid 1.292893 0.707107) (end 2 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "f"))
+        (arc (start 2 1) (mid 2.707107 1.292893) (end 3 2) (width 0.2) (layer "B.Cu") (net 1) (uuid "b"))
+        (arc (start 2 1) (mid 2.707107 0.707107) (end 3 0) (width 0.3) (layer "F.Cu") (net 1) (uuid "w"))
+        (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "small"))
+        (via (at 11 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "large")))"#)?
+    let net = b.items[0].net.to_i64()
+    let gone: Vec<str> = ["f","b","w"]
+    assert arc_before(b,gone,cut_piece(net,200000,1)) == .Some("f")
+    assert arc_before(b,gone,cut_piece(net,200000,4)) == .Some("b")
+    assert arc_before(b,gone,cut_piece(net,300000,1)) == .Some("w")
+    assert arc_before(b,gone,cut_piece(net,300000,4)).is_none()
+    // Two of one width on one layer that share the end.
+    let twins = pcbnew.board.parse(r#"(kicad_pcb (version 20250216) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 0 "") (net 1 "A")
+        (arc (start 1 0) (mid 1.292893 0.707107) (end 2 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "f"))
+        (arc (start 2 1) (mid 2.707107 1.292893) (end 3 2) (width 0.2) (layer "F.Cu") (net 1) (uuid "b")))"#)?
+    assert arc_before(twins,gone,cut_piece(net,200000,1)).is_none()
+    assert vias_told_apart(b,[via_to(net,"small",10100000),via_to(net,"large",11100000)])
+    assert vias_told_apart(b,[via_to(net,"small",10400000)])
+    // The small one went past the middle: the nearest place is the large one's.
+    assert !vias_told_apart(b,[via_to(net,"small",10700000),via_to(net,"large",11600000)])
+    assert !vias_told_apart(b,[via_to(net,"missing",10100000)])
+}
