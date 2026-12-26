@@ -107,3 +107,19 @@ fn a_footprint_is_read_with_its_text_where_it_is() {
     let p = of(r#"(layer "F.Cu") (at 1 1) (path "/a")"#);
     assert_eq!((p.text, p.front, p.locked, p.below), ([3 * MM, MM], true, false, false));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_project_that_is_away_is_not_one_without_suffixes() {
+    let folder = std::env::temp_dir().join(format!("kb-project-link-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (board, target) = (folder.join("a.kicad_pcb"), folder.join("away.json"));
+    assert!(project_settings(&board).unwrap().is_null());
+    std::os::unix::fs::symlink(&target, board.with_extension("kicad_pro")).unwrap();
+    assert!(project_settings(&board).unwrap_err().contains("cannot be read"));
+    for (value, on) in [("true", true), ("false", false), ("\"true\"", false)] {
+        std::fs::write(&target, format!(r#"{{"schematic":{{"annotation":{{"reused_sheet_suffixes":{value}}}}}}}"#)).unwrap();
+        assert_eq!(adds_suffixes(&project_settings(&board).unwrap()), on);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}

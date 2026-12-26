@@ -25,12 +25,14 @@ pub fn project_settings(design: &Path) -> Result<serde_json::Value, String> {
     let file = design.with_extension("kicad_pro");
     let bad = |e: &dyn std::fmt::Display| format!("The project's settings cannot be read, so nothing was changed. {}: {e}", file.display());
     let bytes = match std::fs::read(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::Value::Null),
+        // A link to a file that is away is a project that cannot be read.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(serde_json::Value::Null),
         read => read.map_err(|e| bad(&e))?,
     };
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(|e| bad(&e))
 }
 /// Whether that project adds suffixes to the references on reused sheets.
+/// Anything but true or false counts as no, as in KiCad.
 pub fn adds_suffixes(settings: &serde_json::Value) -> bool {
     settings["schematic"]["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true)
 }
