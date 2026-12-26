@@ -73,10 +73,16 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     let root = || sheet(&["sub/child.kicad_sch"], "");
     assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP NEW=X TOP=X");
     assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "TOP=X");
+    // The space around a name is not part of it, and what follows the word may be on the next line.
+    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch (bus_alias\n\" DATA \" (members \"D0\")))".into())).0, "DATA=D0 TOP=X");
+    assert_eq!(known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias(" DATA ", "OWN")), &[]).0, "DATA=OWN OLD=X TOP=X");
     // A list in the project stands in for all of those, also for the sheet's own. An empty one did not in old projects.
     let with = |settings: &str| {
         write("root.kicad_pro", settings.into());
-        known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias("OWN", "X")), &[]).0
+        let (all, sources) = known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias("OWN", "X")), &[]);
+        // The nets come through every sheet, wherever the aliases are from.
+        assert_eq!(sources, ["root.kicad_pro", "sub/child.kicad_sch", "sub/deep.kicad_sch"].map(at));
+        all
     };
     assert_eq!(with(r#"{"meta": {"version": 1}, "schematic": {"bus_aliases": {"LISTED": ["A", "B\"C"]}}}"#), "LISTED=A,B\"C");
     let sheets = "DATA=DEEP OLD=X OWN=X";
@@ -97,7 +103,7 @@ fn a_projects_aliases_are_read_as_kicad_reads_them() {
 #[test]
 fn only_a_sheet_names_a_sheet() {
     let of = |text: &str| super::below(text).join(" ");
-    assert_eq!(of("(kicad_sch (sheet\n\t(at 0 0)\n\t(property \"Sheetfile\" \"a.kicad_sch\"))(sheet (property \"Sheet file\" \"b\"))(sheet_instances (path \"/\")))"), "b a.kicad_sch");
+    assert_eq!(of("(kicad_sch (sheet\n\t(at 0 0)\n\t(property \"Sheetfile\" \"a.kicad_sch\"))(sheet (property \"Sheet file\" \"b\"))(sheet_instances (path \"/\")))"), "a.kicad_sch b");
     assert_eq!(of(r#"(kicad_sch (symbol (property "Sheetfile" "x.kicad_sch")) (sheet (property "Sheetfile" "")))"#), "");
 }
 

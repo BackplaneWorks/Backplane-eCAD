@@ -78,7 +78,7 @@ fn bus_aliases(sheet: &Sexpr) -> HashMap<String, Vec<String>> {
     sheet.all("bus_alias").filter_map(|alias| {
         let members = alias.get("members")?.items().iter().skip(1)
             .map(|member| shown(&member.text(), true)).collect();
-        Some((alias.arg(0), members))
+        Some((alias.arg(0).trim().to_owned(), members))
     }).collect()
 }
 
@@ -127,14 +127,14 @@ fn replaced(sheet: &Sexpr, old: &str, new: &str) -> Result<(Vec<Sexpr>, usize), 
 }
 
 impl KicadBloodPane {
-    /// The sheets of the schematic as they are now, with what is not saved yet.
+    /// The sheets of the schematic as they are now, with what is not saved yet, here or in another pane.
     pub(super) fn sheets_now(&mut self) -> Result<Vec<(PathBuf, Sexpr)>, String> {
         let files = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?.unique_files();
         let mut out = vec![];
         for file in files {
             let text = match self.open_schematics().find(|s| is_file(&file, s.doc.path())) {
                 Some(sheet) => sheet.doc.text()?,
-                None => std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?,
+                None => crate::engine::text_of(&file)?,
             };
             let sheet = sexpr::parse(&text).map_err(|e| format!("{}: {e:?}", file.display()))?;
             out.push((file, sheet));
@@ -306,6 +306,7 @@ mod tests {
         assert_eq!(told(Some(vec![("DATA".into(), vec!["E0".into()])])), [false, false, true]);
         let own = sheet(r#"(bus_alias "DATA" (members "OWN"))"#);
         assert_eq!(aliases_on(&own, &sheets, &None)["DATA"], ["OWN"]);
+        assert_eq!(aliases_on(&sheet(r#"(bus_alias " DATA " (members "OWN"))"#), &sheets, &None)["DATA"], ["OWN"]);
     }
 
     #[test]

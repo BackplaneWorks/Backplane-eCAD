@@ -58,30 +58,35 @@ fn pick<'a>(wanted: &[String], names: &[&'a str]) -> (Vec<&'a str>, Vec<String>)
 // Use the live session for the open sheet, even if it has never been saved.
 fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnectivity> {
     let beside = sheets_beside(&file);
-    let (file, tree, netlist) = schematic_netlist(doc, file, &beside)?;
+    let (file, tree, root) = sheet_now(doc, file)?;
+    let netlist = project_netlist(doc, &file, &root, &beside);
     let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())
 }
 
-/// The sheet as it stands, and the netlist of the project it is in.
-pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf, beside: &[OpenSheet]) -> R<(PathBuf, sexpr::Sexpr, Option<sexpr::Sexpr>)> {
-    use crate::editors::sexpr::parse;
+/// The sheet as it stands, between its file and the root of the project it is in.
+pub(super) fn sheet_now(doc: &mut dyn Session, file: PathBuf) -> R<(PathBuf, sexpr::Sexpr, PathBuf)> {
     let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
-    let tree = parse(&text).map_err(|e| e.to_string())?;
+    let tree = sexpr::parse(&text).map_err(|e| e.to_string())?;
     let file = super::agents::canonical_path(&file)
         .unwrap_or_else(|_| super::agents::strip_verbatim_prefix(file));
     let root = super::agents::strip_verbatim_prefix(
         super::checks::root_from_tree(&file, &tree, doc.shown_copy(), doc.shown_project_dir()).unwrap_or_else(|_| file.clone()),
     );
+    Ok((file, tree, root))
+}
+
+/// The netlist of the whole project, with the open sheets as they stand.
+pub(super) fn project_netlist(doc: &mut dyn Session, file: &Path, root: &Path, beside: &[OpenSheet]) -> Option<sexpr::Sexpr> {
     let docs: serde_json::Map<_, _> = beside.iter().map(|s| (s.path.to_string_lossy().into_owned(), s.origin.handle().to_string().into())).collect();
     let input = serde_json::json!({"path":file, "root":root, "docs":docs});
     let netlist = doc.zone_read("SchExportNetlist", &input)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
-        .and_then(|v| parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));
+        .and_then(|v| sexpr::parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));
     if let Err(e) = &netlist {
         log::warn!("Using local schematic labels for review: {e}");
     }
-    Ok((file, tree, netlist.ok()))
+    netlist.ok()
 }
 
 #[cfg(test)]

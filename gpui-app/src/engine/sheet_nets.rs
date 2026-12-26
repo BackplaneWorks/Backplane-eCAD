@@ -56,8 +56,8 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
     }
 }
 
-/// Everything that begins with `start` in the text of a sheet, without reading all of it.
-fn all_in(text: &str, start: &str) -> Vec<Sexpr> {
+/// Every `(word …)` in the text of a sheet, without reading all of it.
+fn all_in(text: &str, word: &str) -> Vec<Sexpr> {
     let one = |from: &str| {
         let (mut depth, mut quoted, mut escaped) = (0, false, false);
         for (i, c) in from.char_indices() {
@@ -77,10 +77,12 @@ fn all_in(text: &str, start: &str) -> Vec<Sexpr> {
         }
         None
     };
-    text.match_indices(start).filter_map(|(i, _)| one(&text[i..])).collect()
+    let ends = |rest: &str| rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | '"'));
+    let start = format!("({word}");
+    text.match_indices(&start).filter(|(i, s)| ends(&text[i + s.len()..])).filter_map(|(i, _)| one(&text[i..])).collect()
 }
 fn aliases_in(text: &str) -> Vec<Sexpr> {
-    all_in(text, "(bus_alias ")
+    all_in(text, "bus_alias")
 }
 /// The file that a sheet symbol names.
 fn file_of(sheet: &Sexpr) -> Option<String> {
@@ -88,7 +90,7 @@ fn file_of(sheet: &Sexpr) -> Option<String> {
 }
 /// The files of the sheets in a sheet. A part can have a field of that name, too.
 fn below(text: &str) -> Vec<String> {
-    ["(sheet ", "(sheet\n", "(sheet\r", "(sheet\t", "(sheet("].iter().flat_map(|s| all_in(text, s)).filter_map(|s| file_of(&s)).collect()
+    all_in(text, "sheet").iter().filter_map(file_of).collect()
 }
 
 /// The bus aliases in the settings of a project, by name. With a list of its own, the project has none of those in
@@ -115,22 +117,13 @@ pub(crate) fn project_aliases(settings: &Value) -> Option<Vec<(String, Vec<Strin
 
 /// KiCad knows a bus alias on every sheet of a project: those in the project's own list, or else those in its sheets.
 /// `tree` is the sheet `file`, whose own come first. Other open sheets have those that they have now. Returns the
-/// files that this depends on, as they were before.
+/// files of the project that are not open, as they were before: its nets depend on all of them.
 fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenSheet]) -> Vec<(PathBuf, Option<Stamp>)> {
     let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
     let folder = root.parent().unwrap_or(Path::new(""));
     let project = root.with_extension("kicad_pro");
     let mut sources = vec![(project.clone(), Stamp::of(&project))];
     let settings: Value = fs::read(&project).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if let Some(listed) = project_aliases(&settings) {
-        tree.items_mut().retain(|n| n.key() != "bus_alias");
-        tree.items_mut().extend(listed.iter().filter_map(|(name, members)| {
-            let members: String = members.iter().map(|m| format!(" {}", sexpr::quote(m).compact())).collect();
-            sexpr::parse(&format!("(bus_alias {} (members{members}))", sexpr::quote(name).compact())).ok()
-        }));
-        return sources;
-    }
-    let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0).trim().to_owned()).collect();
     let tops = settings["schematic"]["top_level_sheets"].as_array().into_iter().flatten().filter_map(|t| t["filename"].as_str());
     let mut next: Vec<PathBuf> = std::iter::once(root.to_owned()).chain(tops.filter(|f| !f.is_empty()).map(|f| folder.join(f))).collect();
     next.reverse();
@@ -157,7 +150,22 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
         let from = at.parent().unwrap_or(Path::new(""));
         next.extend(inside.iter().rev().map(|f| from.join(f)));
     }
-    tree.items_mut().extend(found.into_iter().filter(|alias| known.insert(alias.arg(0).trim().to_owned())));
+    if let Some(listed) = project_aliases(&settings) {
+        tree.items_mut().retain(|n| n.key() != "bus_alias");
+        found = listed.iter().filter_map(|(name, members)| {
+            let members: String = members.iter().map(|m| format!(" {}", sexpr::quote(m).compact())).collect();
+            sexpr::parse(&format!("(bus_alias {} (members{members}))", sexpr::quote(name).compact())).ok()
+        }).collect();
+    }
+    // KiCad leaves out the space around a name.
+    for alias in tree.items_mut().iter_mut().filter(|n| n.key() == "bus_alias").chain(&mut found) {
+        let name = alias.arg(0);
+        if let Some(at) = alias.items_mut().get_mut(1) {
+            *at = sexpr::quote(name.trim());
+        }
+    }
+    let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0)).collect();
+    tree.items_mut().extend(found.into_iter().filter(|alias| known.insert(alias.arg(0))));
     sources
 }
 
@@ -412,11 +420,12 @@ impl Doc {
         let key = Some((self.rev, self.here.clone(), around, open));
         // A sheet of the project can be in any folder.
         if self.sheet_nets.key != key || self.sheet_nets.sources.iter().any(|(p, was)| Stamp::of(p) != *was) {
-            let (file, mut tree, netlist) = review::schematic_netlist(self, file, &beside)?;
-            let root = checks::root_from_tree(&file, &tree, self.shown_copy(), self.shown_project_dir()).unwrap_or_else(|_| file.clone());
+            let (file, mut tree, root) = review::sheet_now(self, file)?;
+            // Before the netlist is made, so that a file which is written meanwhile is read again.
+            let sources = borrow_aliases(&mut tree, &file, &root, &beside);
+            let netlist = review::project_netlist(self, &file, &root, &beside);
             let (project, here) = self.copy();
             only_this_copy(&mut tree, project, here);
-            let sources = borrow_aliases(&mut tree, &file, &root, &beside);
             let known = netlist.as_ref().map(|n| Project::new(n, &tree, here));
             let name = self.project.clone();
             let sheet = SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())?;
