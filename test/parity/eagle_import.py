@@ -9,6 +9,7 @@ the rules and the messages. KiCad prints a freed text for the name in the place 
 """
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pcb_import_status import deferred
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI, KICAD, GIVEN = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), [os.path.abspath(p) for p in sys.argv[3:]]
@@ -112,8 +113,7 @@ def load(cli, file, side):
 def one(file):
     n = os.path.basename(file)[:-4]
     ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
-    # Text that is no XML, and empty numbers, are KiCad's to complain about.
-    if ours[0] in (127, 254): return n, 'left to KiCad'
+    if deferred(ours[0], ours[1]): return n, 'left to KiCad'
     if ours[:3] != theirs[:3]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[0]: return n, 'same'
     out = subprocess.run([sys.executable, HERE + '/import_diff.py', ours[3], theirs[3]], capture_output=True, text=True).stdout.strip()

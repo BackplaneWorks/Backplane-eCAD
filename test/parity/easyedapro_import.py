@@ -9,6 +9,7 @@ Compared are the board, its library, the design rules, the report and the messag
 """
 import json, os, re, subprocess, sys, tempfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
+from pcb_import_status import deferred
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI, KICAD, GIVEN = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), [os.path.abspath(p) for p in sys.argv[3:]]
@@ -162,7 +163,7 @@ def load(cli, file, side):
 def one(file):
     n = os.path.basename(file)
     ours, theirs = load(CLI, file, 'ours'), load(KICAD, file, 'kicad')
-    if ours[0] in (127, 254): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:400] if theirs[1].strip() else ""}'
+    if deferred(ours[0], ours[1]): return n, f'left to KiCad ({theirs[0]}) {theirs[1].splitlines()[-1][:400] if theirs[1].strip() else ""}'
     if ours[:2] != theirs[:2]: return n, f'DIFFERS: {ours[0]} {ours[1]!r}\n  KiCad: {theirs[0]} {theirs[1]!r}'
     if ours[2:4] != theirs[2:4]: return n, 'DIFFERS: ' + ('the report' if ours[2] != theirs[2] else 'the design rules')
     if ours[0]: return n, 'same'
