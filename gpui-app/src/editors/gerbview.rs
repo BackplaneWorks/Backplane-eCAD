@@ -1637,13 +1637,30 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut cur = [0.0f64, 0.0f64];
     let mut prims: Vec<GerbPrimitive> = Vec::new();
     let mut metas: Vec<GerbMeta> = Vec::new();
+    let mut saw_m48 = false;
+    let mut saw_tool = false;
+    let mut saw_unit = false;
+    let mut saw_pct = false;
+    let mut saw_m30 = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line == "%" || line == "M48" || line == "M30" {
+        if line.is_empty() {
             continue;
         }
         let upper = line.to_ascii_uppercase();
+        if upper == "%" {
+            saw_pct = true;
+            continue;
+        }
+        if upper == "M48" {
+            saw_m48 = true;
+            continue;
+        }
+        if upper == "M30" {
+            saw_m30 = true;
+            continue;
+        }
         if let Some(rest) = upper.strip_prefix(";FILE_FORMAT=") {
             if let Some((a, b)) = rest.split_once(':') {
                 if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
@@ -1658,6 +1675,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper.starts_with("METRIC") {
+            saw_unit = true;
             unit_scale = 1.0;
             if !explicit_format {
                 int_digits = 3;
@@ -1674,6 +1692,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper.starts_with("INCH") {
+            saw_unit = true;
             unit_scale = 25.4;
             if !explicit_format {
                 int_digits = 2;
@@ -1685,6 +1704,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         if let Some(after_t) = upper.strip_prefix('T') {
             let dlen = after_t.bytes().take_while(|b| b.is_ascii_digit()).count();
             if let Ok(tnum) = after_t[..dlen].parse::<u32>() {
+                saw_tool = true;
                 if let Some(cpos) = after_t.find('C') {
                     let dia_str = &after_t[cpos + 1..];
                     let dia_end = dia_str
@@ -1752,6 +1772,13 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         }
     }
 
+    let recognized = !prims.is_empty()
+        || (saw_m48 && (saw_tool || saw_unit || saw_pct || saw_m30))
+        || (saw_tool && (saw_unit || saw_pct || saw_m30));
+    if !recognized {
+        return Err("not a recognized Excellon drill file".into());
+    }
+
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1769,6 +1796,29 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         resolved_xray: std::sync::OnceLock::new(),
         bounds,
     })
+}
+
+fn looks_like_excellon(text: &str) -> bool {
+    if text.contains("%FS") || text.contains("%AD") || text.contains("D01*") || text.contains("D02*") || text.contains("D03*") {
+        return false;
+    }
+    let mut saw_m48 = false;
+    let mut saw_tool = false;
+    let mut saw_unit = false;
+    for raw_line in text.lines().take(256) {
+        let upper = raw_line.trim().to_ascii_uppercase();
+        if upper == "M48" || upper.starts_with("FMAT") {
+            saw_m48 = true;
+        } else if upper.starts_with("METRIC") || upper.starts_with("INCH") {
+            saw_unit = true;
+        } else if let Some(after_t) = upper.strip_prefix('T') {
+            let dlen = after_t.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if dlen > 0 && !upper.ends_with('*') {
+                saw_tool = true;
+            }
+        }
+    }
+    saw_m48 || (saw_tool && saw_unit)
 }
 
 /// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
@@ -1843,7 +1893,7 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if ext == "drl" || ext == "xln" {
+    if ext == "drl" || ext == "xln" || looks_like_excellon(&text) {
         Ok(vec![parse_excellon(path.to_path_buf(), &text)?])
     } else {
         Ok(vec![parse_gerber(path.to_path_buf(), &text)?])
@@ -2247,7 +2297,8 @@ pub fn gerber_to_kicad_layer(function: &str, filename: &str) -> &'static str {
 pub fn is_drill_layer(layer: &GerbLayer) -> bool {
     let f = layer.function.to_ascii_lowercase();
     let n = layer.name.to_ascii_lowercase();
-    f.contains("plated")
+    f == "drill"
+        || f.contains("plated")
         || n.ends_with(".drl")
         || n.ends_with(".xln")
         || n.ends_with(".exc")
@@ -4580,5 +4631,34 @@ M02*
         assert_eq!(mixed_layers.last().unwrap().path, c);
         assert_eq!(mixed_errors.len(), 1);
         assert_eq!(mixed_errors[0].0, junk.display().to_string());
+
+        // Junk .drl fails; renamed Excellon (holes.txt) autodetects as drill and survives F5 reload;
+        // valid no-hit Excellon (M48 / % / T1 / M30) still succeeds.
+        let junk_drl = tmp.path().join("junk.drl");
+        std::fs::write(&junk_drl, "hello\n").unwrap();
+        let renamed_drl = tmp.path().join("holes.txt");
+        std::fs::write(&renamed_drl, SAMPLE_EXCELLON).unwrap();
+        let empty_drl = tmp.path().join("empty.drl");
+        std::fs::write(&empty_drl, "M48\n%\nT1\nM30\n").unwrap();
+        assert!(parse_excellon(empty_drl.clone(), "M48\n%\nT1\nM30\n").is_ok());
+
+        let mut drl_mix = vec![a.clone(); MAX_GERBER_LAYERS - 1];
+        drl_mix.push(junk_drl.clone());
+        drl_mix.push(renamed_drl.clone());
+        let (drl_layers, _, drl_loaded, drl_errors) = load_gerber_files_batch(&drl_mix);
+        assert_eq!(drl_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(drl_loaded.len(), MAX_GERBER_LAYERS);
+        let last = drl_layers.last().unwrap();
+        assert_eq!(last.path, renamed_drl);
+        assert!(is_drill_layer(last));
+        assert!(!last.primitives.is_empty());
+        assert_eq!(drl_errors.len(), 1);
+        assert_eq!(drl_errors[0].0, junk_drl.display().to_string());
+
+        // F5 reload on renamed drill keeps drill geometry.
+        let reloaded_txt = reload_gerber_layers(&renamed_drl, &[], &[last.clone()]).unwrap();
+        assert_eq!(reloaded_txt.len(), 1);
+        assert!(is_drill_layer(&reloaded_txt[0]));
+        assert!(!reloaded_txt[0].primitives.is_empty());
     }
 }
