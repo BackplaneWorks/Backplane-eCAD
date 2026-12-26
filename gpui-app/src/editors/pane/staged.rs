@@ -3,6 +3,23 @@
 use crate::nng::progress::Job;
 use std::{fs, io, path::{Path, PathBuf}, sync::Mutex};
 
+/// The file that `to` leads to when it is a link, else `to`.
+pub(super) fn real(to: &Path) -> io::Result<PathBuf> {
+    if to.is_symlink() { to.canonicalize() } else { Ok(to.into()) }
+}
+
+/// Moves a file over `to` in one step, also when a link led to another disk.
+pub(super) fn put(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            let near = tempfile::Builder::new().prefix(".kb-export-").tempfile_in(to.parent().unwrap_or(Path::new(".")))?.into_temp_path();
+            fs::copy(from, &near)?;
+            near.persist(to).map_err(|e| e.error)
+        }
+        done => done,
+    }
+}
+
 /// Lets `make` write into an empty folder in `dir`, then puts its files into `dir`, all or none.
 /// Others in `dir` stay as they are.
 pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
@@ -33,7 +50,7 @@ pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(
         match to.symlink_metadata() {
             Ok(m) => {
                 if m.is_symlink() {
-                    to = to.canonicalize().map_err(wrong)?;
+                    to = real(&to).map_err(wrong)?;
                 }
                 let m = to.metadata().map_err(wrong)?;
                 if !m.is_file() {
@@ -50,8 +67,8 @@ pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(
         places.push(to);
     }
     for (i, name) in names.iter().enumerate() {
-        let Err(why) = fs::rename(new.join(name), &places[i]) else { continue };
-        let undo = |i: usize| if old.join(&names[i]).exists() { fs::rename(old.join(&names[i]), &places[i]) } else { fs::remove_file(&places[i]) };
+        let Err(why) = put(&new.join(name), &places[i]) else { continue };
+        let undo = |i: usize| if old.join(&names[i]).exists() { put(&old.join(&names[i]), &places[i]) } else { fs::remove_file(&places[i]) };
         let lost: Vec<_> = (0..i).filter(|i| undo(*i).is_err()).map(|i| names[i].display().to_string()).collect();
         let why = format!("{}: {why}", places[i].display());
         if lost.is_empty() {
@@ -132,7 +149,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_file_stays_linked() {
-        let (dir, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        a_link_into(tempfile::tempdir().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_linked_on_another_disk_is_written_there() {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(far), near) = (tempfile::tempdir_in("/dev/shm"), tempfile::tempdir().unwrap()) else { return };
+        if far.path().metadata().unwrap().dev() == near.path().metadata().unwrap().dev() {
+            return eprintln!("one disk only, not tested");
+        }
+        a_link_into(far);
+    }
+
+    #[cfg(unix)]
+    fn a_link_into(far: tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
         let (link, real) = (dir.path().join("b.gbr"), far.path().join("real.gbr"));
         fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -150,6 +183,11 @@ mod tests {
         assert!(!dir.path().join("a.gbr").exists());
         export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "new")).unwrap();
         linked("new");
+        let one = dir.path().join("one");
+        fs::write(&one, "one").unwrap();
+        put(&one, &super::real(&link).unwrap()).unwrap();
+        linked("one");
+        assert_eq!(fs::read_dir(far.path()).unwrap().count(), 1);
         // A link that leads nowhere is refused before anything is placed.
         fs::remove_file(&real).unwrap();
         assert!(export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "3")).is_err());

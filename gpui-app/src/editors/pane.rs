@@ -5193,13 +5193,13 @@ fn run_until(cmd: &mut std::process::Command, cli: &Path, stop: &progress::Stop)
 }
 
 fn validate_and_persist_png(
-    staged: &Path,
+    png: &Path,
     out: &Path,
     width: u32,
     height: u32,
     job: &Job,
 ) -> Result<(), String> {
-    let bytes = std::fs::read(staged)
+    let bytes = std::fs::read(png)
         .map_err(|_| "render failed: no output PNG was written".to_string())?;
     let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .map_err(|e| format!("render produced invalid PNG: {e}"))?;
@@ -5215,7 +5215,8 @@ fn validate_and_persist_png(
     if !job.keep() {
         return Err(progress::STOPPED.into());
     }
-    std::fs::rename(staged, out)
+    staged::real(out)
+        .and_then(|to| staged::put(png, &to))
         .map_err(|e| format!("Cannot move rendered PNG to {}: {e}", out.display()))
 }
 
