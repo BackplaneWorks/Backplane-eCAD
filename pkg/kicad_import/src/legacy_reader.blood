@@ -159,6 +159,10 @@ fn LegText.real(t: LegText, at: u64) -> (f64, u64) fails { Broken } {
     if t.byte(i)? == '-' { out.push_byte('-'); i += 1 }
     let first = small(t.byte(i)?)
     // KiCad knows words for numbers without end.
+    if first == 'n' && small(t.byte(i + 1)?) == 'a' && small(t.byte(i + 2)?) == 'n' {
+        let after = t.byte(i + 3)?
+        if after == 0 || leg_space(after) { return (0.0, i + 3) }
+    }
     if first == 'i' || first == 'n' { fail broken("") }
     let digits: u64 = 0
     out.push_byte('0')
@@ -179,6 +183,13 @@ fn LegText.size(t: LegText, at: u64) -> (i64, u64) fails { Broken } {
     v *= t.unit
     if std.f64.abs(v) > LEG_MOST { fail broken("") }
     (nearest(v), end)
+}
+
+/// `n` raw numbers in a row and where they end (validating syntax before range checks).
+fn LegText.reals(t: LegText, at: u64, n: u64) -> (Vec<f64>, u64) fails { Broken } {
+    let (out, i): (Vec<f64>, u64) = ([], at)
+    for k in 0..n { let (v, end) = t.real(i)?; out.push(v); i = end }
+    (out, i)
 }
 
 /// `n` lengths in a row and where they end.

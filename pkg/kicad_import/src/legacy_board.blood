@@ -160,13 +160,63 @@ const PLOT_FLAGS: [str; 25] = ["disableapertmacros", "usegerberextensions", "use
 /// Settings KiCad knows, but no board this old has.
 const PLOT_LATE: [str; 8] = ["plot_on_all_layers_selection", "gerberprecision", "dashed_line_dash_ratio", "dashed_line_gap_ratio", "svgprecision", "pngdpi", "pcbplotparams", "outputformat"]
 
-fn plot_flag(s: str) -> bool fails { Broken } { match s { "true" | "yes" => true, "false" | "no" => false, _ => fail broken("") } }
+fn plot_flag(s: str, row: str, key: str, name: str) -> bool fails { Broken } {
+    match s {
+        "true" | "yes" => true,
+        "false" | "no" => false,
+        _ => {
+            if !s.is_empty() && plot_value_offset(row, key) is .Some(off) {
+                fail broken("Expecting true, false, yes, or no. Got ''symbol'' in '$name', line 1, offset $off.")
+            }
+            fail broken("")
+        }
+    }
+}
+
+/// 1-based byte offset in `row` (right after `PcbPlotParams`) of the token after `(<key>`.
+fn plot_value_offset(row: str, key: str) -> Option<u64> {
+    let needle = "($key"
+    let i: u64 = 0
+    let in_str = false
+    while i + needle.len() <= row.len() {
+        let c = row.byte(i)
+        if c == '"' { in_str = !in_str; i += 1; continue }
+        if !in_str {
+            let ok = true
+            for k in 0..needle.len() { if row.byte(i + k) != needle.byte(k) { ok = false; break } }
+            if ok {
+                let j = i + needle.len()
+                if j < row.len() && (row.byte(j) == ' ' || row.byte(j) == '\t' || row.byte(j) == ')') {
+                    while j < row.len() && (row.byte(j) == ' ' || row.byte(j) == '\t') { j += 1 }
+                    return .Some(j + 1)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn plot_unclosed(row: str) -> bool {
+    let depth: i64 = 0
+    let in_str = false
+    for i in 0..row.len() {
+        let c = row.byte(i)
+        if c == '"' { in_str = !in_str; continue }
+        if in_str { continue }
+        if c == '(' { depth += 1 } else if c == ')' { depth -= 1; if depth < 0 { return false } }
+    }
+    depth > 0
+}
 
 /// The settings for plotting, all on one line.
 fn Leg.plotting(mut g: Leg) fails { Broken } {
     let row = std.text.from_utf8_slice(g.t.rest(13)?) ?? fail broken("")
     if row.contains("\\") { fail broken("") }
-    let t = kicad_sexpr.tree(row.trim()) catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree(row.trim()) catch { _ => {
+        if plot_unclosed(row) { fail broken("Unexpected ''end of input'' in '${g.t.name}', line 2, offset 1.") }
+        fail broken("")
+    } }
     if t.head() != "pcbplotparams" { fail broken("") }
     let out: Map<str, str> = Map.new()
     let parts = t.items()
@@ -177,7 +227,7 @@ fn Leg.plotting(mut g: Leg) fails { Broken } {
         let value = if x.len() == 2 { x[1].raw() } else { "" }
         let whole = !value.is_empty()
         for k in 0..value.len() { if !is_digit(value.byte(k)) && !(k == 0 && value.byte(k) == '-' && value.len() > 1) { whole = false } }
-        if PLOT_FLAGS.any({ f => f == key }) { out.insert(key, if plot_flag(value)? { "yes" } else { "no" }) }
+        if PLOT_FLAGS.any({ f => f == key }) { let fl = plot_flag(value, row, key, g.t.name)?; out.insert(key, if fl { "yes" } else { "no" }) }
         else if key == "outputformat" || key == "drillshape" || key == "scaleselection" {
             if !whole || value.len() > 5 { fail broken("") }
             let v = std.num.parse_f64(value) catch { _ => fail broken("") }
@@ -186,11 +236,17 @@ fn Leg.plotting(mut g: Leg) fails { Broken } {
             out.insert(key, "${held(0, v.to_i64(), most)}")
         } else if PLOT_LATE.any({ f => f == key }) { fail broken("") }
         else if key == "layerselection" {
+            if x.len() == 1 {
+                if plot_value_offset(row, key) is .Some(off) {
+                    fail broken("Expecting a symbol or number. Got '')'' in '${g.t.name}', line 1, offset $off.")
+                }
+                fail broken("")
+            }
             if !whole { fail broken("") }
             out.insert(key, "0x00000000_00000000_55555555_555555f5")
-        } else if key == "excludeedgelayer" { if !plot_flag(value)? { out.insert("plot_on_all_layers_selection", "0x00000000_00000000_00000000_02000000") } }
-        else if key == "viasonmask" { g.b.tents = plot_flag(value)? }
-        else if key == "svguseinch" || key == "plotinvisibletext" { let _ = plot_flag(value)? }
+        } else if key == "excludeedgelayer" { if !plot_flag(value, row, key, g.t.name)? { out.insert("plot_on_all_layers_selection", "0x00000000_00000000_00000000_02000000") } }
+        else if key == "viasonmask" { g.b.tents = plot_flag(value, row, key, g.t.name)? }
+        else if key == "svguseinch" || key == "plotinvisibletext" { let _ = plot_flag(value, row, key, g.t.name)? }
         else if key == "mode" || key.starts_with("hpglpen") {
             // KiCad skips the names it does not know, whatever they hold.
             if (key == "mode" || key == "hpglpennumber" || key == "hpglpenspeed" || key == "hpglpenoverlay") && !whole { fail broken("") }
@@ -703,4 +759,17 @@ test "legacy 1-layer, empty poly, drawless, textless, and dimshort" {
     assert b.zones.len() == 1 && b.zones[0].priority == -3
     let z0 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 0\n$$EndGENERAL\n$$EndBOARD\n"), "z.brd")?
     assert z0.copper == 0 && !z0.enabled.has(F_CU) && !z0.enabled.has(B_CU)
+}
+
+test "legacy PcbPlotParams diagnostics, nan setup size, and long pad name error" {
+    let p9 = try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$SETUP\nPcbPlotParams (pcbplotparams (mirror maybe))\n$$EndSETUP\n$$EndBOARD\n"), "p9.brd")
+    assert p9 is .Err(Broken { what }) && what == "Expecting true, false, yes, or no. Got ''symbol'' in 'p9.brd', line 1, offset 25."
+    let p11 = try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$SETUP\nPcbPlotParams (pcbplotparams (layerselection))\n$$EndSETUP\n$$EndBOARD\n"), "p11.brd")
+    assert p11 is .Err(Broken { what }) && what == "Expecting a symbol or number. Got '')'' in 'p11.brd', line 1, offset 32."
+    let p13 = try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$SETUP\nPcbPlotParams (pcbplotparams (mirror false)\n$$EndSETUP\n$$EndBOARD\n"), "p13.brd")
+    assert p13 is .Err(Broken { what }) && what == "Unexpected ''end of input'' in 'p13.brd', line 2, offset 1."
+    let s9 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$SETUP\nTrackWidth nan\n$$EndSETUP\n$$EndBOARD\n"), "s9.brd")?
+    assert s9.pro.classes.len() == 0 || s9.pro.classes[0].track_width == 0
+    let lp = try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$MODULE R\nPo 0 0 0 15 0 0 ~~\n$$PAD\nSh \"12345678901234567890123456789012345678901234567890123456789\" R 10 10 0 0 0\n$$EndPAD\n$$EndMODULE R\n$$EndBOARD\n"), "lp.brd")
+    assert lp is .Err(Broken { what }) && what == "Invalid floating point number in file: 'lp.brd'\nline: 5, offset: 64"
 }

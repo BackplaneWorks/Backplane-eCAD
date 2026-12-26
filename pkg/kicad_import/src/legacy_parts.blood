@@ -219,8 +219,14 @@ fn Leg.part_pad(mut g: Leg, mut f: Foot) fails { Broken } {
             // An end of a line counts for a space here, and what was behind it is read.
             while leg_gap(g.t.byte(i)?) || g.t.byte(i)? == 0 { i += 1 }
             let shape = g.t.byte(i)?
-            let (v, on) = g.t.sizes(i + 1, 4)?
+            let (raw_v, on) = g.t.reals(i + 1, 4)?
             let (angle, _) = g.t.angle(on)?
+            let v: Vec<i64> = []
+            for rv in raw_v {
+                let scaled = rv * g.t.unit
+                if std.f64.abs(scaled) > LEG_MOST { fail broken("") }
+                v.push(nearest(scaled))
+            }
             l.look = match shape { 'C' => Look.Circle, 'O' => Look.Oval, 'R' | 'T' => Look.Box, _ => {
                 if shape < 32 || shape > 126 { fail broken("") }
                 let low = "0123456789abcdef"
