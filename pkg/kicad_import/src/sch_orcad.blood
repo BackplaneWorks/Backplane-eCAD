@@ -34,11 +34,10 @@ fn SchSheet.ora_grid(mut sh: SchSheet, vertical: bool, extent: i64, cross: i64, 
             put_letter(mut buf, 65 + index)
             buf.into_str_lossy()
         } else { "${index + 1}" }
+        if i > 0 {
+            for start in [0i64, cross - band] { sh.ora_line("(xy ${ora_axis(vertical, a, start)}) (xy ${ora_axis(vertical, a, start + band)})")? }
+        }
         for j in 0..2 {
-            let start = if j == 0 { 0i64 } else { cross - band }
-            if i > 0 {
-                sh.ora_line("(xy ${ora_axis(vertical, a, start)}) (xy ${ora_axis(vertical, a, start + band)})")?
-            }
             let y = if j == 0 { band / 2 } else { cross - band / 2 }
             let pos = ora_axis(vertical, (a + b) / 2, y)
             sh.ora_add("(text ${quoted(value)} (at $pos 0) (effects (font (face \"Arial\") (size 1.27 1.27) (color 0 0 0 1))))")?
@@ -780,6 +779,7 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
     sh.ora_frame_settings(page.settings)?
     st.apply_title_block(mut pens, page, mut sh)?
 
+    let frame = sh.items.len()
     let nets = OraNets.of(page, st.names, s)
     let joints = page.joints()
 
@@ -794,6 +794,8 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
 
     let wiring = nets.wire_up(page, st.lib, st.syms, joints)?
     wiring.sheet = at
+    wiring.frame = frame
+    wiring.first_note = sh.items.len()
     wiring.far = nets.far_labels(page, st.lib, st.syms, s.top)?
     for w in page.wires {
         let (some, rgb) = ora_color_rgb(w.color)
@@ -1183,6 +1185,6 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     let before: Map<str, kicad_sexpr.Tree> = Map.new()
     for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
     design.ora_name_items(st.source_id, before)
-    st.order_symbols(mut design, before, passing)
+    st.order_symbols(mut design, before, passing, move pens)?
     move design
 }

@@ -90,6 +90,16 @@ pub struct SchMeasure {
     bodies: Map<str, SchBox>
     /// What variables such as `PROJECTNAME` stand for.
     pub words: Map<str, str>
+    /// The outline fonts that are open; texts in others are measured in the stroke font.
+    pub font: kicad_plot.Font = kicad_plot.Font.new()
+}
+
+/// The box of a text around (0, 0), before it is turned. `t` names its font.
+fn SchMeasure.room(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look, t: kicad_sexpr.Tree) -> eeschema.text_ruler.Box {
+    let face = m.font.known_face((t.find("effects") ?? .List([])).find("font") ?? .List([]))
+    if face == 0 { return m.ruler.box(text, k, 0, 0) }
+    let b = m.font.text_box(kicad_plot.Label { text: text.clone(), at: pt(0, 0), w: k.w, h: k.h, hjust: k.across, vjust: k.down, italic: k.italic, bold: k.bold, face, spacing: k.spacing }, k.pen(), true)
+    eeschema.text_ruler.Box { x: b.x, y: b.y, w: b.w, h: b.h }
 }
 
 pub fn SchMeasure.new() -> SchMeasure { SchMeasure { ruler: eeschema.text_ruler.Ruler {}, bodies: Map.new(), words: Map.new() } }
@@ -302,8 +312,8 @@ pub fn SchMeasure.body(mut m: SchMeasure, look: kicad_sexpr.Tree, key: str, unit
 }
 
 /// SCH_TEXT::GetBoundingBox. `tenths`: the angle was written in tenths of a degree.
-fn SchMeasure.text_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look, at: kicad_plot.P, angle: i64, tenths: bool) -> SchBox {
-    let b = m.ruler.box(text, k, 0, 0)
+fn SchMeasure.text_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look, at: kicad_plot.P, angle: i64, tenths: bool, t: kicad_sexpr.Tree = .List([])) -> SchBox {
+    let b = m.room(text, k, t)
     let turn = if tenths { if angle == 0 { 0i64 } else { 90 } } else { angle }
     let e = SchBox {}
     for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, turned_flat(c, turn)); e.add(q.x, q.y) }
@@ -314,7 +324,7 @@ fn SchMeasure.text_box(mut m: SchMeasure, text: str, k: eeschema.text_ruler.Look
 pub fn SchMeasure.field(mut m: SchMeasure, p: kicad_sexpr.Tree, owner: kicad_sexpr.Tree, pose: SchPose) -> SchBox {
     let text = m.shown(p.arg(1), owner)
     if said(p, "show_name") { text = "${p.arg(0)}: $text" }
-    let b = m.ruler.box(text, letters_of(p), 0, 0)
+    let b = m.room(text, letters_of(p), p)
     let at = spot_of(p, "at")
     let e = SchBox {}
     for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, pose.turn(turned_flat(c, whole_angle(p.value("at", 2))))); e.add(q.x, q.y) }
@@ -336,14 +346,14 @@ pub fn SchMeasure.label(mut m: SchMeasure, t: kicad_sexpr.Tree, positioned: bool
     let e = SchBox {}
     if t.is("label") {
         if !positioned { k.down = 1 }
-        let b = m.ruler.box(text, k, 0, 0)
+        let b = m.room(text, k, t)
         let lift = nearest(0.15 * k.h.to_f64())
         for c in [pt(b.x - pen, b.y - lift - pen), pt(b.x + b.w + pen, b.y + b.h - lift + pen)] { let q = plus(at, turned_flat(c, if way is 90 | 270 { 90i64 } else { 0 })); e.add(q.x, q.y) }
         e.add(at.x, at.y)
         return e
     }
     k.down = 0
-    let wide = m.ruler.box(text, k, 0, 0).w
+    let wide = m.room(text, k, t).w
     if t.is("global_label") {
         let margin = nearest(0.375 * k.h.to_f64())
         let half = k.h / 2 + margin
@@ -384,7 +394,7 @@ pub fn SchMeasure.item(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr
             e.add(b.x, b.y)
             e = e.grown(pen / 2 + 1)
         }
-        "text" => return m.text_box(m.shown(t.arg(0), .List([])), letters_of(t), at, whole_angle(t.value("at", 2)), false),
+        "text" => return m.text_box(m.shown(t.arg(0), .List([])), letters_of(t), at, whole_angle(t.value("at", 2)), false, t),
         "label" | "global_label" | "hierarchical_label" => {
             e = m.label(t)
             for p in t.parts() { if p.is("property") && !hidden_one(p) && !p.arg(1).is_empty() { e.merge(m.field(p, t, FLAT_POSE)) } }

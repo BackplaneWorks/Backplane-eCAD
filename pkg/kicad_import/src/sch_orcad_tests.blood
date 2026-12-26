@@ -332,3 +332,25 @@ test "orcad hatching is lines" {
     }
     assert count.0 == 4 && count.1 == 1
 }
+
+test "wires, labels and notes keep the order in which they were added" {
+    let w = OraWiring {}
+    let piece = OraPiece { a: pt(0, 0), b: pt(1, 0), wire: 0, note: false }
+    w.pieces.push(piece.clone())
+    w.tags.push(OraTag { at: pt(0, 0), text: "A" })
+    w.mark()
+    w.pieces.push(piece)
+    w.mark()
+    w.notes.push("(text)")
+    w.mark()
+    w.mark()
+    assert w.steps == [(0, 0), (1, 0), (0, 1), (2, 0)]
+}
+
+test "a page frame has the two marks of a field before its two texts" {
+    let sh = SchSheet { file: "", items: [] }
+    sh.ora_grid(false, 100, 80, 10, 2, false, true)?
+    let heads: Vec<str> = []
+    for t in sh.items { heads.push(t.head()) }
+    assert heads == ["text", "text", "polyline", "polyline", "text", "text"]
+}

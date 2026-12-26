@@ -6,3 +6,6 @@ pub fn arc_points(mut out: Vec<P>, a: P, mid: P, end: P, error: f64 = 1000.0) { 
 
 /// The number of a face for a family's texts, 0 when none can be read.
 pub fn Font.letter_face(mut f: Font, family: str, bold: bool, italic: bool, places: FontPlaces) -> u64 needs { std.sys.Fs } { f.face_named(family, bold, italic, places) }
+
+/// The number of the outline font named in `(font …)` when it is open, else 0.
+pub fn Font.known_face(f: Font, t: kicad_sexpr.Tree) -> u64 { f.face_of(t) ?? 0 }

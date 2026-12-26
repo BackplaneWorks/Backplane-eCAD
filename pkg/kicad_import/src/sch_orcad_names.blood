@@ -51,6 +51,8 @@ fn OraPens.new(lib: OraLib, places: kicad_plot.FontPlaces) -> OraPens needs { st
         if face.is_empty() || face == "KiCad Font" || p.faces.contains(key) { continue }
         p.faces.insert(key, p.font.letter_face(face, f.bold, f.italic, places))
     }
+    // Page frames are lettered in this one.
+    let _ = p.font.letter_face("Arial", false, false, places)
     move p
 }
 

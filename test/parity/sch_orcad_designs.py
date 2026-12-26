@@ -7,7 +7,7 @@ Where sch_orcad_cases.py changes bytes where they lie, this adds what that desig
 ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, references with a #, and part variants. SEED, N, ONLY, KEEP and
 SHOW as there. An exit of 254 counts as left to KiCad.
 """
-import concurrent.futures, os, random, re, struct, sys, tempfile
+import concurrent.futures, os, random, re, struct, subprocess, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -599,6 +599,28 @@ def directory(b, folders):
     return b[:4] + struct.pack("<H", len(folders)) + b"".join(word(f.encode()) + row for f in folders)
 
 
+def nets(out):
+    """The pins on each net of an imported design, as KiCad reads it back."""
+    to = out / "nets.net"
+    r = subprocess.run([KICAD, "sch", "export", "netlist", "--format", "orcadpcb2", "-o", str(to), str(out / "out.kicad_sch")], capture_output=True, timeout=120)
+    if r.returncode or not to.exists():
+        return None
+    groups = {}
+    part = ""
+    for l in to.read_text(errors="replace").splitlines():
+        w = l.split()
+        if l.startswith(" ( ") and len(w) > 3:
+            part = w[3]
+        elif l.startswith("  (") and len(w) >= 3:
+            groups.setdefault(w[2], set()).add((part, w[1]))
+    return sorted(sorted(g) for g in groups.values())
+
+
+def varies(source, at, first, tries=5):
+    """Whether KiCad makes something else of the same file when it runs again: it gives some items random ids and goes by them."""
+    return any(compare(first, run(KICAD, source, at / f"again{k}"), [])[0] == "differ" for k in range(tries))
+
+
 def one(cli, data, seed, only, keep):
     new, done = build(data, seed, only)
     with tempfile.TemporaryDirectory(prefix="orcad-") as t:
@@ -618,6 +640,10 @@ def one(cli, data, seed, only, keep):
         if how == "differ" and theirs[0] == ours[0] == 3 and said[0] == said[1] and "'" in " ".join(ours[2]):
             # Which of the nets at fault it names first goes by KiCad's hash tables.
             how, bad = "same refusal but for the nets it names", ""
+        if how == "differ" and theirs[0] == ours[0] == 0 and varies(source, at, theirs):
+            own = nets(at / "ours")
+            if own and own == nets(at / "kicad"):
+                how, bad = "same nets where KiCad's own runs differ", ""
         return seed, how, done, bad
 
 

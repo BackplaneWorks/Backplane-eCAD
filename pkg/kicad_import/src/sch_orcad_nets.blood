@@ -431,6 +431,18 @@ struct OraWiring {
     lines: Vec<(bool, str, u64)> = []
     /// The labels of ports and off-page connectors, with the wires they belong to.
     far: Vec<OraFar> = []
+    /// The order in which KiCad puts pieces (0), tags (1) and notes (2) on the sheet, each with its number.
+    steps: Vec<(u64, u64)> = []
+    marked_pieces: u64 = 0, marked_tags: u64 = 0, marked_notes: u64 = 0
+    /// How many items the sheet has after its frame, and before the notes.
+    frame: u64 = 0, first_note: u64 = 0
+}
+
+/// Takes what was added since the last time into the order.
+fn OraWiring.mark(mut w: OraWiring) {
+    while w.marked_pieces < w.pieces.len() { w.steps.push((0, w.marked_pieces)); w.marked_pieces += 1 }
+    while w.marked_tags < w.tags.len() { w.steps.push((1, w.marked_tags)); w.marked_tags += 1 }
+    while w.marked_notes < w.notes.len() { w.steps.push((2, w.marked_notes)); w.marked_notes += 1 }
 }
 
 /// The label of a port or an off-page connector.
@@ -824,13 +836,15 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
             if !ora_on(cursor, before) {
                 out.pieces.push(OraPiece { a: cursor, b: before, wire: i, note: false })
                 ora_tags_at(mut out.tags, trial, page.naming_spot(i, cursor, before))
+                out.mark()
             }
-            if !ora_on(before, after) { out.pieces.push(OraPiece { a: before, b: after, wire: i, note: true }) }
+            if !ora_on(before, after) { out.pieces.push(OraPiece { a: before, b: after, wire: i, note: true }); out.mark() }
             cursor = after
         }
         if !ora_on(cursor, to) {
             out.pieces.push(OraPiece { a: cursor, b: to, wire: i, note: false })
             if !here.is_empty() { ora_tags_at(mut out.tags, trial, page.naming_spot(i, cursor, to)) }
+            out.mark()
         }
         for al in w.aliases {
             let own = trimmed(al.name)
@@ -867,8 +881,10 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
             }
             if live { out.tags.push(OraTag { at: pt(at.x * ORA_IU_PER_DBU, at.y * ORA_IU_PER_DBU), text, look: "$turn|$look", given: true, net: w.id }) }
             else { out.notes.push("(text ${quoted(shown)} (at ${ora_xy(at.x, at.y)} $turn) $look)") }
+            out.mark()
         }
         if here.is_empty() && (several || (lead[i] && (name_of.contains(w.id) || far.len() == 1))) { ora_tags_at(mut out.tags, trial, page.naming_spot(i, from, to)) }
+        out.mark()
     }
 
     // Pins that belong to a net without a wire.
@@ -935,6 +951,7 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
             if own != name { out.tags.push(OraTag { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: own, given: !ora_is_numeric_net(name) }) }
         }
     }
+    out.mark()
     out
 }
 
@@ -1085,7 +1102,10 @@ fn SchDesign.ora_leads(d: SchDesign, s: u64, source: str, mut every: Set<(i64, i
 }
 
 /// A sheet whose wires, junctions and labels have their places.
-struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<OraTag>, far: Vec<kicad_plot.P>, first_far: Vec<kicad_plot.P> = [] }
+struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<OraTag>, far: Vec<kicad_plot.P>, first_far: Vec<kicad_plot.P> = []
+    /// The junctions that were added, each with the pieces cut off there.
+    joins: Vec<(kicad_plot.P, Vec<OraPiece>)> = []
+}
 
 fn ora_big(p: kicad_plot.P) -> eeschema.erc.Point { eeschema.erc.Point { x: p.x * 100, y: p.y * 100 } }
 
@@ -1162,12 +1182,15 @@ fn SchDesign.ora_join(mut d: SchDesign, mut l: OraLaid, spots: [eeschema.erc.Poi
         let screen = ora_screen_id(source, s)
         d.sheets[s].ora_add("(junction (at ${ora_iu_mm(p.x)} ${ora_iu_mm(p.y)}) (uuid ${quoted(ora_named_id("implied-junction:$screen:$file:${p.x},${p.y}"))}))")?
         l.g.joints.insert(q)
+        let cut: Vec<OraPiece> = []
         for i in 0..l.pieces.len() {
             let o = l.pieces[i].clone()
             if o.note || ora_on(p, o.a) || ora_on(p, o.b) || !ora_along(o.a, o.b, p) { continue }
             l.pieces[i].b = p
-            l.pieces.push(OraPiece { a: p, b: o.b, wire: o.wire, note: false, id: ora_named_id("orcad-import:split:${o.id}:${p.x}:${p.y}:${o.b.x}:${o.b.y}") })
+            cut.push(OraPiece { a: p, b: o.b, wire: o.wire, note: false, id: ora_named_id("orcad-import:split:${o.id}:${p.x}:${p.y}:${o.b.x}:${o.b.y}") })
         }
+        for one in cut { l.pieces.push(one.clone()) }
+        l.joins.push((p, move cut))
     }
     l.g.wires = []
     for p in l.pieces { if !p.note { l.g.wires.push((p.a, p.b)) } }
@@ -1176,9 +1199,24 @@ fn SchDesign.ora_join(mut d: SchDesign, mut l: OraLaid, spots: [eeschema.erc.Poi
 /// The way to a sheet as KiCad writes it, which leaves out the first.
 fn SchSheet.ora_below(h: SchSheet) -> str { let out = "/"; for i in 1..h.way.len() { out.push("${h.way[i]}/") }; out }
 
-/// The labels that KiCad only tries, each with its sheet and the item it comes before, and the items it adds after that.
-/// `moved` is how far labels were moved since they were first there: items by their place, tried labels as `-` and theirs.
-struct OraPassing { gone: Vec<(u64, u64, kicad_sexpr.Tree)> = [], late: Set<str> = Set.new(), moved: Map<str, kicad_plot.P> = Map.new() }
+/// What KiCad puts on the sheets on the way: the wires and labels, which of the labels it keeps, those it adds (each with
+/// the row in `laid` of its sheet), and how many items each sheet had before.
+struct OraPassing { laid: Vec<OraLaid>, kept: Set<str>, repairs: Vec<(u64, str, kicad_plot.P, str)>, before: Vec<u64> }
+
+fn OraWiring.draw_piece(w: OraWiring, p: OraPiece) -> str {
+    let kind = if p.note { "polyline" } else if w.lines[p.wire].0 { "bus" } else { "wire" }
+    "($kind (pts (xy ${ora_iu_mm(p.a.x)} ${ora_iu_mm(p.a.y)}) (xy ${ora_iu_mm(p.b.x)} ${ora_iu_mm(p.b.y)})) ${w.lines[p.wire].1} (uuid ${quoted(p.id)}))"
+}
+
+fn OraTag.draw(t: OraTag, at: kicad_plot.P) -> str {
+    let look = if t.look.is_empty() { "0|(effects (font (size 1.27 1.27)))" } else { t.look.clone() }
+    let turn = look.split("|")[0].clone()
+    "(label ${quoted(t.text)} (at ${ora_iu_mm(at.x)} ${ora_iu_mm(at.y)} $turn) ${look[turn.len() + 1..look.len()]} (uuid ${quoted(t.id)}))"
+}
+
+fn OraFar.draw(f: OraFar, at: kicad_plot.P) -> str { "(${f.kind} ${quoted(f.text)} (shape ${f.shape}) (at ${ora_iu_mm(at.x)} ${ora_iu_mm(at.y)} ${f.turn}) ${f.look})" }
+
+fn ora_draw_repair(r: (u64, str, kicad_plot.P, str)) -> str { "(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))" }
 
 /// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
 fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) -> OraPassing fails { Broken } {
@@ -1187,15 +1225,16 @@ fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str
     let spots: Vec<Vec<eeschema.erc.Point>> = []
     for i in 0..laid.len() { let own: Vec<eeschema.erc.Point> = []; d.ora_lay_tags(mut laid[i], source, mut own)?; spots.push(move own) }
     for i in 0..laid.len() { laid[i].settle()? }
+    let before: Vec<u64> = []
+    for l in laid { before.push(d.sheets[l.w.sheet].items.len()) }
     for i in 0..laid.len() { d.ora_join(mut laid[i], spots[i], source, files[i])? }
     let (kept, repairs, nets) = d.ora_minimize(laid, source)?
     d.ora_count_renames(laid, nets, done, lost)
-    let passing = OraPassing {}
-    for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs, mut passing)? }
-    passing
+    for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs)? }
+    OraPassing { laid, kept, repairs, before }
 }
 
-fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)], mut passing: OraPassing) fails { Broken } {
+fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
     let s = l.w.sheet
     // Of wires that lie on each other KiCad keeps the last.
     let last: Map<str, u64> = Map.new()
@@ -1204,31 +1243,11 @@ fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<st
         let p = l.pieces[i]
         d.line_order.insert(p.id.clone(), l.pieces.len() - i)
         if !p.note && last.lookup(l.w.lie_of(p)) != .Some(i) { continue }
-        let kind = if p.note { "polyline" } else if l.w.lines[p.wire].0 { "bus" } else { "wire" }
-        d.sheets[s].ora_add("($kind (pts (xy ${ora_iu_mm(p.a.x)} ${ora_iu_mm(p.a.y)}) (xy ${ora_iu_mm(p.b.x)} ${ora_iu_mm(p.b.y)})) ${l.w.lines[p.wire].1} (uuid ${quoted(p.id)}))")?
+        d.sheets[s].ora_add(l.w.draw_piece(p))?
     }
-    let plain_look = "0|(effects (font (size 1.27 1.27)))"
-    for i in 0..l.tags.len() {
-        let t = l.tags[i]
-        let look = if !t.look.is_empty() { t.look.clone() } else { plain_look.clone() }
-        let bits = look.split("|")
-        let stays = !t.look.is_empty() || kept.contains(t.id)
-        let next = d.sheets[s].items.len()
-        d.sheets[s].ora_add("(label ${quoted(t.text)} (at ${ora_iu_mm(t.at.x)} ${ora_iu_mm(t.at.y)} ${bits[0]}) ${look[bits[0].len() + 1..look.len()]} (uuid ${quoted(t.id)}))")?
-        let by = pt(t.at.x - l.w.tags[i].at.x, t.at.y - l.w.tags[i].at.y)
-        if by.x != 0 || by.y != 0 { passing.moved.insert(if stays { "$s/$next" } else { "-${passing.gone.len()}" }, by) }
-        if !stays { let gone = d.sheets[s].items.remove(next) catch { _ => fail broken("") }; passing.gone.push((s, next, move gone)) }
-    }
-    for i in 0..repairs.len() {
-        let r = repairs[i]
-        if r.0 == row { passing.late.insert("$s/${d.sheets[s].items.len()}"); d.sheets[s].ora_add("(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))")? }
-    }
-    for i in 0..l.far.len() {
-        let f = l.w.far[i]
-        let by = pt(l.far[i].x - l.first_far[i].x, l.far[i].y - l.first_far[i].y)
-        if by.x != 0 || by.y != 0 { passing.moved.insert("$s/${d.sheets[s].items.len()}", by) }
-        d.sheets[s].ora_add("(${f.kind} ${quoted(f.text)} (shape ${f.shape}) (at ${ora_iu_mm(l.far[i].x)} ${ora_iu_mm(l.far[i].y)} ${f.turn}) ${f.look})")?
-    }
+    for t in l.tags { if !t.look.is_empty() || kept.contains(t.id) { d.sheets[s].ora_add(t.draw(t.at))? } }
+    for r in repairs { if r.0 == row { d.sheets[s].ora_add(ora_draw_repair(r))? } }
+    for i in 0..l.far.len() { d.sheets[s].ora_add(l.w.far[i].draw(l.far[i]))? }
 }
 
 /// The labels of off-page connectors and ports.
