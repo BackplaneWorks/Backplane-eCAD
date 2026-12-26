@@ -938,6 +938,45 @@ impl Doc {
         }
         Ok(out)
     }
+    /// Named zones / rule areas only (skips tracks, arcs, vias, footprints, and teardrops).
+    pub(super) fn dru_areas(&mut self) -> R<Vec<DruArea>> {
+        if self.kind != KB_DOC_BOARD {
+            return Ok(vec![]);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = vec![];
+        for id in self.ids.iter().copied() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let t = self.get(id)?;
+            if t.kind != KB_ITEM_ZONE || (t.uuid_hi | t.uuid_lo) == 0 {
+                continue;
+            }
+            let n = self.expression(t)?;
+            if n.get("attr").is_some_and(|a| a.get("teardrop").is_some()) {
+                continue;
+            }
+            let name = n.get("name").map(|s| s.arg(0)).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let poly: Vec<[f64; 2]> = n
+                .get("polygon")
+                .and_then(|p| p.get("pts"))
+                .map(|pts| pts.all("xy").filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect())
+                .unwrap_or_default();
+            if poly.len() < 3 {
+                continue;
+            }
+            let layers: Vec<String> = match n.get("layers").or(n.get("layer")) {
+                Some(l) => names(l).collect(),
+                None => vec![],
+            };
+            out.push(DruArea { name, layers, poly });
+        }
+        Ok(out)
+    }
     pub(super) fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, NetSizes>> {
         let project = path.with_extension("kicad_pro");
         let Ok(text) = std::fs::read(&project) else { return Ok(HashMap::new()) };

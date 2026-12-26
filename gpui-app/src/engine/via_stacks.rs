@@ -309,10 +309,11 @@ impl Doc {
         Ok(resolve_staggered_track_width(net, layer, pts, locked, class_name, own, project_json, dru_text, areas))
     }
     fn stack_dru_areas(&mut self) -> Vec<bulk::DruArea> {
-        if self.rules.texts().1.is_empty() {
+        let dru = self.rules.texts().1;
+        if !dru.contains("insideArea") && !dru.contains("intersectsArea") {
             return vec![];
         }
-        self.lines().map(|ls| bulk::dru_areas_from_lines(&ls)).unwrap_or_default()
+        self.dru_areas().unwrap_or_default()
     }
     fn stack_size(&mut self, stack: &Stack, net: &str) -> R<[f64; 2]> {
         if !stack.by_class {
