@@ -7,7 +7,13 @@ import argparse, os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+def find_ref() -> Path:
+    for p in Path(__file__).resolve().parents:
+        if (p / ".ref/Backplane_KiCad").is_dir():
+            return p / ".ref/Backplane_KiCad"
+    raise RuntimeError("could not locate .ref/Backplane_KiCad")
+
+
 ORACLE = os.environ.get("KICAD_ORACLE_CLI", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
 ENV = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "BLOOD_KICAD_BRIDGE": "/nonexistent"}
 
@@ -68,7 +74,7 @@ def main():
     p.add_argument("boards", nargs="*")
     args = p.parse_args()
     cli = str(Path(args.cli).resolve())
-    ref = ROOT / ".ref/Backplane_KiCad"
+    ref = find_ref()
 
     if args.boards:
         boards = [Path(b).resolve() for b in args.boards]
@@ -81,6 +87,10 @@ def main():
             ref / "demos/pic_programmer/pic_programmer.kicad_pcb",
             ref / "demos/ecc83/ecc83-pp.kicad_pcb",
         ]
+    missing = [str(b) for b in boards if not b.is_file()]
+    if missing:
+        print(f"ERROR: missing board(s): {missing[:5]}", file=sys.stderr)
+        return 2
 
     bad = 0
     if not args.options_only:
@@ -88,10 +98,15 @@ def main():
             with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as td:
                 td = Path(td)
                 errs = []
-                for fmt in ("csv", "ascii"):
-                    e = compare_one(cli, b, ["--format", fmt], td)
+                for label, flags in [
+                    ("csv", ["--format", "csv"]),
+                    ("ascii", ["--format", "ascii"]),
+                    ("gerber-front", ["--format", "gerber", "--side", "front"]),
+                    ("gerber-back", ["--format", "gerber", "--side", "back"]),
+                ]:
+                    e = compare_one(cli, b, flags, td)
                     if e:
-                        errs.append(f"{fmt}: {e}")
+                        errs.append(f"{label}: {e}")
                 return b, errs
 
         ok_n = 0
@@ -119,14 +134,37 @@ def main():
                     opt_bad += 1
                     print(f"OPT DIFF {b.stem} {label}: {e}", flush=True)
         err_board = opt_boards[0]
-        for flag, val in [("--units", "inch"), ("--side", "bottom")]:
-            rk = subprocess.run([ORACLE, "pcb", "export", "pos", flag, val, str(err_board)], capture_output=True, text=True)
-            rb = subprocess.run([cli, "pcb", "export", "pos", flag, val, str(err_board)], capture_output=True, text=True, env=ENV)
-            if rk.returncode == 1 and rb.returncode == 1 and rk.stderr == rb.stderr:
+        for label, extra in [
+            ("bad-units", ["--units", "inch"]),
+            ("bad-side", ["--side", "bottom"]),
+            ("bad-format", ["--format", "xml"]),
+            ("gerber-both", ["--format", "gerber", "--side", "both"]),
+        ]:
+            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True)
+            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], capture_output=True, text=True, env=ENV)
+            if rk.returncode == rb.returncode and rk.returncode != 0 and rk.stderr == rb.stderr:
                 opt_ok += 1
             else:
                 opt_bad += 1
-                print(f"OPT DIFF invalid {flag} {val}: rc k={rk.returncode} b={rb.returncode}", flush=True)
+                print(f"OPT DIFF {label}: rc k={rk.returncode} b={rb.returncode} kerr={rk.stderr!r} berr={rb.stderr!r}", flush=True)
+        for label, extra in [
+            ("default-ascii", []),
+            ("default-csv", ["--format", "csv"]),
+            ("default-gerber-front", ["--format", "gerber", "--side", "front"]),
+        ]:
+            dk = td / f"{label}_k"
+            db = td / f"{label}_b"
+            dk.mkdir()
+            db.mkdir()
+            rk = subprocess.run([ORACLE, "pcb", "export", "pos", *extra, str(err_board)], cwd=dk, capture_output=True, text=True)
+            rb = subprocess.run([cli, "pcb", "export", "pos", *extra, str(err_board)], cwd=db, capture_output=True, text=True, env=ENV)
+            fk = sorted(p.name for p in dk.iterdir())
+            fb = sorted(p.name for p in db.iterdir())
+            if rk.returncode == 0 and rb.returncode == 0 and fk == fb and fk and norm_pos((dk / fk[0]).read_text(errors="replace")) == norm_pos((db / fb[0]).read_text(errors="replace")):
+                opt_ok += 1
+            else:
+                opt_bad += 1
+                print(f"OPT DIFF {label}: rc k={rk.returncode} b={rb.returncode} files k={fk} b={fb}", flush=True)
     print(f"options: {opt_ok}/{opt_ok + opt_bad} ok, {opt_bad} diff")
     return 1 if (bad or opt_bad) else 0
 
