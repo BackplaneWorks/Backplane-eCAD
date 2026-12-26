@@ -122,16 +122,16 @@ fn with_elsewhere(files: &[PathBuf], listed: &[Vec<PathBuf>]) -> Result<Vec<Path
             match inside {
                 Ok(file) => next.push(file),
                 Err(wanted) => {
-                    // Projects that share the sheet can each mean another one.
-                    let mut meant: Vec<_> = own.iter().filter_map(|all| all.iter().find(|f| called(f, &wanted))).cloned().collect();
-                    if meant.is_empty() { meant.extend(files.iter().find(|f| called(f, &wanted) && !listed.iter().any(|all| all.contains(f))).cloned()) }
-                    for file in &meant {
+                    // Projects that share the sheet can each mean another one, or have none.
+                    let loose = files.iter().find(|f| called(f, &wanted) && !listed.iter().any(|all| all.contains(f)));
+                    let mut meant: Vec<_> = own.iter().map(|all| all.iter().find(|f| called(f, &wanted)).or(loose)).collect();
+                    if own.is_empty() { meant.push(loose) }
+                    for file in meant.iter().copied().flatten() {
                         let there = |all: &[PathBuf]| all.iter().any(|f| real(f.clone()) == real(file.clone()));
                         if !there(files) && !there(&found) { found.push(file.clone()) }
+                        next.push(file.clone());
                     }
-                    next.extend(meant.iter().cloned());
-                    let meant = if meant.is_empty() { vec![None] } else { meant.into_iter().map(Some).collect() };
-                    picked.extend(meant.into_iter().map(|file| (sheet.clone(), wanted.clone(), file)));
+                    picked.extend(meant.into_iter().map(|file| (sheet.clone(), wanted.clone(), file.cloned())));
                 }
             }
         }
@@ -879,6 +879,13 @@ mod tests {
             let no = with_elsewhere(&files, &[altium_listed(one), altium_listed(other)]).unwrap_err();
             assert!(["Pa", "Pb"].iter().all(|p| no.contains(&*dir.path().join(p).to_string_lossy())), "{no}");
             assert!(with_elsewhere(&altium_documents(one), &[altium_listed(one)]).is_ok());
+        }
+        // One that only one of them has is not the other's.
+        let less = write("Pb/less.PrjPcb", "DocumentPath=T.SchDoc\nDocumentPath=..\\Common\\Mid.SchDoc\n");
+        assert!(with_elsewhere(&altium_documents(&less), &[altium_listed(&less)]).is_ok());
+        for [one, other] in [[&a, &less], [&less, &a]] {
+            let both = [altium_documents(one), altium_documents(other)].concat();
+            assert!(with_elsewhere(&both, &[altium_listed(one), altium_listed(other)]).unwrap_err().contains("which is not there"));
         }
         // The same file written in two ways is one.
         let c = write("Pb/c.PrjPcb", "DocumentPath=T.SchDoc\nDocumentPath=..\\Pa\\Leaf.SchDoc\nDocumentPath=..\\Common\\Mid.SchDoc\n");
