@@ -224,6 +224,8 @@ pub enum Command {
     LayerAlphaInc,
     LayerAlphaDec,
     RatsnestLineMode,
+    /// Which nets have their missing connections shown.
+    NetLines(super::pane::hidden_nets::Lines),
     RatsnestModeCycle,
     LocalRatsnestTool,
     NetColorModeCycle,

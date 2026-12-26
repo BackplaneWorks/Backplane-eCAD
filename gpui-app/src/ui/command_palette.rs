@@ -171,6 +171,10 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.ratsnest_curved", "Toggle Curved Ratsnest Lines", "View", ""),
         CommandEntry::new("view.ratsnest_mode_cycle", "Cycle Ratsnest Mode (All / Visible / Off)", "View", ""),
         CommandEntry::new("view.local_ratsnest", "Toggle Local Ratsnest (Selected Items)", "View", ""),
+        CommandEntry::new("view.hide_net", "Hide Net in Ratsnest", "View", ""),
+        CommandEntry::new("view.show_net", "Show Net in Ratsnest", "View", ""),
+        CommandEntry::new("view.show_all_nets", "Show All Nets in Ratsnest", "View", ""),
+        CommandEntry::new("view.hide_other_nets", "Hide All Other Nets in Ratsnest", "View", ""),
         CommandEntry::new("view.net_color_mode", "Cycle Net Color Mode (All / Ratsnest / Off)", "View", ""),
         CommandEntry::new("view.zone_filled", "Draw Zone Fills", "View", ""),
         CommandEntry::new("view.zone_outlines", "Draw Zone Outlines", "View", ""),
@@ -539,6 +543,10 @@ fn command_icon(id: &str) -> Icon {
         | "view.ratsnest_mode_cycle"
         | "view.local_ratsnest"
         | "view.net_color_mode"
+        | "view.hide_net"
+        | "view.show_net"
+        | "view.show_all_nets"
+        | "view.hide_other_nets"
         | "view.zone_filled"
         | "view.zone_outlines"
         | "view.zone_fractured"

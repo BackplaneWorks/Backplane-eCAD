@@ -90,6 +90,8 @@ pub struct NetEntry {
     /// Connections still to be made.
     pub unrouted: usize,
     pub color: Option<u32>,
+    /// Whether its missing connections are hidden, where they are drawn at all.
+    pub hidden: Option<bool>,
 }
 
 /// State of the Appearance Manager panel.
@@ -585,6 +587,21 @@ pub fn render_layers_panel(
                     } else {
                         Some(net.name.clone())
                     };
+                    let eye = net.hidden.map(|hidden| {
+                        let (cb, name) = (on_action.clone(), net.name.clone());
+                        let (shape, color) = if hidden { (Icon::EyeOff, theme.faint()) } else { (Icon::Eye, theme.accent()) };
+                        div()
+                            // As high as the row, so that a click beside it does not highlight the net.
+                            .px_1()
+                            .py(px(3.0))
+                            .my(px(-3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                cb(UiAction::ToggleNetLines(name.clone()), window, cx);
+                            })
+                            .child(icon(shape).size(px(14.0)).text_color(color))
+                    });
                     let cb = on_action.clone();
                     list = list.child(
                         div()
@@ -636,7 +653,8 @@ pub fn render_layers_panel(
                                     .child(SharedString::from(match net.pad_count {
                                         1 => "1 pad".into(),
                                         n => format!("{n} pads"),
-                                    })),
+                                    }))
+                                    .children(eye),
                             ),
                     );
                 }

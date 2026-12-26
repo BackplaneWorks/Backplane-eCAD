@@ -123,6 +123,8 @@ pub enum UiAction {
     ApplyLayerPreset(LayerPreset),
     ToggleObjectVisibility(String),
     HighlightNet(Option<String>),
+    /// Shows or hides the missing connections of a net.
+    ToggleNetLines(String),
     SortNets(net_inspector::NetColumn),
     /// Begin to type the net inspector's filter.
     FilterNets,

@@ -111,6 +111,8 @@ mod whole;
 mod zones;
 #[path = "pane/origins.rs"]
 mod origins;
+#[path = "pane/hidden_nets.rs"]
+pub(super) mod hidden_nets;
 #[path = "pane/mirror_axis.rs"]
 mod mirror_axis;
 mod by_reference;
@@ -186,6 +188,8 @@ struct Sheet {
     field_sources: Option<sheet_pages::FieldSources>,
     /// The line that the selection is to be mirrored about, while it is drawn.
     axis: Option<[XY; 2]>,
+    /// The nets whose missing connections are not shown.
+    hidden_nets: std::collections::BTreeSet<String>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -685,7 +689,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1009,7 +1013,7 @@ impl Sheet {
     fn show_unrouted(&mut self, moving: HashSet<[u64; 2]>) {
         let still = |line: &[XY; 2]| moving.is_empty() || !line.iter().any(|p| moving.contains(&p.map(f64::to_bits)));
         let (mut lines, mut meta) = (Vec::new(), Vec::new());
-        for u in &self.unrouted {
+        for u in self.unrouted.iter().filter(|u| !self.hidden_nets.contains(&u.net)) {
             for (i, line) in u.lines.iter().enumerate() {
                 if still(line) {
                     lines.push(*line);
@@ -1052,7 +1056,7 @@ impl Sheet {
                 self.show_unrouted(loose.iter().flat_map(|l| &l.here).map(|p| p.map(f64::to_bits)).collect());
                 self.carried = Some((revision, ids, loose));
             }
-            for l in self.carried.iter().flat_map(|c| &c.2) {
+            for l in self.carried.iter().flat_map(|c| &c.2).filter(|l| !self.hidden_nets.contains(&l.net)) {
                 // Which part a point belongs to is not known here, so there is no line while parts lie differently.
                 let here = l.here.iter().filter(|_| !self.tools.is_spread()).map(|p| self.tools.lands(*p));
                 let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
@@ -2768,7 +2772,7 @@ impl KicadBloodPane {
         match self.sheet().and_then(|s| s.doc.nets()) {
             Ok(nets) => {
                 self.ui.layers.nets =
-                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None, unrouted: 0 }).collect();
+                    nets.into_iter().map(|(name, pad_count)| ui::NetEntry { name, pad_count, color: None, unrouted: 0, hidden: None }).collect();
                 self.count_unrouted();
             }
             Err(e) => self.message = Some(e),
@@ -2783,6 +2787,7 @@ impl KicadBloodPane {
         for net in &mut self.ui.layers.nets {
             net.unrouted = open.get(net.name.as_str()).copied().unwrap_or_default();
         }
+        self.mark_hidden_nets();
         self.inspect_nets();
     }
 
@@ -5854,6 +5859,7 @@ impl KicadBloodPane {
             MoveByPoint => self.take_reference(false)?,
             CopyByPoint => self.take_reference(true)?,
             MirrorAbout => self.take_axis()?,
+            NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
             PackToMove => self.pack_to_move()?,
             UnfillAll => self.unfill(true)?,
@@ -6535,6 +6541,10 @@ impl KicadBloodPane {
             UiAction::SetProperty { item_id, key, value } => {
                 let value = value.display(false);
                 self.set_property(item_id, key, value);
+            }
+            UiAction::ToggleNetLines(ref net) => {
+                let done = self.turn_net(net);
+                self.say(done);
             }
             UiAction::HighlightNet(ref net) => {
                 let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
@@ -7908,6 +7918,10 @@ fn palette(id: &str) -> Option<Entry> {
         "view.ratsnest_mode_cycle" => Command::RatsnestModeCycle,
         "view.local_ratsnest" => Command::LocalRatsnestTool,
         "view.net_color_mode" => Command::NetColorModeCycle,
+        "view.hide_net" => Command::NetLines(hidden_nets::Lines::Hide),
+        "view.show_net" => Command::NetLines(hidden_nets::Lines::Show),
+        "view.show_all_nets" => Command::NetLines(hidden_nets::Lines::ShowAll),
+        "view.hide_other_nets" => Command::NetLines(hidden_nets::Lines::HideOthers),
         "view.zone_filled" => Command::ZoneDisplayFilled,
         "view.zone_outlines" => Command::ZoneDisplayOutlines,
         "view.zone_fractured" => Command::ZoneDisplayFractured,
