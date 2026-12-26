@@ -195,9 +195,30 @@ priv fn with_other(x: kicad_sexpr.Tree, v: kicad_sexpr.Tree, id: str, other: kic
             out[i] = .List(move row)
         }
     }
+    let sx = "0"
+    let sy = "0"
+    if x.find("at") is .Some(at) {
+        if !at.arg(0).is_empty() { sx = at.arg(0) }
+        if !at.arg(1).is_empty() { sy = at.arg(1) }
+    }
     for name in ["Footprint", "Datasheet", "Description"] {
         let missing = !x.parts().any({ f => f.is("property") && f.arg(0) == name }) && !v.parts().any({ f => f.is("field") && f.value("name", 0) == name })
-        if missing && other.parts().any({ f => f.is("property") && f.arg(0) == name && !f.arg(1).is_empty() }) { fail refuse("an alternate symbol with a field that the symbol lacks") }
+        if !missing { continue }
+        for f in other.parts() {
+            if !f.is("property") || f.arg(0) != name || f.arg(1).is_empty() { continue }
+            out.push(kicad_sexpr.Tree.List([
+                kicad_sexpr.atom("property"),
+                kicad_sexpr.quoted(name.clone()),
+                kicad_sexpr.quoted(f.arg(1)),
+                kicad_sexpr.atoms("at", [sx.clone(), sy.clone(), "0"]),
+                .List([
+                    kicad_sexpr.atom("effects"),
+                    .List([kicad_sexpr.atom("font"), kicad_sexpr.atoms("size", ["1.27", "1.27"])]),
+                    kicad_sexpr.atoms("hide", ["yes"]),
+                ]),
+            ]))
+            break
+        }
     }
     let row = kicad_sexpr.Tree.List(move out)
     saying(row, "lib_name", kicad_sexpr.strings("lib_name", ["$OTHER_PART$id$OTHER_PART${library_of(x)}"]))
@@ -245,12 +266,69 @@ priv fn property_of(t: kicad_sexpr.Tree, names: [str]) -> str {
     ""
 }
 
+/// Computes resolved rule-area flags per spot for any file that has rule areas with flags or variant instances.
+priv fn RawSheets.spot_area_flags(r: RawSheets, name: str, root: str) -> Map<u64, Map<str, [bool; 4]>> needs { std.sys.Fs } {
+    let base_texts: Map<str, str> = Map.new()
+    let has_area: Map<u64, bool> = Map.new()
+    for i in 0..r.files.len() {
+        let active = false
+        for x in r.files[i].1.parts() {
+            if !x.is("rule_area") { continue }
+            if x.find("instances").is_some() { active = true; break }
+            for (key, usual) in FLAGS { if key != "in_pos_files" && flag_of(x, key, usual) != usual { active = true; break } }
+            if active { break }
+        }
+        if active { has_area.insert(i, true) }
+        base_texts.insert(r.files[i].0.clone(), r.files[i].1.pretty())
+    }
+    let out: Map<u64, Map<str, [bool; 4]>> = Map.new()
+    if has_area.is_empty() { return out }
+    for n in 0..r.spots.len() {
+        let f = r.spots[n].file
+        if !has_area.contains(f) { continue }
+        let items = r.files[f].1.items().clone()
+        let any_set = false
+        for j in 0..items.len() {
+            if items[j].is("rule_area") {
+                let now = at_instance(items[j], r.spots[n].ids, name).without(["instances"])
+                for (key, usual) in FLAGS { if key != "in_pos_files" && flag_of(now, key, usual) != usual { any_set = true } }
+                items[j] = move now
+            } else if items[j].is("symbol") || items[j].is("sheet") {
+                // Reset the item's own flags to defaults so flags_in_areas returns purely the containing rule areas' flags.
+                let clean = items[j].clone()
+                for (key, usual) in FLAGS {
+                    if key != "in_pos_files" && flag_of(clean, key, usual) != usual { clean = clean.with(key, node(key, usual)) }
+                }
+                items[j] = move clean
+            }
+        }
+        if !any_set { continue }
+        let texts = base_texts.clone()
+        texts.insert(r.files[f].0.clone(), kicad_sexpr.Tree.List(move items).pretty())
+        out.insert(n, eeschema.erc.flags_in_areas(root, texts))
+    }
+    out
+}
+
+priv fn apply_area_flags(t: kicad_sexpr.Tree, on: [bool; 4]) -> kicad_sexpr.Tree {
+    let out = t.clone()
+    for (key, usual, wants) in [("dnp", "no", on[0]), ("exclude_from_sim", "no", on[3]), ("in_bom", "yes", !on[1]), ("on_board", "yes", !on[2])] {
+        // Rule areas only tighten flags (dnp/exclude_from_sim -> yes, in_bom/on_board -> no).
+        let tighter = if usual == "no" { wants } else { !wants }
+        if !tighter { continue }
+        let said = if wants { "yes" } else { "no" }
+        if flag_of(out, key, usual) != said { out = saying(out, key, node(key, said)) }
+    }
+    out
+}
+
 /// The sheet files as the variant `name` makes them, or why that cannot be: FlattenSchematicVariant. One physical file
 /// can represent several places only when every value agrees.
 fn RawSheets.bake(mut r: RawSheets, name: str, root: str, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let kept: Vec<Vec<kicad_sexpr.Tree>> = []
     let copies: Vec<Map<str, kicad_sexpr.Tree>> = []
     for f in r.files { kept.push(f.1.items().clone()); copies.push(copies_in(f.1)) }
+    let area_flags = r.spot_area_flags(name, root)
     let others: Map<str, kicad_sexpr.Tree> = Map.new()
     let seen: Map<str, bool> = Map.new()
     let folder = kicad_cli.paths.parent(root)
@@ -259,7 +337,7 @@ fn RawSheets.bake(mut r: RawSheets, name: str, root: str, home: Option<eeschema.
         for turn in 0..2 {
             // The parts of a sheet come first, then the sheet itself, which is in the file above.
             if turn == 1 && s.up == n { continue }
-            let (file, ids) = if turn == 0 { (s.file, s.ids.clone()) } else { (r.spots[s.up].file, r.spots[s.up].ids.clone()) }
+            let (file, ids, area_spot) = if turn == 0 { (s.file, s.ids.clone(), n) } else { (r.spots[s.up].file, r.spots[s.up].ids.clone(), s.up) }
             for j in 0..r.files[file].1.items().len() {
                 let x = r.files[file].1.items()[j].clone()
                 if turn == 0 && !x.is("symbol") { continue }
@@ -281,6 +359,11 @@ fn RawSheets.bake(mut r: RawSheets, name: str, root: str, home: Option<eeschema.
                     }
                     if r.map_at(x, n, name) is .Some(m) { now = saying(now, "pin_map_override", m) } else { now = now.without(["pin_map_override"]) }
                 }
+                if area_flags.lookup(area_spot) is .Some(af) {
+                    if af.lookup(eeschema.erc.use_key(r.files[file].0, x.value("uuid", 0))) is .Some(on) {
+                        now = apply_area_flags(now, on)
+                    }
+                }
                 now = settled(now, name, x.find("pin_map_override"))
                 let key = "$file $j"
                 if seen.contains(key) && kept[file][j].pretty() != now.pretty() {
@@ -293,7 +376,7 @@ fn RawSheets.bake(mut r: RawSheets, name: str, root: str, home: Option<eeschema.
         }
     }
     for i in 0..r.files.len() { r.files[i].1 = with_parts(kept[i].clone(), copies[i], others, i) }
-    r.areas(name, root)?
+    r.clear_areas()
     ""
 }
 
@@ -351,44 +434,21 @@ priv fn renamed(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
-/// Gives the parts and sheets in rule areas the flags of those, which then have none.
-fn RawSheets.areas(mut r: RawSheets, name: str, root: str) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
-    let texts: Map<str, str> = Map.new()
-    let marked: Map<u64, bool> = Map.new()
+/// Clears rule-area variant instances and resets rule-area flags to defaults once baked into parts and sheets.
+fn RawSheets.clear_areas(mut r: RawSheets) {
     for i in 0..r.files.len() {
         let items = r.files[i].1.items().clone()
-        let first = ""
-        let uses: u64 = 0
-        for s in r.spots { if s.file == i { uses += 1; if first.is_empty() { first = s.ids.clone() } } }
+        let changed = false
         for j in 0..items.len() {
             if !items[j].is("rule_area") { continue }
-            let now = at_instance(items[j], first, name).without(["instances"])
-            let set = false
-            for (key, usual) in FLAGS { if key != "in_pos_files" && flag_of(now, key, usual) != usual { set = true } }
-            if (set || items[j].find("instances").is_some()) && uses > 1 { fail refuse("variant with a rule area on a sheet used twice") }
-            if set { marked.insert(i, true) }
-            items[j] = move now
-        }
-        r.files[i].1 = .List(move items)
-        texts.insert(r.files[i].0.clone(), r.files[i].1.pretty())
-    }
-    if marked.is_empty() { return }
-    let flags = eeschema.erc.flags_in_areas(root, texts)
-    for i in marked.keys() {
-        let items = r.files[i].1.items().clone()
-        for j in 0..items.len() {
-            if items[j].is("rule_area") {
-                for (key, usual) in FLAGS { if flag_of(items[j], key, usual) != usual { items[j] = items[j].with(key, node(key, usual)) } }
-                continue
+            let ra = items[j].without(["instances"])
+            for (key, usual) in FLAGS {
+                if flag_of(ra, key, usual) != usual { ra = ra.with(key, node(key, usual)) }
             }
-            if !items[j].is("symbol") && !items[j].is("sheet") { continue }
-            let .Some(on) = flags.lookup(eeschema.erc.use_key(r.files[i].0, items[j].value("uuid", 0))) else { fail refuse("a part in a rule area that cannot be placed") }
-            for (key, usual, wants) in [("dnp", "no", on[0]), ("exclude_from_sim", "no", on[3]), ("in_bom", "yes", !on[1]), ("on_board", "yes", !on[2])] {
-                let said = if wants { "yes" } else { "no" }
-                if flag_of(items[j], key, usual) != said { items[j] = saying(items[j], key, node(key, said)) }
-            }
+            items[j] = move ra
+            changed = true
         }
-        r.files[i].1 = .List(move items)
+        if changed { r.files[i].1 = .List(move items) }
     }
 }
 
@@ -434,4 +494,13 @@ priv fn one_pin(at: str) -> kicad_sexpr.Tree {
 test "an alternate symbol has to have the same pins" {
     assert fits(one_pin("2.54"), one_pin("2.540")) && !fits(one_pin("2.54"), one_pin("5.08"))
     assert renamed(one_pin("1"), "B").pretty().contains("B_1_1")
+}
+
+test "alternate symbol adds missing Description field at symbol position" {
+    let x = kicad_sexpr.tree(r#"(symbol (lib_id "T:A") (at 10 20 0) (property "Reference" "U1") (property "Value" "A"))"#)?
+    let v = kicad_sexpr.tree(r#"(variant (name "V") (symbol_override "T:B"))"#)?
+    let o = kicad_sexpr.tree(r#"(symbol "T:B" (property "Value" "10k") (property "Description" "other"))"#)?
+    let out = with_other(x, v, "T:B", o)?
+    let p = out.pretty()
+    assert p.contains("(property \"Description\" \"other\"") && p.contains("(at 10 20 0)")
 }

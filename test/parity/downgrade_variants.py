@@ -49,10 +49,19 @@ def placed(x, y, uses, ref, a):
     return head + paths + "))" + tail[tail.index("#") + 1:][3:]
 
 
-def area(uses):
+def area(uses, unlike=0.0):
     flags = [rnd.choice([u] * 3 + [o]) for u, o in (("no", "yes"), ("yes", "no"), ("yes", "no"), ("no", "yes"))]
-    held = [(n, said(0.5, ("exclude_from_sim", "in_bom", "dnp"))) for n in "VW" if rnd.random() < 0.5]
-    return made.area(rnd.randrange(40, 200), rnd.randrange(30, 140), uses[0][1:], flags, held)
+    if len(uses) == 1:
+        held = [(n, said(0.5, ("exclude_from_sim", "in_bom", "dnp"))) for n in "VW" if rnd.random() < 0.5]
+        return made.area(rnd.randrange(40, 200), rnd.randrange(30, 140), uses[0][1:], flags, held)
+    same = [(n, said(0.5, ("exclude_from_sim", "in_bom", "dnp"))) for n in "VW" if rnd.random() < 0.5]
+    base = made.area(rnd.randrange(40, 200), rnd.randrange(30, 140), uses[0][1:], flags, [])
+    paths = ""
+    for path in uses:
+        held = [(n, said(0.5, ("exclude_from_sim", "in_bom", "dnp"))) for n in "VW" if rnd.random() < 0.5] if rnd.random() < unlike else same
+        vs = "".join(f'(variant (name "{n}") {s})' for n, s in held)
+        paths += f'(path "{path}" {vs})'
+    return base[:-1] + f' (instances (project "" {paths})))'
 
 
 def sheet_symbol(ident, name, x, y, path, page):
@@ -72,7 +81,7 @@ def design(a):
     if below:
         uses = [f"/{root}/{b}" for b in below]
         inner = [placed(rnd.randrange(50, 220), rnd.randrange(40, 160), uses, f"R{i + 1}", a) for i in range(rnd.randrange(1, 3))]
-        inner += [area(uses)] if a.areas and len(uses) == 1 and rnd.random() < 0.6 else []
+        inner += [area(uses, a.unlike)] if a.areas and rnd.random() < 0.6 else []
         # KiCad writes page numbers in the top sheet only.
         files["child"] = made.sheet(made.new_id(), parts(), inner).replace('(sheet_instances (path "/" (page "1")))', "")
     return files
