@@ -2436,7 +2436,9 @@ impl KicadBloodPane {
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
         let check = &mut self.ui.erc_drc;
         if check_kind(mode) == Some(check.kind) {
-            check.outdated = check.checked.is_some_and(|r| sheet.doc.changed_since(r));
+            check.outdated = check.checked.is_some_and(|r| {
+                sheet.doc.changed_since(r) || crate::engine::Document::deps_outdated(&check.checked_deps)
+            });
         }
         if let Err(e) = caught {
             self.message = Some(e);
@@ -2786,6 +2788,7 @@ impl KicadBloodPane {
         let outdated = sheet.doc.outdates(report);
         self.ui.show_check(kind);
         self.ui.erc_drc.checked = Some(report.revision);
+        self.ui.erc_drc.checked_deps = report.consumed_deps.clone();
         self.ui.erc_drc.outdated = outdated;
         self.ui.erc_drc.selected_id = None;
         self.ui.erc_drc.violations = found

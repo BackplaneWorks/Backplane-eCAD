@@ -89,6 +89,8 @@ pub struct ErcDrcPanelState {
     pub selected_id: Option<u64>,
     /// The document's revision that was checked. None until a check has finished.
     pub checked: Option<u64>,
+    /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
+    pub checked_deps: Vec<(std::path::PathBuf, Option<(u64, u64)>)>,
     /// The document has changed since then.
     pub outdated: bool,
 }
@@ -499,6 +501,7 @@ mod tests {
             filter: ViolationFilter::Errors,
             selected_id: None,
             checked: Some(1),
+            checked_deps: vec![],
             outdated: false,
             violations: vec![
                 ViolationEntry {
@@ -545,6 +548,7 @@ mod tests {
             filter: ViolationFilter::All,
             selected_id: None,
             checked: Some(1),
+            checked_deps: vec![],
             outdated: false,
             violations: vec![ViolationEntry {
                 id: 1,

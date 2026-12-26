@@ -258,7 +258,7 @@ fn erc_on_a_shared_project() {
         project_dir: Some(sample.join("project_b")),
         parity: false,
         open_sheets: HashMap::new(),
-        open_revisions: HashMap::new(),
+        open_stamps: HashMap::new(),
     }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
@@ -350,8 +350,49 @@ fn snapshot_sheet(
     Ok(())
 }
 
-/// Walk referenced child sheets in memory (no scratch staging) to identify which open sheets
-/// belong to `root`'s hierarchy.
+/// `(path, Some((handle, revision)))` for an open sheet consumed by a check, or `(path, None)`
+/// for a consumed sheet that was disk-only at check start.
+pub type SheetStamp = (PathBuf, Option<(u64, u64)>);
+
+/// Walk referenced child sheets in memory (no scratch staging) to identify which sheets belong to
+/// a root's hierarchy, including any additional `schematic.top_level_sheets` in `.kicad_pro`.
+fn collect_hierarchy_paths(
+    root_path: &Path,
+    root_text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    seen: &mut HashSet<PathBuf>,
+) {
+    let Some(base) = root_path.parent() else { return };
+    collect_sheet_paths(base, root_text, open_sheets, seen);
+    if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
+        && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+    {
+        for top in tops {
+            if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
+                let p = Path::new(name);
+                if p.components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+                    || p.extension().is_none_or(|e| e != "kicad_sch")
+                {
+                    continue;
+                }
+                let source = base.join(p);
+                let actual = normalize_sheet_path(&source);
+                if seen.insert(actual.clone()) {
+                    let child = open_sheets
+                        .get(&actual)
+                        .cloned()
+                        .or_else(|| fs::read_to_string(&source).ok());
+                    if let Some(child) = child {
+                        collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, seen);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_sheet_paths(
     src: &Path,
     text: &str,
@@ -390,15 +431,36 @@ fn collect_sheet_paths(
     }
 }
 
-fn consumed_open_revisions(
-    open_revisions: &HashMap<PathBuf, u64>,
+fn consumed_sheet_stamps(
+    live: &Path,
+    open_stamps: &HashMap<PathBuf, (u64, u64)>,
     seen: &HashSet<PathBuf>,
-) -> Vec<(PathBuf, u64)> {
-    open_revisions
+) -> Vec<SheetStamp> {
+    let mut out: Vec<SheetStamp> = seen
         .iter()
-        .filter(|(p, _)| seen.contains(*p))
-        .map(|(p, rev)| (p.clone(), *rev))
-        .collect()
+        .filter(|p| p.as_path() != live)
+        .map(|p| (p.clone(), open_stamps.get(p).copied()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new handle,
+/// or (if previously disk-only) been opened and edited since the check began.
+pub fn deps_outdated(deps: &[SheetStamp]) -> bool {
+    deps.iter().any(|(path, stamp)| {
+        let now = super::opened_at(path, |o| {
+            o.origin
+                .upgrade()
+                .and_then(|orig| Some((orig.handle(), orig.revision().ok()?)))
+        });
+        match (stamp, now) {
+            (Some(was), Some(cur)) => cur != *was,
+            (Some(_), None) => true,
+            (None, Some((_, cur_rev))) => cur_rev > 0,
+            (None, None) => false,
+        }
+    })
 }
 
 /// The document as it was when a check was asked for. `run` needs no document, so it belongs on
@@ -413,8 +475,8 @@ pub struct Check {
     parity: bool,
     /// Live text of other open `.kicad_sch` sheets captured at check start (keyed by normalized/canonical path).
     open_sheets: HashMap<PathBuf, String>,
-    /// Revisions of other open `.kicad_sch` sheets captured at check start, for outdatedness checks.
-    open_revisions: HashMap<PathBuf, u64>,
+    /// `(handle, revision)` of other open `.kicad_sch` sheets captured at check start, for outdatedness checks.
+    open_stamps: HashMap<PathBuf, (u64, u64)>,
 }
 
 pub struct Report {
@@ -428,8 +490,8 @@ pub struct Report {
     pub revision: u64,
     within: Option<(String, String)>,
     project_dir: Option<PathBuf>,
-    /// `(path, revision)` of other open sheets consumed by this check.
-    consumed_revisions: Vec<(PathBuf, u64)>,
+    /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
+    pub consumed_deps: Vec<SheetStamp>,
 }
 
 /// The project of a copy, by its name and the UUID of its root.
@@ -761,12 +823,12 @@ impl Report {
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
         let mut open_sheets = HashMap::new();
-        let mut open_revisions = HashMap::new();
+        let mut open_stamps = HashMap::new();
         for sheet in super::sheets_beside(self.path()) {
             let key = normalize_sheet_path(&sheet.path);
             if let Ok(text) = super::text_of(&sheet.path) {
                 open_sheets.insert(key.clone(), text);
-                open_revisions.insert(key, sheet.revision);
+                open_stamps.insert(key, (sheet.origin.handle(), sheet.revision));
             }
         }
         Ok(Check {
@@ -777,18 +839,17 @@ impl Document {
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
             parity: false,
             open_sheets,
-            open_revisions,
+            open_stamps,
         })
     }
-    /// Whether the document or any consumed open schematic sheet has changed since the check began.
+    /// Whether the document or any consumed schematic sheet has changed since the check began.
     pub fn outdates(&self, report: &Report) -> bool {
-        if self.changed_since(report.revision) {
-            return true;
-        }
-        report.consumed_revisions.iter().any(|(path, rev)| {
-            super::opened_at(path, |o| o.origin.upgrade().and_then(|orig| orig.revision().ok()))
-                .is_some_and(|cur| cur != *rev)
-        })
+        self.changed_since(report.revision) || Self::deps_outdated(&report.consumed_deps)
+    }
+    /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new
+    /// handle, or (if previously disk-only) been opened and edited since the check began.
+    pub fn deps_outdated(deps: &[SheetStamp]) -> bool {
+        deps_outdated(deps)
     }
     pub fn changed_since(&self, revision: u64) -> bool {
         revision != self.engine.revision()
@@ -1043,7 +1104,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         project_dir,
         parity,
         open_sheets,
-        open_revisions,
+        open_stamps,
     } = check;
     let within = project_of(shown.clone());
     let live = normalize_sheet_path(&path);
@@ -1061,10 +1122,8 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         && let Some(data) = blood_erc(path, &text, &open_sheets)
     {
         let mut seen = HashSet::from([root.clone()]);
-        if let Some(base) = path.parent() {
-            collect_sheet_paths(base, &text, &open_sheets, &mut seen);
-        }
-        let consumed_revisions = consumed_open_revisions(&open_revisions, &seen);
+        collect_hierarchy_paths(path, &text, &open_sheets, &mut seen);
+        let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &seen);
         return Ok(Report {
             data,
             text,
@@ -1074,7 +1133,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             revision,
             within,
             project_dir,
-            consumed_revisions,
+            consumed_deps,
         });
     }
     stop.check()?;
@@ -1178,7 +1237,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             let mut child_open = open_sheets.clone();
             child_open.insert(live.clone(), text.clone());
             if let Some(data) = blood_erc(path, source, &child_open) {
-                let consumed_revisions = consumed_open_revisions(&open_revisions, &consumed_seen);
+                let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &consumed_seen);
                 return Ok(Report {
                     data,
                     root: false,
@@ -1188,7 +1247,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
                     revision,
                     within,
                     project_dir,
-                    consumed_revisions,
+                    consumed_deps,
                 });
             }
         }
@@ -1228,7 +1287,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
-    let consumed_revisions = consumed_open_revisions(&open_revisions, &consumed_seen);
+    let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &consumed_seen);
     Ok(Report {
         data,
         root: root == live,
@@ -1238,7 +1297,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         revision,
         within,
         project_dir,
-        consumed_revisions,
+        consumed_deps,
     })
 }
 
@@ -1581,7 +1640,7 @@ fn secondary_top_opens_its_project() {
     assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
     assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
     let report = Check { text, path, revision: 0, shown: nav.active_instance(),
-        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new(), open_revisions: HashMap::new() }.run().unwrap();
+        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new(), open_stamps: HashMap::new() }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
     let counts: Vec<_> = sheets.iter().map(|s| (
@@ -1632,7 +1691,7 @@ fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
         revision: 1,
         within: None,
         project_dir: None,
-        consumed_revisions: Vec::new(),
+        consumed_deps: Vec::new(),
     };
     let pcb_markers = pcb_report.embed_markers();
     assert_eq!(pcb_markers.len(), 3);
@@ -1682,7 +1741,7 @@ fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
         revision: 1,
         within: None,
         project_dir: None,
-        consumed_revisions: Vec::new(),
+        consumed_deps: Vec::new(),
     };
     let sch_markers = sch_report.embed_markers();
     assert_eq!(sch_markers.len(), 2);
@@ -1736,7 +1795,7 @@ fn blood_erc_keeps_violation_position_and_item_details() {
         revision: 1,
         within: None,
         project_dir: None,
-        consumed_revisions: Vec::new(),
+        consumed_deps: Vec::new(),
     };
     let markers = report.embed_markers();
     assert_eq!(markers.len(), 2);
@@ -1792,29 +1851,49 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
 }
 
 #[test]
-fn consumed_open_revisions_tracks_hierarchy_only_and_ignores_unrelated_projects() {
+fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     let temp = tempfile::tempdir().unwrap();
     let proj_a = temp.path().join("a");
     let proj_b = temp.path().join("b");
     fs::create_dir_all(&proj_a).unwrap();
     fs::create_dir_all(&proj_b).unwrap();
     let root_a = proj_a.join("top.kicad_sch");
+    let pro_a = proj_a.join("top.kicad_pro");
     let child_a = proj_a.join("child.kicad_sch");
+    let disk_child_a = proj_a.join("disk_child.kicad_sch");
+    let top2_a = proj_a.join("top2.kicad_sch");
     let other_b = proj_b.join("other.kicad_sch");
-    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")))"#;
+    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "disk_child.kicad_sch")))"#;
     fs::write(&root_a, root_text).unwrap();
+    fs::write(&pro_a, r#"{"schematic":{"top_level_sheets":[{"filename":"top2.kicad_sch"}]}}"#).unwrap();
     fs::write(&child_a, "(kicad_sch)").unwrap();
+    fs::write(&disk_child_a, "(kicad_sch)").unwrap();
+    fs::write(&top2_a, "(kicad_sch)").unwrap();
     fs::write(&other_b, "(kicad_sch)").unwrap();
 
+    let root_key = normalize_sheet_path(&root_a);
     let child_key = normalize_sheet_path(&child_a);
+    let disk_child_key = normalize_sheet_path(&disk_child_a);
+    let top2_key = normalize_sheet_path(&top2_a);
     let other_key = normalize_sheet_path(&other_b);
     let open_sheets = HashMap::from([
         (child_key.clone(), "(kicad_sch)".into()),
+        (top2_key.clone(), "(kicad_sch)".into()),
         (other_key.clone(), "(kicad_sch)".into()),
     ]);
-    let open_revisions = HashMap::from([(child_key.clone(), 3), (other_key.clone(), 7)]);
-    let mut seen = HashSet::from([normalize_sheet_path(&root_a)]);
-    collect_sheet_paths(&proj_a, root_text, &open_sheets, &mut seen);
-    let consumed = consumed_open_revisions(&open_revisions, &seen);
-    assert_eq!(consumed, vec![(child_key, 3)]);
+    let open_stamps = HashMap::from([
+        (child_key.clone(), (10, 3)),
+        (top2_key.clone(), (11, 2)),
+        (other_key.clone(), (12, 7)),
+    ]);
+    let mut seen = HashSet::from([root_key.clone()]);
+    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut seen);
+    let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &seen);
+    assert!(consumed.contains(&(child_key.clone(), Some((10, 3)))));
+    assert!(consumed.contains(&(top2_key.clone(), Some((11, 2)))));
+    assert!(consumed.contains(&(disk_child_key.clone(), None)));
+    assert!(!consumed.iter().any(|(p, _)| *p == other_key || *p == root_key));
+    // An open sheet that disappeared from opened_at is outdated; a disk-only sheet that stayed closed is not.
+    assert!(deps_outdated(&[(child_key, Some((10, 3)))]));
+    assert!(!deps_outdated(&[(disk_child_key, None)]));
 }
