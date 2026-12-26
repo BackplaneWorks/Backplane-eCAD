@@ -230,10 +230,14 @@ struct Pick<'a> {
     tolerance: f64,
     error: Option<String>,
 }
+fn keep_first_error(slot: &mut Option<String>, msg: impl FnOnce() -> String) {
+    slot.get_or_insert_with(msg);
+}
+
 impl Pick<'_> {
     fn ok<T: Default>(&mut self, result: Result<T, String>) -> T {
         result.unwrap_or_else(|e| {
-            self.error = Some(e);
+            keep_first_error(&mut self.error, || e);
             T::default()
         })
     }
@@ -381,7 +385,7 @@ impl Picker for Pick<'_> {
         self.tolerance
     }
     fn refuse(&mut self, why: &str) {
-        self.error = Some(why.into());
+        keep_first_error(&mut self.error, || why.into());
     }
     fn connects(&mut self, at: XY) -> bool {
         let found = self.doc.connects(at);
@@ -6895,6 +6899,29 @@ mod tests {
         );
         run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24, &job).unwrap();
         assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
+    }
+
+    #[test]
+    fn pick_refuse_preserves_prior_engine_error_over_no_room() {
+        let mut err: Option<String> = None;
+        let fits: Result<bool, String> = Err("zone read failed".into());
+        let ok = fits.unwrap_or_else(|e| {
+            keep_first_error(&mut err, || e);
+            false
+        });
+        assert!(!ok);
+        keep_first_error(&mut err, || "There is no room for this stack here".into());
+        assert_eq!(err.as_deref(), Some("zone read failed"));
+
+        let mut no_room: Option<String> = None;
+        let fits: Result<bool, String> = Ok(false);
+        let ok = fits.unwrap_or_else(|e| {
+            keep_first_error(&mut no_room, || e);
+            false
+        });
+        assert!(!ok);
+        keep_first_error(&mut no_room, || "There is no room for this stack here".into());
+        assert_eq!(no_room.as_deref(), Some("There is no room for this stack here"));
     }
 }
 
