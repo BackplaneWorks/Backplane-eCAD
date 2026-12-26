@@ -13,7 +13,7 @@ fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value
         let v = std.json.Value.parse(text) catch { _ => return .None }
         if v.get_view("head") is .None { if v.get_view("dataStr") is .Some(inner) { if inner.get_view("head") is .Some(_) { v = inner.to_owned() } } }
         // A file KiCad cannot take apart is no board to it, and neither are those after it.
-        if !v.is_object() { fail broken("") }
+        if !v.is_object() { if depth == 0 { return .None }; fail broken("") }
         let head = v.get_view("head") ?? return .None
         let kind = match head.get_view("docType") { .Some(.Str { value }) => value.clone(), .Some(.Number { .. }) => "${(head.get_view("docType") ?? return .None).as_i64() ?? 0}", _ => return .None }
         return if ["3", "4", "14"].any({ k => k == kind }) { .Some(v) } else { .None }
@@ -76,8 +76,7 @@ fn Board.set_easy_layers(mut b: Board, lines: [str]) fails { Broken } {
         names.insert(easy_layer(parts[0]), parts[1].clone())
     }
     b.copper = 2 + most - 21
-    // KiCad has boards with an even number only; what it makes of others is its own.
-    if b.copper % 2 != 0 || b.copper > 32 { fail broken("") }
+    if b.copper > 32 { fail broken("") }
     b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
     for k in b.enabled.list() { if names.lookup(k) is .Some(name) { if !name.is_empty() && !name.contains("\"") { b.names.insert(k, name) } } }
     b.name_layers()
@@ -92,6 +91,25 @@ fn Board.name_layers(mut b: Board) {
 /// Whether the name is that of a file which can hold a board of EasyEDA's.
 pub fn is_easy_name(name: str) -> bool { let low = lower(name); low.ends_with(".json") || low.ends_with(".zip") || low.ends_with(".epro") || low.ends_with(".epro2") }
 
+/// Used after a failed import. Keep real boards with unsupported content
+/// on the fallback path, but reject schematic-only archives and JSON.
+pub fn may_be_easy_board(name: str, data: [u8]) -> bool {
+    if pro_version(name, data) != 0 { return true }
+    if lower(name).ends_with(".json") {
+        let text = std.text.from_utf8_slice(data) ?? return false
+        if text.starts_with("\u{feff}") || text.contains("\\u") { return true }
+    } else {
+        if !is_zip(data) { return true }
+        let _ = zip_members(data) catch { _ => return true }
+    }
+    let doc = easy_document(name, data) catch { _ => return true }
+    let .Some(v) = doc else { return false }
+    if v.get_view("shape") is .Some(shape) {
+        if shape is .Object { .. } { return false }
+    }
+    true
+}
+
 /// A board of the standard edition. A failure without words is something only KiCad reads.
 pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
     let doc = easy_document(name, data)? ?? fail broken("")
@@ -101,7 +119,12 @@ pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
     e.board.set_easy_layers(easy_texts(doc, "layers")?)?
     let all = blank_foot("", pt(0, 0), F_FAB)
     let shapes: Vec<str> = if doc.get_view("shape") is .Some(_) { easy_texts(doc, "shape")? } else { [] }
-    for s in shapes { e.record(mut all, s, true)? }
+    for s in shapes {
+        e.record(mut all, s, true) catch { Broken { what } => {
+            if what.is_empty() { fail broken("") }
+            fail broken("Error loading board '$name': $what")
+        } }
+    }
     join_shapes(mut all.drawn, EDGE, 1500000)
     let out = e.board.clone()
     out.drawn = all.drawn.clone()

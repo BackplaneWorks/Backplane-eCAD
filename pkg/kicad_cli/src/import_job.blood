@@ -184,14 +184,7 @@ fn ends_in(name: str, all: [str]) -> bool { all.any({ e => name.ends_with(e) }) 
 fn may_be_board(name: str, d: [u8]) -> bool {
     let low = lower(name)
     if kicad_import.is_pcad(d) || low.ends_with(".kicad_pcb") { return true }
-    if low.ends_with(".json") {
-        // EasyEDA needs a head, either at the root or under dataStr.
-        // Leave escaped keys and byte-order marks to the full reader.
-        let text = std.text.from_utf8_slice(d) ?? return false
-        let doc = std.json.Value.parse(text) catch { _ => return text.contains("\\u") || text.starts_with("\u{feff}") }
-        return doc.get_view("head") is .Some(_) || doc.get_view("dataStr") is .Some(_)
-    }
-    if kicad_import.is_easy_name(name) { return true }
+    if kicad_import.is_easy_name(name) { return kicad_import.may_be_easy_board(name, d) }
     if ends_in(low, [".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc"]) { return kicad_import.is_compound_head(d) }
     if ends_in(low, [".brd", ".mdd"]) {
         return kicad_import.is_allegro(d) || kicad_import.is_legacy(d) || kicad_import.is_binary_eagle(d) || std.text.from_utf8_lossy(d).contains("<eagle")
@@ -500,9 +493,11 @@ fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.
     let start = "Importing '${a.file}' using $kind format...\n"
     // Pro v2 claims .epro by extension. For .zip, all three readers
     // inspect the archive before the CLI reports an unknown format.
-    if !lower(a.file).ends_with(".json") && missing_zip_directory(data) {
+    let empty_zip = data.len() == 22 && data[0] == 'P' && data[1] == 'K' && data[2] == 5 && data[3] == 6
+    if !lower(a.file).ends_with(".json") && (empty_zip || missing_zip_directory(data)) {
         if kicad_import.is_pcad(data) { return 254 }
-        let why = if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
+        let why = if empty_zip { "Seek error on file '${a.file}' (error 22: Invalid argument)" }
+                  else if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
         if version == 2 { say(start) }
         let probes:u64 = if lower(a.file).ends_with(".zip") { 3 } else { 1 }
         for _ in 0..probes {
@@ -605,7 +600,7 @@ test "a file that is no board is refused in KiCad's words" {
     let truncated: Vec<u8> = [208,207,17,224,161,177,26,225]
     assert may_be_board("a.PcbDoc", truncated) && !may_be_board("a.pcb", truncated)
     assert !may_be_board("a.json", std.bytes.of_str(r#"{"a":1}"#))
-    assert may_be_board("a.json", std.bytes.of_str(r#"{"dataStr":{"head":{}}}"#))
+    assert may_be_board("a.json", std.bytes.of_str(r#"{"dataStr":{"head":{"docType":3}}}"#))
     assert missing_zip_directory(text) && missing_zip_directory([])
     assert !missing_zip_directory(std.bytes.of_str("PK\u{5}\u{6}000000000000000000"))
     assert !may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))

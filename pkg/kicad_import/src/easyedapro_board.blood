@@ -41,11 +41,11 @@ fn Pro.use_layer(mut p: Pro, n: i64, name: str) {
     if name.is_empty() { let _ = p.board.names.remove(k) } else if !name.contains("\"") { p.board.names.insert(k, name.clone()) }
 }
 
-/// What the layers come to. KiCad has boards with an even number of copper layers only; what it makes of others is its own.
+/// Imported copper may have an odd count but must still be contiguous.
 fn Pro.settle_layers(mut p: Pro) fails { Broken } {
     let copper = p.board.enabled.both(ALL_COPPER)
     p.board.copper = copper.count().to_i64()
-    if p.board.copper % 2 != 0 || !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
+    if !copper.same(layers_of(copper_of(p.board.copper))) { fail broken("") }
 }
 
 fn Pro.set_spacing(mut p: Pro, s: Spacing) {

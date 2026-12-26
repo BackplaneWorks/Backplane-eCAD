@@ -4,25 +4,47 @@ namespace kicad_import
 
 fn cells(r: std.json.Value) -> u64 { match r { .List { items } => items.len(), _ => 0 } }
 
+fn pro_bad_type(expected: str, v: std.json.Value) -> Broken {
+    let actual = match v {
+        .Str { .. } => "string", .Bool { .. } => "boolean", .Number { .. } => "number",
+        .List { .. } => "array", .Object { .. } => "object", .Null => "null",
+    }
+    broken("[json.exception.type_error.302] type must be $expected, but is $actual")
+}
+
+// Only diagnose a truncated record when completing the token makes a
+// valid object. Other parse failures still need the reference parser.
+fn pro_json_error(text: str) -> str {
+    if !text.starts_with("{") || text.contains("\n") || text.contains("\r") { return "" }
+    let prefix = "[json.exception.parse_error.101] parse error at line 1, column ${text.len()+1}: syntax error while parsing"
+    if text.ends_with(":") && (try std.json.Value.parse("${text}null}")).ok() is .Some(_) {
+        return "$prefix value - unexpected end of input; expected '[', '{', or a literal"
+    }
+    if text.starts_with("{\"") && !(text[2..text.len()].contains("\"")) && (try std.json.Value.parse("${text}\" :null}")).ok() is .Some(_) {
+        return "$prefix object key - invalid string: missing closing quote; last read: '${text[1..text.len()]}'; expected string literal"
+    }
+    ""
+}
+
 fn cell(r: std.json.Value, i: u64) -> std.json.Value fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
     items[i].clone()
 }
 fn cell_real(r: std.json.Value, i: u64) -> f64 fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
-    items[i].as_f64() ?? fail broken("")
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
+    items[i].as_f64() ?? fail pro_bad_type("number", items[i])
 }
 fn cell_int(r: std.json.Value, i: u64) -> i64 fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
     match items[i] { .Bool { value } => if value { 1 } else { 0 }, .Number { .. } => cell_real(r, i)?.to_i64(), _ => fail broken("") }
 }
 fn cell_text(r: std.json.Value, i: u64) -> str fails { Broken } {
     let .List { items } = r else { fail broken("") }
-    if i >= items.len() { fail broken("") }
-    match items[i] { .Str { value } => value.clone(), _ => fail broken("") }
+    if i >= items.len() { fail broken("[json.exception.out_of_range.401] array index $i is out of range") }
+    match items[i] { .Str { value } => value.clone(), _ => fail pro_bad_type("string", items[i]) }
 }
 /// Zero for what is no number.
 fn cell_some(r: std.json.Value, i: u64) -> f64 { cell_real(r, i) catch { _ => 0.0 } }
@@ -64,7 +86,10 @@ fn Project.item(p: Project, kind: str, id: str) -> std.json.Value fails { Broken
 
 fn read_project(data: [u8]) -> Project fails { Broken } {
     let text = std.text.from_utf8_slice(data) ?? fail broken("")
-    let p = Project { whole: std.json.Value.parse(text) catch { _ => fail broken("") }, bodies: Map.new() }
+    let p = Project { whole: std.json.Value.parse(text) catch { _ => {
+        let why = pro_json_error(text)
+        fail broken(if why.is_empty() { "" } else { "JSON error reading 'project.json': $why" })
+    } }, bodies: Map.new() }
     // Of the devices with one footprint the first has its body.
     if p.whole.get_view("devices") is .Some(all) {
         for id in sorted_keys(all) {
@@ -365,6 +390,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     }
     // Without the board's file KiCad makes an empty board.
     let .Some(at) = sheet else { let none = Pro.new(true); none.board.name_layers(); return none.board.clone() }
+    let board_member = a.members[at].name.clone()
     let blocks = json_blocks(a.members[at].open(a.data)?)?
     let rows = 0u64
     for i in 0..(if blocks.len() > 1 { blocks.len() } else { 0 }) {
@@ -392,7 +418,12 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     for i in 0..blocks[rows].len() {
         if cells(blocks[rows][i]) == 0 { continue }
         let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
-        if at == 0 { p.read_row(mut all, blocks[rows][i], own)?; continue }
+        if at == 0 {
+            p.read_row(mut all, blocks[rows][i], own) catch { Broken { what } => {
+                fail broken(if what.is_empty() { "" } else { "JSON error reading '$board_member': $what" })
+            } }
+            continue
+        }
         let id = cell_text(blocks[rows][i], at)?
         let mine = placed.lookup(id) ?? { names.push(id.clone()); [] }
         mine.push(i)
@@ -403,7 +434,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     for id in names {
         let mine: Vec<std.json.Value> = []
         for i in placed.lookup(id) ?? [] { mine.push(blocks[rows][i].clone()) }
-        p.read_placed(mut a, mine) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '${a.members[at].name}': $what" }) }
+        p.read_placed(mut a, mine) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$board_member': $what" }) }
     }
     // Of the project's footprints with one name the library takes the first, whether a part uses it or not.
     let wanted: Set<str> = Set.new()

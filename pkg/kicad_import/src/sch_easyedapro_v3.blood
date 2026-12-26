@@ -391,13 +391,9 @@ fn epro3_parse_symbol(
             let pname = ""
             let pname_sz: i64 = 1270000
             if sym_type == 18 {
-                if unit1_attrs.lookup("Global Net Name") is .Some(gp) && !gp.0.value.is_empty() {
-                    pname = gp.0.value.clone()
-                } else if unit1_attrs.lookup("Name") is .Some(np) && !np.0.value.is_empty() {
-                    pname = np.0.value.clone()
-                } else {
-                    pname = sym_name.clone()
-                }
+                // The library name is still empty while KiCad creates the pin.
+                // Placed copies get the resolved global net below.
+                pname = ""
             } else if pattrs.lookup("Pin Name") is .Some(a) {
                 pname = a.value.clone()
                 if !a.val_vis { pname_sz = EPRO_MIL_NM }
@@ -674,6 +670,7 @@ fn epro3_parse_sheet(
     }
 
     // Third pass: wires & wire labels
+    wire_ids.sort()
     for wid in wire_ids {
         let lines = wire_lines.lookup(wid) ?? continue
         let (has_first, fx, fy) = (false, 0i64, 0i64)
@@ -722,6 +719,8 @@ fn epro3_parse_sheet(
     }
 
     // Fourth pass: components
+    // KiCad traverses both wire and component maps by ID.
+    parent_order.sort()
     for pid in parent_order {
         let rows = parented.lookup(pid) ?? []
         let comp_body: Option<std.json.Value> = .None
@@ -870,6 +869,7 @@ fn epro3_parse_sheet(
         let resolved_fp = epro3_resolve_fp(raw_fp, fp_titles, lib_name)
         if !resolved_fp.is_empty() { fp_val = resolved_fp }
 
+        if sinfo.sym_type != 18 { sym_items.push(kicad_sexpr.strings("lib_name", [lib_id.clone()])) }
         if sinfo.sym_type == 18 {
             // POWER_PORT
             sym_items.push(epro_prop_tree("Reference", "#PWR?", comp_x, comp_y, 0, false, EproFont {}, true))
@@ -882,6 +882,10 @@ fn epro3_parse_sheet(
             else if !(comp_attrs.lookup("Name") ?? "").is_empty() { g_net = (comp_attrs.lookup("Name") ?? "").clone() }
             else { g_net = sinfo.value_default.clone() }
             g_net = epro_resolve_vars(g_net, comp_attrs)
+            // A POWER_PORT's library pins follow the placed net, which can vary by sheet.
+            let own_id = "${lib_id}##$g_net"
+            if !looks.contains(own_id) { looks.insert(own_id.clone(), epro_power_pin_rename(sinfo.tree, g_net)) }
+            sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
 
             let (lx, ly) = (sinfo.val_x, -sinfo.val_y)
             let (rx_off, ry_off) = match rot {
@@ -1019,7 +1023,13 @@ fn epro3_parse_sheet(
         items.push(.List(move sym_items))
     }
 
-    epro_fixup_junctions(epro_adjust_page(items, looks, 200), looks)
+    // The first symbol seen by the library reconciler supplies the pin
+    // name for each shared power symbol. Build the spatial index before
+    // junction repair moves the wires out of their original sequence.
+    let page = SchSheet { file: "", items: epro_adjust_page(items, looks, 200) }
+    let ruler = SchMeasure.new()
+    ruler.arrange(mut page, looks)
+    epro_fixup_junctions(page.items, looks)
 }
 
 /// Read an EasyEDA (JLCEDA) Pro v3 (.epro2 / .zip) schematic archive.

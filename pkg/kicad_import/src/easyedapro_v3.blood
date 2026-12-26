@@ -67,7 +67,10 @@ fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails {
         // What belongs to a document that is not needed is not taken apart.
         if kind != "DOCHEAD" && skip { if !begun { fail broken("Expected DOCHEAD in '$name' at line $at_line") }; continue }
         begun = true
-        let body = if end == cut + 2 { std.json.Value.Null } else { std.json.Value.parse(l[cut + 2..end]) catch { _ => fail broken("") } }
+        let body = if end == cut + 2 { std.json.Value.Null } else { std.json.Value.parse(l[cut + 2..end]) catch { _ => {
+            let why = pro_json_error(l[cut + 2..end])
+            fail broken(if why.is_empty() { "" } else { "JSON error in '$name' at line $at_line: $why" })
+        } } }
         if kind == "DOCHEAD" {
             let (what, id) = (word3(body, "docType"), word3(body, "uuid"))
             if what.is_empty() || id.is_empty() { fail broken("") }

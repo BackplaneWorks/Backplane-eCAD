@@ -148,6 +148,26 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
         "{\"type\":\"WIRE\",\"id\":\"w2\",\"ticket\":2}||{}|",
         "{\"type\":\"LINE\",\"id\":\"l2\",\"ticket\":3}||{\"lineGroup\":\"w2\",\"startX\":10,\"startY\":10,\"endX\":40,\"endY\":10}|",
     ] { epru.push(line); epru.push("\n") }
+    // c0 comes last in the file and first in the sorted component map.
+    let ports = epru.replace("\"docType\":19", "\"docType\":18")
+    let extra = ""
+    for line in [
+        "{\"type\":\"COMPONENT\",\"id\":\"c0\",\"ticket\":5}||{\"partId\":\"NP.1\",\"x\":120,\"y\":100,\"rotation\":0,\"isMirror\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca5\",\"ticket\":6}||{\"parentId\":\"c0\",\"key\":\"Symbol\",\"value\":\"np1\",\"keyVisible\":false,\"valueVisible\":false}|",
+        "{\"type\":\"ATTR\",\"id\":\"ca6\",\"ticket\":7}||{\"parentId\":\"c0\",\"key\":\"Name\",\"value\":\"SCL\",\"keyVisible\":false,\"valueVisible\":true}|",
+    ] { extra.push(line); extra.push("\n") }
+    ports = ports.replace("{\"type\":\"WIRE\",\"id\":\"w1\"", "${extra}{\"type\":\"WIRE\",\"id\":\"w1\"")
+    let ports_zip = epro_make_zip([("project2.json","{}"),("design.epru",ports)])
+    let power = read_sch_easyeda_pro_v3("demo.epro2",ports_zip)?
+    let seen: u64 = 0
+    for it in power.sheets[0].items {
+        if !it.is("symbol") || !it.value("lib_name",0).contains("##") { continue }
+        let look = power.looks.lookup(it.value("lib_name",0)) ?? fail broken("")
+        let expected = if seen == 0 { "SCL" } else { "SDA" }
+        assert look.pretty().contains("(name \"$expected\"")
+        seen += 1
+    }
+    assert seen == 2
     let zip = epro_make_zip([("project2.json", "{}"), ("design.epru", epru)])
     assert pro_version("demo.epro2", zip) == 3
     let d = read_sch_easyeda_pro_v3("demo.epro2", zip)?
@@ -265,4 +285,21 @@ test "epro_adjust_page matches V3 VECTOR2I truncation vs V2 VECTOR2D rounding" {
         }
     }
     assert v3_x == "4.35" && v2_x == "0.54"
+}
+
+test "EasyEDA distinguishes malformed board shapes and non-board archives" {
+    let raw = epro_make_zip([("schematic.json",r#"{"head":{"docType":"1"}}"#)])
+    assert !may_be_easy_board("sheet.zip", raw)
+    assert !may_be_easy_board("bad.json", std.bytes.of_str(r#"{"head":{"docType":"3"},"shape":{}}"#))
+    assert may_be_easy_board("board.json", std.bytes.of_str(r#"{"head":{"docType":"3"},"shape":[]}"#))
+}
+
+test "EasyEDA Pro reports damaged records with the member name and JSON location" {
+    assert pro_json_error("{\"key\":").contains("column 8:")
+    assert pro_json_error("{\"pin").contains("column 6:")
+    assert pro_json_error("{\"pin\":bad}").is_empty()
+    let raw = epro_make_zip([("project.json","{\"list\":")])
+    let message = ""
+    let _ = read_easyeda_pro("broken.epro",raw) catch { Broken { what } => { message=what; Board.new() } }
+    assert message.starts_with("JSON error reading 'project.json': [json.exception.parse_error.101]")
 }

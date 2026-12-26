@@ -131,7 +131,7 @@ z('v3_noboard.epro2', ('project2.json', '{}'), ('x.epru', lib3())); z('v3_nothin
 def load(cli, file, side):
     n = os.path.basename(file).rsplit('.', 1)[0]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)
     r = subprocess.run([cli, 'pcb', 'import', file, '-o', f'{side}/{n}/{n}.kicad_pcb', '--report-format', 'json', '--report-file', f'{side}/{n}/r.json'], cwd=ROOT, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
-    said = re.sub(r'(?m)^\d\d:\d\d:\d\d [AP]M: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
+    said = re.sub(r'(?m)^\d{1,2}:\d\d:\d\d(?: [AP]M)?: ', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
     text = lambda p: open(p).read() if os.path.exists(p) else None
     return r.returncode, said, text(d + '/r.json'), text(f'{d}/{n}.kicad_dru'), f'{d}/{n}.kicad_pcb'
 

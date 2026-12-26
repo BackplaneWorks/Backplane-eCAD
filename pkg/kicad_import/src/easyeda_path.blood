@@ -2,11 +2,15 @@ namespace kicad_import
 
 // The numbers and paths of EasyEDA's records.
 
-/// A number of a record. What is none is left to KiCad, which refuses the file for it.
+/// A number of a record. Report missing values and non-numeric words.
 fn easy_number(s: str) -> f64 fails { Broken } {
     let from: u64 = 0
     while from < s.len() && s.byte(from) == ' ' { from += 1 }
-    if from == s.len() { fail broken("") }
+    if from == s.len() { fail broken("Failed to parse number from '$s'") }
+    let first = s.byte(from)
+    if !digit(first) && first != '.' && first != '-' && first != '+' {
+        fail broken("Failed to parse number from '$s'")
+    }
     for i in from..s.len() { let c = s.byte(i); if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { fail broken("") } }
     std.num.parse_f64(s[from..s.len()]) ?? fail broken("")
 }
