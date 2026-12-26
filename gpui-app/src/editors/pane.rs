@@ -179,6 +179,8 @@ struct Sheet {
     zones: HashMap<u64, bool>,
     /// Currently entered group for individual member editing (`common.Interactive.groupEnter`).
     entered_group: Option<u64>,
+    /// Net highlight history for `toggleNetHighlight` / `toggleLastNetHighlight` / `clearHighlight`.
+    highlight_mem: bulk::HighlightMemory,
     /// The selection last published, and its area, so a mouse move does not measure it again.
     held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
@@ -702,7 +704,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1015,6 +1017,11 @@ impl Sheet {
             None => self.light(Default::default()),
         }
         Ok(())
+    }
+    /// Clear net highlighting and wipe both current and last highlight history (`~`).
+    fn clear_highlight(&mut self) -> Result<(), String> {
+        self.highlight_mem.clear();
+        self.highlight(None)
     }
     /// While a track is drawn its own net stands out, and this waits.
     fn light(&mut self, lit: Lit) {
@@ -6282,8 +6289,25 @@ impl KicadBloodPane {
                     Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1),
                     None => None,
                 };
-                sheet.highlight(net.as_deref())?;
-                self.ui.layers.highlighted_net = net;
+                let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).map(str::to_owned);
+                sheet.highlight(shown.as_deref())?;
+                self.ui.layers.highlighted_net = shown;
+            }
+            ToggleNetHighlight => {
+                let sheet = self.sheet()?;
+                let shown = sheet.highlight_mem.toggle_current().map(str::to_owned);
+                sheet.highlight(shown.as_deref())?;
+                self.ui.layers.highlighted_net = shown;
+            }
+            ToggleLastNetHighlight => {
+                let sheet = self.sheet()?;
+                let shown = sheet.highlight_mem.toggle_last().map(str::to_owned);
+                sheet.highlight(shown.as_deref())?;
+                self.ui.layers.highlighted_net = shown;
+            }
+            ClearHighlight => {
+                self.sheet()?.clear_highlight()?;
+                self.ui.layers.highlighted_net = None;
             }
             FillZones => {
                 if self.mode() != EditorMode::Pcb {
@@ -6644,7 +6668,10 @@ impl KicadBloodPane {
                 self.say(done);
             }
             UiAction::HighlightNet(ref net) => {
-                let result = self.sheet().and_then(|s| s.highlight(net.as_deref()));
+                let result = self.sheet().and_then(|s| {
+                    let shown = s.highlight_mem.highlight_explicit(net.as_deref()).map(str::to_owned);
+                    s.highlight(shown.as_deref())
+                });
                 if result.is_ok() {
                     self.ui.apply_local(&action);
                 }
@@ -7522,8 +7549,10 @@ impl KicadBloodPane {
                 done()
             }
             HighlightSet { net: Some(net), .. } => {
-                sheet!().highlight(Some(&net))?;
-                self.ui.layers.highlighted_net = Some(net);
+                let sheet = sheet!();
+                let shown = sheet.highlight_mem.highlight_explicit(Some(&net)).map(str::to_owned);
+                sheet.highlight(shown.as_deref())?;
+                self.ui.layers.highlighted_net = shown;
                 done()
             }
             HighlightSet { ids, net: None } => {
@@ -7533,7 +7562,7 @@ impl KicadBloodPane {
                 done()
             }
             HighlightClear => {
-                sheet!().highlight(None)?;
+                sheet!().clear_highlight()?;
                 self.ui.layers.highlighted_net = None;
                 done()
             }
@@ -7955,6 +7984,9 @@ fn palette(id: &str) -> Option<Entry> {
         "group.remove" => Command::RemoveFromGroup,
         "group.enter" => Command::EnterGroup,
         "group.leave" => Command::LeaveGroup,
+        "group.properties" => return Some(Entry::Bulk(bulk::Kind::GroupProperties)),
+        "view.toggle_net_highlight" => Command::ToggleNetHighlight,
+        "view.toggle_last_net_highlight" => Command::ToggleLastNetHighlight,
         "edit.reference" => Command::EditReference,
         "edit.value" => Command::EditValue,
         "edit.footprint" => Command::EditFootprint,
@@ -9830,13 +9862,19 @@ mod tests {
             let entry = palette(&command.id);
             assert!(entry.is_some(), "{} does nothing", command.id);
             // A page's key must open that page.
-            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| !command.id.starts_with("via.") && !command.id.starts_with("edit.")) {
+            if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| {
+                !command.id.starts_with("via.")
+                    && !command.id.starts_with("edit.")
+                    && command.id != "view.toggle_net_highlight"
+            }) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
                     panic!("{} is not a page", command.id)
                 };
                 assert_eq!(keymap::command(Kind::Pcb, key, false, false, true), Some(Command::Page(mode)));
             }
         }
+        assert_eq!(keymap::command(Kind::Pcb, "`", false, false, true), Some(Command::ToggleNetHighlight));
+        assert_eq!(keymap::command(Kind::Pcb, "~", false, false, false), Some(Command::ClearHighlight));
     }
 
     #[test]

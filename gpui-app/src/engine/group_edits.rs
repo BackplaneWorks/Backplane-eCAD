@@ -458,6 +458,190 @@ impl Doc {
         let plan = plan_remove_from_group(&exprs, &uuids, entered_uuid.as_deref())?;
         Ok(Self::plan_to_batch(plan, &raws))
     }
+
+    pub(super) fn inspect_group_properties(&self, ids: &[u64], entered: Option<u64>) -> R<GroupPropertiesInfo> {
+        let (exprs, _) = self.existing_group_map()?;
+        let (uuids, _) = self.top_level_uuids(ids);
+        let entered_uuid = entered.and_then(|id| self.uuid(id).ok());
+        let mut info = inspect_group_properties(&exprs, &uuids, entered_uuid.as_deref())?;
+        // Resolve human-readable member labels from the live document.
+        let mut by_uuid: HashMap<String, Raw> = HashMap::new();
+        for &raw in &self.items {
+            if raw.parent == KB_NONE && (raw.uuid_hi, raw.uuid_lo) != (0, 0) {
+                by_uuid.insert(uuid_text(raw.uuid_hi, raw.uuid_lo), raw);
+            }
+        }
+        info.members = info
+            .members
+            .into_iter()
+            .map(|(u, _)| {
+                let label = if let Some(g) = exprs.get(&u) {
+                    let gname = g.arg(0);
+                    if gname.is_empty() {
+                        format!("Group ({})", &u[..u.len().min(8)])
+                    } else {
+                        format!("Group {gname}")
+                    }
+                } else if let Some(&raw) = by_uuid.get(&u) {
+                    let tag = self
+                        .expression(raw)
+                        .map(|e| e.key().to_owned())
+                        .unwrap_or_else(|_| "item".into());
+                    format!("{tag} ({})", &u[..u.len().min(8)])
+                } else {
+                    u.clone()
+                };
+                (u, label)
+            })
+            .collect();
+        Ok(info)
+    }
+
+    pub(super) fn edit_group_properties(
+        &self,
+        target_uuid: &str,
+        name: &str,
+        locked: Option<bool>,
+        lib_id: &str,
+        keep_members: Option<&[String]>,
+    ) -> R<Batch> {
+        let (exprs, raws) = self.existing_group_map()?;
+        let plan = plan_group_properties(&exprs, target_uuid, name, locked, lib_id, keep_members)?;
+        Ok(Self::plan_to_batch(plan, &raws))
+    }
+}
+
+/// Snapshot of a single group's editable properties (`common/dialogs/dialog_group_properties.cpp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GroupPropertiesInfo {
+    pub uuid: String,
+    pub name: String,
+    pub locked: bool,
+    pub lib_id: String,
+    pub members: Vec<(String, String)>,
+}
+
+fn group_is_locked(group: &Sexpr) -> bool {
+    if let Some(node) = group.get("locked") {
+        let v = node.arg(0);
+        return v.is_empty() || v == "yes" || v == "true";
+    }
+    group
+        .items()
+        .iter()
+        .skip(1)
+        .any(|n| matches!(n, Sexpr::Atom(a) if a == "locked"))
+}
+
+/// Normalize a design block library link exactly like KiCad 17.4
+/// `LIB_ID::Parse(raw, /*aFix=*/true)` + `LIB_ID::Format()` (`common/lib_id.cpp:65-103,205-225`):
+/// splits on the first `:` into `(lib, item)` and replaces each illegal item character
+/// (`<>\"\\:\t\n\r`) with `_`.
+pub(crate) fn normalize_design_block_lib_id(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    const FORBIDDEN: &[char] = &['<', '>', '"', '\\', ':', '\t', '\n', '\r'];
+    let fix = |s: &str| -> String {
+        s.chars()
+            .map(|c| if FORBIDDEN.contains(&c) { '_' } else { c })
+            .collect()
+    };
+    match raw.split_once(':') {
+        Some((lib, item)) if !lib.is_empty() => format!("{lib}:{}", fix(item)),
+        Some((_, item)) => fix(item),
+        None => fix(raw),
+    }
+}
+
+/// Inspect the single group selected in `entered_group` scope for `common.Groups.groupProperties`.
+pub(crate) fn inspect_group_properties(
+    existing_groups: &HashMap<String, Sexpr>,
+    selected_uuids: &[String],
+    entered_group: Option<&str>,
+) -> R<GroupPropertiesInfo> {
+    let reduced = reduce_selection_in_scope(existing_groups, selected_uuids, entered_group);
+    if reduced.len() != 1 {
+        return Err("Group Properties: select a single group".into());
+    }
+    let target_uuid = &reduced[0];
+    let Some(node) = existing_groups.get(target_uuid) else {
+        return Err("Group Properties: select a single group".into());
+    };
+    let members = member_uuids(node)
+        .into_iter()
+        .map(|u| (u.clone(), u))
+        .collect();
+    Ok(GroupPropertiesInfo {
+        uuid: target_uuid.clone(),
+        name: node.arg(0),
+        locked: group_is_locked(node),
+        lib_id: node.get("lib_id").map(|n| n.arg(0)).unwrap_or_default(),
+        members,
+    })
+}
+
+/// Pure planner for `common.Groups.groupProperties`: updates name, optional PCB `locked`,
+/// `lib_id` design block link, and optional `keep_members` while preserving `uuid` and custom
+/// properties. Passing `locked = None` (Schematic) leaves any existing `locked` child untouched.
+/// If `keep_members` is `Some(&[])`, deletes the empty group and cascades to outer parents.
+pub(crate) fn plan_group_properties(
+    existing_groups: &HashMap<String, Sexpr>,
+    target_uuid: &str,
+    name: &str,
+    locked: Option<bool>,
+    lib_id: &str,
+    keep_members: Option<&[String]>,
+) -> R<GroupPlan> {
+    let lib_id = normalize_design_block_lib_id(lib_id);
+    let orig = existing_groups
+        .get(target_uuid)
+        .ok_or_else(|| "Group Properties: group no longer exists".to_string())?;
+    let mut plan = GroupPlan::default();
+    if let Some(kept) = keep_members
+        && kept.is_empty()
+    {
+        plan.gone_uuids.push(target_uuid.to_owned());
+        cascade_deleted_groups(existing_groups, &mut plan);
+        return Ok(plan);
+    }
+    let mut out = orig.clone();
+    {
+        let items = out.items_mut();
+        if matches!(items.get(1), Some(Sexpr::Atom(_))) {
+            items[1] = quote(name);
+        } else {
+            items.insert(1, quote(name));
+        }
+    }
+    if let Some(lock) = locked {
+        out.items_mut().retain(|n| {
+            n.key() != "locked" && !matches!(n, Sexpr::Atom(a) if a == "locked")
+        });
+        if lock {
+            let at = out
+                .items()
+                .iter()
+                .position(|n| n.key() == "uuid" || n.key() == "id")
+                .map(|i| i + 1)
+                .unwrap_or(2);
+            out.items_mut().insert(at, list("locked", [atom("yes")]));
+        }
+    }
+    out.items_mut().retain(|n| n.key() != "lib_id");
+    if !lib_id.is_empty() {
+        let at = out
+            .items()
+            .iter()
+            .position(|n| n.key() == "members")
+            .unwrap_or(out.items().len());
+        out.items_mut().insert(at, list("lib_id", [quote(&lib_id)]));
+    }
+    if let Some(kept) = keep_members {
+        set_members(&mut out, kept.to_vec());
+    }
+    plan.put.push(out);
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -595,5 +779,106 @@ mod tests {
         // Two groups or no new items refuses.
         assert!(plan_add_to_group(&existing, &["g1".into(), "g2".into(), "loose".into()], None).is_err());
         assert!(plan_add_to_group(&existing, &["g1".into(), "a".into()], None).is_err());
+    }
+
+    #[test]
+    fn group_properties_inspect_and_plan_respect_scope_locked_and_lib_id() {
+        let g_inner = crate::editors::sexpr::parse(
+            r#"(group "InnerName" (uuid "inner") (locked yes) (lib_id "Blocks:Power") (members "a" "b") (property "Role" "PSU"))"#,
+        )
+        .unwrap();
+        let g_outer = crate::editors::sexpr::parse(
+            r#"(group "OuterName" (uuid "outer") (members "inner"))"#,
+        )
+        .unwrap();
+        let g_legacy = crate::editors::sexpr::parse(
+            r#"(group "" (uuid "legacy") locked (members "x"))"#,
+        )
+        .unwrap();
+        let existing = HashMap::from([
+            ("inner".into(), g_inner.clone()),
+            ("outer".into(), g_outer),
+            ("legacy".into(), g_legacy),
+        ]);
+
+        // Outside any entered group: leaves [a, b] promote to Outer (singleton nested group).
+        let info_outer = inspect_group_properties(&existing, &["a".into(), "b".into()], None).unwrap();
+        assert_eq!(info_outer.uuid, "outer");
+        assert_eq!(info_outer.name, "OuterName");
+        assert!(!info_outer.locked);
+        assert_eq!(info_outer.lib_id, "");
+        assert_eq!(info_outer.members.len(), 1);
+
+        // Inside Outer: leaves [a, b] promote to Inner (forbidding Outer).
+        let info_inner =
+            inspect_group_properties(&existing, &["a".into(), "b".into()], Some("outer")).unwrap();
+        assert_eq!(info_inner.uuid, "inner");
+        assert_eq!(info_inner.name, "InnerName");
+        assert!(info_inner.locked);
+        assert_eq!(info_inner.lib_id, "Blocks:Power");
+        assert_eq!(info_inner.members.len(), 2);
+
+        // Legacy bare `locked` atom is recognized as locked.
+        let info_legacy = inspect_group_properties(&existing, &["x".into()], None).unwrap();
+        assert!(info_legacy.locked);
+
+        // Rejects empty, loose item, partial member, group+loose, or two groups.
+        assert!(inspect_group_properties(&existing, &[], None).is_err());
+        assert!(inspect_group_properties(&existing, &["loose".into()], None).is_err());
+        assert!(inspect_group_properties(&existing, &["a".into()], Some("inner")).is_err());
+        assert!(inspect_group_properties(&existing, &["a".into(), "b".into(), "loose".into()], None).is_err());
+        assert!(inspect_group_properties(&existing, &["outer".into(), "legacy".into()], None).is_err());
+
+        // PCB edit: rename, unlock, change lib_id, drop member "b"; preserves uuid & custom property.
+        let plan_pcb = plan_group_properties(
+            &existing,
+            "inner",
+            "Renamed",
+            Some(false),
+            "MyLib:Reg",
+            Some(&["a".into()]),
+        )
+        .unwrap();
+        assert!(plan_pcb.gone_uuids.is_empty());
+        let edited_pcb = &plan_pcb.put[0];
+        assert_eq!(edited_pcb.arg(0), "Renamed");
+        assert!(!group_is_locked(edited_pcb));
+        assert!(edited_pcb.get("locked").is_none());
+        assert_eq!(edited_pcb.get("lib_id").unwrap().arg(0), "MyLib:Reg");
+        assert_eq!(group_uuid(edited_pcb).as_deref(), Some("inner"));
+        assert_eq!(member_uuids(edited_pcb), vec!["a"]);
+        assert_eq!(edited_pcb.get("property").unwrap().arg(0), "Role");
+
+        // PCB re-lock and clear lib_id.
+        let updated_map = HashMap::from([("inner".into(), edited_pcb.clone())]);
+        let relocked = &plan_group_properties(&updated_map, "inner", "Relocked", Some(true), "", None)
+            .unwrap()
+            .put[0];
+        assert!(group_is_locked(relocked));
+        assert_eq!(relocked.get("locked").unwrap().arg(0), "yes");
+        assert!(relocked.get("lib_id").is_none());
+
+        // Schematic edit (`locked = None`) preserves existing `(locked yes)` untouched.
+        let edited_sch = &plan_group_properties(&existing, "inner", "SchName", None, "", None)
+            .unwrap()
+            .put[0];
+        assert_eq!(edited_sch.arg(0), "SchName");
+        assert!(group_is_locked(edited_sch));
+        assert!(edited_sch.get("lib_id").is_none());
+
+        // Removing all members from inner deletes inner and cascades to singleton outer.
+        let emptied = plan_group_properties(&existing, "inner", "InnerName", Some(false), "", Some(&[])).unwrap();
+        assert_eq!(emptied.gone_uuids, vec!["inner", "outer"]);
+        assert!(emptied.put.is_empty());
+
+        // Design block links are normalized like KiCad 17.4 `LIB_ID::Parse(link, true)`.
+        let fixed = &plan_group_properties(&existing, "inner", "Ok", Some(false), "Blocks:Power:3V", None)
+            .unwrap()
+            .put[0];
+        assert_eq!(fixed.get("lib_id").unwrap().arg(0), "Blocks:Power_3V");
+        assert_eq!(normalize_design_block_lib_id("PlainBlock"), "PlainBlock");
+        assert_eq!(normalize_design_block_lib_id(":OnlyItem"), "OnlyItem");
+        assert_eq!(normalize_design_block_lib_id("Lib:Bad\"Item<1>"), "Lib:Bad_Item_1_");
+        assert_eq!(normalize_design_block_lib_id(""), "");
     }
 }

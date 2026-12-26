@@ -173,6 +173,7 @@ const COMMON: &[(&str, Does)] = {
         ("SuiteControl.openPreferences", Id("file.editing_options")),
         ("Control.editGrids", Id("view.edit_grids")),
         ("Control.toggleBoundingBoxes", Run(ToggleBoundingBoxes)),
+        ("Groups.groupProperties", Id("group.properties")),
         ("Control.cursorUp", Run(CursorStep { dx: 0, dy: -1, fast: false })),
         ("Control.cursorDown", Run(CursorStep { dx: 0, dy: 1, fast: false })),
         ("Control.cursorLeft", Run(CursorStep { dx: -1, dy: 0, fast: false })),
@@ -551,7 +552,8 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveSelection.SelectOnSchematic", Id("view.cross_probe")),
         ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
         ("EditorControl.highlightNetSelection", Run(Highlight)),
-        ("EditorControl.toggleNetHighlight", Run(Highlight)),
+        ("EditorControl.toggleNetHighlight", Run(ToggleNetHighlight)),
+        ("EditorControl.toggleLastNetHighlight", Run(ToggleLastNetHighlight)),
         ("EditorControl.showConstraintsPanel", Id("file.board_setup")),
         ("DRETool.drcRuleEditor", Id("file.board_setup")),
         ("InteractiveDrawing.ddImportGraphics", Run(ImportGraphics)),
@@ -794,11 +796,14 @@ impl KicadBloodPane {
             Does::Unselect | Does::Dim => {
                 let done = self.sheet().and_then(|sheet| {
                     if does == Does::Dim {
-                        return sheet.highlight(None);
+                        return sheet.clear_highlight();
                     }
                     sheet.tools.selection.clear();
                     Ok(())
                 });
+                if does == Does::Dim && done.is_ok() {
+                    self.ui.layers.highlighted_net = None;
+                }
                 self.say(done);
                 self.sync();
                 cx.notify();
@@ -1032,6 +1037,9 @@ mod tests {
         assert_eq!(find("pcbnew.Control.ratsnestLineMode"), Ok(Does::Run(Command::RatsnestLineMode)));
         assert_eq!(find("pcbnew.Control.ratsnestModeCycle"), Ok(Does::Run(Command::RatsnestModeCycle)));
         assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
+        assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
+        assert_eq!(find("pcbnew.EditorControl.toggleNetHighlight"), Ok(Does::Run(Command::ToggleNetHighlight)));
+        assert_eq!(find("pcbnew.EditorControl.toggleLastNetHighlight"), Ok(Does::Run(Command::ToggleLastNetHighlight)));
     }
 
     #[test]

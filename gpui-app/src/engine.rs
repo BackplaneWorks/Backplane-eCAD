@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, PadSettings, PushPadFilter, SymbolAttr, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, PadSettings, PushPadFilter, SymbolAttr, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -698,6 +698,20 @@ trait Session {
     }
     fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
         Err("Group operations are not supported by this engine".into())
+    }
+    fn inspect_group_properties(&self, _ids: &[u64], _entered: Option<u64>) -> Result<GroupPropertiesInfo, String> {
+        Err("Group properties are not supported by this engine".into())
+    }
+    fn edit_group_properties(
+        &mut self,
+        _actor: &str,
+        _target_uuid: &str,
+        _name: &str,
+        _locked: Option<bool>,
+        _lib_id: &str,
+        _keep_members: Option<&[String]>,
+    ) -> Result<Vec<u64>, String> {
+        Err("Group properties are not supported by this engine".into())
     }
     fn toggle_footprint_attr(
         &mut self,
@@ -2075,6 +2089,23 @@ impl Document {
         let _turn = self.turn()?;
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.group_op(actor, &op)
+        })
+    }
+    pub(crate) fn inspect_group_properties(&mut self, ids: &[u64], entered: Option<u64>) -> Result<GroupPropertiesInfo, String> {
+        let _turn = self.turn()?;
+        self.engine.inspect_group_properties(ids, entered)
+    }
+    pub(crate) fn edit_group_properties(
+        &mut self,
+        target_uuid: &str,
+        name: &str,
+        locked: Option<bool>,
+        lib_id: &str,
+        keep_members: Option<&[String]>,
+    ) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.edit_group_properties(actor, target_uuid, name, locked, lib_id, keep_members)
         })
     }
     pub(crate) fn toggle_footprint_attr(

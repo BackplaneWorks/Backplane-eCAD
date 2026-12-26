@@ -123,7 +123,7 @@ pub(crate) mod quick_edits;
 pub(crate) mod pad_tools;
 #[path = "swap_pad_nets.rs"]
 pub(crate) mod swap_pad_nets;
-pub(crate) use group_edits::GroupOp;
+pub(crate) use group_edits::{GroupOp, GroupPropertiesInfo};
 pub(crate) use pad_tools::{PadSettings, PushPadFilter};
 pub(crate) use quick_edits::{FootprintAttr, SymbolAttr};
 pub(crate) use select_tools::BoardSelectOp;
@@ -2236,6 +2236,21 @@ impl Session for Doc {
             GroupOp::Remove(ids, entered) => ("Remove items from group", self.remove_from_group(ids, *entered)?),
         };
         self.commit_batch(actor, label, batch)
+    }
+    fn inspect_group_properties(&self, ids: &[u64], entered: Option<u64>) -> R<GroupPropertiesInfo> {
+        Doc::inspect_group_properties(self, ids, entered)
+    }
+    fn edit_group_properties(
+        &mut self,
+        actor: &str,
+        target_uuid: &str,
+        name: &str,
+        locked: Option<bool>,
+        lib_id: &str,
+        keep_members: Option<&[String]>,
+    ) -> R<Vec<u64>> {
+        let batch = Doc::edit_group_properties(self, target_uuid, name, locked, lib_id, keep_members)?;
+        self.commit_batch(actor, "Edit Group Properties", batch)
     }
     fn toggle_footprint_attr(
         &mut self,

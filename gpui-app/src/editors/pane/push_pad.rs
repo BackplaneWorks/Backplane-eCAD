@@ -19,6 +19,91 @@ const CONNECTED: &str = "Connected pads";
 const IGNORE_CONNECTED: &str = "Ignore connected pads";
 const SWAP_ALL_CONNECTED: &str = "Swap all connected pads";
 
+const GROUP_NAME: &str = "Name";
+const GROUP_LOCKED: &str = "Locked";
+const GROUP_LIB_ID: &str = "Design block link";
+const GROUP_MEMBERS_HEAD: &str = "Members";
+
+/// Net-highlight history matching KiCad 17.4 `BOARD_INSPECTION_TOOL`
+/// (`pcbnew/tools/board_inspection_tool.cpp:2827-2962,3094-3115`):
+/// tracks the currently visible net (`active`), the remembered net for `toggleNetHighlight`
+/// (`current`), and the previous net for `toggleLastNetHighlight` (`last`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::editors::pane) struct HighlightMemory {
+    active: Option<String>,
+    current: Option<String>,
+    last: Option<String>,
+}
+
+impl HighlightMemory {
+    /// Highlight the net under the cursor (toggles off when clicking the already-active net;
+    /// clears `active` & `current` over empty space while remembering the previous active net).
+    pub(in crate::editors::pane) fn highlight_cursor(&mut self, net: Option<&str>) -> Option<&str> {
+        match net {
+            Some(n) if self.active.as_deref() == Some(n) => {
+                self.last = self.active.take();
+                self.current = None;
+            }
+            Some(n) => {
+                if self.active.is_some() {
+                    self.last = self.active.take();
+                }
+                self.active = Some(n.to_owned());
+                self.current = Some(n.to_owned());
+            }
+            None => {
+                if self.active.is_some() {
+                    self.last = self.active.take();
+                }
+                self.current = None;
+            }
+        }
+        self.active.as_deref()
+    }
+
+    /// Highlight an explicit net (e.g. from the Nets panel or IPC), preserving the previous active
+    /// net in `last`, or clear all history when `net` is `None`.
+    pub(in crate::editors::pane) fn highlight_explicit(&mut self, net: Option<&str>) -> Option<&str> {
+        match net {
+            Some(n) => {
+                if self.active.as_deref() != Some(n) {
+                    self.last = self.active.take();
+                    self.active = Some(n.to_owned());
+                    self.current = Some(n.to_owned());
+                }
+            }
+            None => self.clear(),
+        }
+        self.active.as_deref()
+    }
+
+    /// `pcbnew.EditorControl.toggleLastNetHighlight` (`board_inspection_tool.cpp:2949-2956`):
+    /// swaps the currently visible highlight with `last` and sets `current` to the newly visible net.
+    pub(in crate::editors::pane) fn toggle_last(&mut self) -> Option<&str> {
+        let prev = self.active.take();
+        self.active = self.last.take();
+        self.current = self.active.clone();
+        self.last = prev;
+        self.active.as_deref()
+    }
+
+    /// `pcbnew.EditorControl.toggleNetHighlight` (`board_inspection_tool.cpp:2957-2962`):
+    /// turns the remembered `current` net highlight on when off, or off when on, preserving `current`.
+    pub(in crate::editors::pane) fn toggle_current(&mut self) -> Option<&str> {
+        let turn_on = self.active.is_none() && self.current.is_some();
+        self.active = if turn_on { self.current.clone() } else { None };
+        self.active.as_deref()
+    }
+
+    /// `pcbnew.EditorControl.clearHighlight` (`board_inspection_tool.cpp:3094-3100`):
+    /// clears visible highlight, `current`, and `last`.
+    pub(in crate::editors::pane) fn clear(&mut self) {
+        self.active = None;
+        self.current = None;
+        self.last = None;
+    }
+}
+
 impl Form {
     pub(super) fn lay_out_push_pad(&mut self) {
         self.one(SCOPE, CURRENT_FP, [IDENTICAL_FPS.to_owned()]);
@@ -89,6 +174,49 @@ impl Form {
         } else {
             format!("Swaps selected pads and connected copper; ignores connected pads{list}")
         }
+    }
+
+    pub(super) fn lay_out_group_props(&mut self, info: &crate::engine::GroupPropertiesInfo, is_board: bool) {
+        self.text(GROUP_NAME, info.name.clone());
+        if is_board {
+            self.tick(GROUP_LOCKED, info.locked);
+        }
+        self.text(GROUP_LIB_ID, info.lib_id.clone());
+        if !info.members.is_empty() {
+            self.head(GROUP_MEMBERS_HEAD);
+            for (idx, (_, label)) in info.members.iter().enumerate() {
+                self.tick(format!("{}. {label}", idx + 1), true);
+            }
+        }
+    }
+
+    fn group_props_kept_members(&self) -> Vec<String> {
+        let Some((info, _)) = &self.group_props else { return vec![] };
+        info.members
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (uuid, label))| {
+                self.is(&format!("{}. {label}", idx + 1)).then(|| uuid.clone())
+            })
+            .collect()
+    }
+
+    pub(super) fn group_props_said(&self) -> Result<String, String> {
+        let Some((info, is_board)) = &self.group_props else {
+            return Err("Group Properties: no group loaded".into());
+        };
+        let kept = self.group_props_kept_members().len();
+        if kept == 0 {
+            return Ok("Removes all members and deletes the empty group".into());
+        }
+        let name = self.typed(GROUP_NAME).unwrap_or("");
+        let display = if name.is_empty() { "(unnamed)" } else { name };
+        let lock_note = if *is_board && self.is(GROUP_LOCKED) { ", locked" } else { "" };
+        Ok(format!(
+            "Group {display}{lock_note} ({kept}/{} member{})",
+            info.members.len(),
+            if info.members.len() == 1 { "" } else { "s" }
+        ))
     }
 }
 
@@ -206,6 +334,71 @@ impl KicadBloodPane {
         self.message = Some(format!("Swapped nets on {n} item(s)"));
         Ok(())
     }
+
+    pub(in crate::editors::pane) fn open_group_props(&mut self) -> Result<(), String> {
+        let is_board = self.mode() == EditorMode::Pcb;
+        let (sheet, _) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+        let entered = sheet.entered_group;
+        let info = sheet.doc.inspect_group_properties(&ids, entered)?;
+        let mut form = Form::new(Kind::GroupProperties, sheet.doc.path().to_owned(), sheet.doc.revision());
+        form.push_pad_mark = Some(sheet.doc.mark());
+        form.lay_out_group_props(&info, is_board);
+        form.group_props = Some((info, is_board));
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
+    pub(super) fn apply_group_props(&mut self) -> Result<(), String> {
+        let Some(form) = &self.bulk else { return Ok(()) };
+        let Some((info, is_board)) = form.group_props.clone() else {
+            return Err("Group Properties: no group loaded".into());
+        };
+        let name = form.typed(GROUP_NAME).unwrap_or("").to_owned();
+        let locked = if is_board { Some(form.is(GROUP_LOCKED)) } else { None };
+        let lib_id = form.typed(GROUP_LIB_ID).unwrap_or("").to_owned();
+        let kept = form.group_props_kept_members();
+        let path = form.path.clone();
+        let opened_mark = form.push_pad_mark;
+        let (sheet, _) = self.picked()?;
+        if sheet.doc.path() != path {
+            return Err("Another document is open now. Close this and open it again".into());
+        }
+        {
+            let _turn = sheet.doc.turn()?;
+            if opened_mark.is_some_and(|m| m != sheet.doc.mark()) {
+                return Err("The document changed since this dialog opened. Close it and open it again".into());
+            }
+        }
+        let made = sheet.doc.edit_group_properties(&info.uuid, &name, locked, &lib_id, Some(&kept))?;
+        sheet.refresh()?;
+        // Reselect the edited group (`dialog_group_properties.cpp:121`), or clear if deleted.
+        sheet.tools.selection.clear();
+        if !kept.is_empty() {
+            if let Some(&gid) = made.first() {
+                let members = sheet.doc.group_leaves(&[gid]).unwrap_or_default();
+                if members.is_empty() {
+                    sheet.tools.selection.insert(gid);
+                } else {
+                    sheet.tools.selection.extend(members);
+                }
+            }
+        }
+        self.bulk = None;
+        self.sync();
+        self.message = Some(if kept.is_empty() {
+            "Removed all group members and deleted group".into()
+        } else if name.is_empty() {
+            "Updated group properties".into()
+        } else {
+            format!("Updated group '{name}'")
+        });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +441,64 @@ mod tests {
         assert!(f.swap_include_connected_pads());
         f.settle();
         assert!(f.outcome().unwrap().contains("and connected pads (R2:1)"));
+    }
+
+    #[test]
+    fn group_properties_form_hides_locked_on_schematic_and_tracks_members() {
+        let info = crate::engine::GroupPropertiesInfo {
+            uuid: "g1".into(),
+            name: "Power".into(),
+            locked: true,
+            lib_id: "Blocks:PSU".into(),
+            members: vec![
+                ("m1".into(), "footprint (m1)".into()),
+                ("m2".into(), "segment (m2)".into()),
+            ],
+        };
+        // PCB form includes Locked checkbox and all members initially ticked.
+        let mut pcb = blank(Kind::GroupProperties);
+        pcb.lay_out_group_props(&info, true);
+        pcb.group_props = Some((info.clone(), true));
+        assert!(pcb.fields.iter().any(|f| f.name == GROUP_LOCKED));
+        assert!(pcb.is(GROUP_LOCKED));
+        assert_eq!(pcb.group_props_kept_members(), vec!["m1", "m2"]);
+        pcb.settle();
+        assert!(pcb.outcome().unwrap().contains("Group Power, locked (2/2 members)"));
+
+        // Unchecking a member drops it from kept_members.
+        set(&mut pcb, "2. segment (m2)", "no");
+        assert_eq!(pcb.group_props_kept_members(), vec!["m1"]);
+        pcb.settle();
+        assert!(pcb.outcome().unwrap().contains("(1/2 members)"));
+
+        // Schematic form hides Locked checkbox (`dialog_group_properties.cpp:50`).
+        let mut sch = blank(Kind::GroupProperties);
+        sch.lay_out_group_props(&info, false);
+        sch.group_props = Some((info, false));
+        assert!(!sch.fields.iter().any(|f| f.name == GROUP_LOCKED));
+        sch.settle();
+        assert!(sch.outcome().unwrap().contains("Group Power (2/2 members)"));
+    }
+
+    #[test]
+    fn highlight_memory_matches_kicad_toggle_last_toggle_current_and_clear() {
+        let mut h = HighlightMemory::default();
+        // Highlight A, then B -> active=B, current=B, last=A.
+        assert_eq!(h.highlight_cursor(Some("A")), Some("A"));
+        assert_eq!(h.highlight_cursor(Some("B")), Some("B"));
+        // Toggle off (Alt+`) -> active=None, current=B, last=A.
+        assert_eq!(h.toggle_current(), None);
+        // Toggle Last twice -> A (swaps visible empty with last A), then None (swaps A with empty).
+        assert_eq!(h.toggle_last(), Some("A"));
+        assert_eq!(h.toggle_last(), None);
+        // Toggle Last again restores A; Toggle Current turns off and back on.
+        assert_eq!(h.toggle_last(), Some("A"));
+        assert_eq!(h.toggle_current(), None);
+        assert_eq!(h.toggle_current(), Some("A"));
+        // Highlight B then Clear (~) wipes both current and last.
+        assert_eq!(h.highlight_cursor(Some("B")), Some("B"));
+        h.clear();
+        assert_eq!(h.toggle_current(), None);
+        assert_eq!(h.toggle_last(), None);
     }
 }

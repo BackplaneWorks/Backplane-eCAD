@@ -100,6 +100,9 @@ pub enum Command {
     Measure,
     Dimension,
     Highlight,
+    ToggleNetHighlight,
+    ToggleLastNetHighlight,
+    ClearHighlight,
     Find,
     FindNext,
     FindPrevious,
@@ -341,6 +344,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "m") => Measure,
         (true, true, false, "h") if kind == Pcb => Dimension,
         (false, false, false, "`") => Highlight,
+        (false, false, true, "`") if kind == Pcb => ToggleNetHighlight,
+        (false, false, false, "~") | (false, true, false, "`") => ClearHighlight,
         // Shift is how some keyboards type it.
         (false, _, false, ";") => Comment,
         (true, false, false, "f") => Find,
