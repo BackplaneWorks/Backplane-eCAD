@@ -262,6 +262,18 @@ emit("no_outline_text.t3001", build_t3001(board_items=[
     make_text(10*MM, 22*MM, "REV A", int(1.5*MM), int(1.2*MM), 21),
 ]))
 
+# Case 10: TrueType outline fonts (regular, bold, italic, bold+italic, rotated, mirrored, right-aligned, missing fallback)
+emit("truetype_fonts.t3001", build_t3001(board_items=outline + [
+    make_text(5*MM, 24*MM, "DejaVu Regular", int(1.8*MM), int(1.2*MM), 21, weight=10, font="DejaVu Sans"),
+    make_text(5*MM, 20*MM, "DejaVu Bold", int(1.8*MM), int(1.2*MM), 21, weight=16, font="DejaVu Sans"),
+    make_text(5*MM, 16*MM, "DejaVu Italic", int(1.8*MM), int(1.2*MM), 21, weight=10, font="DejaVu Sans", props=[("ITALIC", "yes")]),
+    make_text(5*MM, 12*MM, "DejaVu BI", int(1.8*MM), int(1.2*MM), 21, weight=18, font="DejaVu Sans", props=[("ITALIC", "yes")]),
+    make_text(25*MM, 10*MM, "Rot90", int(1.5*MM), int(1.0*MM), 21, direction=90.0, weight=10, font="DejaVu Sans"),
+    make_text(30*MM, 10*MM, "MirBack", int(1.5*MM), int(1.0*MM), 7, weight=10, mirrored=1, font="DejaVu Sans"),
+    make_text(35*MM, 20*MM, "RightTTF", int(1.5*MM), int(1.0*MM), 21, weight=10, font="DejaVu Sans", props=[("TEXT_RIGHT_X", str(42*MM)), ("TEXT_RIGHT_Y", str(20*MM))]),
+    make_text(5*MM, 6*MM, "MissingFallback", int(1.5*MM), int(1.0*MM), 21, weight=10, font="NoSuchTargetFont"),
+]))
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:
     shutil.rmtree(T)

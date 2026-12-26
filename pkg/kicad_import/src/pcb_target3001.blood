@@ -448,7 +448,9 @@ struct T3001PcbBuilder {
     has_zones: bool = false
     has_pour_areas: bool = false
     has_poly_pours: bool = false
-    has_unsupported: bool = false
+    font: kicad_plot.Font
+    places: kicad_plot.FontPlaces
+    avg_widths: Map<u64, f64>
     aura_values: Map<i64, bool>
     no_aura_layers: Map<i64, bool>
     poly_edge_clrs: Map<i64, bool>
@@ -962,63 +964,101 @@ fn T3001PcbBuilder.add_shape(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: b
     }
 }
 
-fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, layer: i64, mut w: Words) {
+const T3001_AVG_WEIGHTS: [(str, i64); 27] = [
+    ("a", 64), ("b", 14), ("c", 27), ("d", 35), ("e", 100), ("f", 20), ("g", 14),
+    ("h", 42), ("i", 63), ("j", 3),  ("k", 6),  ("l", 35),  ("m", 20), ("n", 56),
+    ("o", 56), ("p", 17), ("q", 4),  ("r", 49), ("s", 56),  ("t", 71), ("u", 31),
+    ("v", 10), ("w", 18), ("x", 3),  ("y", 18), ("z", 2),   (" ", 166),
+]
+
+fn T3001PcbBuilder.apply_truetype(mut tb: T3001PcbBuilder, e: T3001PcbElem, mut w: Words) -> u64 needs { std.sys.Fs } {
+    let t = e.text
+    let name = t.font.trim().clone()
+    let key = lower(name)
+    if key.is_empty() || key == "target" || key == "din-iso-ansi" { return 0 }
+    let bold = t.weight.to_i64() * 35 >= 551
+    let italic = t3001_pcb_flag_prop(e.base, "ITALIC")
+    let face = tb.font.face_named(name, bold, italic, tb.places)
+    if face == 0 { return 0 }
+    let avg = if tb.avg_widths.lookup(face) is .Some(v) {
+        v
+    } else {
+        let total = 0.0
+        for item in T3001_AVG_WEIGHTS {
+            let adv = tb.font.face_advance(face, item.0, 1000000, 1000000, 0)
+            total += adv.to_f64() * item.1.to_f64()
+        }
+        let v = total / 1000.0 / 1000000.0
+        tb.avg_widths.insert(face, v)
+        v
+    }
+    let divisor = if key == "calibri" { 241.0 } else { 222.0 }
+    let em = 300.0 / divisor * t.height.to_f64()
+    let width = if avg > 0.0 { t.width.to_f64() / avg } else { t.width.to_f64() }
+    w.face = name
+    w.bold = bold
+    w.italic = italic
+    w.wide = std.num.max(1i64, t3001_round(width))
+    w.high = std.num.max(1i64, t3001_round(em / 1.4))
+    face
+}
+
+fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, layer: i64, mut w: Words) needs { std.sys.Fs } {
     let t = e.text
     let b = e.base
     w.layer = layer
-    let fname = lower(t.font.trim())
-    if !fname.is_empty() && fname != "target" && fname != "din-iso-ansi" {
-        tb.has_unsupported = true
-        return
-    }
-    let weight = if t.weight != 0 { t.weight.to_i64() } else { 10 }
-    let height = t.height.to_f64()
-    let width = t.width.to_f64()
-    let sx = width
-    let sy = height
-    let stroke_base = width
-    let cps = t3001_utf8_codepoints(w.text)
-    if fname == "din-iso-ansi" {
-        let scale = if height > width { height } else { width }
-        let pen = scale * weight.to_f64() * 0.01
-        sx = 0.68 * scale
-        sy = 0.9 * scale
-        stroke_base = scale
-        let din_c: Vec<f64> = []
-        let cur = 0.0
-        for cp in cps {
-            if cp == 32 { cur += 0.43 * scale; continue }
-            let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
-            din_c.push(cur + gw / 2.0)
-            cur += gw + 0.1 * scale + pen
-        }
-        let spans: Vec<(f64, f64)> = []
-        let xcur = 0.0
-        for cp in cps {
-            let gm = t3001_glyph_metrics(cp)
-            if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
-            xcur += gm.0
-        }
-        let h_m = t3001_glyph_metrics(72)
-        let stem = if h_m.1 { h_m.2 } else { 0.0 }
-        let (cross, norm) = (0.0f64, 0.0f64)
-        if din_c.len() > 1 && din_c.len() == spans.len() {
-            for i in 0..din_c.len() {
-                let c = (spans[i].0 + spans[i].1) / 2.0 - stem
-                cross += c * din_c[i]
-                norm += c * c
+    let face = tb.apply_truetype(e, mut w)
+    if face == 0 {
+        let fname = lower(t.font.trim())
+        let weight = if t.weight != 0 { t.weight.to_i64() } else { 10 }
+        let height = t.height.to_f64()
+        let width = t.width.to_f64()
+        let sx = width
+        let sy = height
+        let stroke_base = width
+        let cps = t3001_utf8_codepoints(w.text)
+        if fname == "din-iso-ansi" {
+            let scale = if height > width { height } else { width }
+            let pen = scale * weight.to_f64() * 0.01
+            sx = 0.68 * scale
+            sy = 0.9 * scale
+            stroke_base = scale
+            let din_c: Vec<f64> = []
+            let cur = 0.0
+            for cp in cps {
+                if cp == 32 { cur += 0.43 * scale; continue }
+                let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
+                din_c.push(cur + gw / 2.0)
+                cur += gw + 0.1 * scale + pen
             }
+            let spans: Vec<(f64, f64)> = []
+            let xcur = 0.0
+            for cp in cps {
+                let gm = t3001_glyph_metrics(cp)
+                if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
+                xcur += gm.0
+            }
+            let h_m = t3001_glyph_metrics(72)
+            let stem = if h_m.1 { h_m.2 } else { 0.0 }
+            let (cross, norm) = (0.0f64, 0.0f64)
+            if din_c.len() > 1 && din_c.len() == spans.len() {
+                for i in 0..din_c.len() {
+                    let c = (spans[i].0 + spans[i].1) / 2.0 - stem
+                    cross += c * din_c[i]
+                    norm += c * c
+                }
+            }
+            if cross > 0.0 && norm > 0.0 { sx = cross / norm }
+        } else {
+            let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
+            let total_adv = 0.0
+            for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
+            if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
         }
-        if cross > 0.0 && norm > 0.0 { sx = cross / norm }
-    } else {
-        let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
-        let total_adv = 0.0
-        for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
-        if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
+        w.wide = std.num.max(1i64, t3001_round(sx))
+        w.high = std.num.max(1i64, t3001_round(sy))
+        w.pen = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
     }
-    w.wide = std.num.max(1i64, t3001_round(sx))
-    w.high = std.num.max(1i64, t3001_round(sy))
-    w.pen = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
     w.angle = turned(t.direction)
     w.mirror = t.mirrored != 0
     w.down = 1
@@ -1029,19 +1069,33 @@ fn T3001PcbBuilder.configure_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, laye
         w.across = 1
     }
     // BaselineShift in nm (matching TARGET3001::FONTS::BaselineShift)
-    let h_m = t3001_glyph_metrics(72)
-    let off_x = t3001_round(w.pen.to_f64() / 1.52)
-    let off_y = w.high - t3001_round(w.pen.to_f64() * 0.052) - t3001_round(w.high.to_f64() * 1.17)
-    let shx = if w.across == 1 { 0i64 } else { -(t3001_round(h_m.2 * w.wide.to_f64()) + off_x) }
-    if w.mirror { shx = -shx }
-    let shy = -(off_y - t3001_round(h_m.4 * w.high.to_f64()))
+    let shx: i64 = 0
+    let shy: i64 = 0
+    if face != 0 {
+        let rings = tb.font.rings(kicad_plot.Label { text: "H", at: pt(0, 0), w: w.wide, h: w.high, hjust: -1, vjust: 1, bold: w.bold, italic: w.italic, face })
+        let has_ink = false
+        let max_y: i64 = 0
+        for ring in rings {
+            for p in ring.0 {
+                if !has_ink || p.y > max_y { max_y = p.y; has_ink = true }
+            }
+        }
+        if has_ink { shy = -max_y }
+    } else {
+        let h_m = t3001_glyph_metrics(72)
+        let off_x = t3001_round(w.pen.to_f64() / 1.52)
+        let off_y = w.high - t3001_round(w.pen.to_f64() * 0.052) - t3001_round(w.high.to_f64() * 1.17)
+        shx = if w.across == 1 { 0i64 } else { -(t3001_round(h_m.2 * w.wide.to_f64()) + off_x) }
+        if w.mirror { shx = -shx }
+        shy = -(off_y - t3001_round(h_m.4 * w.high.to_f64()))
+    }
     let rot_sh = kicad_plot.spin(kicad_plot.PF { x: shx.to_f64(), y: shy.to_f64() }, w.angle)
     w.at = pt(w.at.x + nearest(rot_sh.x), w.at.y + nearest(rot_sh.y))
     w.hidden = (b.flags & 1) != 0 || t.weight == 0
     w.free = false
 }
 
-fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, layer: i64) {
+fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, layer: i64) needs { std.sys.Fs } {
     let t = e.text
     if has_fp && t.function == 1 {
         fp.reference.text = t.text.clone()
@@ -1058,7 +1112,7 @@ fn T3001PcbBuilder.add_text(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
     if has_fp { fp.texts.push(move w) } else { tb.b.words.push(move w) }
 }
 
-fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, is_track: bool) {
+fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot, is_track: bool) needs { std.sys.Fs } {
     let b = e.base
     if tb.has_contour && b.layer.to_u64() == tb.contour_layer && b.flags == 0 && e.tag != T3001_TAG_TEXT {
         if (e.tag == T3001_TAG_LINE && e.line.clearance == 0)
@@ -1129,7 +1183,7 @@ fn T3001PcbBuilder.add_item(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bo
     }
 }
 
-fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     for comp in tb.p.components {
         if comp.tag != T3001_TAG_COMPONENT || comp.comp_pkg_items.is_empty() { continue }
         let pl = comp.comp_pkg_items[0]
@@ -1160,7 +1214,7 @@ fn T3001PcbBuilder.build_components(mut tb: T3001PcbBuilder) {
     }
 }
 
-fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     let dummy = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: 0.0, reference: hold_words("", F_SILK, pt(0, 0)), value: hold_words("", F_FAB, pt(0, 0)) }
     for sig in tb.p.signals {
         if sig.tag != T3001_TAG_SIGNAL { continue }
@@ -1208,7 +1262,7 @@ fn T3001PcbBuilder.build_signal_copper(mut tb: T3001PcbBuilder) {
     }
 }
 
-fn T3001PcbBuilder.build_free_items(mut tb: T3001PcbBuilder) {
+fn T3001PcbBuilder.build_free_items(mut tb: T3001PcbBuilder) needs { std.sys.Fs } {
     let dummy = Foot { lib: "", name: "", back: false, at: pt(0, 0), angle: 0.0, reference: hold_words("", F_SILK, pt(0, 0)), value: hold_words("", F_FAB, pt(0, 0)) }
     for item in tb.p.board_items {
         tb.add_item(item, false, mut dummy, false)
@@ -1233,7 +1287,7 @@ fn t3001_shift_drawn(mut d: Drawn, dx: i64, dy: i64) {
     for i in 0..d.rings.len() { t3001_shift_ring(mut d.rings[i], dx, dy) }
 }
 
-fn t3001_shift_board(mut b: Board) {
+fn t3001_shift_board(mut b: Board, mut font: kicad_plot.Font, places: kicad_plot.FontPlaces) needs { std.sys.Fs } {
     let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     // First try Edge.Cuts bounding box (board + footprint Edge.Cuts, matching GetBoardEdgesBoundingBox)
     for d in b.drawn {
@@ -1270,11 +1324,12 @@ fn t3001_shift_board(mut b: Board) {
             for d in f.drawn { r.drawing(d) }
             if f.pads.is_empty() && f.drawn.is_empty() { r.meet(f.at.x, f.at.y) }
         }
-        let font = kicad_plot.Font.new()
         for w in b.words {
             if w.hidden || w.text.is_empty() { continue }
             let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
-            let box = font.text_box(w.label(w.at), pen, true)
+            let lbl = w.label(w.at)
+            if !w.face.is_empty() { lbl.face = font.face_named(w.face, w.bold, w.italic, places) }
+            let box = font.text_box(lbl, pen, true)
             for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
                 let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
                 r.meet(q.x, q.y)
@@ -1441,7 +1496,7 @@ fn T3001PcbBuilder.build_known_footprints(mut tb: T3001PcbBuilder) {
     }
 }
 
-pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { Broken } {
+pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "", places: kicad_plot.FontPlaces = kicad_plot.FontPlaces {}) -> Board needs { std.sys.Fs } fails { Broken } {
     let proj = t3001_pcb_parse_project(path, move data)?
     let tb = T3001PcbBuilder {
         p: move proj,
@@ -1450,6 +1505,9 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
         copper_stack: [],
         net_by_sig: Map.new(),
         sig_clearances: Map.new(),
+        font: kicad_plot.Font.new(),
+        places: places.clone(),
+        avg_widths: Map.new(),
         aura_values: Map.new(),
         no_aura_layers: Map.new(),
         poly_edge_clrs: Map.new(),
@@ -1462,8 +1520,7 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
     tb.build_signal_copper()
     tb.build_free_items()
     tb.build_design_rules()
-    if tb.has_unsupported { fail broken("") }
-    t3001_shift_board(mut tb.b)
+    t3001_shift_board(mut tb.b, mut tb.font, tb.places)
     tb.build_known_footprints()
     move tb.b
 }

@@ -125,7 +125,7 @@ fn Font.face_limits(mut f: Font, face: u64, text: str, w: i64, h: i64) -> P {
 }
 
 /// How far a text moves the cursor in outline font `face`.
-fn Font.face_advance(mut f: Font, face: u64, text: str, w: i64, h: i64, lift: i64) -> i64 {
+pub fn Font.face_advance(mut f: Font, face: u64, text: str, w: i64, h: i64, lift: i64) -> i64 {
     let skip = FontRun.new(false)
     let end = f.uses[face - 1].font.run(text, P { x: 0, y: 0 }, sized_label(w, h), lift, mut skip) catch { e => {
         f.refuse(e, text)
