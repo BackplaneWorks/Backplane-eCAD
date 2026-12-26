@@ -8,6 +8,16 @@ priv fn markup_at(s: str, i: u64) -> bool {
     c == '~' || c == '_' || c == '^'
 }
 
+/// Whether a label with that name is one of a bus.
+pub fn is_bus_name(s: str) -> bool { parse_vector(s).is_some() || parse_group(s).is_some() }
+
+/// The nets of the bus with that name.
+pub fn bus_members(s: str) -> Vec<str> {
+    if parse_vector(s) is .Some(v) { return v.1 }
+    if parse_group(s) is .Some(v) { return v.1 }
+    []
+}
+
 /// `D[0..7]` as its prefix and members.
 priv fn parse_vector(s: str) -> Option<(str, Vec<str>)> {
     let prefix: Vec<u8> = []

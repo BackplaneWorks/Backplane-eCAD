@@ -30,7 +30,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         },
         "property" => if parent == "part" { "at show_name do_not_autoplace hide effects" } else { "at hide show_name do_not_autoplace effects" },
         "effects" => "hide font justify href",
-        "font" => "face size line_spacing thickness bold color italic",
+        "font" => "face size line_spacing thickness bold italic color",
         "stroke" => "width type color",
         "fill" => "type color",
         "arc" => "start mid end radius stroke start_shape end_shape fill uuid",

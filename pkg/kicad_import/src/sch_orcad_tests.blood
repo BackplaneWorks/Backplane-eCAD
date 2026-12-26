@@ -15,33 +15,13 @@ test "OrCAD wire nested record sizes and every truncated prefix" {
     let bytes = ora_test_wire()
     for n in 0..bytes.len() {
         let r = Reader { d: bytes[0..n].to_vec() }
-        let w = r.ora_wire(n,bytes) catch { _ => continue }
+        let w = r.ora_raw_wire([], n) catch { _ => continue }
         assert false
     }
     let r = Reader { d: bytes.clone() }
-    let w = r.ora_wire(bytes.len(),bytes)?
-    assert w.net == 7 && w.b.x == 20 && w.a.y == 10 && w.style == "default"
+    let w = r.ora_raw_wire([], bytes.len())?
+    assert w.id == 7 && w.x2 == 20 && w.y1 == 10 && w.line_style == 5
     assert r.left() == 0
-}
-
-test "OrCAD interrupted net has separate labels and a three-way junction" {
-    let sh = SchSheet { file:"", items:[] }
-    let names: Map<u64,str> = Map.new()
-    names.insert(1,"CLK")
-    let wires = [
-        OraWire { net:1, a:pt(0,0), b:pt(10,0) },
-        OraWire { net:1, a:pt(10,0), b:pt(20,0) },
-        OraWire { net:1, a:pt(10,0), b:pt(10,10) },
-        OraWire { net:1, a:pt(50,0), b:pt(60,0) },
-    ]
-    sh.ora_wiring(wires,names)?
-    let joints = 0u64
-    let labels = 0u64
-    for t in sh.items {
-        if t.is("junction") { joints += 1; assert t.value("at",0) == "2.54" }
-        if t.is("label") { labels += 1; assert t.arg(0) == "CLK" }
-    }
-    assert joints == 1 && labels == 2
 }
 
 test "OrCAD frame converts imperial paper and axis directions" {
@@ -76,7 +56,7 @@ test "OrCAD unsupported objects prevent a partial page result" {
     data[2] = (len >> 8).to_u8()
     let lib: Vec<u8> = []
     let sh = ora_page(data.clone(),"",lib)?
-    assert sh.items.len() == 2 && sh.items[1].is("wire")
+    assert sh.items.len() == 1
     for k in 0..7 {
         let bad = data.clone()
         bad[271+2*k] = 1
