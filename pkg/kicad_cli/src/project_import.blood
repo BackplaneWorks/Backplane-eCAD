@@ -815,7 +815,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         let sheets: Vec<kicad_cli.sch_import.ProjectSheet> = []
         if have_sch {
             if !sch_sheets.is_empty() {
-                if !epro_root_sch_name.is_empty() && sch_sheets.len() > 1 && sch_sheets[0].top && sch_sheets[0].name.is_empty() {
+                if !epro_root_sch_name.is_empty() && sch_sheets[0].top && sch_sheets[0].name.is_empty() {
                     let root = sch_sheets[0].clone()
                     root.name = epro_root_sch_name.clone()
                     if root.uuid.is_empty() { root.uuid = kicad_cli.upgrade.id_from("import-sheet\n$pro_leaf\n0") }
@@ -848,8 +848,29 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             p = apply_pro_settings(p, board_pro)
             p
         }
-        // An EasyEDA Pro archive names its own first sheet.
-        if !epro_root_sch_name.is_empty() { sch_look.places = [] }
+        // An EasyEDA Pro archive names its own first sheet; keep sheet-symbol UUIDs from `sch_look.places`.
+        if !epro_root_sch_name.is_empty() && !sch_look.places.is_empty() && !sch_sheets.is_empty() {
+            let root_id = sch_sheets[0].uuid.clone()
+            let updated: Vec<(str, str)> = []
+            let root_entry: Option<(str, str)> = .None
+            for (pid, pname) in sch_look.places {
+                if pid == root_id && pname.is_empty() {
+                    root_entry = .Some((pid.clone(), epro_root_sch_name.clone()))
+                } else {
+                    updated.push((pid.clone(), pname.clone()))
+                }
+            }
+            if root_entry is .Some(entry) {
+                if epro_root_last {
+                    updated.push(entry)
+                } else {
+                    let ordered: Vec<(str, str)> = [entry]
+                    for p in updated { ordered.push(p.clone()) }
+                    updated = move ordered
+                }
+            }
+            sch_look.places = move updated
+        }
         if have_sch { pro_txt = apply_look(pro_txt, sch_look) }
         kicad_cli.paths.save_bytes(pro_path, std.bytes.of_str(pro_txt)) catch { _ => {
             std.sys.Stdio.eprintln("Failed to write project file: $pro_path")
