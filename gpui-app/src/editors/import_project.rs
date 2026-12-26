@@ -106,27 +106,40 @@ fn altium_documents(project: &Path) -> Vec<PathBuf> {
     let tops = sheets.iter().zip(top).filter(|(_, top)| *top).map(|((p, _), _)| (*p).clone());
     found.iter().filter(|p| is(p, "pcbdoc")).cloned().chain(tops).collect()
 }
-/// The sheets of an Altium project, out of `listed`, that `files` need and that are not where their
-/// sheet symbols say. The import finds them when it gets them, too.
-fn altium_elsewhere(files: &[PathBuf], listed: &[PathBuf]) -> Vec<PathBuf> {
-    let (mut next, mut seen, mut found) = (files.iter().filter(|f| extension(f) == "schdoc").cloned().collect::<Vec<_>>(), vec![], vec![]);
+/// `files` after the other sheets that they need and that are not where their sheet symbols say. The
+/// import takes the first of that name. `listed` has what each Altium project lists: a sheet's own
+/// project counts before the other files.
+fn with_elsewhere(files: &[PathBuf], listed: &[Vec<PathBuf>]) -> Result<Vec<PathBuf>, String> {
+    let (mut next, mut seen, mut found, mut picked) = (files.iter().filter(|f| extension(f) == "schdoc").cloned().collect::<Vec<_>>(), vec![], vec![], vec![]);
+    let called = |f: &PathBuf, wanted: &str| name(f).to_lowercase() == wanted;
     while let Some(sheet) = next.pop() {
         let sheet = real(sheet);
         if seen.contains(&sheet) {
             continue;
         }
+        let own = listed.iter().filter(|all| all.iter().any(|f| real(f.clone()) == sheet)).collect::<Vec<_>>();
         for inside in altium_inside(&sheet) {
             match inside {
                 Ok(file) => next.push(file),
-                Err(wanted) => if let Some(file) = files.iter().chain(listed).find(|f| name(f).to_lowercase() == wanted) {
-                    if !files.contains(file) && !found.contains(file) { found.push(file.clone()) }
-                    next.push(file.clone());
+                Err(wanted) => {
+                    let file = own.iter().copied().flatten().chain(files).find(|f| called(f, &wanted)).cloned();
+                    found.extend(file.clone().filter(|f| !files.contains(f) && !found.contains(f)));
+                    next.extend(file.clone());
+                    picked.push((sheet.clone(), wanted, file));
                 }
             }
         }
         seen.push(sheet);
     }
-    found
+    found.extend(files.iter().cloned());
+    let mistaken = picked.iter().find_map(|(sheet, wanted, file)| Some((sheet, wanted, file, found.iter().find(|f| called(f, wanted)).filter(|f| Some(*f) != file.as_ref())?)));
+    match mistaken {
+        Some((sheet, wanted, file, other)) => {
+            let needs = file.as_ref().map_or(format!("{wanted}, which is not there,"), |f| f.display().to_string());
+            Err(format!("{} needs {needs} but would get {}. Import these projects one by one", name(sheet), other.display()))
+        }
+        None => Ok(found),
+    }
 }
 
 /// What a file turned out to be.
@@ -228,15 +241,20 @@ fn run(cli: &Path, args: Vec<OsString>, stop: &Stop) -> Result<(bool, String), S
     let out = output(&mut run, stop)?;
     Ok((out.status.success(), [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).join("\n")))
 }
-/// Whether `note` misses a sheet that the import of all files together finds.
-fn comes_along(note: &str, files: &[PathBuf], listed: &[PathBuf]) -> bool {
+/// Takes file `i` away, and with the last file of a project what that listed.
+fn drop_file(files: &mut Vec<PathBuf>, listed: &mut Vec<Vec<PathBuf>>, i: usize) {
+    files.remove(i);
+    listed.retain(|all| all.iter().any(|f| files.contains(f)));
+}
+/// Whether `note` misses a sheet that the import of `all` files together finds.
+fn comes_along(note: &str, all: &[PathBuf]) -> bool {
     let Some((file, _)) = note.strip_prefix("The file ").and_then(|n| n.split_once(" of sheet ")).filter(|_| note.contains(" was not found")) else { return false };
     let wanted = name(Path::new(&file.replace('\\', "/"))).to_lowercase();
-    let mut there = files.iter().chain(listed).filter(|f| extension(f) == "schdoc").map(|f| name(f).to_lowercase());
+    let mut there = all.iter().filter(|f| extension(f) == "schdoc").map(|f| name(f).to_lowercase());
     there.any(|f| f == wanted || f.strip_suffix(".schdoc") == Some(&wanted))
 }
 /// Imports each file to a place that goes away again, to see what is in it.
-fn look(cli: &Path, files: &[PathBuf], listed: &[PathBuf], job: &Job) -> Result<Look, String> {
+fn look(cli: &Path, files: &[PathBuf], all_files: &[PathBuf], job: &Job) -> Result<Look, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut all = Look::default();
     for (i, file) in files.iter().enumerate() {
@@ -261,7 +279,7 @@ fn look(cli: &Path, files: &[PathBuf], listed: &[PathBuf], job: &Job) -> Result<
     }
     let mut seen = std::collections::HashSet::new();
     // About places that are gone, or that the import of the whole project does better.
-    all.notes.retain(|n| !n.contains("Use 'kicad-cli import'") && !comes_along(n, files, listed) && seen.insert(n.clone()));
+    all.notes.retain(|n| !n.contains("Use 'kicad-cli import'") && !comes_along(n, all_files) && seen.insert(n.clone()));
     Ok(all)
 }
 /// Nothing that is there already is written into.
@@ -374,8 +392,8 @@ pub enum Event {
 
 pub struct ImportProject {
     files: Vec<PathBuf>,
-    /// What the Altium projects chosen list, for sheets that others name without their folder.
-    listed: Vec<PathBuf>,
+    /// What each Altium project chosen lists, for sheets that others name without their folder.
+    listed: Vec<Vec<PathBuf>>,
     file: TextBox,
     folder: TextBox,
     picked: Option<PathBuf>,
@@ -436,7 +454,7 @@ impl ImportProject {
         if self.field == Field::File { &mut self.file } else { &mut self.folder }
     }
     fn add(&mut self, files: Vec<PathBuf>) {
-        self.listed.extend(files.iter().filter(|f| extension(f) == "prjpcb").flat_map(|f| altium_listed(f)));
+        self.listed.extend(files.iter().filter(|f| extension(f) == "prjpcb").map(|f| altium_listed(f)));
         for file in files.iter().flat_map(|f| with_companions(f)) {
             if !self.files.contains(&file) { self.files.push(file) }
         }
@@ -490,16 +508,16 @@ impl ImportProject {
         let Some(job) = begin("Import Non-KiCad Project", cx) else { return };
         self.message = None;
         self.stop = Some(job.stop());
-        let (mut files, listed) = (self.files.clone(), self.listed.clone());
+        let (files, listed) = (self.files.clone(), self.listed.clone());
         let work = cx.background_executor().spawn(async move {
+            let all = with_elsewhere(&files, &listed)?;
             Ok::<_, String>(match agreed {
                 None => {
-                    let look = look(&cli, &files, &listed, &job)?;
+                    let look = look(&cli, &files, &all, &job)?;
                     Step::Look(look)
                 }
                 Some(l) => {
-                    files.extend(altium_elsewhere(&files, &listed));
-                    let (project, said) = import(&cli, &files, &l, &to, &job)?;
+                    let (project, said) = import(&cli, &all, &l, &to, &job)?;
                     Step::Done(project, said)
                 }
             })
@@ -636,7 +654,7 @@ impl ImportProject {
                 .child(div().flex_none().child(name(f)))
                 .child(div().flex_1().min_w_0().truncate().text_color(t.faint()).child(f.parent().unwrap_or(Path::new("")).display().to_string()))
                 .child(icon_button(("import-drop", i), Icon::Close, "Leave Out", "", false, &t).on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.busy() && i < this.files.len() { this.files.remove(i); this.message = None; cx.notify() }
+                    if !this.busy() && i < this.files.len() { drop_file(&mut this.files, &mut this.listed, i); this.message = None; cx.notify() }
                 })))
         };
         div().p_3().gap_2().flex().flex_col()
@@ -826,12 +844,34 @@ mod tests {
         write("Control/Other.SchDoc", "|RECORD=33|TEXT=shared.schdoc");
         std::fs::remove_file(dir.path().join("Control/Shared.SchDoc")).unwrap();
         let project = write("s.PrjPcb", "DocumentPath=Power\\Top.SchDoc\nDocumentPath=Power\\Shared.SchDoc\nDocumentPath=Control\\Other.SchDoc\n");
-        let (tops, listed) = (with_companions(&project), altium_listed(&project));
-        assert_eq!((names(&tops), names(&altium_elsewhere(&tops, &listed))), (vec!["Top.SchDoc".into(), "Other.SchDoc".into()], vec!["Shared.SchDoc".to_owned()]));
-        assert!(altium_elsewhere(&tops[..1], &listed).is_empty() && altium_elsewhere(&listed, &listed).is_empty());
+        let (tops, listed) = (with_companions(&project), vec![altium_listed(&project)]);
+        assert_eq!(names(&tops), ["Top.SchDoc", "Other.SchDoc"]);
+        let all = with_elsewhere(&tops, &listed).unwrap();
+        assert_eq!(names(&all), ["Shared.SchDoc", "Top.SchDoc", "Other.SchDoc"]);
+        assert_eq!(with_elsewhere(&tops[..1], &listed).unwrap(), tops[..1]);
+        assert_eq!(with_elsewhere(&listed[0], &listed).unwrap(), listed[0]);
         let missing = |file: &str| format!("The file {file} of sheet X was not found; the sheet is empty.");
-        assert!(comes_along(&missing("shared"), &tops, &listed) && comes_along(&missing("sub\\Shared.SchDoc"), &tops, &listed));
-        assert!(!comes_along(&missing("other2"), &tops, &listed) && !comes_along("Font shared was not found", &tops, &listed));
+        assert!(comes_along(&missing("shared"), &all) && comes_along(&missing("sub\\Shared.SchDoc"), &all));
+        assert!(!comes_along(&missing("other2"), &all) && !comes_along("Font shared was not found", &all));
+        // Another project with a sheet of that name: each sheet has its own project's, or it is refused.
+        std::fs::create_dir_all(dir.path().join("Two/sub")).unwrap();
+        write("Two/Main.SchDoc", "|RECORD=33|TEXT=Shared");
+        let theirs = write("Two/Shared.SchDoc", "");
+        write("Two/sub/Extra.SchDoc", "|RECORD=33|TEXT=Shared");
+        let two = write("Two/u.PrjPcb", "DocumentPath=Main.SchDoc\nDocumentPath=Shared.SchDoc\nDocumentPath=sub\\Extra.SchDoc\n");
+        let (mut files, mut lists) = ([tops.clone(), with_companions(&two)].concat(), vec![listed[0].clone(), altium_listed(&two)]);
+        let no = with_elsewhere(&files, &lists).unwrap_err();
+        assert!(no.contains(&*theirs.to_string_lossy()) && no.contains(&*listed[0][1].to_string_lossy()), "{no}");
+        // A sheet of neither project does not get what one of them needs.
+        std::fs::create_dir(dir.path().join("Loose")).unwrap();
+        let loose = [tops.clone(), vec![write("Loose/L.SchDoc", "|RECORD=33|TEXT=Shared")]].concat();
+        assert!(with_elsewhere(&loose, &listed).unwrap_err().contains("which is not there"));
+        assert_eq!(with_elsewhere(&loose[2..], &[]).unwrap(), loose[2..]);
+        drop_file(&mut files, &mut lists, 0);
+        assert_eq!((files.len(), lists.len()), (3, 2));
+        drop_file(&mut files, &mut lists, 0);
+        assert_eq!((names(&files), lists.len()), (vec!["Main.SchDoc".into(), "Extra.SchDoc".into()], 1));
+        assert_eq!(with_elsewhere(&files, &lists).unwrap()[0], theirs);
         // Of sheets that contain each other the first stays, also beside another top.
         write("x.SchDoc", "|RECORD=33|TEXT=y");
         write("y.SchDoc", "|RECORD=33|TEXT=x");
