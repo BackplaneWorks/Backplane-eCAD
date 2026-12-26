@@ -65,6 +65,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (6, keys::SET, true),
             (6, gerbers::OPEN, true),
             (6, show::SHOW, true),
+            (6, show::HIDE, true),
             (6, show::SELECT, true),
         ] {
             if wanted && !has(n, name) {
@@ -281,6 +282,7 @@ mod tests {
                 field(6, keys::SET.as_bytes()),
                 field(6, gerbers::OPEN.as_bytes()),
                 field(6, show::SHOW.as_bytes()),
+                field(6, show::HIDE.as_bytes()),
                 field(6, show::SELECT.as_bytes())
             ]
             .concat()

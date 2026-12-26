@@ -323,6 +323,76 @@ impl KicadBloodPane {
         best(mode).or_else(|| best(partner)).flatten()
     }
 
+    /// All open frames across this pane and its split peers.
+    fn all_frames(&mut self, cx: &mut Context<Self>) -> Vec<Frame> {
+        let mut all = self.frames(cx);
+        for peer in self.other_panes() {
+            all.extend(peer.update(cx, |p, cx| p.frames(cx)));
+        }
+        all
+    }
+
+    fn hide_local(&mut self, kind: u64, cx: &mut Context<Self>) -> bool {
+        let Some(mode) = page(kind) else { return false };
+        if kind == 8 {
+            if (!self.spice_sim.is_open && !self.spice_sim_hidden) || self.schematic_root_path().is_none() {
+                return false;
+            }
+            self.spice_sim.is_open = false;
+            self.spice_sim_hidden = true;
+            cx.notify();
+            return true;
+        }
+        let open = match mode {
+            EditorMode::Pcb | EditorMode::Schematic => self.sheets.contains_key(&mode),
+            EditorMode::Symbol | EditorMode::Footprint => self.libraries.contains_key(&mode),
+            EditorMode::Viewer3D => {
+                (self.mode() == EditorMode::Viewer3D || self.viewer.is_some())
+                    && self.sheets.contains_key(&EditorMode::Pcb)
+            }
+            EditorMode::Project => false,
+        };
+        if !open {
+            return false;
+        }
+        if self.mode() == mode {
+            let target = if mode == EditorMode::Viewer3D { EditorMode::Pcb } else { EditorMode::Project };
+            self.keep_focus = true;
+            self.enter(target, cx);
+            self.keep_focus = false;
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn route_hide(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0);
+        if kind == 7 {
+            let Some((view, shown)) = self.group.gerbview() else {
+                return refuse(request, (3, "no such frame".into()));
+            };
+            if shown {
+                self.group.park_gerbview(view.clone(), cx);
+                self.group.take(view.entity_id(), cx);
+            }
+            let frames = self.all_frames(cx);
+            return request.reply_ok(json!({"status": 0, "frames": frames}));
+        }
+        if page(kind).is_none() {
+            return refuse(request, (3, "no such frame".into()));
+        }
+        let mut found = self.hide_local(kind, cx);
+        for peer in self.other_panes() {
+            found |= peer.update(cx, |p, cx| p.hide_local(kind, cx));
+        }
+        if !found {
+            return refuse(request, (3, "no such frame".into()));
+        }
+        let frames = self.all_frames(cx);
+        request.reply_ok(json!({"status": 0, "frames": frames}));
+    }
+
     pub(super) fn route_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let words = |key: &str| params[key].as_str().unwrap_or_default().to_owned();
@@ -389,6 +459,9 @@ impl KicadBloodPane {
         // Coming up takes the keyboard, which may be with the host.
         self.keep_focus = !asked.focus && !self.focus.contains_focused(window, cx);
         self.spice_sim.is_open &= asked.kind == 8;
+        if asked.kind == 8 {
+            self.spice_sim_hidden = false;
+        }
         if self.group.main.entity_id() == self.id() && !self.group.shows(self.id()) {
             let (group, at) = (self.group.clone(), self.group.active.get());
             window.defer(cx, move |_, cx| group.put(at, false, Leaf::Main, cx));

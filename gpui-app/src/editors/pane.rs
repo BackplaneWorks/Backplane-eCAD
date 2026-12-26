@@ -1156,6 +1156,8 @@ pub struct KicadBloodPane {
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
+    /// True after `HideFrame(FK_SIMULATOR)` so the simulator stays listed as hidden until shown again.
+    spice_sim_hidden: bool,
     spice_run_seq: u64,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
@@ -1456,6 +1458,7 @@ impl KicadBloodPane {
             bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
+            spice_sim_hidden: false,
             spice_run_seq: 0,
             options,
         };
@@ -4786,6 +4789,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
             return self.route_show(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.hide") {
+            return self.route_hide(request, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "items.select") {
             return self.route_select(request, window, cx);

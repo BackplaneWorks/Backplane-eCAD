@@ -4,6 +4,7 @@ use super::*;
 use std::time::Duration;
 
 pub(super) const SHOW: &str = "kiapi.backplane.embed.ShowFrame";
+pub(super) const HIDE: &str = "kiapi.backplane.embed.HideFrame";
 pub(super) const SELECT: &str = "kiapi.backplane.embed.SelectItems";
 
 fn words(data: &[u8]) -> Option<String> {
@@ -38,6 +39,16 @@ fn show(raw: &[u8]) -> Option<Value> {
         _ => {}
     })?;
     Some(json!({"kind": kind, "document": document?, "item": item?, "focus": focus, "prewarm": prewarm}))
+}
+
+fn hide(raw: &[u8]) -> Option<Value> {
+    let (mut kind, mut window) = (0, 0);
+    plan::fields(raw, |key, value, _| match key {
+        8 => kind = value,
+        16 => window = value,
+        _ => {}
+    })?;
+    Some(json!({"kind": kind, "window": window}))
 }
 
 fn select(raw: &[u8]) -> Option<Value> {
@@ -83,18 +94,27 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
         return probe;
     }
     let raw = part(request, 2).and_then(|any| part(any, 2)).unwrap_or_default();
-    let showing = kind(request) == Some(SHOW);
-    let Some(params) = (if showing { show(raw) } else { select(raw) }) else {
-        return action::refusal(&probe, 3, if showing { "Malformed ShowFrame" } else { "Malformed SelectItems" });
+    let req_kind = kind(request);
+    let showing = req_kind == Some(SHOW);
+    let hiding = req_kind == Some(HIDE);
+    let Some(params) = (if showing { show(raw) } else if hiding { hide(raw) } else { select(raw) }) else {
+        return action::refusal(
+            &probe,
+            3,
+            if showing { "Malformed ShowFrame" } else if hiding { "Malformed HideFrame" } else { "Malformed SelectItems" },
+        );
     };
     if showing && !matches!(params["kind"].as_u64(), Some(1..=5 | 7 | 8)) {
         return action::refusal(&probe, 3, "ShowFrame needs one of FK_PCB, FK_SCH, FK_SYMBOL_EDITOR, FK_FOOTPRINT_EDITOR, FK_PCB_3D, FK_GERBVIEW, FK_SIMULATOR or FK_EM_SIMULATOR");
     }
-    if !showing && !matches!(params["kind"].as_u64(), Some(1 | 2)) {
+    if hiding && params["window"].as_u64().unwrap_or(0) != 0 {
+        return action::refusal(&probe, 3, "no such frame");
+    }
+    if !showing && !hiding && !matches!(params["kind"].as_u64(), Some(1 | 2)) {
         return action::refusal(&probe, 5, "SelectItems is for FK_PCB and FK_SCH");
     }
     // The file of an editor that was not open yet may be large.
-    let cmd = if showing { "frame.show" } else { "items.select" };
+    let cmd = if showing { "frame.show" } else if hiding { "frame.hide" } else { "items.select" };
     let answer = match client.call_with(IpcCommand::Raw { cmd: cmd.into(), params }, IpcContext::default(), Duration::from_secs(65)) {
         Ok(answer) => answer,
         Err(why) => return action::refusal(&probe, 9, &why),
@@ -108,6 +128,17 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
             // All frames, which are field 1 of `GetFramesResponse`.
             _ = plan::fields(&client.events().frames(), |key, _, data| if key == 10 { body.extend(field(2, data)) });
             plan::response(&probe, "kiapi.backplane.embed.ShowFrameResponse", &body)
+        }
+        Some(0) if hiding => {
+            let mut body = Vec::new();
+            if let Some(frames) = answer["frames"].as_array() {
+                for raw_frame in frames {
+                    if let Ok(frame) = serde_json::from_value::<events::Frame>(raw_frame.clone()) {
+                        body.extend(field(1, &frame.encode()));
+                    }
+                }
+            }
+            plan::response(&probe, "kiapi.backplane.embed.HideFrameResponse", &body)
         }
         Some(0) => {
             let lost = listed(&answer, "ids_not_found").flat_map(|id| field(4, &field(1, id.as_bytes())));
@@ -162,17 +193,32 @@ mod tests {
         let status = |reply: &[u8]| part(reply, 2).unwrap()[1];
         let denied = field(2, &[8, 6]);
         assert_eq!(serve(&ask(SHOW, &[8, 1]), denied.clone(), &client), denied);
-        for (name, data, code) in [(SHOW, &[8, 6][..], 3), (SHOW, &[], 3), (SHOW, &[8], 3), (SELECT, &[8, 3], 5), (SELECT, &[8], 3)] {
+        for (name, data, code) in [
+            (SHOW, &[8, 6][..], 3),
+            (SHOW, &[], 3),
+            (SHOW, &[8], 3),
+            (HIDE, &[8], 3),
+            (HIDE, &[8, 7, 16, 42], 3),
+            (SELECT, &[8, 3], 5),
+            (SELECT, &[8], 3),
+        ] {
             assert_eq!(status(&serve(&ask(name, data), probe.clone(), &client)), code);
         }
         let frame = events::Frame { kind: 5, document: "/a.kicad_pcb".into(), title: "a".into(), modified: false, shown: true, ..Default::default() };
+        let hidden = events::Frame { kind: 7, document: "/a.gbr".into(), title: "a.gbr — Gerber Viewer".into(), modified: false, shown: false, files: vec!["/a.gbr".into()] };
         let sent = frame.clone();
+        let sent_hidden = hidden.clone();
         let worker = std::thread::spawn(move || {
             let reply = serve(&ask(SHOW, &[8, 5]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
             assert!(part(any, 1).unwrap().ends_with(b"embed.ShowFrameResponse"));
             assert_eq!(part(part(any, 2).unwrap(), 1).unwrap(), sent.encode());
             assert_eq!(status(&serve(&ask(SHOW, &[8, 1]), probe.clone(), &client)), 7);
+            let reply = serve(&ask(HIDE, &[8, 7]), probe.clone(), &client);
+            let any = part(&reply, 3).unwrap();
+            assert!(part(any, 1).unwrap().ends_with(b"embed.HideFrameResponse"));
+            assert_eq!(part(part(any, 2).unwrap(), 1).unwrap(), sent_hidden.encode());
+            assert_eq!(status(&serve(&ask(HIDE, &[8, 0]), probe.clone(), &client)), 3);
             let reply = serve(&ask(SELECT, &[8, 2]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
             assert!(part(any, 1).unwrap().ends_with(b"embed.SelectItemsResponse"));
@@ -182,6 +228,8 @@ mod tests {
         for (name, reply) in [
             ("frame.show", json!({"status": 0, "frame": frame})),
             ("frame.show", json!({"status": 7, "error": "busy"})),
+            ("frame.hide", json!({"status": 0, "frames": [hidden]})),
+            ("frame.hide", json!({"status": 3, "error": "no such frame"})),
             ("items.select", json!({"status": 0, "kind": 2, "found": {"references": ["R1"], "pins": ["U1.2"]}, "not_found": {"nets": ["X"]}, "ids_not_found": ["id"]})),
         ] {
             rx.recv_timeout(Duration::from_secs(3)).unwrap();

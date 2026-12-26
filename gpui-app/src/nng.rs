@@ -117,7 +117,7 @@ pub fn converse(
         let set_chrome = kind(&request) == Some(chrome::SET);
         let open_gerbers = kind(&request) == Some(gerbers::OPEN);
         let field_sim = ems::ours(&request);
-        let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::SELECT));
+        let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::HIDE | show::SELECT));
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL | keys::SET));
         let probe =
             (review_cmd.is_some() || select || run || comment || reload || check || get_markers || set_theme || set_chrome || open_gerbers || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
