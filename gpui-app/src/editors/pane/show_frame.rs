@@ -498,12 +498,35 @@ impl KicadBloodPane {
         out
     }
 
+    fn all_pane_roots(&self, cx: &App) -> Vec<(u64, std::collections::HashSet<PathBuf>)> {
+        let canon_of = |p: &Path| {
+            crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+        };
+        let roots_of = |p: &Self| {
+            let mut set = std::collections::HashSet::new();
+            if let Some(r) = p.schematic_root_path() {
+                set.insert(canon_of(&r));
+            }
+            for tree in p.hierarchy.trees() {
+                set.insert(canon_of(&tree.root_file));
+            }
+            set
+        };
+        let mut out = vec![(self.events.pane_id(), roots_of(self))];
+        for peer in self.other_panes() {
+            let p = peer.read(cx);
+            out.push((p.events.pane_id(), roots_of(p)));
+        }
+        out
+    }
+
     fn close_local(
         &mut self,
         kind: u64,
         mode_code: u64,
         tx_targets: &[(EditorMode, u64, PathBuf)],
         all_open_paths: &std::collections::HashSet<PathBuf>,
+        all_pane_roots: &[(u64, std::collections::HashSet<PathBuf>)],
         engine_docs: &crate::engine::agents::EngineDocs,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -707,6 +730,26 @@ impl KicadBloodPane {
                 }
             }
         }
+        // For `Close(2, CM_DISCARD)` with known lazy engine edits, discard non-retained roots'
+        // lazy children BEFORE dropping tabs so a busy/unsupported engine leaves the frame open.
+        if mode == EditorMode::Schematic && mode_code == 2 && !engine_only_modified.is_empty() {
+            let my_id = self.events.pane_id();
+            for root in &closing_roots {
+                let canon = crate::engine::agents::canonical_path(root)
+                    .unwrap_or_else(|_| root.clone());
+                let retained_elsewhere = all_pane_roots
+                    .iter()
+                    .any(|(pid, roots)| *pid != my_id && roots.contains(&canon));
+                if !retained_elsewhere
+                    && let Err(why) = crate::engine::agents::discard_lazy_children(root)
+                {
+                    return Some(Err((
+                        3,
+                        format!("KiCad did not close (a save failed or a frame is busy): {why}"),
+                    )));
+                }
+            }
+        }
         // Capture pre-close FrameInfo encodings (including fields 14–16) before dropping tabs.
         let modified_raw: Vec<Vec<u8>> = modified_frames
             .iter()
@@ -724,11 +767,6 @@ impl KicadBloodPane {
             for (_, mut s) in self.parked_schematics.drain() {
                 s.doc.withdraw();
                 cx.background_executor().spawn(async move { drop(s.doc) }).detach();
-            }
-            if mode_code == 2 {
-                for root in &closing_roots {
-                    let _ = crate::engine::agents::discard_lazy_children(root);
-                }
             }
         }
         if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
@@ -1026,29 +1064,30 @@ impl KicadBloodPane {
                 );
             }
         };
-        // Snapshot open transaction targets and open schematic paths across all panes before
-        // entering any peer.update() to avoid reentrant GPUI leases.
+        // Snapshot open transaction targets, open schematic paths, and per-pane roots across all
+        // panes before entering any peer.update() to avoid reentrant GPUI leases.
         let tx_targets = self.transaction_targets(cx);
         let all_open_paths = self.all_open_schematic_paths(cx);
+        let all_pane_roots = self.all_pane_roots(cx);
         // Close the first matching registration in `GetFrames` order.
         let mut outcome: Option<Result<Vec<Vec<u8>>, Refused>> = None;
         if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
             if self.events.pane_id() == first_pane {
-                outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx);
+                outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &all_pane_roots, &engine_docs, window, cx);
             } else if let Some(peer) = self
                 .other_panes()
                 .into_iter()
                 .find(|p| p.read(cx).events.pane_id() == first_pane)
             {
-                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx));
+                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &all_pane_roots, &engine_docs, window, cx));
             }
         }
         if outcome.is_none() {
-            outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx);
+            outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &all_pane_roots, &engine_docs, window, cx);
         }
         if outcome.is_none() {
             for peer in self.other_panes() {
-                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx)) {
+                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &all_pane_roots, &engine_docs, window, cx)) {
                     outcome = Some(res);
                     break;
                 }

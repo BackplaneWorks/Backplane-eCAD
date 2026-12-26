@@ -421,8 +421,10 @@ test "detach drops orphaned lazy child sheets while keeping shared children owne
         assert(commit(mut s.docs[2], "agent-1", "label", [edit(s.docs[2], lid, .Some(label))], base, 1).status == "OK")
         assert(modified(s.docs[2]))
 
-        // Plain detach + reattach (e.g. root watcher reload) keeps dirty lazy child intact.
+        // Plain detach + reattach (e.g. root watcher reload) keeps dirty lazy child intact,
+        // and discarding an unrelated root C while A is mid-reload does NOT touch A's child.
         assert(detach(mut s, id_a))
+        discard_lazy(mut s, "/proj/unrelated_c.kicad_sch")
         assert(s.docs.len() == 2)
         assert(s.docs[1].path == shared && modified(s.docs[1]))
         let sa2 = kicad_doc.open_owned(a_src.clone()) catch { _ => { assert(false); return } }
