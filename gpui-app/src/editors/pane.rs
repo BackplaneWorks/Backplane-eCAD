@@ -4,6 +4,7 @@ use super::align::{self, AlignOp};
 use super::board_setup::{self, BoardSetup};
 use super::keymap::{self, Command, Kind};
 use super::library::{LibDoc, LibraryEditor, LibraryEvent};
+use super::import_project::{self, ImportProject};
 use super::older_version::{self, OlderVersion};
 use super::project::{self, ProjectManager};
 use super::rotation::Pressed;
@@ -1116,6 +1117,8 @@ pub struct KicadBloodPane {
     printing: Option<print::Printing>,
     /// The window for a copy for an older KiCad.
     older: Option<Entity<OlderVersion>>,
+    /// The window for the files of another program.
+    importing: Option<Entity<ImportProject>>,
     print_choice: print::Choice,
     /// The pages of the last preview, which its viewer may still read.
     print_preview: Option<tempfile::TempDir>,
@@ -1304,6 +1307,7 @@ impl KicadBloodPane {
         let project = cx.new(ProjectManager::new);
         cx.subscribe(&project, |this, _, open: &project::Open, cx| this.open(open.0.clone(), None, cx)).detach();
         cx.subscribe(&project, |this, _, _: &project::Typing, cx| this.enter(EditorMode::Project, cx)).detach();
+        cx.subscribe(&project, |this, _, _: &project::ImportForeign, cx| this.open_import_project(cx)).detach();
         cx.subscribe(&project, |this, _, _: &project::ExportOlder, cx| {
             let opened = this.open_older(cx);
             this.say(opened);
@@ -1408,6 +1412,7 @@ impl KicadBloodPane {
             assign: None,
             printing: None,
             older: None,
+            importing: None,
             print_choice: Default::default(),
             print_preview: None,
             statistics: None,
@@ -3794,6 +3799,7 @@ impl KicadBloodPane {
                         cx.notify();
                         return;
                     }
+                    Some(Entry::ImportForeign) => return self.open_import_project(cx),
                     Some(Entry::OlderVersion) => {
                         let opened = self.open_older(cx);
                         self.say(opened);
@@ -4283,6 +4289,7 @@ impl KicadBloodPane {
             || self.assign.is_some()
             || self.printing.is_some()
             || self.older.is_some()
+            || self.importing.is_some()
             || self.statistics.is_some()
             || self.update_pcb_dialog.is_open
             || self.back_annotation.is_some()
@@ -4829,6 +4836,7 @@ enum Entry {
     Fields,
     Assign,
     OlderVersion,
+    ImportForeign,
     Calculator,
     /// The field simulator, of the whole board or of what is chosen.
     EmSimulator { chosen: bool },
@@ -4860,6 +4868,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
         "file.export_older" => return Some(OlderVersion),
+        "file.import_foreign" => return Some(ImportForeign),
         "tools.em_simulator" => return Some(EmSimulator { chosen: false }),
         "tools.em_simulate_selected" => return Some(EmSimulator { chosen: true }),
         "tools.board_statistics" => return Some(Statistics),
@@ -5432,6 +5441,9 @@ impl KicadBloodPane {
         if let Some(older) = self.older.as_ref().map(|o| o.focus_handle(cx)).filter(|o| !o.contains_focused(window, cx)) {
             older.focus(window);
         }
+        if let Some(form) = self.importing.as_ref().map(|f| f.focus_handle(cx)).filter(|f| !f.contains_focused(window, cx)) {
+            form.focus(window);
+        }
         if !overlay && std::mem::take(&mut self.refocus) {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
@@ -5798,6 +5810,7 @@ impl KicadBloodPane {
             })
             .when_some(self.fields.as_ref(), |d, table| d.child(symbol_fields::render(table, theme, cx)))
             .children(self.older.clone())
+            .children(self.importing.clone())
             .when_some(self.printing.as_ref(), |d, p| d.child(print::render(p, &self.print_choice, theme, cx)))
             .when_some(self.statistics.as_ref(), |d, s| d.child(statistics::render(s, self.count_options, mils, theme, cx)))
             .when_some(self.assign.as_ref(), |d, a| d.child(symbol_fields::assign_view::render(a, theme, cx)))
@@ -5817,6 +5830,23 @@ impl KicadBloodPane {
 }
 
 impl KicadBloodPane {
+    /// The files of another program become a new project, which opens here.
+    fn open_import_project(&mut self, cx: &mut Context<Self>) {
+        let (me, theme) = (self.me.clone(), self.theme);
+        let begin = std::rc::Rc::new(move |title: &str, cx: &mut App| me.update(cx, |p, _| p.events.job(None, title, true)).ok());
+        let view = cx.new(|cx| ImportProject::new(theme, begin, cx));
+        cx.subscribe(&view, |this, _, event: &import_project::Event, cx| {
+            this.importing = None;
+            this.refocus = true;
+            if let import_project::Event::Open(project) = event {
+                this.open(project.clone(), None, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.importing = Some(view);
+        cx.notify();
+    }
     /// A copy of what is shown here, for people with an older KiCad.
     fn open_older(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         use older_version::What;
@@ -6123,6 +6153,9 @@ impl KicadBloodPane {
         }
         if let Some(older) = &self.older {
             older.update(cx, |o, cx| o.set_theme(theme, cx));
+        }
+        if let Some(form) = &self.importing {
+            form.update(cx, |f, cx| f.set_theme(theme, cx));
         }
         if self.group.main.entity_id() == self.id() {
             self.group.guests().iter().for_each(|g| g.set_theme(theme, cx));
