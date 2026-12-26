@@ -449,11 +449,11 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let scene = self.scene;
+        let item_bounds = visible_item_bounds(self.scene);
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some([x0, y0, x1, y1]) = scene.bounds_of(&[leaf]) else { continue };
+                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -477,11 +477,11 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let scene = self.scene;
+        let item_bounds = visible_item_bounds(self.scene);
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
-                let Some([x0, y0, x1, y1]) = scene.bounds_of(&[leaf]) else { continue };
+                let Some(&[x0, y0, x1, y1]) = item_bounds.get(&leaf) else { continue };
                 let pad = 0.25 * (depth as f64);
                 let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
                 merged = Some(merged.map_or(b, |m| shared::union(m, b)));
@@ -522,6 +522,21 @@ impl Picker for Pick<'_> {
         let found = self.doc.connects(at);
         self.ok(found)
     }
+}
+
+/// Precompute per-item visible bounding boxes in a single O(S) pass over `scene.items()`.
+fn visible_item_bounds(scene: &Scene) -> HashMap<u64, Rect> {
+    let mut out: HashMap<u64, Rect> = HashMap::new();
+    for (i, item) in scene.items().iter().enumerate() {
+        if !scene.shows(i) {
+            continue;
+        }
+        let b = item.bounds();
+        out.entry(item.id)
+            .and_modify(|cur| *cur = shared::union(*cur, b))
+            .or_insert(b);
+    }
+    out
 }
 
 /// Ids whose combined visible outline lies in `area`, or overlaps it when `touching`.
