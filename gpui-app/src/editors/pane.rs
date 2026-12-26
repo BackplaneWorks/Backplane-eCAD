@@ -1079,8 +1079,6 @@ pub struct KicadBloodPane {
     fill_job: Option<Job>,
     /// DRC or ERC is running on another thread.
     checking: bool,
-    /// Last pointer, wheel, or keyboard activity on this pane's canvas (for `RunChecks.min_canvas_idle_ms`).
-    last_canvas_input: Option<Instant>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1097,6 +1095,8 @@ pub struct KicadBloodPane {
     /// Counts what was asked to be read: one file can be asked for twice.
     load_seq: u64,
     panning: Option<Point<Pixels>>,
+    /// True while a left mouse press started on this pane's canvas (guards `on_mouse_up_out`).
+    canvas_down: bool,
     painted: bool,
     /// When the document now on its way to the screen was asked for, and its read time in ms.
     /// When a document still to be shown was asked for, its read time, and whether that was launch.
@@ -1394,7 +1394,6 @@ impl KicadBloodPane {
             filling: false,
             fill_job: None,
             checking: false,
-            last_canvas_input: None,
             expiring: false,
             behind: false,
             reviewed: None,
@@ -1405,6 +1404,7 @@ impl KicadBloodPane {
             loading: None,
             load_seq: 0,
             panning: None,
+            canvas_down: false,
             painted: false,
             opening: None,
             launching: false,
@@ -2739,14 +2739,13 @@ impl KicadBloodPane {
             return request.reply_ok(json!({"status": 7, "error": "a dialog or prompt is open"}));
         }
         if min_canvas_idle_ms > 0 {
-            let mut inputs = vec![self.last_canvas_input];
+            let inputs = self.events.active_inputs();
             let mut sch_busy = self
                 .sheets
                 .get(&EditorMode::Schematic)
                 .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
             for peer in self.other_panes() {
                 let p = peer.read(cx);
-                inputs.push(p.last_canvas_input);
                 if p.sheets
                     .get(&EditorMode::Schematic)
                     .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
@@ -3420,8 +3419,6 @@ impl KicadBloodPane {
     }
 
     fn note_canvas_input(&mut self) {
-        let now = Instant::now();
-        self.last_canvas_input = Some(now);
         let kind = match self.mode() {
             EditorMode::Pcb => Some(1u8),
             EditorMode::Schematic => Some(2u8),
@@ -3431,7 +3428,7 @@ impl KicadBloodPane {
             _ => None,
         };
         if let Some(kind) = kind {
-            self.events.canvas_input(kind, now);
+            self.events.canvas_input(kind, Instant::now());
         }
     }
 
@@ -4351,6 +4348,7 @@ impl KicadBloodPane {
             self.panning = Some(e.position);
             return;
         }
+        self.canvas_down = true;
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
@@ -4441,6 +4439,7 @@ impl KicadBloodPane {
         tools.start = if idle { pick.start_at(raw, at) } else { None };
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.canvas_down = false;
         self.note_canvas_input();
         if self.drop_plan() {
             self.sync();
@@ -4459,6 +4458,20 @@ impl KicadBloodPane {
         self.say_pins();
         self.sync();
         cx.notify();
+    }
+    fn mouse_up_out(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.canvas_down {
+            self.mouse_up(e, window, cx);
+        }
+    }
+    fn pan_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.panning = None;
+        self.note_canvas_input();
+    }
+    fn pan_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if self.panning.take().is_some() {
+            self.note_canvas_input();
+        }
     }
     /// The angle of what is turned by hand, beside it. A click marks it to type another.
     fn angle_field(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -5824,7 +5837,11 @@ impl KicadBloodPane {
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
                 .on_mouse_move(cx.listener(Self::mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up_out))
+                .on_mouse_up(MouseButton::Middle, cx.listener(Self::pan_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::pan_up))
+                .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::pan_up_out))
+                .on_mouse_up_out(MouseButton::Right, cx.listener(Self::pan_up_out))
                 .on_scroll_wheel(cx.listener(Self::scroll));
         }
         if !overlay {

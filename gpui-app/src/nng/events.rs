@@ -141,11 +141,35 @@ pub(super) struct State {
 }
 
 impl State {
+    fn encode_frame(&self, pane: Option<u64>, f: &Frame, now: Instant) -> Vec<u8> {
+        let pane = pane.or_else(|| {
+            self.frames
+                .iter()
+                .find(|(_, open)| open.kind == f.kind && (f.document.is_empty() || open.document == f.document))
+                .map(|(p, _)| *p)
+        });
+        let mut bytes = f.encode();
+        let ago = pane
+            .and_then(|p| self.frame_input.get(&(p, f.kind)))
+            .map_or(u64::MAX, |at| now.saturating_duration_since(*at).as_millis() as u64);
+        bytes.extend(count(14, ago));
+        if let Some(act) = pane.and_then(|p| self.tools.get(&(p, f.kind))) {
+            bytes.extend(count(15, u64::from(act.tool_busy)));
+            bytes.extend(text(16, &act.tool_name));
+        }
+        bytes
+    }
     /// `more` holds the fields that only this kind of event has.
     pub(super) fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
+        self.push_for_at(None, kind, frame, detail, more, Instant::now());
+    }
+    fn push_for(&mut self, pane: Option<u64>, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
+        self.push_for_at(pane, kind, frame, detail, more, Instant::now());
+    }
+    fn push_for_at(&mut self, pane: Option<u64>, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8], now: Instant) {
         self.last += 1;
         let mut event = [count(1, self.last), count(2, kind as u64)].concat();
-        event.extend(frame.map(|f| field(3, &f.encode())).unwrap_or_default());
+        event.extend(frame.map(|f| field(3, &self.encode_frame(pane, f, now))).unwrap_or_default());
         event.extend(text(4, detail));
         event.extend(more);
         self.events.push_back((self.last, event));
@@ -219,19 +243,7 @@ impl Queue {
         let mut out: Vec<u8> = state
             .frames
             .iter()
-            .flat_map(|(pane, f)| {
-                let mut bytes = f.encode();
-                let ago = state
-                    .frame_input
-                    .get(&(*pane, f.kind))
-                    .map_or(u64::MAX, |at| now.saturating_duration_since(*at).as_millis() as u64);
-                bytes.extend(count(14, ago));
-                if let Some(act) = state.tools.get(&(*pane, f.kind)) {
-                    bytes.extend(count(15, u64::from(act.tool_busy)));
-                    bytes.extend(text(16, &act.tool_name));
-                }
-                field(1, &bytes)
-            })
+            .flat_map(|(pane, f)| field(1, &state.encode_frame(Some(*pane), f, now)))
             .collect();
         out.extend(text(7, &state.address));
         out.extend(state.progress());
@@ -263,12 +275,21 @@ impl Teller {
     }
     /// A `RunChecks` finished, failed, or was cancelled (`ET_CHECKS_DONE`).
     pub fn checks_done(&self, frame: Option<&Frame>, checks: &Checks) {
-        self.queue.state().push(Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
+        self.queue.state().push_for(Some(self.pane), Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
         self.queue.rang.notify_all();
     }
     /// Record the latest monotonic canvas input timestamp for `(this pane, kind)` (`FrameInfo.canvas_input_ago_ms`).
     pub fn canvas_input(&self, kind: u8, at: Instant) {
         self.queue.state().frame_input.insert((self.pane, kind), at);
+    }
+    /// Last canvas input timestamps across all currently open frames (for `RunChecks.min_canvas_idle_ms`).
+    pub fn active_inputs(&self) -> Vec<Option<Instant>> {
+        let state = self.queue.state();
+        state
+            .frames
+            .iter()
+            .map(|(pane, f)| state.frame_input.get(&(*pane, f.kind)).copied())
+            .collect()
     }
     /// Record interactive tool state for `(this pane, kind)` (`FrameInfo.tool_busy`, `tool_name`).
     pub fn tool_state(&self, kind: u8, busy: bool, name: &str) {
@@ -289,12 +310,14 @@ impl Teller {
             return;
         }
         for old in had.iter().filter(|old| !now.iter().any(|f| f.kind == old.kind)) {
-            state.push(Kind::Closed, Some(old), "", &[]);
+            state.push_for(Some(self.pane), Kind::Closed, Some(old), "", &[]);
+            state.frame_input.remove(&(self.pane, old.kind));
+            state.tools.remove(&(self.pane, old.kind));
         }
         for frame in &now {
             let new = Frame { kind: frame.kind, document: frame.document.clone(), title: frame.title.clone(), modified: frame.modified, shown: false };
             let old = had.iter().find(|f| f.kind == frame.kind).unwrap_or_else(|| {
-                state.push(Kind::Opened, Some(&new), "", &[]);
+                state.push_for(Some(self.pane), Kind::Opened, Some(&new), "", &[]);
                 &new
             });
             for (changed, kind) in [
@@ -303,7 +326,7 @@ impl Teller {
                 (old.document != frame.document, Kind::Document),
                 (old.modified != frame.modified, Kind::Modified),
             ] {
-                if changed { state.push(kind, Some(frame), "", &[]) }
+                if changed { state.push_for(Some(self.pane), kind, Some(frame), "", &[]) }
             }
         }
         state.frames.retain(|(pane, _)| *pane != self.pane);
@@ -311,13 +334,16 @@ impl Teller {
         if state.last != first { self.queue.rang.notify_all() }
     }
     pub fn chosen(&self, frame: &Frame, names: &Names) {
-        self.queue.state().push(Kind::Selection, Some(frame), "", &field(5, &names.encode()));
+        self.chosen_at(frame, names, Instant::now());
+    }
+    fn chosen_at(&self, frame: &Frame, names: &Names, now: Instant) {
+        self.queue.state().push_for_at(Some(self.pane), Kind::Selection, Some(frame), "", &field(5, &names.encode()), now);
         self.queue.rang.notify_all();
     }
     /// The file of `frame`'s document was read again, or is in conflict with what is unsaved here.
     pub fn file(&self, frame: &Frame, conflict: bool, path: &str) {
         let kind = if conflict { Kind::Conflict } else { Kind::Reloaded };
-        self.queue.state().push(kind, Some(frame), path, &[]);
+        self.queue.state().push_for(Some(self.pane), kind, Some(frame), path, &[]);
         self.queue.rang.notify_all();
     }
     /// From which revision on the changes of a document are news, now that it is at `revision`. Several
@@ -604,5 +630,25 @@ mod tests {
         assert_eq!(crate::engine::agents::number(&poll2[1], 14), u64::MAX);
         assert_eq!(crate::engine::agents::number(&poll1[0], 15), 1);
         assert_eq!(part(&poll1[0], 16).unwrap(), b"Route");
+
+        // NextEvents captures the frame's age and tool state at emission time (even if read later).
+        let before_sel = read(&queue.next(0, Duration::ZERO, 64)).1;
+        pane.chosen_at(&frame(1, "board", true), &Names { references: vec!["R1".into()], ..Default::default() }, t0 + Duration::from_millis(120));
+        let sel_body = queue.next(before_sel, Duration::ZERO, 16);
+        let sel_ev = part(&sel_body, 1).unwrap();
+        let sel_frame = part(sel_ev, 3).unwrap();
+        assert_eq!(crate::engine::agents::number(sel_frame, 14), 120);
+        assert_eq!(crate::engine::agents::number(sel_frame, 15), 1);
+        assert_eq!(part(sel_frame, 16).unwrap(), b"Route");
+
+        // Closing and reopening the PCB frame resets its input age to u64::MAX, clears tool state,
+        // and drops its timestamp from active_inputs() so untouched frames can run checks immediately.
+        pane.frames(vec![frame(2, "sheet", true)]);
+        assert_eq!(pane.active_inputs(), vec![None]);
+        pane.frames(vec![frame(1, "board", true), frame(2, "sheet", false)]);
+        let reopened = frames_of(&queue.frames_at(t0 + Duration::from_millis(900)));
+        assert_eq!(crate::engine::agents::number(&reopened[0], 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&reopened[0], 15), 0);
+        assert_eq!(part(&reopened[0], 16), None);
     }
 }
