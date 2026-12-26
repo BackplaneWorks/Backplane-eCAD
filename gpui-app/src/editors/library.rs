@@ -844,6 +844,22 @@ impl Pen {
         // As KiCad: a fifth of a letter's width when bold, else an eighth, and never more than a quarter.
         let times = if on("bold") && font.is_none_or(|f| f.get("face").is_none()) { heavy } else { 1. };
         let thick = thick.map_or(wide / if on("bold") { 5. } else { 8. }, |t| t * times).min(wide.min(h) / 4.);
+        if let Some(face) = font.and_then(|f| f.get("face")).map(|f| f.arg(0)).filter(|f| !f.is_empty() && f != "KiCad Font") {
+            let hjust = if just.contains(&"left") { -1 } else if just.contains(&"right") { 1 } else { 0 };
+            let vjust = if just.contains(&"top") { -1 } else if just.contains(&"bottom") { 1 } else { 0 };
+            let spacing = font.and_then(|f| f.get("line_spacing")).and_then(|s| s.num(0)).filter(|&v| v > 0.).unwrap_or(1.);
+            if let Some((rings, bars)) = crate::engine::Reader::outline_text(
+                at, text, &face, wide, h, angle, hjust, vjust, on("bold"), on("italic"), mirror, spacing,
+            ) {
+                for ring in rings {
+                    self.push(id, color, Shape::Polygon(ring.into(), 0.));
+                }
+                if !bars.is_empty() {
+                    self.push(id, color, Shape::Strokes(bars.into(), thick, h, String::new()));
+                }
+                return;
+            }
+        }
         // Letters lean by their height, however wide they are.
         let tilt = if on("italic") { h / wide / 8. } else { 0. };
         let (s, c) = angle.to_radians().sin_cos();
@@ -1222,4 +1238,22 @@ fn letters_of_a_footprint() {
     let lines = items.iter().filter_map(|i| if let Shape::Strokes(l, w, ..) = &i.shape { Some((l, w)) } else { None });
     let text: Vec<String> = lines.flat_map(|(l, w)| l.iter().map(move |l| format!("{w} {}", l.iter().map(|p| format!("{} {}", p[0], p[1])).collect::<Vec<_>>().join(" ")))).collect();
     std::fs::write(path.with_extension("letters"), text.join("\n")).unwrap();
+}
+
+#[test]
+#[ignore = "requires the real Blood library"]
+fn outline_font_text_renders_glyph_polygons_in_library_editor() {
+    let outline_node = sexpr::parse(r#"(text "A" (at 0 0 0) (effects (font (face "DejaVu Sans") (size 2 2))))"#).unwrap();
+    let mut pen = Pen { items: vec![], y: -1. };
+    pen.words((1, 0xffffffff), [10., 20.], &outline_node, "A", 0., 1.);
+    assert!(
+        pen.items.iter().any(|i| matches!(&i.shape, Shape::Polygon(pts, w) if *w == 0. && pts.len() >= 3)),
+        "expected outline glyph polygons, got {:?}",
+        pen.items.iter().map(|i| &i.shape).collect::<Vec<_>>()
+    );
+
+    let stroke_node = sexpr::parse(r#"(text "A" (at 0 0 0) (effects (font (face "KiCad Font") (size 2 2))))"#).unwrap();
+    let mut pen2 = Pen { items: vec![], y: -1. };
+    pen2.words((2, 0xffffffff), [10., 20.], &stroke_node, "A", 0., 1.);
+    assert!(pen2.items.iter().all(|i| matches!(&i.shape, Shape::Strokes(..))));
 }

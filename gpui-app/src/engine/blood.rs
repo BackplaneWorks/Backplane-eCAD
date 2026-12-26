@@ -701,9 +701,11 @@ impl Doc {
                 *colors.get(&layer).unwrap_or(&0x9ca3afff)
             };
             let kind = self.items[p.item as usize].kind;
-            let body = (kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32)
-                .then(|| self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn))
-                .flatten();
+            let (body, body_face) = if kind == KB_ITEM_SYMBOL && layer == KB_LAYER_SYMBOL as i32 {
+                self.looks.of_body(self.items[p.item as usize], p.kind == KB_PRIM_TEXT, &mut drawn)
+            } else {
+                (None, None)
+            };
             let pass = if matches!(info.kind, KB_DOC_SCHEMATIC | KB_DOC_SYMBOL_LIB) {
                 match layer as u32 {
                     // The cross over a part or sheet that is not to be fitted.
@@ -765,7 +767,7 @@ impl Doc {
                 if text.contains("${") || text.contains("@{") {
                     text = self.spelled(&text, self.layer_name(layer), self.sheet_symbol(p.item).as_deref(), &vars);
                 }
-                for (shape, cut) in self.lettering(&p, &text)? {
+                for (shape, cut) in self.lettering(&p, &text, body_face)? {
                     for (shape, color) in self.inked(&p, id, if cut { 0x10161eff } else { color }, shape, body) {
                         out.push((Item { id, layer, color, shape }, p.item));
                     }
@@ -1138,6 +1140,24 @@ impl Reader {
             log::warn!("Net class colours: {e}");
         }
         Ok(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn outline_text(
+        at: XY,
+        text: &str,
+        face: &str,
+        wide_mm: f64,
+        high_mm: f64,
+        angle_deg: f64,
+        hjust: i64,
+        vjust: i64,
+        bold: bool,
+        italic: bool,
+        mirror: bool,
+        spacing: f64,
+    ) -> Option<(Vec<Vec<XY>>, Vec<Vec<XY>>)> {
+        board_text::outline_text(at, text, face, wide_mm, high_mm, angle_deg, hjust, vjust, bold, italic, mirror, spacing)
     }
 }
 

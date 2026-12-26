@@ -325,7 +325,7 @@ impl Doc {
     }
 
     /// The shapes of one text. The second of each says that it is cut out of the one before.
-    pub(super) fn lettering(&self, p: &kicad_scene_Prim, text: &str) -> R<Vec<(Shape, bool)>> {
+    pub(super) fn lettering(&self, p: &kicad_scene_Prim, text: &str, body_face: Option<&str>) -> R<Vec<(Shape, bool)>> {
         let t = self.items[p.item as usize];
         let mut key = DefaultHasher::new();
         (t.uuid_hi, t.uuid_lo, text, p.x1, p.y1, p.width, p.flags).hash(&mut key);
@@ -350,7 +350,7 @@ impl Doc {
         let angle = turn(own.as_ref());
         let mut font = own.as_ref().and_then(|n| Self::outlines(n, text));
         let mut bars = vec![];
-        let face = if sheet { self.sheet_face(t) } else { own.as_ref().and_then(Self::face) };
+        let face = if sheet { body_face.map(str::to_owned).or_else(|| self.sheet_face(t)) } else { own.as_ref().and_then(Self::face) };
         let named = face.is_some();
         if let Some(face) = face.filter(|_| font.is_none() && !text.is_empty() && p.x1 > 0 && p.y1 > 0)
             && let Some(laid) = self.laid_out(p, face, text, angle)?
@@ -398,6 +398,105 @@ impl Doc {
         shapes.extend(letters(lines, true));
         Ok(shapes)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LibraryOutlineKey {
+    text: String,
+    face: String,
+    width_nm: i64,
+    height_nm: i64,
+    angle_u: i64,
+    spacing_u: i64,
+    hjust: i8,
+    vjust: i8,
+    flags: u8,
+}
+
+/// Lay out a library editor text in an outline/TrueType font via Blood's `TextOutlines` helper,
+/// cached by glyph parameters so pan/zoom frames stay O(1). Returns `None` if Blood is unavailable
+/// or cannot resolve `face`, letting the caller fall back to Newstroke stroke letters.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn outline_text(
+    at: XY,
+    text: &str,
+    face: &str,
+    wide_mm: f64,
+    high_mm: f64,
+    angle_deg: f64,
+    hjust: i64,
+    vjust: i64,
+    bold: bool,
+    italic: bool,
+    mirror: bool,
+    spacing: f64,
+) -> Option<(Vec<Vec<XY>>, Vec<Vec<XY>>)> {
+    if text.is_empty() || face.is_empty() || face == "KiCad Font" || wide_mm <= 0. || high_mm <= 0. {
+        return None;
+    }
+    let width_nm = units(wide_mm).ok()?;
+    let height_nm = units(high_mm).ok()?;
+    let angle_u = units(angle_deg).ok()?;
+    let spacing = if spacing > 0. { spacing } else { 1. };
+    let spacing_u = units(spacing).ok()?;
+    let key = LibraryOutlineKey {
+        text: text.to_owned(),
+        face: face.to_owned(),
+        width_nm,
+        height_nm,
+        angle_u,
+        spacing_u,
+        hjust: hjust.clamp(-1, 1) as i8,
+        vjust: vjust.clamp(-1, 1) as i8,
+        flags: (bold as u8) | ((italic as u8) << 1) | ((mirror as u8) << 2),
+    };
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<LibraryOutlineKey, Option<std::sync::Arc<Drawn>>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let drawn = if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
+        hit
+    } else {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            texts: Vec<Drawn>,
+        }
+        let req = serde_json::json!({
+            "texts": [{
+                "text": text,
+                "face": face,
+                "w": width_nm,
+                "h": height_nm,
+                "angle": angle_deg,
+                "hjust": hjust.clamp(-1, 1),
+                "vjust": vjust.clamp(-1, 1),
+                "bold": bold,
+                "italic": italic,
+                "mirror": mirror,
+                "spacing": spacing,
+            }],
+            "files": "",
+        });
+        let Ok(val) = dispatch("TextOutlines", &req) else {
+            return None;
+        };
+        let found = serde_json::from_value::<Reply>(val)
+            .ok()
+            .and_then(|mut r| r.texts.pop())
+            .filter(|d| d.ok && (!d.rings.is_empty() || !d.bars.is_empty()))
+            .map(std::sync::Arc::new);
+        let mut guard = cache.lock().unwrap();
+        if guard.len() >= MAX_DRAWN {
+            guard.clear();
+        }
+        guard.insert(key, found.clone());
+        found
+    }?;
+    let to_world = |all: &[Vec<i64>]| -> Vec<Vec<XY>> {
+        all.iter()
+            .map(|l| l.chunks_exact(2).map(|q| [at[0] + mm(q[0]), at[1] + mm(q[1])]).collect())
+            .collect()
+    };
+    Some((to_world(&drawn.rings), to_world(&drawn.bars)))
 }
 
 #[cfg(test)]

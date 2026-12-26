@@ -33,6 +33,8 @@ pub(super) struct Look {
 
 /// How the shapes and the texts in the body of a symbol look, each in the order of the library.
 type Body = std::sync::Arc<[Vec<Look>; 2]>;
+/// The optional outline font faces of texts in the body of a symbol, in library order.
+type BodyFaces = std::sync::Arc<Vec<Option<String>>>;
 
 /// The settings of a net class that say how its wires look.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,6 +63,8 @@ pub(super) struct Looks {
     entries: HashSet<u64>,
     /// The symbols whose bodies have colours or line styles of their own.
     bodies: HashMap<(u64, u64), Body>,
+    /// The symbols whose body texts name an outline font face, in library text order.
+    body_faces: HashMap<(u64, u64), BodyFaces>,
     /// The fonts of the computer that texts name, by the item, and for a field with its name.
     faces: HashMap<(u64, u64), Vec<(String, String)>>,
     /// The fonts that the sheet brings along.
@@ -282,14 +286,43 @@ fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
     (!all.iter().flatten().all(plain)).then(|| all.into())
 }
 
+/// The outline font faces of texts in a library symbol's body, if any text names one.
+fn body_faces_of(lib: &Sexpr, unit: u32, style: u32) -> Option<BodyFaces> {
+    let mut faces = vec![];
+    for part in lib.all("symbol") {
+        let name = part.arg(0);
+        let mut ends = name.rsplitn(3, '_').map(|n| n.parse().unwrap_or(0));
+        let (s, u) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
+        if (u != 0 && u != unit) || (s != 0 && s != style) {
+            continue;
+        }
+        for n in part.items() {
+            if n.key() == "text" && !n.arg(0).is_empty() {
+                faces.push(Doc::face(n));
+            }
+        }
+    }
+    faces.iter().any(Option::is_some).then(|| faces.into())
+}
+
 impl Looks {
-    /// The look of the next shape or text that is drawn of a symbol's body. `drawn` counts them.
-    pub(super) fn of_body(&self, symbol: Raw, text: bool, drawn: &mut HashMap<(u64, u64), [usize; 2]>) -> Option<Look> {
+    /// The look and optional outline font face of the next shape or text drawn of a symbol's body. `drawn` counts them.
+    pub(super) fn of_body(&self, symbol: Raw, text: bool, drawn: &mut HashMap<(u64, u64), [usize; 2]>) -> (Option<Look>, Option<&str>) {
         let id = (symbol.uuid_hi, symbol.uuid_lo);
-        let body = self.bodies.get(&id)?;
+        let body = self.bodies.get(&id);
+        let faces = if text { self.body_faces.get(&id) } else { None };
+        if body.is_none() && faces.is_none() {
+            return (None, None);
+        }
         let n = &mut drawn.entry(id).or_default()[usize::from(text)];
         *n += 1;
-        body[usize::from(text)].get(*n - 1).copied()
+        let idx = *n - 1;
+        let look = body.and_then(|b| b[usize::from(text)].get(idx).copied());
+        let face = faces.and_then(|f| f.get(idx)).and_then(|f| f.as_deref());
+        (look, face)
+    }
+    fn has_body_faces(&self) -> bool {
+        !self.body_faces.is_empty()
     }
     fn read_faces(&mut self, tree: &Sexpr) {
         self.faces.clear();
@@ -304,21 +337,29 @@ impl Looks {
                 }
             }
         }
-        // Not those of its library symbols: KiCad has them only for what is drawn in the symbols.
-        let files = if self.faces.is_empty() { None } else { super::board_text::brought(tree) };
+        // Include document-embedded fonts whenever sheet items or symbol body texts reference a face.
+        let files = if self.faces.is_empty() && !self.has_body_faces() { None } else { super::board_text::brought(tree) };
         self.files = super::board_text::marked(files.unwrap_or_default());
     }
     fn read_bodies(&mut self, tree: &Sexpr) {
         let libs: HashMap<String, &Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|n| (n.arg(0), n)).collect();
         let mut known: HashMap<(String, u32, u32), Option<Body>> = HashMap::new();
-        self.bodies = tree.all("symbol").filter_map(|n| {
-            let name = n.get("lib_name").or_else(|| n.get("lib_id"))?.arg(0);
+        let mut known_faces: HashMap<(String, u32, u32), Option<BodyFaces>> = HashMap::new();
+        self.bodies.clear();
+        self.body_faces.clear();
+        for n in tree.all("symbol") {
+            let Some(name) = n.get("lib_name").or_else(|| n.get("lib_id")).map(|v| v.arg(0)) else { continue };
             let one = |k: &str| n.get(k).and_then(|v| v.arg(0).parse().ok()).filter(|v| *v > 0);
             let (unit, style) = (one("unit").unwrap_or(1), one("body_style").or_else(|| one("convert")).unwrap_or(1));
-            let id = uuid_words(&n.get("uuid")?.arg(0))?;
-            let lib = libs.get(&name)?;
-            Some((id, known.entry((name, unit, style)).or_insert_with(|| body(lib, unit, style)).clone()?))
-        }).collect();
+            let Some(id) = n.get("uuid").and_then(|u| uuid_words(&u.arg(0))) else { continue };
+            let Some(lib) = libs.get(&name) else { continue };
+            if let Some(b) = known.entry((name.clone(), unit, style)).or_insert_with(|| body(lib, unit, style)).clone() {
+                self.bodies.insert(id, b);
+            }
+            if let Some(f) = known_faces.entry((name, unit, style)).or_insert_with(|| body_faces_of(lib, unit, style)).clone() {
+                self.body_faces.insert(id, f);
+            }
+        }
         self.fields = tree.items().iter().filter_map(|n| {
             let colors: Vec<_> = n.all("property").filter_map(|p| Some((p.arg(0), Look::read(p).words?))).collect();
             (!colors.is_empty()).then_some((uuid_words(&n.get("uuid")?.arg(0))?, colors))
@@ -824,4 +865,34 @@ fn header_and_external_lines_share_the_border_stroke() {
     assert_eq!(style.line([6., 3.], [6., 1.]), style.border);
     assert_eq!(style.line([11., 3.], [6., 3.]), style.border);
     assert_eq!(style.line([6., 3.], [6., 5.]).style, Some(2));
+}
+
+#[test]
+fn symbol_body_text_preserves_outline_font_face_and_embedded_fonts() {
+    let sch = sexpr::parse(r#"(kicad_sch
+        (lib_symbols
+            (symbol "Demo:U"
+                (symbol "U_0_1"
+                    (rectangle (start -5 5) (end 5 -5))
+                    (text "PLAIN" (at 0 2 0) (effects (font (size 1.27 1.27))))
+                    (text "CLK" (at 0 -2 0) (effects (font (face "DejaVu Sans") (size 1.27 1.27))))
+                )
+            )
+        )
+        (symbol (lib_id "Demo:U") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000001"))
+        (embedded_files (file (name "demo.ttf") (type font) (data |AAAA|)))
+    )"#).unwrap();
+    let mut looks = Looks::default();
+    looks.read_bodies(&sch);
+    looks.read_faces(&sch);
+    assert!(looks.has_body_faces());
+    assert!(looks.files.1.contains("demo.ttf"));
+    let sym = Raw { kind: KB_ITEM_SYMBOL, uuid_hi: 0, uuid_lo: 1, ..unsafe { std::mem::zeroed() } };
+    let mut drawn = HashMap::new();
+    let (_, f0) = looks.of_body(sym, false, &mut drawn);
+    assert_eq!(f0, None);
+    let (_, f1) = looks.of_body(sym, true, &mut drawn);
+    assert_eq!(f1, None);
+    let (_, f2) = looks.of_body(sym, true, &mut drawn);
+    assert_eq!(f2, Some("DejaVu Sans"));
 }
