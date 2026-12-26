@@ -139,6 +139,18 @@ fn commented_user_plugin_and_stock_themes_resolve_background() {
     std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"ocean"}}"#).unwrap();
     let ocean = themes_in(Some(dir.path()), Some(installed.path()));
     assert_eq!(ocean[0].ground, "rgb(10, 20, 80)");
+
+    // Plugin display name wins over stock American Embedded Dark, while explicit stock key still picks stock.
+    std::fs::write(
+        installed.path().join("colors/org.example.pack/vendor_dark.json"),
+        r#"{"meta":{"name":"American Embedded Dark"},"board":{"background":"rgb(1, 2, 3)"}}"#,
+    ).unwrap();
+    std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"American Embedded Dark"}}"#).unwrap();
+    let plugin_wins = themes_in(Some(dir.path()), Some(installed.path()));
+    assert_eq!(plugin_wins[0].ground, "rgb(1, 2, 3)");
+    std::fs::write(dir.path().join("pcbnew.json"), r#"{"appearance":{"color_theme":"/american-embedded-dark.json"}}"#).unwrap();
+    let stock_key_wins = themes_in(Some(dir.path()), Some(installed.path()));
+    assert_eq!(stock_key_wins[0].ground, "rgb(30, 30, 30)");
 }
 
 #[test]

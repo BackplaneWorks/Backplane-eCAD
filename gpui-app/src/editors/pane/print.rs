@@ -254,8 +254,6 @@ fn themes_in(settings: Option<&Path>, installed: Option<&Path>) -> Vec<Colours> 
     }).collect();
     own.sort_by(|a, b| a.key.cmp(&b.key));
     all.extend(own);
-    all.push(one("/american-embedded-dark.json", "American Embedded Dark", "rgb(30, 30, 30)"));
-    all.push(one("/american-embedded-light.json", "American Embedded Light", "rgb(245, 245, 245)"));
     if let Some(root) = installed {
         let mut plugin_files = Vec::new();
         collect_plugin_theme_files(&root.join("colors"), 0, &mut plugin_files);
@@ -269,6 +267,8 @@ fn themes_in(settings: Option<&Path>, installed: Option<&Path>) -> Vec<Colours> 
         plugins.sort_by(|a, b| a.key.cmp(&b.key));
         all.extend(plugins);
     }
+    all.push(one("/american-embedded-dark.json", "American Embedded Dark", "rgb(30, 30, 30)"));
+    all.push(one("/american-embedded-light.json", "American Embedded Light", "rgb(245, 245, 245)"));
     let set = settings
         .and_then(|s| read_jsonc(&s.join("pcbnew.json")))
         .and_then(|c| c["appearance"]["color_theme"].as_str().map(str::to_owned))
