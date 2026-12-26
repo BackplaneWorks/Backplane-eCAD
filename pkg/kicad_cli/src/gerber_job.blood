@@ -217,10 +217,54 @@ fn job_mm(nm: i64) -> str {
     s
 }
 
-fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], board: kicad_cli.model.BoardModel, project: str) {
+fn opt_min(cur: Option<i64>, v: i64) -> Option<i64> {
+    match cur { .Some(c) => .Some(std.num.min(c, v)), .None => .Some(v) }
+}
+
+/// Minimum pad and copper-zone clearances imposed by `.kicad_dru` custom rules on outer and inner layers.
+fn custom_rule_gaps(src: str, project: str, dru: str) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>) {
+    if dru.trim().is_empty() { return (.None, .None, .None, .None) }
+    let b = pcbnew.board.parse(src) catch { _ => return (.None, .None, .None, .None) }
+    let r = pcbnew.rules.prepare(mut b, project, dru)
+    if !pcbnew.rules.has_rules(r, .Clearance) { return (.None, .None, .None, .None) }
+    let (outer_pad, inner_pad, outer_zone, inner_zone): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = (.None, .None, .None, .None)
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.kind == .Pad {
+            for lay in 0..64u64 {
+                if ((it.layers >> lay) & 1) == 0 { continue }
+                let f = pcbnew.rules.find(r, b, .Clearance, i, pcbnew.board.NONE, lay)
+                if f.rule != pcbnew.board.NONE {
+                    if f.min is .Some(v) {
+                        if lay == pcbnew.board.F_CU || lay == pcbnew.board.B_CU { outer_pad = opt_min(outer_pad, v) }
+                        else { inner_pad = opt_min(inner_pad, v) }
+                    }
+                }
+            }
+        } else if it.kind == .Zone && it.sub < b.zones.len() && !b.zones[it.sub].rule_area && (it.layers & pcbnew.board.ALL_CU) != 0 {
+            let lay: u64 = 0
+            while lay < 64 {
+                if ((it.layers >> lay) & 1) != 0 {
+                    let f = pcbnew.rules.find(r, b, .Clearance, i, pcbnew.board.NONE, lay)
+                    if f.rule != pcbnew.board.NONE {
+                        if f.min is .Some(v) {
+                            if lay == pcbnew.board.F_CU || lay == pcbnew.board.B_CU { outer_zone = opt_min(outer_zone, v) }
+                            else { inner_zone = opt_min(inner_zone, v) }
+                        }
+                    }
+                }
+                lay += 2
+            }
+        }
+    }
+    (outer_pad, inner_pad, outer_zone, inner_zone)
+}
+
+fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], board: kicad_cli.model.BoardModel, project: str, dru: str = "") {
     let g = job_gaps(src, nodes, project)
     let zones: Vec<ZoneGap> = []
     zone_gaps(src, nodes, 0, board.nets, mut g, mut zones)
+    let (dru_op, dru_ip, dru_oz, dru_iz) = custom_rule_gaps(src, project, dru)
     out.push_str("  \"DesignRules\": [")
     for inner in [false, true] {
         if inner && board.copper_layers <= 2 { break }
@@ -245,6 +289,7 @@ fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], b
                 pad = std.num.min(pad, gap)
             }
         }
+        if (if inner { dru_ip } else { dru_op }) is .Some(v) { pad = std.num.min(pad, v) }
         pad = std.num.max(pad, 0)
         if inner { out.push_str(",") }
         let pmm = job_mm(pad)
@@ -252,6 +297,7 @@ fn design_rules(mut out: std.bytes.Bytes, src: str, nodes: [kicad_sexpr.Node], b
         if width < std.i64.MAX { out.push_str(",\"MinLineWidth\":${job_mm(width)}") }
         let zone = std.i64.MAX
         for z in zones { if if inner { z.inner } else { z.outer } { zone = std.num.min(zone, z.gap) } }
+        if (if inner { dru_iz } else { dru_oz }) is .Some(v) { zone = std.num.min(zone, v) }
         if zone < std.i64.MAX {
             let z = job_mm(zone)
             out.push_str(",\"TrackToRegion\":$z,\"RegionToRegion\":$z")
@@ -330,7 +376,7 @@ fn job_file(name: str, role: str, polarity: str) -> str {
 
 /// The job file for the plotted `layers` of the board read from `src`; `project` is the text of its project file.
 /// `built` are the rows for the files of its construction. KiCad's order of keys and layout.
-pub fn layer_job(src: str, board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str, built: [str]) -> str {
+pub fn layer_job(src: str, board: kicad_cli.model.BoardModel, layers: [str], protel: bool, project: str, built: [str], dru: str = "") -> str {
     let nodes = kicad_sexpr.parse(src) catch { _ => return "{}" }
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("{\"Header\":{\"GenerationSoftware\":{\"Vendor\":\"Backplane\",\"Application\":\"kicad-blood\",\"Version\":\"0.1.0\"}")
@@ -359,7 +405,7 @@ pub fn layer_job(src: str, board: kicad_cli.model.BoardModel, layers: [str], pro
         }
     }
     out.push_str("},")
-    design_rules(mut out, src, nodes, board, project)
+    design_rules(mut out, src, nodes, board, project, dru)
     out.push_str("  \"FilesAttributes\": [")
     let first = true
     for l in job_order(layers, board.copper_layers) {
@@ -421,4 +467,21 @@ test "Gerber job takes classes from legacy boards and minimum hole clearance fro
     let current = "(kicad_pcb (version 20260901))"
     let modern = job_gaps(current, kicad_sexpr.parse(current) catch { _ => { assert false; return } }, project)
     assert modern.base == 270000 && modern.least == 110000 && modern.of("B") == 110000
+}
+
+test "Gerber job applies .kicad_dru custom clearance rules to pads and copper zones" {
+    let src = r#"(kicad_pcb (version 20240108) (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+        (net 0 "") (net 1 "GND")
+        (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (width 0.1))
+        (footprint "R" (layer "F.Cu") (at 10 10)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "GND")))
+        (zone (net 1) (net_name "GND") (layer "F.Cu") (connect_pads (clearance 0.2))
+            (polygon (pts (xy 1 1) (xy 19 1) (xy 19 19) (xy 1 19)))))"#
+    let dru = "(version 1)\n(rule \"tight\" (constraint clearance (min 0.1mm)) (condition \"A.NetName == 'GND'\"))\n"
+    let b = kicad_cli.model.parse_board(src, "dru")
+    let job_plain = layer_job(src, b, ["F.Cu", "Edge.Cuts"], false, "", [])
+    assert job_plain.contains("\"PadToPad\": 0.2,") && job_plain.contains("\"TrackToRegion\": 0.2,")
+    let job_dru = layer_job(src, b, ["F.Cu", "Edge.Cuts"], false, "", [], dru)
+    assert job_dru.contains("\"PadToPad\": 0.1,") && job_dru.contains("\"TrackToRegion\": 0.1,")
 }

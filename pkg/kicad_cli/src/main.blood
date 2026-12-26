@@ -984,7 +984,9 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             }
             if !built.is_empty() { let _ = try std.sys.Stdio.write_out(kicad_cli.gerber.constructed(built.len())) }
             let job_path = kicad_cli.paths.join(dir, "${board.name}-job.gbrjob")
-            if gerber_job && !kicad_cli.paths.write_export(job_path, kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project, built)) { return 1 }
+            let dru_path = if input_path.ends_with(".kicad_pcb") { "${input_path[0..input_path.len() - 10]}.kicad_dru" } else { "" }
+            let dru = if dru_path.is_empty() { "" } else { std.sys.Fs.read_text(dru_path) ?? "" }
+            if gerber_job && !kicad_cli.paths.write_export(job_path, kicad_cli.gerber.layer_job(src, board, layers, opts.protel_ext, project, built, dru)) { return 1 }
             return 0
         }
 
