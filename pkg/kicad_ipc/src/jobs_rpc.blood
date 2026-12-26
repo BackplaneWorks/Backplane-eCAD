@@ -326,9 +326,6 @@ priv fn export_render(board_path: str, out_path: str, body: [u8]) -> Reply needs
 }
 
 priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8], folded: bool = false) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
-    if kind == "kiapi.board.jobs.RunBoardJobExportODB" {
-        return job_err("ODB++ export is unverified")
-    }
     if kind == BOARD_3D {
         provide { std.sys.Process.Test } { return export_3d(board_path, out_path, body, folded) }
     }

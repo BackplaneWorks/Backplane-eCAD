@@ -3,8 +3,9 @@ namespace kicad_ipc
 // 3D exports. Meshes of STEP parts come from a helper program, which only a server may run: it takes these jobs as tasks.
 
 priv const BOARD_3D: str = "kiapi.board.jobs.RunBoardJobExport3D"
+priv const BOARD_ODB: str = "kiapi.board.jobs.RunBoardJobExportODB"
 
-pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool, render_job: bool }
+pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool, render_job: bool, odb_job: bool = false }
 
 /// The task in a request for a mesh with parts. None for everything else, and for what the usual way refuses.
 priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { std.sys.Fs } {
@@ -12,6 +13,10 @@ priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { 
     // server must be able to start the STEP mesher for this job as well.
     if kind == BOARD_RENDER {
         return .Some(MeshTask { board: "", output: "", body: body.to_vec(), folded: false, render_job: true })
+    }
+    // ODB++ computes 3D component heights via backplane-step2glb when available.
+    if kind == BOARD_ODB {
+        return .Some(MeshTask { board: "", output: "", body: body.to_vec(), folded: false, render_job: false, odb_job: true })
     }
     let build = kind == "kiapi.backplane.RunBoardStructureExport3D"
     if !build && kind != BOARD_3D { return .None }
@@ -25,6 +30,7 @@ priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { 
 
 pub fn mesh_result(s: Server, task: MeshTask) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if task.render_job { return Answer { bytes: envelope(s, render_request(s, task.body)) } }
+    if task.odb_job { return Answer { bytes: envelope(s, provide { std.tasks.Tasks.Deterministic } { odb_request(s, task.body) }) } }
     Answer { bytes: envelope(s, export_3d(task.board, task.output, task.body, task.folded)) }
 }
 

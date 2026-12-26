@@ -3,7 +3,7 @@
 
 Usage: python3 test/parity/jobset_odb.py BLOOD_CLI PROJECT.kicad_pro [--only WORD] [-v]
 
-Runs with BLOOD_KICAD_NO_BRIDGE=1 and BLOOD_KICAD_UNVERIFIED=1 (ODB++ stays refused by default).
+Runs with BLOOD_KICAD_NO_BRIDGE=1 (native ODB++ is enabled by default).
 Compares exit codes, output paths (directory, ZIP, TGZ), normalized file bytes (ignoring dates
 and SAVE_APP/ODB_SOURCE), and ODB++ content via interchange_diff.
 """
@@ -164,7 +164,7 @@ def run_one(job):
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
         for who, exe, extra in (
             ("oracle", ORACLE, {}),
-            ("blood", cli, {"BLOOD_KICAD_NO_BRIDGE": "1", "BLOOD_KICAD_BRIDGE": "/nonexistent", "BLOOD_KICAD_UNVERIFIED": "1"}),
+            ("blood", cli, {"BLOOD_KICAD_NO_BRIDGE": "1", "BLOOD_KICAD_BRIDGE": "/nonexistent"}),
         ):
             work = t / who
             proj_dir = work / "proj"
