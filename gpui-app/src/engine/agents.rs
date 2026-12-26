@@ -434,6 +434,7 @@ pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), S
     match dispatch(a, server, &req, Duration::ZERO)? {
         Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
             remember_api_saves(a);
+            ring();
             Ok(())
         }
         Some(Answer::Reply(bytes)) => {
@@ -699,6 +700,8 @@ pub(super) fn withdraw(doc: u64) {
     let mut desk = lock(&DESK);
     if desk.docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached)) {
         desk.closed.push(doc);
+        // Its sheet is one that nobody has open now.
+        ring();
     }
     desk.docs.retain(|d| d.doc != doc);
 }
@@ -803,6 +806,7 @@ pub(super) fn forget(doc: u64, tokens: &[u64]) {
 static BELL: Mutex<u64> = Mutex::new(0);
 static RUNG: Condvar = Condvar::new();
 /// Something may have changed that a waiting request is waiting for.
+/// Also when a sheet that agents changed is opened, given up or saved here: panes ask again then who has what unsaved.
 pub(super) fn ring() {
     *lock(&BELL) += 1;
     RUNG.notify_all();
@@ -1080,6 +1084,7 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
             };
             d.state = State::Attached;
             d.handed |= was != now;
+            ring();
         }
         // The server notes the file's size and time when it attaches, and when it next sees a
         // document that was saved here. Compare after that with what was really read or written.
