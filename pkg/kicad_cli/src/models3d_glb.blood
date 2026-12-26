@@ -17,6 +17,8 @@ pub struct GlbPrim {
     pub a: f32
     pub metallic: f32
     pub roughness: f32
+    /// What a VRML model says of its light: ambient, shininess, specular and emissive colour. Empty for other models.
+    pub look: Vec<f32> = []
 }
 
 priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
@@ -37,161 +39,6 @@ priv fn json_esc(s: str) -> str {
 
 priv fn is_ws_or_sep(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ','
-}
-
-/// Parse floating-point numbers from a bracketed `[ ... ]` block starting at `start`.
-priv fn parse_f32_list(text: str, start: u64, end: u64) -> Vec<f32> {
-    let out: Vec<f32> = []
-    let i = start
-    while i < end {
-        while i < end && is_ws_or_sep(text.byte(i)) { i += 1 }
-        if i >= end { break }
-        if text.byte(i) == '#' {
-            while i < end && text.byte(i) != '\n' { i += 1 }
-            continue
-        }
-        let s = i
-        while i < end && !is_ws_or_sep(text.byte(i)) && text.byte(i) != ']' && text.byte(i) != '}' { i += 1 }
-        if i == s { break }
-        if i > s {
-            let v = std.num.parse_f64(text[s..i]) ?? 0.0
-            out.push(v.to_f32())
-        }
-    }
-    out
-}
-
-/// Parse signed integer indices from a bracketed `[ ... ]` block starting at `start`.
-priv fn parse_i32_list(text: str, start: u64, end: u64) -> Vec<i32> {
-    let out: Vec<i32> = []
-    let i = start
-    while i < end {
-        while i < end && is_ws_or_sep(text.byte(i)) { i += 1 }
-        if i >= end { break }
-        if text.byte(i) == '#' {
-            while i < end && text.byte(i) != '\n' { i += 1 }
-            continue
-        }
-        let s = i
-        while i < end && !is_ws_or_sep(text.byte(i)) && text.byte(i) != ']' && text.byte(i) != '}' { i += 1 }
-        if i == s { break }
-        if i > s {
-            let v = std.num.parse_i64(text[s..i]) ?? -1
-            out.push(v.to_i32())
-        }
-    }
-    out
-}
-
-priv fn find_substr_from(text: str, needle: str, from: u64) -> Option<u64> {
-    if from >= text.len() || needle.is_empty() || from + needle.len() > text.len() { return .None }
-    let sub = text[from..text.len()]
-    let idx = sub.find(needle) catch { _ => return .None }
-    .Some(from + idx)
-}
-
-priv fn find_bracket_block(text: str, from: u64) -> Option<(u64, u64)> {
-    let lb = find_substr_from(text, "[", from)?
-    let rb = find_substr_from(text, "]", lb + 1)?
-    .Some((lb + 1, rb))
-}
-
-/// Parse VRML 2.0 ASCII `.wrl` `Shape` / `IndexedFaceSet` meshes into glTF Y-up metres primitives.
-/// KiCad VRML models use 0.1 inch = 2.54 mm per unit (Z-up).
-pub fn parse_wrl_prims(text: str, unit_scale: f32 = 0.00254) -> Vec<GlbPrim> {
-    let prims: Vec<GlbPrim> = []
-    let pos: u64 = 0
-    // The default emits metres for glTF. ODB++ projects in millimetres.
-    while pos < text.len() {
-        let .Some(sh_idx) = find_substr_from(text, "Shape", pos) else { break }
-        let next_sh = find_substr_from(text, "Shape", sh_idx + 5) ?? text.len()
-        pos = next_sh
-
-        // Extract diffuseColor and transparency inside this Shape block
-        let r: f32 = 0.35
-        let g: f32 = 0.35
-        let b: f32 = 0.38
-        let a: f32 = 1.0
-        if find_substr_from(text, "diffuseColor", sh_idx) is .Some(dc) && dc < next_sh {
-            let nl = find_substr_from(text, "\n", dc) ?? next_sh
-            let vals = parse_f32_list(text, dc + 12, if nl < next_sh { nl } else { next_sh })
-            if vals.len() >= 3 { r = vals[0]; g = vals[1]; b = vals[2] }
-        }
-        if find_substr_from(text, "transparency", sh_idx) is .Some(tr) && tr < next_sh {
-            let nl = find_substr_from(text, "\n", tr) ?? next_sh
-            let vals = parse_f32_list(text, tr + 12, if nl < next_sh { nl } else { next_sh })
-            if vals.len() >= 1 { a = 1.0 - vals[0] }
-        }
-
-        // Extract point [...] and coordIndex [...]
-        let .Some(pt_kw) = find_substr_from(text, "point", sh_idx) else { continue }
-        if pt_kw >= next_sh { continue }
-        let .Some((ps, pe)) = find_bracket_block(text, pt_kw + 5) else { continue }
-        if pe > next_sh { continue }
-        let .Some(ci_kw) = find_substr_from(text, "coordIndex", pe) else { continue }
-        if ci_kw >= next_sh { continue }
-        let .Some((cs, ce)) = find_bracket_block(text, ci_kw + 10) else { continue }
-        if ce > next_sh { continue }
-
-        let pts = parse_f32_list(text, ps, pe)
-        let idxs = parse_i32_list(text, cs, ce)
-        let vcount = pts.len() / 3
-        if vcount < 3 || idxs.len() < 3 { continue }
-
-        // Build non-indexed flat-shaded triangles in Y-up coordinates (x, z, -y)
-        let out_pos: Vec<f32> = []
-        let out_nrm: Vec<f32> = []
-        let out_idx: Vec<u32> = []
-        let face: Vec<u64> = []
-        for raw_i in idxs {
-            if raw_i < 0 {
-                if face.len() >= 3 {
-                    let i0 = face[0]
-                    for k in 1..(face.len() - 1) {
-                        let i1 = face[k]
-                        let i2 = face[k + 1]
-                        if i0 >= vcount || i1 >= vcount || i2 >= vcount { continue }
-                        let ax = pts[i0 * 3] * unit_scale
-                        let ay = pts[i0 * 3 + 2] * unit_scale
-                        let az = -pts[i0 * 3 + 1] * unit_scale
-                        let bx = pts[i1 * 3] * unit_scale
-                        let by = pts[i1 * 3 + 2] * unit_scale
-                        let bz = -pts[i1 * 3 + 1] * unit_scale
-                        let cx = pts[i2 * 3] * unit_scale
-                        let cy = pts[i2 * 3 + 2] * unit_scale
-                        let cz = -pts[i2 * 3 + 1] * unit_scale
-                        let ux = bx - ax; let uy = by - ay; let uz = bz - az
-                        let vx = cx - ax; let vy = cy - ay; let vz = cz - az
-                        let nx = uy * vz - uz * vy
-                        let ny = uz * vx - ux * vz
-                        let nz = ux * vy - uy * vx
-                        let l = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
-                        if l > 0.0 { nx = nx / l; ny = ny / l; nz = nz / l } else { nx = 0.0; ny = 1.0; nz = 0.0 }
-                        let base = (out_pos.len() / 3).to_u32()
-                        out_pos.push(ax); out_pos.push(ay); out_pos.push(az)
-                        out_pos.push(bx); out_pos.push(by); out_pos.push(bz)
-                        out_pos.push(cx); out_pos.push(cy); out_pos.push(cz)
-                        for _ in 0..3 { out_nrm.push(nx); out_nrm.push(ny); out_nrm.push(nz) }
-                        out_idx.push(base); out_idx.push(base + 1); out_idx.push(base + 2)
-                    }
-                }
-                face.clear()
-            } else {
-                face.push(raw_i.to_u64())
-            }
-        }
-        if !out_idx.is_empty() {
-            prims.push(GlbPrim {
-                positions: move out_pos,
-                normals: move out_nrm,
-                indices: move out_idx,
-                r, g, b, a,
-                metallic: 0.15,
-                roughness: 0.55,
-            })
-        }
-    }
-    prims
 }
 
 /// Synthesize a clean 3D box proxy (in glTF Y-up metres, sitting on Y=0..h) when a STEP/WRL
@@ -288,6 +135,11 @@ pub fn default_env() -> Map<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.P
         if (try std.sys.Fs.stat(models)).ok().is_some() {
             m.insert("KICAD10_3DMODEL_DIR", move models)
         }
+    }
+    // The library that comes with Backplane's KiCad.
+    if std.sys.Env.var("BACKPLANE_KICAD_LIBRARY") is .Some(v) { m.insert("BACKPLANE_KICAD_LIBRARY", move v) } else {
+        let bundled = kicad_cli.paths.join(kicad_cli.erc.packaged_home().stock, "backplane-library")
+        if (try std.sys.Fs.stat(bundled)).ok().is_some() { m.insert("BACKPLANE_KICAD_LIBRARY", move bundled) }
     }
     m
 }
@@ -731,7 +583,7 @@ pub fn export_assembly_glb(
     let oy = if drill_origin { board.aux_y } else { 0 }
     let bp = kicad_cli.mesh3d.board_body_prim_opts(board, ox, oy, opts.cut_vias)
     if kicad_cli.step.profiles(board, 16).is_empty() {
-        std.sys.Stdio.write_out(std.bytes.of_str("Warning: Board outline is malformed. Run DRC for a full analysis.\n")) ?? ()
+        std.sys.Stdio.eprintln("Warning: Board outline is malformed. Run DRC for a full analysis.")
     }
     export_glb_assembly_inner(bp, pcb_text, board_dir, board.aux_x, board.aux_y, no_dnp, subst_models, drill_origin, selection, "glb", overlays)
 }

@@ -366,6 +366,18 @@ fn BoardPlot.edge_polys(b: BoardPlot, laid: bool = false) -> PolySet fails { Uns
     nested(rings)
 }
 
+// The slots in parts of a board that has no other edges.
+fn BoardPlot.slot_polys(b: BoardPlot) -> PolySet fails { Unsupported } {
+    let board = pcbnew.board.parse(b.edge_text()) catch { _ => fail Unsupported { what: "outline of this board" } }
+    let ids: Vec<u64> = []
+    for i in 0..board.items.len() {
+        if board.items[i].kind == .Shape && pcbnew.board.has(board.items[i].layers, pcbnew.board.EDGE) { ids.push(i) }
+    }
+    if !only_slots(board, ids) { return PolySet.new() }
+    let .Some(rings) = pcbnew.outline.sound(board, ids) else { return PolySet.new() }
+    nested(rings)
+}
+
 /// Whether the board has no outline but that of slots in its parts.
 pub fn BoardPlot.has_only_slots(b: BoardPlot) -> bool fails { Unsupported } {
     let board = pcbnew.board.parse(b.edge_text()) catch { _ => fail Unsupported { what: "outline of this board" } }

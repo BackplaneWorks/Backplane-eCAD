@@ -1,0 +1,103 @@
+/// A VRML model that is not there, by a STEP file of the same name: old boards name `.wrl` files, and libraries have
+/// STEP files now, some in renamed folders. KiCad does so where it loads models for VRML and for pictures, when nobody
+/// can be asked (`MODEL_SUBSTITUTION::STEP_CATALOG`).
+namespace kicad_cli.models3d_glb
+
+priv const STEP_ENDINGS: [str; 7] = [".step.gz", ".stp.gz", ".step", ".stp", ".stpz", ".iges", ".igs"]
+
+fn is_wrl(path: str) -> bool { let low = path.lower(); low.ends_with(".wrl") || low.ends_with(".wrz") }
+
+/// The name two files share when one may stand for the other.
+priv fn match_stem(path: str) -> str {
+    let name = kicad_cli.paths.leaf(path.replace("\\", "/")).lower()
+    if name.len() > 4 && is_wrl(name) { name = name[0..name.len() - 4].clone() } else {
+        for e in STEP_ENDINGS { if name.len() > e.len() && name.ends_with(e) { name = name[0..name.len() - e.len()].clone(); break } }
+    }
+    name.replace("-", "_").replace(" ", "_")
+}
+
+priv fn step_files(dir: str, deep: u64, mut seen: Set<str>, mut out: Map<str, Vec<str>>) needs { std.sys.Fs } {
+    if deep > 32 || !seen.insert((try std.sys.Fs.resolve(dir)).ok() ?? dir.clone()) { return }
+    let files: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name.starts_with(".") { continue }
+        let path = kicad_cli.paths.join(dir, e.name)
+        let low = e.name.lower()
+        let step = false
+        for end in STEP_ENDINGS { if low.len() > end.len() && low.ends_with(end) { step = true } }
+        if step && e.kind != .Dir { files.push(path) } else if e.kind != .File { step_files(path, deep + 1, mut seen, mut out) }
+    }
+    for f in files {
+        let stem = match_stem(f)
+        let there = out.lookup(stem) ?? []
+        there.push(f.clone())
+        out.insert(stem, there)
+    }
+}
+
+priv fn read_more_dirs(settings: str, mut out: Vec<str>) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(settings)
+    let .Some(system) = root.opt_field("system")? else { return }
+    let .Some(dirs) = system.opt_field("extra_3d_search_dirs")? else { return }
+    while dirs.next_elem()? is .Some(d) { out.push(d.as_str()?) }
+}
+
+/// The STEP files by name in the folders KiCad searches: the project's, those its variables name in the order of
+/// their names, and those the person added.
+fn step_catalog(board_dir: str) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let settings = std.sys.Fs.read_text("${kicad_cli.erc.user_library_home().config}/kicad_common.json") ?? ""
+    let vars = kicad_cli.erc.packaged_home().vars.clone()
+    let models = default_env()
+    for k in models.keys() { if k == "KICAD10_3DMODEL_DIR" || k == "BACKPLANE_KICAD_LIBRARY" { vars.insert(k.clone(), models.lookup(k) ?? "") } }
+    let own = kicad_plot.own_vars(settings)
+    for k in own.keys() { vars.insert(k.clone(), own.lookup(k) ?? "") }
+    let keys: Vec<str> = []
+    for k in vars.keys() {
+        if k == "KICAD_PTEMPLATES" || k == "KIPRJMOD" || (k.starts_with("KICAD") && k.ends_with("_FOOTPRINT_DIR")) { continue }
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let dirs: Vec<str> = [board_dir.clone()]
+    for k in keys {
+        let dir = vars.lookup(k) ?? ""
+        if std.sys.Env.var(k) is .Some(v) { if !v.is_empty() { dir = v } }
+        if kicad_cli.paths.absolute(dir) && !dir.contains("://") { dirs.push(dir) }
+    }
+    let _ = try read_more_dirs(settings, mut dirs)
+    let out: Map<str, Vec<str>> = Map.new()
+    let whole: Set<str> = Set.new()
+    for d in dirs {
+        // A folder inside one that was searched is searched again, but the same folder is not.
+        if !whole.insert(d.lower()) { continue }
+        let seen: Set<str> = Set.new()
+        step_files(d, 0, mut seen, mut out)
+    }
+    out
+}
+
+/// The STEP file for a missing VRML model, best one in a folder of the same name; empty when there is none.
+fn step_match(catalog: Map<str, Vec<str>>, missing: str) -> str {
+    if !is_wrl(missing) { return "" }
+    let found = catalog.lookup(match_stem(missing)) ?? []
+    if found.is_empty() { return "" }
+    let folder = kicad_cli.paths.leaf(kicad_cli.paths.parent(missing.replace("\\", "/"))).lower()
+    if !folder.is_empty() {
+        for f in found { if kicad_cli.paths.leaf(kicad_cli.paths.parent(f)).lower() == folder { return f.clone() } }
+    }
+    found[0].clone()
+}
+
+test "a missing VRML model is matched by name with a STEP file, best in a folder of the same name" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test } {
+        for f in ["/p/old/A-1.step", "/p/x/R_0805.stp", "/p/Resistor_SMD.3dshapes/r-0805.STEP", "/p/b.wrl", "/p/.git/c.step"] {
+            assert kicad_cli.paths.ensure_parent(f)
+            std.sys.Fs.write(f, std.bytes.of_str("x"))?
+        }
+        let all = step_catalog("/p")
+        assert step_match(all, r#"${KISYS3DMOD}/Resistor_SMD.3dshapes/R_0805.wrl"#) == "/p/Resistor_SMD.3dshapes/r-0805.STEP"
+        assert step_match(all, "C:\\lib\\a_1.WRL") == "/p/old/A-1.step"
+        assert step_match(all, "R_0805.step").is_empty()
+        assert step_match(all, "b.wrl").is_empty()
+        assert step_match(all, "c.wrl").is_empty()
+    }
+}

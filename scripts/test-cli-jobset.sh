@@ -76,10 +76,15 @@ if [ -x "$KICAD_CLI" ] && [ -d "$KICAD_SRC/qa/data/pcbnew/variant_test" ]; then
   BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_runs.py" "$BLOOD_CLI"
   # Board DXF jobs drawn as outlines, or with texts that stay texts, on boards with every kind of graphic.
   BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" python3 "$ROOT/test/parity/jobset_dxf.py" "$BLOOD_CLI" "$ROOT"/test/parity/hatches/hatches.kicad_pcb "$ROOT"/test/parity/pcb_shapes/*/*.kicad_pcb
+  # The board itself in VRML: every material at every height.
+  BP_TMP="$TMP_BASE" python3 "$ROOT/test/parity/vrml_layers.py" "$BLOOD_CLI" --options --kicad "$KICAD_CLI" "$KICAD_SRC/demos/pic_programmer/pic_programmer.kicad_pcb" "$KICAD_SRC/demos/ecc83/ecc83-pp.kicad_pcb"
   # VRML with its models in a folder, from the command and from a job. Models in STEP need the mesher.
   if [ -x "${BACKPLANE_STEP2GLB:-}" ]; then
     BP_TMP="$TMP_BASE" KICAD_CLI="$KICAD_CLI" KICAD10_3DMODEL_DIR="${KICAD10_3DMODEL_DIR:-$(dirname "$(dirname "$KICAD_CLI")")/share/kicad/3dmodels}" \
       python3 "$ROOT/test/parity/vrml_models.py" "$BLOOD_CLI" "$KICAD_SRC/demos/pic_programmer/pic_programmer.kicad_pcb" "$KICAD_SRC/demos/stickhub/StickHub.kicad_pcb"
+    # The same with every model in the file: how much of each material there is.
+    BP_TMP="$TMP_BASE" KICAD10_3DMODEL_DIR="${KICAD10_3DMODEL_DIR:-$(dirname "$(dirname "$KICAD_CLI")")/share/kicad/3dmodels}" \
+      python3 "$ROOT/test/parity/vrml_layers.py" "$BLOOD_CLI" --models --kicad "$KICAD_CLI" "$KICAD_SRC/demos/pic_programmer/pic_programmer.kicad_pcb" "$KICAD_SRC/qa/data/pcbnew/issue4257.kicad_pcb" "$KICAD_SRC/qa/data/pcbnew/issue5990.kicad_pcb"
   else
     echo "SKIP: VRML models, needs BACKPLANE_STEP2GLB"
   fi
