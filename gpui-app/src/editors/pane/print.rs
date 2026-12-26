@@ -82,70 +82,8 @@ struct Colours {
 const GROUND: &str = "rgb(0, 16, 35)";
 const BUILT_IN_THEMES: [&str; 3] = ["_builtin_default", "_builtin_classic", "_builtin_backplane_dark"];
 
-/// Strip UTF-8 BOM and `//` or `/* ... */` comments outside JSON strings (matching `kicad_plot/src/board_theme.blood`).
-fn parse_jsonc(text: &str) -> Option<serde_json::Value> {
-    let bare = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(bare) {
-        return Some(v);
-    }
-    if !bare.contains("//") && !bare.contains("/*") {
-        return None;
-    }
-    let bytes = bare.as_bytes();
-    let mut out = String::with_capacity(bare.len());
-    let mut from = 0usize;
-    let mut i = 0usize;
-    let mut quoted = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if quoted {
-            if b == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if b == b'"' {
-                quoted = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            quoted = true;
-            i += 1;
-        } else if b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
-            out.push_str(&bare[from..i]);
-            out.push(' ');
-            let block = bytes[i + 1] == b'*';
-            i += 2;
-            if block {
-                let mut closed = false;
-                while i + 1 < bytes.len() {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return None;
-                }
-            } else {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            from = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&bare[from..]);
-    serde_json::from_str::<serde_json::Value>(&out).ok()
-}
-
 fn read_jsonc(path: &Path) -> Option<serde_json::Value> {
-    parse_jsonc(&std::fs::read_to_string(path).ok()?)
+    crate::engine::jsonc::parse(&std::fs::read(path).ok()?).ok()
 }
 
 fn shown_theme_name(theme: &serde_json::Value, key: &str, user_root: bool) -> String {

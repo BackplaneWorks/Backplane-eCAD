@@ -29,7 +29,7 @@ pub fn project_settings(design: &Path) -> Result<serde_json::Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.is_symlink() => return Ok(serde_json::Value::Null),
         read => read.map_err(|e| bad(&e))?,
     };
-    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(|e| bad(&e))
+    jsonc::parse(&bytes).map_err(|e| bad(&e))
 }
 /// Whether that project adds suffixes to the references on reused sheets.
 /// Anything but true or false counts as no, as in KiCad.

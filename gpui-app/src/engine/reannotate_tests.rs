@@ -118,7 +118,7 @@ fn a_project_that_is_away_is_not_one_without_suffixes() {
     std::os::unix::fs::symlink(&target, board.with_extension("kicad_pro")).unwrap();
     assert!(project_settings(&board).unwrap_err().contains("cannot be read"));
     for (value, on) in [("true", true), ("false", false), ("\"true\"", false)] {
-        std::fs::write(&target, format!(r#"{{"schematic":{{"annotation":{{"reused_sheet_suffixes":{value}}}}}}}"#)).unwrap();
+        std::fs::write(&target, format!(r#"{{"text_variables":{{"SITE":"https://a.b"}}, /* note */ "schematic":{{"annotation":{{"reused_sheet_suffixes":{value}}}}}}}"#)).unwrap();
         assert_eq!(adds_suffixes(&project_settings(&board).unwrap()), on);
     }
     std::fs::remove_dir_all(&folder).unwrap();
