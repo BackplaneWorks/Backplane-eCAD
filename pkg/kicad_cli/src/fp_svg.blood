@@ -185,24 +185,68 @@ pub fn plot_one_footprint(
 
 const HELP_TEXT: str = "Usage: export svg [--help] [--output OUTPUT_DIR] [--layers LAYER_LIST] [--define-var KEY=VALUE]... [--theme VAR] [--footprint FOOTPRINT_NAME] [--sketch-pads-on-fab-layers] [--sketch-pad-numbers] [--hide-DNP-footprints-on-fab-layers] [--sketch-DNP-footprints-on-fab-layers] [--crossout-DNP-footprints-on-fab-layers] [--black-and-white] INPUT_FILE_OR_DIR\n\nExports the footprint or entire footprint library to SVG\n"
 
-/// Read a `.kicad_mod` file, decoding non-UTF-8 bytes as ISO-8859-1 (matching KiCad's wxConv).
+/// Read a `.kicad_mod` file, clearing any quoted string containing invalid UTF-8 to `""`
+/// (matching KiCad's `wxString::FromUTF8` behavior on non-UTF-8 S-expression strings).
+pub fn decode_kicad_utf8(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw[i] == '"' {
+            let start = i
+            i += 1
+            let bad = false
+            while i < n {
+                let b = raw[i]
+                if b == '\\' && i + 1 < n {
+                    if raw[i + 1] >= 0x80u8 { bad = true }
+                    i += 2
+                    continue
+                }
+                if b == '"' {
+                    i += 1
+                    break
+                }
+                if b < 0x80u8 {
+                    i += 1
+                } else if b >= 0xC2u8 && b <= 0xDFu8 && i + 1 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 {
+                    i += 2
+                } else if b >= 0xE0u8 && b <= 0xEFu8 && i + 2 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 && (raw[i + 2] & 0xC0u8) == 0x80u8
+                    && !(b == 0xE0u8 && raw[i + 1] < 0xA0u8) && !(b == 0xEDu8 && raw[i + 1] >= 0xA0u8) {
+                    i += 3
+                } else if b >= 0xF0u8 && b <= 0xF4u8 && i + 3 < n && (raw[i + 1] & 0xC0u8) == 0x80u8 && (raw[i + 2] & 0xC0u8) == 0x80u8 && (raw[i + 3] & 0xC0u8) == 0x80u8
+                    && !(b == 0xF0u8 && raw[i + 1] < 0x90u8) && !(b == 0xF4u8 && raw[i + 1] >= 0x90u8) {
+                    i += 4
+                } else {
+                    bad = true
+                    i += 1
+                }
+            }
+            if bad {
+                out.push('"')
+                out.push('"')
+            } else {
+                let k = start
+                while k < i {
+                    out.push(raw[k])
+                    k += 1
+                }
+            }
+        } else {
+            let b = raw[i]
+            if b < 0x80u8 {
+                out.push(b)
+            }
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn read_mod_text(path: str) -> Option<str> needs { std.sys.Fs } {
     if (try std.sys.Fs.read_text(path)).ok() is .Some(t) { return .Some(move t) }
     let raw = std.sys.Fs.read(path) catch { _ => return .None }
-    let buf: Vec<u8> = []
-    let b = raw.view_of()
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c < 0x80u8 {
-            buf.push(c)
-        } else {
-            buf.push(0xC0u8 | (c >> 6))
-            buf.push(0x80u8 | (c & 0x3Fu8))
-        }
-        i += 1
-    }
-    .Some(std.text.from_utf8_lossy(buf.view_of()))
+    .Some(decode_kicad_utf8(raw.view_of()))
 }
 
 /// Returns true iff `src` is a syntactically valid `.kicad_mod` footprint (or `kicad_footprint_lib` wrapper).
@@ -477,6 +521,10 @@ test "fp export svg validates footprint syntax and CLI flags" {
     assert !is_valid_footprint("not a footprint")
     assert !is_valid_footprint("(kicad_sch (version 20240108))")
     assert !is_valid_footprint("(footprint \"unclosed\"")
+    let bad_utf8: Vec<u8> = [0x28u8, 0x22u8, 0x63u8, 0x61u8, 0x66u8, 0xE9u8, 0x22u8, 0x20u8, 0x22u8, 0x6Fu8, 0x6Bu8, 0x22u8, 0x29u8]
+    assert decode_kicad_utf8(bad_utf8.view_of()) == "(\"\" \"ok\")"
+    let good_utf8: Vec<u8> = [0x28u8, 0x22u8, 0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8, 0x22u8, 0x29u8]
+    assert decode_kicad_utf8(good_utf8.view_of()) == "(\"café\")"
     provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
         assert run(["fp", "export", "svg", "--help"]) == 0
         assert run(["fp", "export", "svg"]) == 1
