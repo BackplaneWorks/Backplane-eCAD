@@ -95,6 +95,19 @@ const CANNOT_SAY: &str = "other sheets (the engine is busy and cannot say)";
 pub(super) fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
     is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
 }
+/// Discards those of `apart`, the sheets that only agents have changed, that were given up and are in one of
+/// these trees. Else the sheets that keep their changes, and why.
+pub(super) fn discard_apart<'a>(apart: &[PathBuf], given_up: &[PathBuf], trees: impl Iterator<Item = &'a HierarchyTree>) -> Result<(), String> {
+    let mut refused = None;
+    for tree in trees {
+        for sheet in apart.iter().filter(|f| given_up.contains(f) && names(tree, f)) {
+            refused = refused.or(crate::engine::agents::discard_lazy_sheet(&tree.root_file, sheet).err());
+        }
+    }
+    // The engine also says yes to a sheet it did not find.
+    let left: Vec<_> = crate::engine::unsaved_apart().unwrap_or_else(|_| apart.to_vec()).iter().filter(|f| given_up.contains(f)).map(|f| file_name(f)).collect();
+    if left.is_empty() { Ok(()) } else { Err(format!("{}{}", left.join(", "), refused.map(|why| format!(": {why}")).unwrap_or_default())) }
+}
 /// Whether the hierarchy names this sheet as the engine does: from the root's real folder, with links below it
 /// left as they are. A sheet reached through a link is another document there than the file it leads to, and
 /// may be another project's.
@@ -532,14 +545,8 @@ impl KicadBloodPane {
         };
         // Only sheets that the hierarchy of an open tab names. One that is merely in the folder, or in a tree
         // that was closed here before, may be another project's.
-        let ours: Vec<_> = self.open_trees()
-            .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && names(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
-            .collect();
-        let refused = ours.iter().find_map(|(root, sheet)| crate::engine::agents::discard_lazy_sheet(root, sheet).err());
-        // The engine also says yes to a sheet it did not find.
-        let left: Vec<_> = crate::engine::unsaved_apart().unwrap_or_else(|_| apart.clone()).iter().filter(|f| given_up.contains(f)).map(|f| file_name(f)).collect();
-        if !left.is_empty() {
-            self.message = Some(format!("The discarded changes may come back in {}{}", left.join(", "), refused.map(|why| format!(": {why}")).unwrap_or_default()));
+        if let Err(left) = discard_apart(&apart, given_up, self.open_trees()) {
+            self.message = Some(format!("The discarded changes may come back in {left}"));
         }
     }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {

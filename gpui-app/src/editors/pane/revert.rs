@@ -116,7 +116,7 @@ impl KicadBloodPane {
             return Ok(false);
         }
         self.free_to_revert(&now.files(), cx)?;
-        self.revert(now, cx);
+        self.revert(now, &trees, cx)?;
         Ok(true)
     }
     fn free_to_revert(&mut self, files: &[PathBuf], cx: &App) -> Result<(), String> {
@@ -125,17 +125,19 @@ impl KicadBloodPane {
         let there = of(self) || self.other_panes().iter().any(|p| of(p.read(cx)));
         if self.held() || there { Err("Finish or close what is open over the drawing first, in every pane".into()) } else { Ok(()) }
     }
-    fn revert(&mut self, lost: Lost, cx: &mut Context<Self>) {
+    fn revert(&mut self, lost: Lost, trees: &[HierarchyTree], cx: &mut Context<Self>) -> Result<(), String> {
         let names = |seen: Vec<Seen>| seen.into_iter().map(|s| s.0).collect::<Vec<_>>();
         let (mut others, apart) = (names(lost.others), names(lost.apart));
         if !apart.is_empty() {
-            self.drop_apart(&apart);
+            // First, for this can be refused. A sheet may be in one of the trees only.
+            tabs::discard_apart(&crate::engine::unsaved_apart()?, &apart, trees.iter())
+                .map_err(|left| format!("No open file was reverted: the engine keeps the changes in {left}. Another open schematic may have it too"))?;
         }
         for file in names(lost.here) {
             self.read_back(file, cx);
         }
         if others.is_empty() {
-            return;
+            return Ok(());
         }
         // Those panes look at this one too, which is in use until then. No agent comes between.
         let (panes, turn) = (self.other_panes(), crate::engine::person_turn());
@@ -152,6 +154,7 @@ impl KicadBloodPane {
                 });
             }
         });
+        Ok(())
     }
 }
 
@@ -176,16 +179,17 @@ mod tests {
         String::from_utf8_lossy(&r).into_owned()
     }
 
-    /// `top` has `sub`, open too, and `far`, which only an agent works on. Beside it is another schematic, `else`.
+    /// `top` has `sub`, open too, and `far`, which only an agent works on, and `both`, which
+    /// another schematic beside it, `else`, gets too.
     #[test]
     #[ignore = "requires isolated X display and Blood runtime"]
     fn a_schematic_goes_back_with_all_its_sheets() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let small = "(effects (font (size 1.27 1.27)))";
-        let sheet = |id: u32, file: &str| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+        let sheet = move |id: u32, file: &str| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
             (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}.kicad_sch" (at 50 71 0) {small}) (instances (project "top" (path "/{}" (page "{id}")))))"#, u(id), u(1));
-        for (id, name, body) in [(1, "top", format!("{} {} {}", sheet(11, "sub"), sheet(12, "far"), label(20))), (2, "sub", format!("{} {}", label(30), label(31))), (3, "far", format!("{} {}", label(40), label(41))), (4, "else", label(50))] {
+        for (id, name, body) in [(1, "top", format!("{} {} {} {}", sheet(11, "sub"), sheet(12, "far"), sheet(13, "both"), label(20))), (2, "sub", format!("{} {}", label(30), label(31))), (3, "far", format!("{} {}", label(40), label(41))), (4, "else", label(50)), (5, "both", label(60))] {
             std::fs::write(dir.join(name).with_extension("kicad_sch"), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
         }
         for name in ["top", "else"] {
@@ -221,6 +225,7 @@ mod tests {
                     [vec![8, 1], if file == "top" { vec![] } else { field(3, &field(2, format!("{file}.kicad_sch").as_bytes())) }, field(5, &project)].concat()
                 };
                 let delete = |file: &str, id: u32| _ = ask("DeleteItems", [field(1, &field(1, &document(file))), field(2, &field(1, u(id).as_bytes()))].concat());
+                let lost = |p: &mut KicadBloodPane, cx: &mut Context<KicadBloodPane>| p.reverted_files().and_then(|(r, t)| p.to_revert(&r, &t, cx)).unwrap();
                 let text = |file: &str| ask("SaveDocumentToString", field(1, &document(file)));
                 let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
                 pane.update(cx, |p, cx| {
@@ -233,7 +238,6 @@ mod tests {
                     delete("sub", 30);
                     delete("far", 40);
                     p.activate_schematic_sync(&at("top"), None).unwrap();
-                    let lost = |p: &mut KicadBloodPane, cx: &mut Context<KicadBloodPane>| p.reverted_files().and_then(|(r, t)| p.to_revert(&r, &t, cx)).unwrap();
                     // More is done, in the same files, while the person is asked.
                     let agreed = lost(p, cx);
                     delete("far", 41);
@@ -243,6 +247,8 @@ mod tests {
                     assert!(!p.revert_agreed(&at("top"), &agreed, cx).unwrap(), "of an agent in an open sheet");
                     assert_eq!(lost(p, cx).files().len(), 2, "nothing is lost by then");
                     delete("top", 11);
+                    // And the one that only the agent has open.
+                    delete("top", 12);
                     let agreed = lost(p, cx);
                     let names = |s: &[Seen]| s.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
                     let mut here = names(&agreed.here);
@@ -259,6 +265,7 @@ mod tests {
                 }).unwrap();
                 let changed = |p: &mut KicadBloodPane, f: &str| p.sheets.values_mut().chain(p.parked_schematics.values_mut()).find(|s| s.doc.path() == at(f)).unwrap().doc.unsaved_now();
                 until(cx, &|p| !changed(p, "top") && !changed(p, "sub")).await;
+                assert_eq!(crate::engine::unsaved_apart().unwrap(), [] as [PathBuf; 0], "that sheet too, though it was taken out");
                 // Nor does anything of it come back with the next request of an agent.
                 assert!(text("top").contains(&u(11)) && text("far").contains(&u(40)) && text("far").contains(&u(41)));
                 let sub = text("sub");
@@ -334,7 +341,7 @@ mod tests {
                     assert_eq!(disk(), was, "nothing is written");
                     // What is changed once the person has agreed is not lost.
                     add(p, 72);
-                    p.revert(Lost { here: vec![(at("top"), 0, (0, 0, None), None)], ..Default::default() }, cx);
+                    p.revert(Lost { here: vec![(at("top"), 0, (0, 0, None), None)], ..Default::default() }, &[], cx).unwrap();
                     add(p, 73);
                 }).unwrap();
                 until(cx, &|p| p.message.is_some()).await;
@@ -349,6 +356,17 @@ mod tests {
                     assert!(p.sheet().unwrap().doc.path() == at("top") && p.sheet().unwrap().doc.dirty() && disk() == was && !copy.with_extension("kicad_pro").exists());
                     assert!(p.save_copy_under("copy".into()).is_err() && p.save_copy(&at("sub")).unwrap_err().contains("is open") && p.save_copy(&copy.with_extension("kicad_pcb")).is_err());
                     assert_eq!(disk(), was);
+
+                    // Nor when another open schematic keeps a sheet that an agent has changed.
+                    p.activate_schematic_sync(&at("else"), None).unwrap();
+                    p.sheet().unwrap().doc.rewrite("Sheet", &[crate::editors::sexpr::parse(&sheet(14, "both").replace("\"top\"", "\"else\"").replace(&u(1), &u(4))).unwrap()]).unwrap();
+                    let project = [field(1, b"else"), field(2, files[0].parent().unwrap().to_str().unwrap().as_bytes())].concat();
+                    ask("SaveDocumentToString", field(1, &[vec![8, 1], field(3, &field(2, b"both.kicad_sch")), field(5, &project)].concat()));
+                    p.activate_schematic_sync(&at("top"), None).unwrap();
+                    delete("both", 60);
+                    let agreed = lost(p, cx);
+                    let refused = p.revert_agreed(&at("top"), &agreed, cx).unwrap_err();
+                    assert!(refused.contains("both.kicad_sch") && p.sheet().unwrap().doc.unsaved_now(), "{refused}");
 
                     // Nothing goes back when one of them has no file.
                     std::fs::remove_file(at("top")).unwrap();
