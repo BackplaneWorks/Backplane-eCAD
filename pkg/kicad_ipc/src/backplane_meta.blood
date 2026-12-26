@@ -712,12 +712,16 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
     let j = fp_node + 2
     while j < nodes[fp_node].after {
         let h = head(btext, nodes, j)
-        if h == "at" && j + 3 < nodes[j].after {
-            x = kicad_scene.nano(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
-            y = kicad_scene.nano(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
-            if j + 4 < nodes[j].after {
-                a = kicad_scene.nano(btext[nodes[j + 4].start..nodes[j + 4].end].clone())
+        if h == "at" {
+            x = fp_mm(btext, nodes, j, 0)
+            y = fp_mm(btext, nodes, j, 1)
+            a = fp_mm(btext, nodes, j, 2)
+        } else if h == "transform" {
+            if kicad_sexpr.child(btext, nodes, j, "translate") is .Some(t) {
+                x = fp_mm(btext, nodes, t, 0)
+                y = fp_mm(btext, nodes, t, 1)
             }
+            if kicad_sexpr.child(btext, nodes, j, "rotate") is .Some(r) { a = fp_mm(btext, nodes, r, 0) }
         } else if (h == "property" || h == "fp_text") && j + 3 < nodes[j].after {
             let k = kicad_scene.unquote(btext[nodes[j + 2].start..nodes[j + 2].end].clone())
             let v = kicad_scene.unquote(btext[nodes[j + 3].start..nodes[j + 3].end].clone())
@@ -730,6 +734,10 @@ priv fn parse_fp_pose(btext: str, nodes: [kicad_sexpr.Node], fp_node: u64) -> (s
 
 priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, has_y: bool, ny: f64, has_rot: bool, nrot: f64) -> Option<str> {
     let nodes = kicad_sexpr.parse(btext) catch { _ => return .None }
+    if nodes.is_empty() { return .None }
+    let legacy = if kicad_sexpr.child(btext, nodes, 0, "version") is .Some(v) && v + 2 < nodes[v].after {
+        (std.num.parse_i64(atom(btext, nodes, v + 2)) ?? 0) < LIBRARY_PLACES
+    } else { true }
     for i in 0..nodes.len() {
         if head(btext, nodes, i) != "footprint" { continue }
         let (name, cur_x, cur_y, cur_a) = parse_fp_pose(btext, nodes, i)
@@ -739,12 +747,12 @@ priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, ha
         let dy: i64 = if has_y { (ny * 1_000_000.0).to_i64() - cur_y } else { 0 }
         let updated = fp_slice
         if dx != 0 || dy != 0 {
-            updated = kicad_scene.moved(updated, dx, dy, false) catch { _ => return .None }
+            updated = kicad_scene.moved(updated, dx, dy, legacy) catch { _ => return .None }
         }
         if has_rot {
             let da = (nrot * 1_000_000.0).to_i64() - cur_a
             if da != 0 {
-                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, false, false) catch { _ => return .None }
+                updated = kicad_scene.rotated(updated, da, cur_x + dx, cur_y + dy, legacy, false) catch { _ => return .None }
             }
         }
         let out = btext[0..nodes[i].start].clone()
@@ -753,6 +761,23 @@ priv fn move_footprint_in_pcb(btext: str, ref_des: str, has_x: bool, nx: f64, ha
         return .Some(out)
     }
     .None
+}
+
+test "assembly moves keep legacy points and zones in board coordinates" {
+    let src = r#"(kicad_pcb (version 20260615) (footprint "X" (at 10 20 90) (property "Reference" "J1")
+        (point (at 10 17) (size 1)) (zone (polygon (pts (xy 10 17) (xy 11 17) (xy 11 18))))))"#
+    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    assert changed.contains("(at 30 20 180)")
+    assert changed.contains("(point (at 27 20)")
+    assert changed.contains("(xy 27 20)")
+}
+
+test "assembly moves use the existing transform and keep local points" {
+    let src = r#"(kicad_pcb (version 20260616) (footprint "X" (transform (translate 10 20) (rotate 90) (scale 1 1))
+        (property "Reference" "J1") (point (at 3 0) (size 1))))"#
+    let changed = move_footprint_in_pcb(src, "J1", true, 30.0, false, 0.0, true, 180.0) ?? ""
+    assert changed.contains("(translate 30 20) (rotate 180)")
+    assert changed.contains("(point (at 3 0)")
 }
 
 priv fn native_destination(path: str) -> bool {
