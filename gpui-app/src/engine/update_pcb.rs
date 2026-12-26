@@ -606,7 +606,8 @@ impl Doc {
     }
 }
 
-/// A schematic as an update reads it: as it stands, with what is unsaved in any pane or by any agent.
+/// A schematic as an update reads it: as it stands, with what is unsaved in any pane. What an agent changed in a
+/// sheet nobody has open is only in the engine, so that is refused until it is saved or the sheet is open.
 pub(super) struct Schematic {
     pub(super) tree: HierarchyTree,
     pub(super) files: Vec<(PathBuf, Sexpr)>,
@@ -631,6 +632,14 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
         read.insert(file.to_owned(), sheet.clone());
         Ok(sheet)
     })?;
+    // Of the sheets as they are now: an open one can have another that its file does not have yet.
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let apart = unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+    let apart: Vec<_> = apart.iter().map(|f| real(f)).collect();
+    let missed: Vec<_> = tree.unique_files().iter().filter(|f| apart.contains(&real(f))).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    if !missed.is_empty() {
+        return Err(format!("Save the schematic first. An agent changed {}", missed.join(", ")));
+    }
     fs::read(root.with_extension("kicad_pro")).ok().hash(&mut mark);
     let mark = mark.finish();
     let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();

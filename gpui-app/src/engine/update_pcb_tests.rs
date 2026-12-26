@@ -286,3 +286,45 @@ fn the_schematic_is_read_as_it_stands() {
     }
     fs::remove_dir_all(&folder).unwrap();
 }
+
+/// The open top sheet has a sheet its file does not have yet, and an agent changes that one while nobody has it open.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_sheet_only_an_agent_has_changed_is_named() {
+    use agents::{Answer, answer, field, part};
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(tmp.path().join(name), text).unwrap();
+    let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+    let small = "(effects (font (size 1.27 1.27)))";
+    let head = |n: u32| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols)"#, u(n));
+    write("x.kicad_pcb", r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#);
+    write("x.kicad_pro", "{}");
+    write("x.kicad_sch", &format!(r#"{} (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#, head(1)));
+    write("c.kicad_sch", &format!(r#"{} (label "GONE" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}")) (embedded_fonts no))"#, head(3), u(20)));
+    let (root, child) = (tmp.path().join("x.kicad_sch"), tmp.path().join("c.kicad_sch"));
+
+    let mut board = Document::open_shared(&tmp.path().join("x.kicad_pcb")).unwrap();
+    let mut top = Document::open_shared(&root).unwrap();
+    let sheet = format!(r#"(sheet (at 50 50) (size 20 20) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+        (property "Sheetname" "C" (at 50 49 0) {small}) (property "Sheetfile" "c.kicad_sch" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "2")))))"#, u(2), u(1));
+    top.rewrite("Sheet", &[parse(&sheet).unwrap()]).unwrap();
+    let before = board.plan_update(&root, UpdateOptions::default()).unwrap();
+
+    let document = [vec![8, 1], field(3, &field(2, b"c.kicad_sch"))].concat();
+    let body = [field(1, &field(1, &document)), field(2, &field(1, u(20).as_bytes()))].concat();
+    let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+    let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+    let Answer::Reply(reply) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("busy") };
+    assert!(part(&reply, 2).unwrap().starts_with(&[8, 1]), "{}", String::from_utf8_lossy(&reply));
+    let gone = || !fs::read_to_string(&child).unwrap().contains("GONE");
+    assert!(!gone(), "written without a save");
+
+    let named = "Save the schematic first. An agent changed c.kicad_sch";
+    assert_eq!(board.plan_update(&root, UpdateOptions::default()).err().as_deref(), Some(named));
+    let text = board.text().unwrap();
+    assert_eq!(plan_back_annotation(&root, &text, BackOptions::default()).err().as_deref(), Some(named));
+
+    save_apart(&unsaved_apart().unwrap()).unwrap();
+    assert!(gone());
+    assert_ne!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, before.sheets);
+}
