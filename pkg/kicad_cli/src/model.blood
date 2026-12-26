@@ -2209,7 +2209,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     }
                 }
                 // KiCad gives a plated pad without a hole one of a nanometre.
-                if settled.homes && pkind == "thru_hole" && drill_nm <= 0 { drill_nm = 1; drill_y_nm = 1; drill_named_nm = 1 }
+                if settled.homes && !has_drill && pkind == "thru_hole" && drill_nm <= 0 { drill_nm = 1; drill_y_nm = 1; drill_named_nm = 1 }
                 let players = Vec.new<str>()
                 if find_child(src, nodes, cur, "layers") is .Some(ly) {
                     let lc = ly + 1

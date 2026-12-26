@@ -3659,5 +3659,7 @@ test "odb gives thru_hole without drill 1 nm and zero-width unfilled graphics 0.
         assert !fcu.contains("P 5.0 -5.0") || !fcu.contains(".smd")
         assert ffab.contains("r100.0")
         assert ffab.contains("donut_r2100.0x1900.0")
+        // Hatched zero-width rect at (3,-3)-(4,-4) must NOT receive a spurious 0.1 mm border outline.
+        assert !ffab.contains("L 3.0 -3.0") && !ffab.contains("L 3.0 -4.0")
     }
 }
