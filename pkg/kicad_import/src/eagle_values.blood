@@ -16,6 +16,8 @@ fn lead_int(s: str) -> i64 {
 /// A length in nanometres: millimetres, or mils with `mil`.
 fn eagle_length(s: str) -> i64 fails { Broken } {
     let unit: i64 = if s.contains("mil") { 25400 } else { 1000000 }
+    // KiCad's ECOORD checks aValue[0] == '-' before sscanf skips whitespace.
+    let frac_neg = s.starts_with("-")
     let i: u64 = 0
     while i < s.len() && is_blank(s.byte(i)) { i += 1 }
     if i >= s.len() { return 0 }
@@ -25,15 +27,18 @@ fn eagle_length(s: str) -> i64 fails { Broken } {
     let whole: i64 = 0
     while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { whole = whole * 10 + (s.byte(i) - '0').to_i64(); i += 1; if whole > 2147483647 { fail broken("") } }
     if i == from { fail misread("Invalid coordinate") }
-    let v = whole * unit
+    let v = if minus { -whole * unit } else { whole * unit }
     if i < s.len() && s.byte(i) == '.' {
         i += 1
         let (n, digits, scale): (i64, u64, i64) = (0, 0, 1)
         // KiCad keeps eight digits.
         while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { if digits < 8 { n = n * 10 + (s.byte(i) - '0').to_i64(); scale *= 10 }; digits += 1; i += 1 }
-        if digits > 0 { v += n * unit / scale }
+        if digits > 0 {
+            let frac = n * unit / scale
+            v = if frac_neg { v - frac } else { v + frac }
+        }
     }
-    if minus { -v } else { v }
+    v
 }
 
 fn eagle_real(s: str) -> f64 fails { Broken } { std.num.parse_f64(s) catch { _ => fail misread("Conversion to double failed. Original value: '$s'.") } }

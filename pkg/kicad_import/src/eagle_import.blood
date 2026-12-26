@@ -188,7 +188,7 @@ fn Tag.track(t: Tag, layer: i64, net: u64) -> Track fails { Broken } {
 
 fn Eagle.via(mut e: Eagle, t: Tag, net: u64) fails { Broken } {
     let ends = t.need("extent")?.split("-")
-    let (one, two) = if ends.len() == 2 { (lead_int(ends[0]), lead_int(ends[1])) } else { (0i64, 0i64) }
+    let (one, two) = if ends.len() >= 2 { (lead_int(ends[0]), lead_int(ends[1])) } else { (0i64, 0i64) }
     let (from, to) = (e.layer(std.num.min(one, two)), e.layer(std.num.max(one, two)))
     let (drill, own) = (t.length("drill")?, t.maybe_length("diameter")?)
     if !is_copper(from) || !is_copper(to) || from == to { return }
@@ -222,10 +222,10 @@ test "an Eagle board that is wrong says where, and one without a board is empty"
     let b = read_eagle(read_markup(dims)?)?
     assert b.dimensions.len() == 1 && b.dimensions[0].height == -5000000 && b.dimensions[0].words.text == "20.00 mm"
     assert read_eagle(read_markup("<eagle/>")?)?.copper == 2
-    assert eagle_length("")? == 0 && eagle_length("  1.5")? == 1500000
-    let edge = "<eagle><drawing><layers><layer number='1' name='Top'/><layer number='2' name='Route2'/><layer number='16' name='Bottom'/></layers><board><plain><hole x='5' y='30' drill=''/></plain><libraries><library name='l'><packages><package name='P'><smd name='S1' x='0' y='5' dx='1' dy='2' layer='2'/></package></packages></library></libraries><elements><element name='U1' library='l' package='P' value='v' x='0' y='0'/></elements><signals><signal name='N'><via x='4' y='20' extent='all' drill='0.3'/></signal></signals></board></drawing></eagle>"
+    assert eagle_length("")? == 0 && eagle_length("  1.5")? == 1500000 && eagle_length("-1.5")? == -1500000 && eagle_length(" -1.5")? == -500000
+    let edge = "<eagle><drawing><layers><layer number='1' name='Top'/><layer number='2' name='Route2'/><layer number='16' name='Bottom'/></layers><board><plain><hole x='5' y='30' drill=''/></plain><libraries><library name='l'><packages><package name='P'><smd name='S1' x='0' y='5' dx='1' dy='2' layer='2'/></package></packages></library></libraries><elements><element name='U1' library='l' package='P' value='v' x='0' y='0'/></elements><signals><signal name='N'><via x='4' y='20' extent='all' drill='0.3'/><via x='6' y='20' extent='1-16-extra' drill='0.3'/></signal></signals></board></drawing></eagle>"
     let eb = read_eagle(read_markup(edge)?)?
-    assert eb.vias.is_empty() && eb.foots.len() == 2 && eb.foots[1].pads.len() == 1
+    assert eb.vias.len() == 1 && eb.vias[0].from == F_CU && eb.vias[0].to == B_CU && eb.foots.len() == 2 && eb.foots[1].pads.len() == 1
     let sp = eb.foots[1].pads[0].layers
     assert sp.has(B_CU) && sp.has(F_MASK) && sp.has(B_MASK) && !sp.has(F_CU) && !sp.has(F_PASTE)
 }
