@@ -42,9 +42,32 @@ pub struct SchSheet {
 /// A symbol of the design's own libraries: `(symbol "name" ...)`.
 pub struct SchPart { pub library: str, pub name: str, pub tree: kicad_sexpr.Tree }
 
-/// What a reader sets in the project of a design: the names of the part variants, the lengths of dashes and gaps in line
-/// widths, and whether parts that are not fitted are marked.
-pub struct SchProject { pub variants: Vec<str> = [], pub dashes: Option<(str, str)> = .None, pub plain: bool = false }
+/// What a reader sets in the project of a design.
+pub struct SchProject {
+    /// The names of the part variants, and what some of them are about.
+    pub variants: Vec<str> = []
+    pub about: Map<str, str> = Map.new()
+    /// The lengths of dashes and gaps in line widths.
+    pub dashes: Option<(str, str)> = .None
+    /// Whether parts that are not fitted are left unmarked.
+    pub plain: bool = false
+    /// Text variables that replace the project's, and those that it gets where it has none of that name.
+    pub words: Map<str, str> = Map.new()
+    pub more_words: Map<str, str> = Map.new()
+    /// Names for several nets of a bus, with those.
+    pub aliases: Vec<(str, Vec<str>)> = []
+    /// How wide wires and buses are, in thousandths of an inch; 0 is as usual.
+    pub wire: i64 = 0
+    pub bus: i64 = 0
+    /// The letter between a part's name and that of its unit, which then counts from A; 0 is as usual.
+    pub divider: i64 = 0
+    /// Whether the parts of a sheet that is there several times are told apart by its suffixes.
+    pub suffixes: bool = false
+    /// The drawing sheet, where that is not an empty one.
+    pub frame: str = ""
+    /// Every place of every sheet, as id and name in the order of their numbers. `sch import` fills it.
+    pub places: Vec<(str, str)> = []
+}
 
 pub struct SchDesign {
     pub sheets: Vec<SchSheet> = []

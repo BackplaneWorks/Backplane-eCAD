@@ -18,7 +18,7 @@ struct AltState {
     // Of the file being read.
     comps: Map<i64, AltComp>, models: Map<i64, i64>, templates: Set<i64>, boxes: Map<i64, u64>, box_order: Vec<i64> = [], ports: Vec<AltPort> = [], first_look: u64 = 0
     // These stay from file to file.
-    harnesses: Vec<AltHarness> = [], parent: i64 = 0, before: i64 = 0, late: Vec<AltPort> = []
+    aliases: Vec<(str, Vec<str>)> = [], harnesses: Vec<AltHarness> = [], parent: i64 = 0, before: i64 = 0, late: Vec<AltPort> = []
     /// The way down: a sheet, and the box in it.
     way: Vec<(u64, u64)> = [], now: u64 = 0
     open: Vec<str> = [], taken: Set<str>, loaded: Map<str, u64>, missing: Map<str, u64>, ruler: SchMeasure
@@ -129,6 +129,20 @@ fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> Sc
         out.sheets.push(SchSheet { file: a.pages[i].file.clone(), name, top: i != 0 && roots.contains(i),
             page, items: a.pages[i].items("page-$i", a.looks)?, library_order: orders[i].clone() })
     }
+    let thin: (i64, i64) = (0, 0)
+    for s in out.sheets { for x in s.items {
+        let bus = x.is("bus")
+        if !bus && !x.is("wire") { continue }
+        let w = nearest((std.num.parse_f64((x.find("stroke") ?? kicad_sexpr.Tree.List([])).value("width", 0)) ?? 0.0) / 0.0254)
+        if w <= 0 { continue }
+        if bus { if thin.1 == 0 || w < thin.1 { thin.1 = w } } else if thin.0 == 0 || w < thin.0 { thin.0 = w }
+    } }
+    out.project.wire = thin.0
+    out.project.bus = thin.1
+    out.project.aliases = a.aliases.clone()
+    out.project.suffixes = a.pages.any({ q => q.boxes.any({ b => !b.gone && !b.suffix.is_empty() }) })
+    out.project.words = a.told.clone()
+    for n in a.known.items() { out.project.more_words.insert(n.clone(), "") }
     for n in alt_hashed(a.note_order) { if a.notes.lookup(n) == .Some(1) { out.warnings.push(n.clone()) } else { out.errors.push(n.clone()) } }
     out
 }
@@ -749,7 +763,7 @@ fn AltState.harness_entry(mut a: AltState, p: Props) {
         let spot = match side { 1 => pt(at.x + size.x, at.y + d), 2 => pt(at.x + d, at.y), 3 => pt(at.x + d, at.y + size.y), _ => pt(at.x, at.y + d) }
         let step = match side { 1 => pt(-25400, -25400), 3 => pt(25400, 25400), _ => pt(25400, -25400) }
         a.pages[a.now].entries.push((spot, step))
-        a.harnesses[i].ports.push(AltHarnessPort { at: spot, entry: plus(spot, step) })
+        a.harnesses[i].ports.push(AltHarnessPort { name: alt_text(p.text("NAME", "")), at: spot, entry: plus(spot, step) })
     }
 }
 

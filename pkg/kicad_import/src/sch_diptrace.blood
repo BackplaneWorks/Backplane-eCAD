@@ -329,7 +329,7 @@ pub fn read_diptrace_sch(data: [u8], path: str, stem: str) -> SchDesign fails { 
         } else {
             items.push(kicad_sexpr.strings("paper", ["A4"]))
         }
-        d.sheets.push(SchSheet { file: sfile, top: true, page: "${si + 1}", items })
+        d.sheets.push(SchSheet { file: sfile, name: if si < f.sheets.len() { f.sheets[si].name.clone() } else { "Sheet${si + 1}" }, top: true, page: "${si + 1}", items })
     }
 
     // Build wire-point -> sheet & (part_id, sheet) maps

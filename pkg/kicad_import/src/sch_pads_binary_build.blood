@@ -460,7 +460,7 @@ pub fn read_sch_pads_binary(data: [u8], path: str, stem: str, places: kicad_plot
         let items = b.sheet(s, if k == 0 { "root" } else { "page-$k" })?
         if k == 0 && !frame.is_empty() { items.push(pb_tree(frame)?) }
         let file = if single { "$stem.kicad_sch" } else { pb_file_name(s.name, k, mut used) }
-        b.out.sheets.push(SchSheet { file, top: true, page: "${k + 1}", items: move items })
+        b.out.sheets.push(SchSheet { file, name: if single { "" } else { s.name.clone() }, top: true, page: "${k + 1}", items: move items })
     }
     let notes = b.p.notes.clone()
     notes.sort_by() { x, y => x.text.cmp(y.text) }

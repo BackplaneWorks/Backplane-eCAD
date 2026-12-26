@@ -44,6 +44,12 @@ pub fn read_sch_pads(data: [u8], path: str, source: str, stem: str) -> SchDesign
         for t in g.texts { all[slot].push(d.lettering(t, g.x, g.y)) }
     }
     let title = d.title()
+    for p in d.f.parts {
+        let at = p.name.rfind("-") ?? p.name.rfind(".") ?? continue
+        if at + 1 >= p.name.len() { continue }
+        let c = p.name.byte(at + 1)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { d.out.project.divider = p.name.byte(at).to_i64(); break }
+    }
     if single { root = all[0].clone() }
     if title is .Some(t) { root.push(t) }
     d.out.sheets.push(SchSheet { file: "$stem.kicad_sch", top: true, items: move root })

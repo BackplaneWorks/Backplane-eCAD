@@ -198,9 +198,12 @@ def check_altium_roots(cli, qa):
                         "5_rf_path", "6_power", "7_power_prot_mon", "8_ports"}
             assert len(sheets) == len(project["sheets"]) == len(expected), sheets
             assert {f.stem for f in out.glob("*.kicad_sch")} == expected
-            for stem in expected:
-                text = (out / (stem + ".kicad_sch")).read_text()
-                assert re.search(r'\(uuid "([^"]+)"', text)[1] in sheets, stem
+            # As in 17.4, a sheet counts by the id and name of the symbol that shows it, a root by its own.
+            shown = {r["uuid"]: r["name"] for r in roots}
+            for f in out.glob("*.kicad_sch"):
+                for body in re.findall(r"\n\t\(sheet\n(.*?)\n\t\)", f.read_text(), re.S):
+                    shown[re.search(r'\n\t\t\(uuid "([^"]+)"', body)[1]] = re.search(r'"Sheetname" "([^"]*)"', body)[1]
+            assert sheets == shown, (sheets, shown)
             for root in roots:
                 assert sheets[root["uuid"]] == root["name"]
                 assert root["uuid"] in (out / root["filename"]).read_text()

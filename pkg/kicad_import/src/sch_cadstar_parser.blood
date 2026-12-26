@@ -329,6 +329,9 @@ struct CadSchArchive {
     doc_syms: Vec<CadSchDocSym> = []
     has_variants: bool = false
     master_variant_name: str = ""
+    /// The first variant by its id: that, its name and what it is about.
+    first_variant: Option<(str, str, str)> = .None
+    fields: CadFields = CadFields {}
     has_groups: bool = false
     has_reuse_blocks: bool = false
 }
@@ -369,9 +372,59 @@ fn parse_sch_figure(c: Cadstar, k: u64) -> CadSchFigure fails { Broken } {
     }
 }
 
-fn parse_sch_text(c: Cadstar, k: u64) -> CadSchText {
+/// What CADSTAR's fields in texts stand for: the project gets a variable for each.
+struct CadFields { told: Map<str, str> = Map.new(), files: Map<str, str> = Map.new() }
+
+/// `s` with KiCad's variables for the fields in it.
+fn CadFields.words(mut f: CadFields, s: str) -> str {
+    let left = s.clone()
+    let out = ""
+    while !left.is_empty() {
+        let at = left.find("<@") ?? { out.push(left); break }
+        out.push(left[0..at])
+        if at + 2 >= left.len() { break }
+        left = left[at + 2..left.len()].clone()
+        let kind: Option<(str, str)> = .None
+        for q in CAD_FIELDS { if left.starts_with(q.0) { kind = .Some((q.0.clone(), q.1.clone())); break } }
+        let .Some((word, name)) = kind else { out.push("<@"); continue }
+        let end = left.find("@>") ?? { out.push("<@"); out.push(left); break }
+        let value = if end > word.len() { left[word.len()..end].clone() } else { "" }
+        if word == "FROM_FILE" || word == "HYPERLINK" {
+            // A name in quotes stands first.
+            let from = if value.is_empty() { "" } else { value[1..value.len()].clone() }
+            let close = from.find("\"") ?? from.len()
+            let address = from[0..close].clone()
+            let after = std.num.min(close + 2, value.len())
+            if word == "HYPERLINK" {
+                // The link goes on to the end of the text.
+                let start = word.len() + after
+                let to = if left.len() >= start + 2 { left.len() - 2 } else { start }
+                out.push(f.words(left[start..to].clone()))
+                break
+            }
+            value = value[after..value.len()].clone()
+            let leaf = if (try address.rfind("/")).ok() is .Some(slash) { address[slash + 1..address.len()].clone() } else { address.clone() }
+            let dot = leaf.rfind(".") ?? leaf.len()
+            let base = "FROM_FILE_${leaf[0..dot]}_${leaf[std.num.min(dot + 1, leaf.len())..leaf.len()]}"
+            let key = base.clone()
+            let n: u64 = 1
+            while f.files.contains(key) && f.files.lookup(key) != .Some(value.clone()) { key = "${base}_$n"; n += 1 }
+            f.files.insert(key.clone(), value)
+            out.push("$${${key}}")
+        } else if name.is_empty() { out.push(value) } else {
+            // Those that KiCad knows by itself need no value.
+            if name != "#" && name != "##" && name != "SHEETNAME" && !f.told.contains(name) { f.told.insert(name.clone(), value) }
+            out.push("$${${name}}")
+        }
+        if end + 2 >= left.len() { break }
+        left = left[end + 2..left.len()].clone()
+    }
+    out
+}
+
+fn parse_sch_text(c: Cadstar, k: u64, mut f: CadFields) -> CadSchText {
     let t = CadSchText {
-        id: c.s(k, 0), text: c.s(k, 1), text_code: c.s(k, 2), layer: c.s(k, 3),
+        id: c.s(k, 0), text: f.words(c.s(k, 1)), text_code: c.s(k, 2), layer: c.s(k, 3),
         pos: kicad_plot.P { x: 0, y: 0 },
     }
     for ch in c.nodes[k].kids {
@@ -395,7 +448,7 @@ fn parse_sch_terminal(c: Cadstar, k: u64) -> CadSchTerminal {
     t
 }
 
-fn parse_sch_symdef(c: Cadstar, k: u64) -> CadSchSymDef fails { Broken } {
+fn parse_sch_symdef(c: Cadstar, k: u64, mut fields: CadFields) -> CadSchSymDef fails { Broken } {
     let sd = CadSchSymDef {
         id: c.s(k, 0), ref_name: c.s(k, 1), alternate: c.s(k, 2),
         origin: kicad_plot.P { x: 0, y: 0 },
@@ -407,7 +460,7 @@ fn parse_sch_symdef(c: Cadstar, k: u64) -> CadSchSymDef fails { Broken } {
         if nm == "PT" && !got_origin { sd.origin = c.place(ch); got_origin = true }
         else if nm == "STUB" { sd.stub = true }
         else if nm == "FIGURE" { sd.figures.push(parse_sch_figure(c, ch)?) }
-        else if nm == "TEXT" { sd.texts.push(parse_sch_text(c, ch)) }
+        else if nm == "TEXT" { sd.texts.push(parse_sch_text(c, ch, mut fields)) }
         else if nm == "TERMINAL" {
             let term = parse_sch_terminal(c, ch)
             let tid = term.id
@@ -664,7 +717,7 @@ fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
         } else if nm == "LIBRARY" {
             for lk in c.nodes[k].kids {
                 if c.nodes[lk].name == "SYMDEF" {
-                    let sd = parse_sch_symdef(c, lk)?
+                    let sd = parse_sch_symdef(c, lk, mut a.fields)?
                     let id = sd.id.clone()
                     if !a.symdefs.contains(id) { a.symdef_order.push(id.clone()) }
                     a.symdefs.insert(move id, move sd)
@@ -697,11 +750,14 @@ fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
                     for vk in c.nodes[sk].kids {
                         if c.nodes[vk].name == "VARIANT" || c.nodes[vk].name == "VMASTER" {
                             a.has_variants = true
+                            let own: u64 = if c.nodes[vk].name == "VMASTER" { 1 } else { 2 }
+                            let first = if a.first_variant is .Some(f) { c.s(vk, 0) <= f.0 } else { true }
+                            if first { a.first_variant = .Some((c.s(vk, 0), c.s(vk, own), c.s(vk, own + 1))) }
                             if c.s(vk, 0) == "V0" || a.master_variant_name.is_empty() { a.master_variant_name = c.s(vk, 1) }
                         }
                     }
                 } else if snm == "FIGURE" { a.figures.push(parse_sch_figure(c, sk)?) }
-                else if snm == "TEXT" { a.texts.push(parse_sch_text(c, sk)) }
+                else if snm == "TEXT" { a.texts.push(parse_sch_text(c, sk, mut a.fields)) }
                 else if snm == "DOCSYMBOL" {
                     let ds = CadSchDocSym { id: c.s(sk, 0), symdef_id: c.s(sk, 1), layer: c.s(sk, 2), origin: kicad_plot.P { x: 0, y: 0 } }
                     for dk in c.nodes[sk].kids {

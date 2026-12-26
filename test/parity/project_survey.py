@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""The project file that `import` writes, for every file of another program below a folder: live KiCad 17.4 against ours.
+
+    project_survey.py BIN FOLDER_OR_FILE... [--only WORD] [--sch | --pcb] [--full]
+
+Prints each file whose `.kicad_pro` differs, with the settings that do, then how many of each. `KICAD_CLI` names another KiCad.
+`SURVEY_CACHE`, a folder, keeps what KiCad wrote for the next time; `SURVEY_JOBS` is how many run at once (4).
+A sheet file that KiCad names by a way back to the folder of the source counts by its last part: it writes that file elsewhere."""
+import collections, concurrent.futures as cf, hashlib, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from project_import_diff import norm_pro
+
+KICAD = os.environ.get("KICAD_CLI", "/home/user/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli")
+SCH = {".schdoc", ".csa", ".dsn", ".dch", ".sch", ".txt", ".dchx"}
+PCB = {".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc", ".cpa", ".dip", ".brd", ".pcb", ".pdc", ".fpc", ".dipb", ".dipx"}
+BOTH = {".epro", ".epro2", ".t3001", ".asc", ".json", ".zip"}
+
+
+def flat(x, at=""):
+    if isinstance(x, dict) and x:
+        out = {}
+        for k, v in x.items():
+            out.update(flat(v, f"{at}/{k}"))
+        return out
+    if at == "/net_settings/classes":
+        return {f"{at}/{c['name']}/{k}": v for c in x for k, v in c.items()}
+    return {at: x}
+
+
+def clean(pro):
+    pro = norm_pro(pro)
+    for t in pro.get("schematic", {}).get("top_level_sheets", []):
+        t["filename"] = t["filename"].split("/")[-1]
+    return pro
+
+
+def one(job):
+    ours, file = job
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(KICAD).resolve().parent.parent))
+    got = []
+    with tempfile.TemporaryDirectory(prefix="survey-") as t:
+        for i, cli in enumerate((KICAD, ours)):
+            to = Path(t, str(i), "p.kicad_pro")
+            to.parent.mkdir()
+            kept = None
+            if i == 0 and os.environ.get("SURVEY_CACHE"):
+                kept = Path(os.environ["SURVEY_CACHE"], hashlib.sha256(f"{KICAD}\n{file.name}\n".encode() + file.read_bytes()).hexdigest() + ".json")
+                if kept.exists():
+                    code, pro = json.loads(kept.read_text())
+                    got.append((code, clean(pro) if pro else None))
+                    continue
+            try:
+                code = subprocess.run([cli, "import", "-o", str(to), str(file)], capture_output=True, env=env, timeout=120).returncode
+            except subprocess.TimeoutExpired:
+                code = "time"
+            pro = json.loads(to.read_text()) if to.exists() else None
+            if kept and code != "time":
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                kept.write_text(json.dumps([code, pro]))
+            got.append((code, clean(pro) if pro else None))
+    (a, x), (b, y) = got
+    if a != b:
+        return file, "left to KiCad" if b in (254, 2) else "exit", [f"exit {a} / {b}"]
+    if x == y:
+        return file, "same" if x else "refused", []
+    x, y = flat(x or {}), flat(y or {})
+    return file, "differ", [(k, x.get(k), y.get(k)) for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)]
+
+
+def main():
+    args = sys.argv[1:]
+    only = args.pop(args.index("--only") + 1) if "--only" in args else ""
+    kinds = SCH if "--sch" in args else PCB if "--pcb" in args else SCH | PCB | BOTH
+    full = "--full" in args
+    args = [a for a in args if not a.startswith("--")]
+    files = []
+    for root in map(Path, args[1:]):
+        for f in [root] if root.is_file() else sorted(root.rglob("*")):
+            if f.is_file() and f.suffix.lower() in kinds and only.lower() in str(f).lower() and not f.read_bytes()[:9] == b"EESchema ":
+                files.append(f)
+    sums, keys = collections.Counter(), collections.Counter()
+    with cf.ThreadPoolExecutor(int(os.environ.get("SURVEY_JOBS", 4))) as pool:
+        for file, kind, rows in pool.map(one, [(args[0], f) for f in files]):
+            sums[kind] += 1
+            if not rows:
+                continue
+            print(file, kind)
+            for r in rows if full else rows[:6]:
+                if isinstance(r, tuple):
+                    keys["/".join(r[0].split("/")[:6])] += 1
+                    print(f"    {r[0]}: {str(r[1])[:200]} / {str(r[2])[:200]}")
+                else:
+                    print("   ", r)
+    print("\nsettings that differ (of those shown):")
+    for k, n in keys.most_common(40):
+        print(f"{n:5} {k}")
+    print(dict(sums))
+
+
+if __name__ == "__main__":
+    main()

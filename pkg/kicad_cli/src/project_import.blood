@@ -69,7 +69,7 @@ fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
     }
     if low.ends_with(".cpa") { return if kicad_import.is_cadstar(data) { PcbProbe.Yes } else { PcbProbe.No } }
     if low.ends_with(".pcbdoc") || low.ends_with(".cspcbdoc") || low.ends_with(".cmpcbdoc") || low.ends_with(".swpcbdoc") {
-        return if kicad_import.is_compound(data) { PcbProbe.Yes } else { PcbProbe.Bridge }
+        return if kicad_import.is_compound(data) { PcbProbe.Yes } else if kicad_import.is_compound_head(data) { PcbProbe.Bridge } else { PcbProbe.No }
     }
     if low.ends_with(".t3001") { return if kicad_import.is_target3001_pcb(data) { PcbProbe.Yes } else { PcbProbe.No } }
     PcbProbe.No
@@ -337,7 +337,6 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
 
 /// The project with what the reader of the schematic sets in it. Variants that it has already stay as they are.
 fn apply_look(text: str, look: kicad_import.SchProject) -> str {
-    if look.variants.is_empty() && look.dashes.is_none() && !look.plain { return text.clone() }
     let root = std.json.Value.parse(text) catch { _ => return text.clone() }
     let sch: std.json.Value = jobj([])
     if root.get_view("schematic") is .Some(s) { sch = s.to_owned() }
@@ -356,18 +355,65 @@ fn apply_look(text: str, look: kicad_import.SchProject) -> str {
             let v = items[i]
             if v.get_view("name") is .Some(n) { if n is .Str { value } { names.push(value.clone()); had.insert(value.clone(), v.clone()) } }
         } } }
-        for n in look.variants { if !had.contains(n) { names.push(n.clone()); had.insert(n.clone(), jobj([("name", std.json.Value.Str { value: n.clone() })])) } }
+        for n in look.variants { if !had.contains(n) { names.push(n.clone()); had.insert(n.clone(), jobj([("name", text_json(n))])) }
+            if look.about.lookup(n) is .Some(t) { if had.lookup(n) is .Some(v) { had.insert(n.clone(), obj_set_sorted(v, "description", text_json(t))) } } }
         names.sort()
         let all: Vec<std.json.Value> = []
         for n in names { if had.lookup(n) is .Some(v) { all.push(v) } }
         sch = obj_set_sorted(sch, "variants", jlist(all))
     }
+    if !look.frame.is_empty() { sch = obj_set_sorted(sch, "page_layout_descr_file", text_json(look.frame)) }
+    if look.divider != 0 {
+        sch = obj_set_sorted(sch, "subpart_id_separator", int_json(look.divider))
+        sch = obj_set_sorted(sch, "subpart_first_id", int_json(65))
+    }
+    if look.suffixes {
+        let notes: std.json.Value = jobj([])
+        if sch.get_view("annotation") is .Some(n) { notes = n.to_owned() }
+        sch = obj_set_sorted(sch, "annotation", obj_set_sorted(notes, "reused_sheet_suffixes", .Bool { value: true }))
+    }
+    if !look.aliases.is_empty() {
+        let all: std.json.Value = jobj([])
+        if sch.get_view("bus_aliases") is .Some(b) { if b is .Object { keys, values } { all = b.to_owned() } }
+        for (name, members) in look.aliases {
+            let row: Vec<std.json.Value> = []
+            for m in members { row.push(text_json(m)) }
+            all = obj_set_sorted(all, name, jlist(row))
+        }
+        sch = obj_set_sorted(sch, "bus_aliases", all)
+    }
     root = obj_set(root, "schematic", sch)
+    let words: std.json.Value = jobj([])
+    let new = look.words.len() + look.more_words.len() > 0
+    if root.get_view("text_variables") is .Some(w) { words = w.to_owned() }
+    for k in look.words.keys() { words = obj_set_sorted(words, k, text_json(look.words.lookup(k) ?? "")) }
+    for k in look.more_words.keys() { if words.get_view(k).is_none() { words = obj_set_sorted(words, k, text_json(look.more_words.lookup(k) ?? "")) } }
+    if new { root = obj_set_sorted(root, "text_variables", words) }
+    if look.wire > 0 || look.bus > 0 { if root.get_view("net_settings") is .Some(ns) { if ns.get_view("classes") is .Some(cl) { if cl is .List { items } {
+        let all: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let c = items[i].clone()
+            if c.get_view("name") is .Some(n) { if n is .Str { value } { if value == "Default" {
+                if look.wire > 0 { c = obj_set_sorted(c, "wire_width", int_json(look.wire)) }
+                if look.bus > 0 { c = obj_set_sorted(c, "bus_width", int_json(look.bus)) }
+            } } }
+            all.push(c)
+        }
+        root = obj_set(root, "net_settings", obj_set_sorted(ns.to_owned(), "classes", jlist(all)))
+    } } } }
+    if !look.places.is_empty() {
+        let all: Vec<std.json.Value> = []
+        for (id, name) in look.places { all.push(jlist([text_json(id), text_json(name)])) }
+        root = obj_set(root, "sheets", jlist(all))
+    }
     let out = std.bytes.Bytes.new()
     format_json(root, 0, mut out)
     out.push_str("\n")
     out.into_str_lossy()
 }
+
+fn text_json(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn int_json(n: i64) -> std.json.Value { std.json.Value.parse("$n") catch { _ => .Null } }
 
 test "a project takes over what the schematic's reader sets" {
     let had = "{\n  \"schematic\": {\n    \"drawing\": {\n      \"show_dnp_markers\": true\n    },\n    \"variants\": [\n      {\n        \"description\": \"mine\",\n        \"name\": \"B\"\n      }\n    ]\n  }\n}\n"
@@ -378,6 +424,22 @@ test "a project takes over what the schematic's reader sets" {
     let count: u64 = 0
     if v.get_view("schematic") is .Some(s) { if s.get_view("variants") is .Some(l) { if l is .List { items } { count = items.len() } } }
     assert count == 3
+}
+
+test "a project gets variables, bus names, widths and the places of its sheets" {
+    let had = "{\n  \"net_settings\": {\n    \"classes\": [\n      {\n        \"bus_width\": 12,\n        \"name\": \"Default\",\n        \"wire_width\": 6\n      }\n    ]\n  },\n  \"schematic\": {\n    \"bus_aliases\": {}\n  },\n  \"text_variables\": {\n    \"A\": \"old\",\n    \"B\": \"old\"\n  }\n}\n"
+    let words: Map<str, str> = Map.new()
+    words.insert("A", "new")
+    let more: Map<str, str> = Map.new()
+    more.insert("B", "")
+    more.insert("C", "")
+    let v = std.json.Value.parse(apply_look(had, kicad_import.SchProject { words, more_words: more, aliases: [("SPI", ["SCK", "CSN"])], bus: 20, divider: 45, suffixes: true, places: [("u1", "Top"), ("u2", "CH1"), ("u2", "CH2")] })) catch { _ => .Null }
+    let t = std.bytes.Bytes.new()
+    format_json(v, 0, mut t)
+    let s = t.into_str_lossy()
+    assert s.contains("\"A\": \"new\",\n    \"B\": \"old\",\n    \"C\": \"\"")
+    assert s.contains("\"SPI\": [\n        \"SCK\",\n        \"CSN\"") && s.contains("\"bus_width\": 20") && s.contains("\"wire_width\": 6")
+    assert s.contains("\"subpart_id_separator\": 45") && s.contains("\"reused_sheet_suffixes\": true") && s.contains("\"CH2\"")
 }
 
 fn merge_existing_pro(existing: str, boards: [(str, str)], sheets: [kicad_cli.sch_import.ProjectSheet], have_board: bool, have_sch: bool) -> Option<str> {
@@ -606,7 +668,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                     accepted = true
                 }
             } else {
-                kicad_cli.import_job.say("No PCB importer recognizes the file format of '$abs_in'\n")
+                kicad_cli.import_job.say("No PCB importer recognizes the file format of '$raw_in'\n")
             }
         }
 
@@ -720,7 +782,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             }
             p
         }
-        pro_txt = apply_look(pro_txt, sch_look)
+        // An EasyEDA Pro archive names its own first sheet.
+        if !epro_root_sch_name.is_empty() { sch_look.places = [] }
+        if have_sch { pro_txt = apply_look(pro_txt, sch_look) }
         kicad_cli.paths.save_bytes(pro_path, std.bytes.of_str(pro_txt)) catch { _ => {
             std.sys.Stdio.eprintln("Failed to write project file: $pro_path")
             return 4

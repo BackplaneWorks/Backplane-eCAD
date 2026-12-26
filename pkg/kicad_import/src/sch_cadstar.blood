@@ -1788,6 +1788,14 @@ pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { B
         d.sheets[sh_i].items = move shifted
     }
 
+    for k in a.fields.told.keys() { d.project.more_words.insert(k.clone(), a.fields.told.lookup(k) ?? "") }
+    for k in a.fields.files.keys() { d.project.more_words.insert(k.clone(), a.fields.files.lookup(k) ?? "") }
+    if a.first_variant is .Some(v) {
+        d.project.more_words.insert("VARIANT_NAME", v.1.clone())
+        d.project.more_words.insert("VARIANT_DESCRIPTION", v.2.clone())
+    }
+    d.project.more_words.insert("DESIGN_TITLE", a.job_title.clone())
+
     // Warnings
     if a.has_variants {
         d.warnings.push("The CADSTAR design contains variants are not currently supported.  Only the master variant ('${a.master_variant_name}') was loaded.")
