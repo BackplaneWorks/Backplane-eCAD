@@ -234,6 +234,25 @@ fn Foot.extent(f: Foot, at: kicad_plot.P) -> Reach4 {
     }
     for p in f.pads { let q = p.clone(); q.at = plus(p.at, at); r.pad(q) }
     for z in f.zones { for ring in z.rings { for p in ring.moved(at).points() { r.meet(p.x, p.y) } } }
+    if f.drawn.is_empty() && f.pads.is_empty() && f.zones.is_empty() && f.texts.is_empty() {
+        let font = kicad_plot.Font.new()
+        let rref = f.reference.clone()
+        if !rref.hidden && rref.text.is_empty() { rref.text = "REF**" }
+        let fields: Vec<Words> = [rref, f.value.clone()]
+        for m in f.more { fields.push(m.1.clone()) }
+        for w in fields {
+            if w.hidden || w.text.is_empty() { continue }
+            let pos = if f.own_frame { plus(at, kicad_plot.spin_about(w.at, pt(0, 0), f.angle)) } else { plus(at, w.at) }
+            let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+            let box = font.text_box(w.label(pos), pen, true)
+            let ang = turned(if f.own_frame { w.angle + f.angle } else { w.angle })
+            if !w.free && ang > 90.0 && ang <= 270.0 { ang = turned(ang + 180.0) }
+            for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
+                let q = if ang == 0.0 { p } else { kicad_plot.spin_about(p, pos, ang) }
+                r.meet(q.x, q.y)
+            }
+        }
+    }
     r
 }
 

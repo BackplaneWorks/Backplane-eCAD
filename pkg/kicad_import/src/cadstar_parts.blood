@@ -270,7 +270,6 @@ fn CadBoard.library_part(mut o: CadBoard, k: u64) -> CadPart fails { Broken } {
     foot.drawn = std.mem.take(mut o.making)
     foot.reference.text = "REF**"
     foot.value.text = foot.name.clone()
-    if foot.drawn.is_empty() && foot.pads.is_empty() && foot.zones.is_empty() { fail broken("") }
     let r = foot.extent(pt(0, 0))
     let x = r.x0 - 200000 + (r.x1 - r.x0 + 400000) / 2
     foot.reference.at = pt(x, r.y0 - 200000 - 635000)

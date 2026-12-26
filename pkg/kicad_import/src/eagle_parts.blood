@@ -291,8 +291,6 @@ fn Eagle.element(mut e: Eagle, t: Tag) fails { Broken } {
     let at = e.kinds.lookup(part_key(t.need("library")?, t.word("library_urn"), file_name(t.need("package")?)))
         ?? fail broken("No '${file_name(t.word("package"))}' package in library '${t.word("library")}'.")
     let f = e.board.known[at].clone()
-    // KiCad measures the letters of a part that is nothing but its name and value; that is left to it.
-    if f.drawn.is_empty() && f.pads.is_empty() && f.zones.is_empty() && f.texts.is_empty() { fail broken("") }
     let copper = e.board.copper
     // KiCad drops a corner that comes twice when it copies the outline.
     for i in 0..f.drawn.len() { f.drawn[i].settle_corners(); f.drawn[i].widened = false }
