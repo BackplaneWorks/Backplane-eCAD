@@ -41,6 +41,8 @@ mod actions;
 pub mod comment;
 #[path = "pane/events.rs"]
 mod events;
+/// Files that someone else changes while they are open.
+mod watch;
 #[path = "pane/graphics.rs"]
 pub mod graphics;
 #[path = "pane/change_footprint.rs"]
@@ -147,8 +149,6 @@ struct Sheet {
     stale: bool,
     /// Agents may have claimed or released something since the claims were read.
     look: bool,
-    /// The person knows that the file changed on disk.
-    warned: bool,
     /// The revision on the canvas.
     shown: u64,
     field_sources: Option<sheet_pages::FieldSources>,
@@ -449,7 +449,9 @@ impl Sheet {
     /// The part of opening that runs off the UI thread.
     /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
     fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
-        let mut doc = Document::open_shared(path)?;
+        Self::read(Document::open_shared(path)?, frame)
+    }
+    fn read(mut doc: Document, frame: Option<Rect>) -> Result<Read, String> {
         let scene = doc.scene()?;
         let layers = doc.layers()?;
         // The missing connections take as long as the picture, so both are worked out at once.
@@ -467,7 +469,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, warned: false, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1054,6 +1056,8 @@ pub struct KicadBloodPane {
     events: crate::nng::events::Teller,
     /// What the hosts know to be chosen on the board and on the sheet.
     chosen: HashMap<EditorMode, Vec<u64>>,
+    /// The open files that someone else has changed.
+    outside: HashMap<PathBuf, watch::Outside>,
     transactions: HashMap<u64, Transaction>,
     /// Zones are being poured on another thread.
     filling: bool,
@@ -1361,6 +1365,7 @@ impl KicadBloodPane {
             found: Default::default(),
             events: crate::nng::events::Teller::new(ipc.events()),
             chosen: HashMap::new(),
+            outside: HashMap::new(),
             ipc,
             transactions: HashMap::new(),
             filling: false,
@@ -1412,6 +1417,7 @@ impl KicadBloodPane {
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
         pane.report("window", pane.elapsed());
+        pane.watch_files(cx);
         if let Some((asked, path)) = early.as_ref().and_then(|e| Some((e.path.clone(), super::split::guest_file(&e.path)?))) {
             // Beside the page with all the files of the project.
             pane.ui.apply_local(&UiAction::SwitchMode(EditorMode::Project));
@@ -4196,10 +4202,6 @@ impl KicadBloodPane {
             return;
         }
         for sheet in self.sheets.values_mut() {
-            if sheet.doc.changed_on_disk() && !std::mem::replace(&mut sheet.warned, true) {
-                let name = sheet.doc.path().display();
-                self.message = Some(format!("{name} changed on disk. Use Save As to keep your edits, or reopen the file to load the changes."));
-            }
             sheet.look = true;
         }
         self.sync();
@@ -5500,7 +5502,7 @@ impl KicadBloodPane {
             tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
         });
         middle = middle.children(self.angle_field(cx));
-        let mut top = div().absolute().top_0().left_0().right_0().children(options);
+        let mut top = div().absolute().top_0().left_0().right_0().children(self.conflict_bar(cx)).children(options);
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));
         }

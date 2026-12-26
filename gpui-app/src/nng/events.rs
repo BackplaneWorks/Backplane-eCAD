@@ -30,7 +30,10 @@ pub enum Kind {
     Modified = 6,
     Document = 13,
     Selection = 14,
+    Reloaded = 15,
+    Conflict = 16,
     Comment = 19,
+    Edited = 20,
     Notice = 29,
 }
 
@@ -84,6 +87,8 @@ struct State {
     events: VecDeque<(u64, Vec<u8>)>,
     last: u64,
     frames: Vec<(u64, Frame)>,
+    /// The open documents by the engine's number, and the last revision of each that was looked at.
+    seen: Vec<(u64, u64)>,
     polled: Option<Instant>,
     shut: bool,
     /// Where the socket is, "ipc://….events"; empty without one.
@@ -218,6 +223,40 @@ impl Teller {
         self.queue.state().push(Kind::Selection, Some(frame), "", &field(5, &names.encode()));
         self.queue.rang.notify_all();
     }
+    /// The file of `frame`'s document was read again, or is in conflict with what is unsaved here.
+    pub fn file(&self, frame: &Frame, conflict: bool, path: &str) {
+        let kind = if conflict { Kind::Conflict } else { Kind::Reloaded };
+        self.queue.state().push(kind, Some(frame), path, &[]);
+        self.queue.rang.notify_all();
+    }
+    /// From which revision on the changes of a document are news, now that it is at `revision`. Several
+    /// panes may show it, and only the first to ask is told.
+    pub fn news(&self, document: u64, revision: u64) -> Option<u64> {
+        let heard = self.heard();
+        let mut state = self.queue.state();
+        let Some((_, seen)) = state.seen.iter_mut().find(|s| s.0 == document) else {
+            state.seen.push((document, revision));
+            // Of those that were closed since, only the latest are worth a place.
+            if state.seen.len() > 256 { state.seen.remove(0); }
+            return None;
+        };
+        let since = std::mem::replace(seen, revision.max(*seen));
+        (heard && revision > since).then_some(since)
+    }
+    /// `changes` are the engine's, `kind` is "pcb" or "sch".
+    pub fn edited(&self, kind: &str, changes: &Value) {
+        let mut state = self.queue.state();
+        for c in changes.as_array().into_iter().flatten() {
+            let detail = json!({
+                "seq": c["revision"], "doc": kind, "actor": c["actor"], "description": c["label"],
+                "created": c["created"], "modified": c["modified"], "deleted": c["deleted"],
+                "rebased": c["rebased"], "undo": c["undo"],
+            });
+            state.push(Kind::Edited, None, &detail.to_string(), &[]);
+        }
+        drop(state);
+        self.queue.rang.notify_all();
+    }
     /// `detail` is KiCad's JSON: kind, title, detail and error.
     pub fn notice(&self, detail: &str) {
         self.queue.state().push(Kind::Notice, None, detail, &[]);
@@ -333,6 +372,24 @@ mod tests {
         queue.at("ipc:///s.events".into());
         assert_eq!(part(&queue.frames(), 7), Some(&b"ipc:///s.events"[..]));
         assert_eq!(part(part(&queue.frames(), 1).unwrap(), 3), Some(&b"b"[..]));
+    }
+
+    #[test]
+    fn an_edit_is_told_once_though_two_panes_show_it() {
+        let queue = Arc::new(Queue::default());
+        let one = Teller::new(queue.clone());
+        let two = one.beside();
+        assert_eq!((one.news(7, 3), two.news(7, 3)), (None, None));
+        // Nobody listens yet.
+        assert_eq!(one.news(7, 4), None);
+        queue.next(0, Duration::ZERO, 1);
+        assert_eq!((one.news(7, 6), two.news(7, 6), two.news(7, 5)), (Some(4), None, None));
+        assert_eq!(two.news(7, 7), Some(6));
+        one.edited("pcb", &json!([{ "revision": 5, "actor": "", "label": "Rotate", "created": [], "modified": ["u"], "deleted": [], "rebased": false, "undo": true, "nets": ["GND"] }]));
+        let body = queue.next(0, Duration::ZERO, 9);
+        assert_eq!(read(&body).0, [(1, 20, String::new())]);
+        let told: Value = serde_json::from_slice(part(part(&body, 1).unwrap(), 4).unwrap()).unwrap();
+        assert_eq!(told, json!({ "seq": 5, "doc": "pcb", "actor": "", "description": "Rotate", "created": [], "modified": ["u"], "deleted": [], "rebased": false, "undo": true }));
     }
 
     #[test]

@@ -281,6 +281,9 @@ struct Common {
     /// The revisions it was opened at and last saved at.
     opened: u64,
     saved: AtomicU64,
+    /// The file of someone else that the person keeps this document over. While that is what is on
+    /// disk, the document is unsaved, also when nothing in it was changed.
+    kept_over: Mutex<Option<Stamp>>,
 }
 /// What can give another view of an open document, for as long as it is open.
 trait Origin: Send + Sync {
@@ -604,8 +607,13 @@ pub(crate) fn try_idle_turn() -> Option<agents::Turn> {
 /// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
 /// undone may still be among them.
 pub fn unsaved_files() -> Vec<PathBuf> {
-    let open: Vec<_> = lock_opened().iter().filter_map(|o| Some((o.origin.upgrade()?, o.place.path().clone()))).collect();
-    open.into_iter().filter(|(origin, _)| origin.unsaved().unwrap_or(true)).map(|(_, path)| path).collect()
+    let open: Vec<_> = lock_opened().iter().filter_map(|o| {
+        let origin = o.origin.upgrade()?;
+        let kept = *o.place.kept_over.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = kept.is_some() && kept == agents::saved_stamp(origin.handle()).or(o.stamp);
+        Some((origin, o.place.path().clone(), kept))
+    }).collect();
+    open.into_iter().filter(|(origin, _, kept)| *kept || origin.unsaved().unwrap_or(true)).map(|(_, path, _)| path).collect()
 }
 /// What the engine says of these files as they stand, with what is unsaved in those that are open. `None`
 /// when none is. Answers are kept by `input` and the first file's revision, so `input` has to tell apart
@@ -637,6 +645,7 @@ impl Document {
                 shared: AtomicBool::new(false),
                 opened: engine.revision(),
                 saved: AtomicU64::new(engine.revision()),
+                kept_over: Mutex::new(None),
             }),
             saved: SavePoint::at(engine.revision()),
             engine,
@@ -644,6 +653,13 @@ impl Document {
             displaced: vec![],
             steps: Default::default(),
         })
+    }
+    /// The file as it is now, though it is open here with changes, which its other views then have alone.
+    pub fn open_anew(path: &Path) -> Result<Self, String> {
+        let doc = Self::open(path)?;
+        // The latest is the one that is found.
+        lock_opened().push(Opened { place: doc.place.clone(), origin: doc.engine.origin(), steps: doc.steps.beside(), stamp: doc.stamp });
+        Ok(doc)
     }
     /// Another view of the document when it is already open: with a drawing, and a copy of the sheet, of
     /// its own. What is changed, undone or saved in one is so in all of them, once they have caught up.
@@ -923,12 +939,32 @@ impl Document {
     pub fn written_elsewhere(&self) -> bool {
         Stamp::of(&self.place.path()) != self.saved_stamp()
     }
+    /// The file as someone else wrote it since it was read or written here.
+    pub(crate) fn outside(&self) -> Option<Stamp> {
+        Stamp::of(&self.place.path()).filter(|&now| Some(now) != self.saved_stamp())
+    }
+    /// The next save may replace `seen`, which someone else wrote, and until then the document is
+    /// unsaved. False when the file has been changed again.
+    pub(crate) fn keep_over(&mut self, seen: Stamp) -> bool {
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        self.know(seen);
+        *self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+        true
+    }
+    /// `seen` was written by someone else, but says what the document does.
+    pub(crate) fn know(&mut self, seen: Stamp) {
+        self.stamp = Some(seen);
+        agents::saved(self.engine.handle(), &self.place.path().clone(), self.stamp);
+    }
+    /// Whether what is on disk is what the person keeps this document over.
+    fn keeping(&self) -> bool {
+        let kept = *self.place.kept_over.lock().unwrap_or_else(|e| e.into_inner());
+        kept.is_some() && kept == self.saved_stamp()
+    }
     fn saved_stamp(&self) -> Option<Stamp> {
         agents::saved_stamp(self.engine.handle()).or(self.stamp)
-    }
-    /// Whether agents are kept out because the file changed on disk.
-    pub fn changed_on_disk(&self) -> bool {
-        agents::changed_on_disk(self.engine.handle())
     }
     /// Stop agents from editing it, before it is closed. Not while another view shows it.
     pub fn withdraw(&mut self) {
@@ -1039,6 +1075,9 @@ impl Document {
     }
 
     pub fn dirty(&mut self) -> bool {
+        if self.keeping() {
+            return true;
+        }
         if self.served() {
             let _turn = agents::person();
             if self.behind().unwrap_or(true) {

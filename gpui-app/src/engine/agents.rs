@@ -220,10 +220,6 @@ fn remember_api_saves(a: Api) {
 pub(super) fn attached(doc: u64) -> bool {
     lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
 }
-/// Whether agents are kept out because the file changed on disk.
-pub(super) fn changed_on_disk(doc: u64) -> bool {
-    lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Changed))
-}
 pub(super) fn claims(doc: u64) -> Vec<Claim> {
     let now = Instant::now();
     let desk = lock(&DESK);

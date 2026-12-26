@@ -687,10 +687,7 @@ impl KicadBloodPane {
                 let path = sheet.doc.path().to_owned();
                 match Sheet::load(&path, None) {
                     Ok(read) => {
-                        let camera = sheet.view.camera();
-                        let mut old = std::mem::replace(sheet, Sheet::new(read));
-                        old.doc.withdraw();
-                        sheet.come_back(Some(Left { camera, chosen: Default::default() }));
+                        sheet.take_over(read).doc.withdraw();
                         anew = true;
                     }
                     Err(e) => errors.push(e),

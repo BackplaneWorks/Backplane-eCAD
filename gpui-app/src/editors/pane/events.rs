@@ -35,10 +35,30 @@ impl KicadBloodPane {
         out
     }
 
+    /// The editor of that kind as the hosts know it.
+    pub(super) fn frame_of(&mut self, mode: EditorMode, cx: &App) -> Option<Frame> {
+        let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return None };
+        self.frames(cx).into_iter().find(|f| f.kind == kind)
+    }
+
+    /// What was changed in the open documents, by the person or an agent.
+    fn tell_edits(&mut self) {
+        for (mode, sheet) in self.sheets.iter_mut().map(|(m, s)| (*m, s)).chain(self.parked_schematics.values_mut().map(|s| (EditorMode::Schematic, s))) {
+            let Some(since) = self.events.news(sheet.doc.handle(), sheet.doc.revision()) else { continue };
+            if let Ok(log) = sheet.doc.changes(since, 1024) {
+                // One that this view has not caught up with is told when it has.
+                let until = sheet.doc.revision();
+                let news: Vec<_> = log["changes"].as_array().into_iter().flatten().filter(|c| c["revision"].as_u64().is_some_and(|r| r <= until)).cloned().collect();
+                self.events.edited(if mode == EditorMode::Pcb { "pcb" } else { "sch" }, &news.into());
+            }
+        }
+    }
+
     /// Before each drawing.
     pub(super) fn tell_events(&mut self, cx: &App) {
         let frames = self.frames(cx);
         self.events.frames(frames.clone());
+        self.tell_edits();
         let mode = self.mode();
         let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };
         let Some(sheet) = self.sheets.get_mut(&mode) else { return };

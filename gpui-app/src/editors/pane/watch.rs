@@ -1,0 +1,333 @@
+//! Files that someone else changes while they are open here, handled as an embedded KiCad does: a
+//! document without unsaved changes is read again in place, and otherwise the person is asked.
+use super::*;
+use crate::engine::Stamp;
+
+/// How often the files are looked at. KiCad does it four times as often, and an idle window wakes for it.
+const EVERY: Duration = Duration::from_secs(1);
+/// A file that is still being written is left alone until it has been quiet for this long.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// A file as someone else left it.
+pub(super) struct Outside {
+    stamp: Stamp,
+    since: Instant,
+    state: State,
+}
+#[derive(PartialEq)]
+enum State {
+    /// Still to be dealt with.
+    New,
+    Reading,
+    /// It cannot be read as it is now.
+    Broken,
+    /// The person is asked.
+    Conflict,
+}
+
+/// What to do about a file now.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Nothing,
+    /// Look again soon.
+    Wait,
+    Read,
+    Ask,
+}
+
+impl Outside {
+    fn new(stamp: Stamp) -> Self {
+        Self { stamp, since: Instant::now(), state: State::New }
+    }
+    /// `busy`: a tool or a dialog holds on to what is in the document.
+    fn next(&mut self, stamp: Stamp, now: Instant, dirty: impl FnOnce() -> bool, busy: impl FnOnce() -> bool) -> Next {
+        if self.stamp != stamp {
+            *self = Self { stamp, since: now, state: State::New };
+        }
+        if self.state != State::New {
+            return Next::Nothing;
+        }
+        if now.saturating_duration_since(self.since) < QUIET {
+            return Next::Wait;
+        }
+        if dirty() {
+            self.state = State::Conflict;
+            return Next::Ask;
+        }
+        if busy() {
+            return Next::Wait;
+        }
+        self.state = State::Reading;
+        Next::Read
+    }
+}
+
+impl Sheet {
+    /// Shows `read`, the same file read again, where this was. Gives what was here before.
+    pub(super) fn take_over(&mut self, read: Read) -> Sheet {
+        let camera = self.view.camera();
+        let chosen: Vec<_> = self.uuids(&self.tools.ordered()).into_iter().flatten().collect();
+        let mut old = std::mem::replace(self, Sheet::new(read));
+        // With the layer, the grid and the sizes that the person has set.
+        if old.tools.busy() {
+            old.tools.cancel();
+        }
+        std::mem::swap(&mut self.tools, &mut old.tools);
+        std::mem::swap(&mut self.scene.hidden, &mut old.scene.hidden);
+        self.scene.veiled = old.scene.veiled;
+        (self.tools.start, self.tools.laid, self.tools.figure) = (None, None, None);
+        self.tools.selection = chosen.iter().filter_map(|u| self.doc.find(u).ok()).collect();
+        self.view.set_camera(camera.0, camera.1);
+        self.stale = true;
+        old
+    }
+}
+
+impl KicadBloodPane {
+    pub(super) fn watch_files(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut wait = EVERY;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let Ok(soon) = this.update(cx, |this, cx| this.look_at_files(cx)) else { return };
+                wait = if soon { QUIET } else { EVERY };
+            }
+        })
+        .detach();
+    }
+
+    fn watched(&mut self) -> impl Iterator<Item = (EditorMode, &mut Sheet)> {
+        self.sheets.iter_mut().map(|(m, s)| (*m, s)).chain(self.parked_schematics.values_mut().map(|s| (EditorMode::Schematic, s)))
+    }
+
+    /// True when there is something to come back to soon.
+    fn look_at_files(&mut self, cx: &mut Context<Self>) -> bool {
+        // With these the document is held on to.
+        let held = self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.filling;
+        let (mut had, mut kept) = (std::mem::take(&mut self.outside), HashMap::new());
+        let asked = had.values().filter(|o| o.state == State::Conflict).count();
+        let (mut soon, mut read, mut ask) = (false, vec![], vec![]);
+        let now = Instant::now();
+        for (mode, sheet) in self.watched() {
+            let Some(stamp) = sheet.doc.outside() else { continue };
+            let path = sheet.doc.path().to_owned();
+            let mut file = had.remove(&path).unwrap_or_else(|| Outside::new(stamp));
+            let busy = || held || sheet.tools.busy();
+            match file.next(stamp, now, || sheet.doc.dirty(), busy) {
+                Next::Nothing => {}
+                Next::Wait => soon = true,
+                Next::Read => read.push((path.clone(), stamp)),
+                Next::Ask => ask.push((mode, path.clone())),
+            }
+            kept.insert(path, file);
+        }
+        self.outside = kept;
+        for (mode, path) in &ask {
+            if let Some(frame) = self.frame_of(*mode, cx) {
+                self.events.file(&frame, true, &path.display().to_string());
+            }
+        }
+        for (path, stamp) in read {
+            self.read_again(path, stamp, false, cx);
+        }
+        // Saving, or another pane, may have settled one.
+        if !ask.is_empty() || asked != self.outside.values().filter(|o| o.state == State::Conflict).count() {
+            cx.notify();
+        }
+        soon
+    }
+
+    /// Reads the file off the UI thread and shows it in place of what is open. `lose`: also when that has
+    /// unsaved changes, and in every pane.
+    fn read_again(&mut self, path: PathBuf, stamp: Stamp, lose: bool, cx: &mut Context<Self>) {
+        let file = path.clone();
+        let task = cx.background_executor().spawn(async move {
+            // Touched, or written again as it was.
+            if !lose && std::fs::read_to_string(&file).is_ok_and(|disk| crate::engine::text_of(&file).is_ok_and(|here| here == disk)) {
+                return Ok(None);
+            }
+            let doc = if lose { Document::open_anew(&file) } else { Document::open_shared(&file) }?;
+            Sheet::read(doc, None).map(Some)
+        });
+        cx.spawn(async move |this, cx| {
+            let read = task.await;
+            let _ = this.update(cx, |this, cx| this.came_back(path, stamp, lose, read, cx));
+        })
+        .detach();
+    }
+
+    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) {
+        let held = self.overlaid() || !self.transactions.is_empty();
+        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path) else { return };
+        let read = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                if sheet.doc.outside() == Some(stamp) && !sheet.doc.dirty() { sheet.doc.know(stamp) }
+                self.outside.remove(&path);
+                return;
+            }
+            Err(e) => {
+                if let Some(file) = self.outside.get_mut(&path) { file.state = State::Broken }
+                self.message = Some(format!("{} was changed by another program and cannot be read: {e}", path.display()));
+                return cx.notify();
+            }
+        };
+        // The person or an agent went on meanwhile. The next look decides anew.
+        if !lose && (held || sheet.tools.busy() || sheet.doc.dirty()) {
+            self.outside.remove(&path);
+            return;
+        }
+        let was = sheet.doc.handle();
+        let mut old = sheet.take_over(read);
+        old.doc.withdraw();
+        // Freeing a large document is slow enough to miss a frame.
+        cx.background_executor().spawn(async move { drop(old.doc) }).detach();
+        self.outside.remove(&path);
+        self.message = None;
+        self.reread(mode, cx);
+        if let Some(frame) = self.frame_of(mode, cx) {
+            self.events.file(&frame, false, &path.display().to_string());
+        }
+        let peers = self.other_panes();
+        cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.follow_reread(&path, was, cx))));
+    }
+
+    /// Another pane has read the file again: this one shows that too, and gives up `was`.
+    fn follow_reread(&mut self, path: &Path, was: u64, cx: &mut Context<Self>) {
+        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path && s.doc.handle() == was) else { return };
+        match Document::open_shared(path).and_then(|doc| Sheet::read(doc, None)) {
+            Ok(read) => {
+                sheet.take_over(read).doc.withdraw();
+                self.outside.remove(path);
+                self.reread(mode, cx);
+                if let Some(frame) = self.frame_of(mode, cx) {
+                    self.events.file(&frame, false, &path.display().to_string());
+                }
+            }
+            Err(e) => {
+                self.message = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// What was made from the document before it was read again.
+    fn reread(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+        if let Some(kind) = check_kind(mode) {
+            self.ui.forget_check(kind);
+        }
+        self.stale_3d |= mode == EditorMode::Pcb;
+        if mode == EditorMode::Schematic {
+            let read = self.reread_tree();
+            self.say(read);
+        }
+        self.title(cx);
+        self.sync();
+        self.update_3d(cx);
+        cx.notify();
+    }
+
+    /// The question about the file on screen, if there is one.
+    pub(super) fn conflict_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme;
+        let path = self.sheets.get(&self.mode())?.doc.path().to_owned();
+        let stamp = self.outside.get(&path).filter(|o| o.state == State::Conflict)?.stamp;
+        let button = |id: &'static str, label: &'static str, color| {
+            div().id(id).flex_none().px_2().py(px(2.)).border_1().border_color(theme.line()).text_color(color).cursor_pointer().hover(move |d| d.bg(theme.hover())).child(label)
+        };
+        let (reload, keep) = (path.clone(), path);
+        Some(
+            div().id("file-changed").occlude().w_full().flex().flex_wrap().items_center().gap_2().px_2().py_1()
+                .bg(theme.raise()).border_1().border_color(theme.warn()).text_color(theme.text())
+                .child(div().flex_1().min_w(px(180.)).child("This file changed on disk."))
+                .child(button("file-reload", "Reload (lose your edits)", theme.danger()).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(file) = this.outside.get_mut(&reload) { file.state = State::Reading }
+                    this.read_again(reload.clone(), stamp, true, cx);
+                    cx.notify();
+                })))
+                .child(button("file-keep", "Keep yours", theme.text()).on_click(cx.listener(move |this, _, _, cx| {
+                    // When it was changed again meanwhile, that is asked about next.
+                    if let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == keep) {
+                        sheet.doc.keep_over(stamp);
+                    }
+                    this.outside.remove(&keep);
+                    this.title(cx);
+                    cx.notify();
+                })))
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    const BOARD: &str = "(kicad_pcb (version 20241229) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n\t(gr_text \"A\" (at 10 10) (layer \"F.Cu\") (uuid \"11111111-1111-4111-8111-111111111111\") (effects (font (size 1 1) (thickness 0.1)))))\n";
+
+    #[test]
+    fn a_file_is_dealt_with_once_it_is_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let stamp = |text: &str| { std::fs::write(&path, text).unwrap(); Stamp::of(&path).unwrap() };
+        let (a, start) = (stamp("a"), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut file = Outside { stamp: a, since: start, state: State::New };
+        assert_eq!(file.next(a, at(100), || false, || false), Next::Wait);
+        let b = stamp("more");
+        assert_eq!(file.next(b, at(350), || false, || false), Next::Wait);
+        assert_eq!(file.next(b, at(600), || false, || false), Next::Wait);
+        // Not while a tool or a dialog is at it.
+        assert_eq!(file.next(b, at(700), || false, || true), Next::Wait);
+        assert_eq!(file.next(b, at(900), || false, || false), Next::Read);
+        assert_eq!(file.next(b, at(1200), || false, || false), Next::Nothing);
+        // Asked once for each change, also during a tool.
+        let c = stamp("something else");
+        assert_eq!(file.next(c, at(1300), || true, || true), Next::Wait);
+        assert_eq!(file.next(c, at(1700), || true, || true), Next::Ask);
+        assert_eq!(file.next(c, at(2000), || true, || false), Next::Nothing);
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn keeping_yours_is_for_what_was_seen_and_leaves_it_unsaved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, BOARD).unwrap();
+        let mut one = Document::open_shared(&path).unwrap();
+        let mut two = Document::open_shared(&path).unwrap();
+        assert!(one.same_as(&two) && one.outside().is_none());
+        // Saved once, so that the views go by the stamp they have in common.
+        one.save().unwrap();
+        let id = one.find("11111111-1111-4111-8111-111111111111").unwrap();
+        one.apply(&Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
+        std::fs::write(&path, format!("{BOARD}\n")).unwrap();
+        let seen = one.outside().unwrap();
+        std::fs::write(&path, format!("{BOARD}\n\n")).unwrap();
+        assert!(!one.keep_over(seen));
+        assert!(one.save().is_err(), "the last change was never seen");
+        let seen = one.outside().unwrap();
+        assert!(one.keep_over(seen));
+        assert!(one.outside().is_none() && two.outside().is_none());
+        // Back to what it was when opened: the disk has something else.
+        one.undo().unwrap();
+        assert!(one.dirty() && two.dirty());
+        assert!(crate::engine::unsaved_files().contains(&path));
+        // Changed once more: that needs its own answer.
+        std::fs::write(&path, "(kicad_pcb)").unwrap();
+        assert!(one.save().is_err());
+        let seen = one.outside().unwrap();
+        assert!(one.keep_over(seen));
+        one.save().unwrap();
+        drop(two.turn().unwrap());
+        assert!(!one.dirty() && !two.dirty() && one.outside().is_none());
+        assert!(!crate::engine::unsaved_files().contains(&path));
+        // The file instead, though there are changes here.
+        one.apply(&Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
+        std::fs::write(&path, BOARD).unwrap();
+        let mut file = Document::open_anew(&path).unwrap();
+        assert!(!file.same_as(&one) && !file.dirty());
+        assert!(Document::open_shared(&path).unwrap().same_as(&file));
+    }
+}

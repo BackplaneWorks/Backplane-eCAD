@@ -1420,6 +1420,10 @@ mod tests {
         // Left by a run that was killed.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         drop(std::os::unix::net::UnixListener::bind(&events).unwrap());
+        // A program that another test is starting may have them open for a moment.
+        while [&path, &events].into_iter().any(|p| std::os::unix::net::UnixStream::connect(p).is_ok()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let bridge = start().unwrap();
         // A later run took the name over.
         std::fs::remove_file(&path).unwrap();
