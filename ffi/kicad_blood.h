@@ -297,11 +297,13 @@ extern int32_t kb_doc_engine_dispatch(uint64_t doc, const uint8_t *op_ptr, size_
 extern int32_t kb_doc_error(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_doc_info(uint64_t doc, kicad_ffi_Info *out);
 extern int32_t kb_doc_mark_saved(uint64_t doc);
+extern int32_t kb_doc_mark_saved_at(uint64_t doc, uint64_t revision);
 extern int32_t kb_doc_open(const uint8_t *path_ptr, size_t path_len, uint64_t *doc);
 extern int32_t kb_doc_open_bytes(const uint8_t *text_ptr, size_t text_len, uint64_t *doc);
 extern int32_t kb_doc_open_bytes_routable(const uint8_t *text_ptr, size_t text_len, uint64_t *doc);
 extern int32_t kb_doc_open_routable(const uint8_t *path_ptr, size_t path_len, uint64_t *doc);
 extern int32_t kb_doc_save(uint64_t doc, const uint8_t *path_ptr, size_t path_len);
+extern int32_t kb_doc_saved_revision(uint64_t doc, uint64_t *out);
 extern int32_t kb_doc_serialize(uint64_t doc, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_engine_dispatch(const uint8_t *op_ptr, size_t op_len, const uint8_t *input_ptr, size_t input_len, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
 extern int32_t kb_hit_test(uint64_t doc, int64_t x, int64_t y, int64_t slack, const int32_t *layers_ptr, size_t layers_len, uint32_t *out_ptr, size_t out_len, uint64_t *needed);
@@ -309,6 +311,8 @@ extern int32_t kb_hold(uint64_t doc, uint64_t uuid_hi, uint64_t uuid_lo, uint32_
 extern int32_t kb_ipc_attach(uint64_t server, uint64_t doc, const uint8_t *path_ptr, size_t path_len);
 extern int32_t kb_ipc_close(uint64_t server);
 extern int32_t kb_ipc_detach(uint64_t server, uint64_t doc);
+extern int32_t kb_ipc_discard_lazy(uint64_t server, const uint8_t *path_ptr, size_t path_len);
+extern int32_t kb_ipc_discard_sheet(uint64_t server, const uint8_t *root_ptr, size_t root_len, const uint8_t *sheet_ptr, size_t sheet_len);
 extern int32_t kb_ipc_dispatch(uint64_t server, const uint8_t *request_ptr, size_t request_len, uint64_t waited_ms, uint64_t *reply, uint64_t *len, uint64_t *retry_ms);
 extern int32_t kb_ipc_new(const uint8_t *human_ptr, size_t human_len, uint64_t *server);
 extern int32_t kb_ipc_reply(uint64_t server, uint64_t reply, uint8_t *out_ptr, size_t out_len, uint64_t *needed);

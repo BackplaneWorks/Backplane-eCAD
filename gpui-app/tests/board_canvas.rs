@@ -124,7 +124,7 @@ fn exercise_actors(doc: &mut Document, scene: &mut Scene) -> Tools {
     tools.pick_up(false, false, &mut Pick(doc));
     tools.moved([a + 2., c + 1.], 0.01);
     scene.selected.insert(human);
-    scene.overlay = tools.preview(scene.items(), 10., &|_| 0xffffffff);
+    scene.overlay = tools.preview(&scene, 10., &|_| 0xffffffff);
     assert!(!scene.overlay.is_empty());
     scene.presence.push(Presence {
         actor: "You / Move".into(),

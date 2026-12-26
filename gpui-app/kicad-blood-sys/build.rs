@@ -33,6 +33,9 @@ fn main() {
         .header(header)
         .derive_default(true)
         .allowlist_file(".*kicad_blood.h")
+        // An older engine lacks these: src/lib.rs looks for each when it is called.
+        // One in the bindings is required, and that engine would not load.
+        .blocklist_function("kb_doc_mark_saved_at|kb_doc_saved_revision|kb_ipc_discard_lazy|kb_ipc_discard_sheet")
         .dynamic_library_name("Blood")
         .dynamic_link_require_all(true)
         .wrap_unsafe_ops(true)

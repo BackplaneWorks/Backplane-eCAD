@@ -175,6 +175,16 @@ unsafe fn open(path: &Path) -> Result<libloading::Library, libloading::Error> {
 mod tests {
     use super::*;
 
+    /// One that the bindings had too would be required of every engine, and an older one would not load.
+    #[test]
+    fn optional_functions_are_not_in_the_bindings() {
+        let bindings = include_str!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+        for name in ["kb_doc_mark_saved_at", "kb_doc_saved_revision", "kb_ipc_discard_lazy", "kb_ipc_discard_sheet"] {
+            assert!(include_str!("../../../ffi/kicad_blood.h").contains(name), "{name}");
+            assert!(!bindings.contains(name), "{name}");
+        }
+    }
+
     #[test]
     fn environment_then_beside_then_installed() {
         let got = dirs(
