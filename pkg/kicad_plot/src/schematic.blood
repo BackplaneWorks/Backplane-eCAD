@@ -1328,7 +1328,6 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
         // A variable without a name is nothing.
         shown = p.world.drawn(std.text.replace(p.root_named(raw, s), "$${}", ""))?
         if !fx.hide { check_words(x, raw, shown)? }
-        if shown.is_empty() { return }
     }
     let at = point(x, "at")
     let l = fx.label(shown, at, upright(number(x.value("at", 2))))
@@ -1341,6 +1340,8 @@ fn Plotter.free_text(mut p: Plotter, x: kicad_sexpr.Tree) fails { Unsupported } 
             p.c.notes.links.push(Link { area: box_of(a, spin_about(P { x: b.right(), y: b.bottom() }, at, l.angle)), url: e.value("href", 0) })
         }
     }
+    // SCH_TEXT sets the pen and hyperlink even when there are no lines to plot.
+    if l.text.is_empty() { return }
     spread(mut p.c, l, color, high(fx.pen(p.look.line), p.look.thin))
     // KiCad places the lines first and lowers them all by the same step. Outline fonts are moved
     // to where a field would have them.
@@ -2445,6 +2446,22 @@ test "the fields of a global label whose pages were never placed go below it" {
     provide { std.sys.MemFs() } {
         assert label_page("0 0")?.contains("y=\"54.7326\"")
         assert !label_page("10 10")?.contains("y=\"54.7326\"")
+    }
+}
+
+test "empty schematic text keeps its hyperlink without an SVG text element" {
+    provide { std.sys.MemFs() } {
+        let sheet = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001") (paper "A4")
+            (lib_symbols)
+            (text "" (at 50 50 0) (effects (font (size 1.27 1.27)) (href "https://example.com/")) (uuid "00000000-0000-4000-8000-000000000002"))
+            (text "still visible" (at 50 60 0) (effects (font (size 1.27 1.27))) (uuid "00000000-0000-4000-8000-000000000003"))
+            (sheet_instances (path "/" (page "1"))))"#
+        std.sys.Fs.write_atomic("a.kicad_sch", std.bytes.of_str(sheet))?
+        let page = plot_schematic("a.kicad_sch", SchematicOptions { links: true, frame: false })?[0].clone()
+        assert page.canvas.notes.links.any({ link => link.url == "https://example.com/" })
+        let font = Font.new()
+        let svg = write_svg(page.canvas, SvgPage { name: "", creator: "", date: "", view: Box { x: 0, y: 0, w: 2970000, h: 2100000 } }, mut font).into_str_lossy()
+        assert svg.contains("still visible</text>") && svg.split("</text>").len() == 2
     }
 }
 

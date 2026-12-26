@@ -42,11 +42,6 @@ def run(exe, kind, name, data, d):
         files.append((n, text.split(b"\n") if n in ("o.net", "o.svg") else sorted(text.split(b"\n"))))
     return codes, files
 
-# Files that differ in the same way when the text is just empty: nothing about how it is read.
-KNOWN = {
-    (".kicad_sch", "kicad_sch/text#1"): "SVG has an unseen element for an empty text",
-}
-
 def one(t):
     cli, path, (where, n), (a, b), data, root = t
     kind, name = path[-3:], "x.kicad_" + path[-3:]
@@ -61,9 +56,6 @@ def one(t):
         what, why = "DIFF", f"files {[f for f, _ in k[1]]} != {[f for f, _ in o[1]]}"
         for (f, x), (_, y) in zip(k[1], o[1]):
             if x != y: why = f"{f}: {next((v for v in x if v not in y), b'')[:90]!r} != {next((v for v in y if v not in x), b'')[:90]!r}"
-    if what == "DIFF":
-        for (f, w), reason in KNOWN.items():
-            if os.path.basename(path).endswith(f) and f"{where.decode()}#{n}".endswith(w): what, why = "KNOWN", reason
     return f"{what} {os.path.basename(path)} {where.decode()}#{"whole" if n < 0 else n} {data[a:b][:30]!r} {why}"
 
 TITLES = b'(title_block (title "t ~1") (date "d ~2") (rev "r ~3") (company "c ~4") (comment 1 "one ~5") (comment 9 "nine ~6"))'
@@ -78,9 +70,8 @@ if __name__ == "__main__":
             jobs += [(os.path.abspath(sys.argv[1]), path, w, s, data, root) for w, s in [((b"", -1), (0, 0)), *places(data).items()]]
         with ThreadPoolExecutor(int(os.environ.get("P", "6"))) as pool: got = list(pool.map(one, jobs))
     for g in got:
-        if g.startswith(("DIFF", "KNOWN")) or "-v" in os.environ.get("ARGS", ""): print(g)
+        if g.startswith("DIFF") or "-v" in os.environ.get("ARGS", ""): print(g)
     bad = sum(g.startswith("DIFF") for g in got)
     left = sum(g.startswith("LEFT") for g in got)
-    known = sum(g.startswith("KNOWN") for g in got)
-    print(f"{len(got) - bad - left - known} of {len(got)} the same, {left} left to KiCad, {known} known, {bad} different")
+    print(f"{len(got) - bad - left} of {len(got)} the same, {left} left to KiCad, {bad} different")
     sys.exit(bad > 0)
