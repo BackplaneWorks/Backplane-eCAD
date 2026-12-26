@@ -82,9 +82,13 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
         .iter()
         .filter_map(|n| partner(n).filter(|p| p.1 && names.contains(&p.0)).map(|p| [n.clone(), p.0]))
         .collect();
+    // Boards from before KiCad 10 list their nets, and the tracks have the number.
+    let codes: BTreeMap<String, String> = whole.all("net").map(|n| (n.arg(1), n.arg(0))).collect();
+    let filed = |net: &str| codes.get(net).cloned().unwrap_or_else(|| net.to_owned());
+    let taken: Vec<String> = pairs.iter().flatten().map(|n| filed(n)).collect();
     let mut gone = vec![];
     for n in ["segment", "arc", "via"].iter().flat_map(|k| whole.all(k)) {
-        if n.get("net").is_some_and(|w| pairs.iter().flatten().any(|p| *p == w.arg(0))) {
+        if n.get("net").is_some_and(|w| taken.contains(&w.arg(0))) {
             gone.push(doc.find(&n.get("uuid").unwrap().arg(0)).unwrap());
         }
     }
@@ -94,7 +98,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
     let (mut tried, mut done, mut clicks, mut refused, mut slow) = (0, 0, 0, 0, vec![]);
     let mut pushing = 0;
     for [p, n] in &pairs {
-        let (theirs, others) = (runs(&whole, p), runs(&whole, n));
+        let (theirs, others) = (runs(&whole, &filed(p)), runs(&whole, &filed(n)));
         for (layer, run) in &theirs {
             // The other half's run between the same two places.
             let close = |q: &[XY], a: XY, b: XY| far(q[0], a) < 2.5 && far(q[q.len() - 1], b) < 2.5;
@@ -183,6 +187,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             std::fs::write(PathBuf::from(&out).join(format!("{name}.kicad_pcb")), text).unwrap();
         }
     }
+    assert!(tried > 0, "no pair of this board was tried");
     for _ in 0..done {
         doc.undo().unwrap();
     }
