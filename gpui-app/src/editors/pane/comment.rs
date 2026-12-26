@@ -339,10 +339,10 @@ impl KicadBloodPane {
             Err(e) => return request.reply_err(e),
         };
         let frame = self.comment_frame(mode, cx);
-        let scene = self.sheets[&mode].scene.clone();
+        let (scene, pane) = (self.sheets[&mode].scene.clone(), self.events.pane());
         cx.background_executor().spawn(async move {
             let picture = socket.and_then(|socket| kept(draw(&scene, &key), &socket));
-            request.reply_ok(json!({"status": 0, "comment": key, "picture": picture, "frame": frame}));
+            request.reply_ok(json!({"status": 0, "comment": key, "picture": picture, "frame": frame, "pane": pane}));
         }).detach();
     }
 
@@ -379,9 +379,11 @@ impl KicadBloodPane {
     pub(super) fn send_comment(&mut self, draft: Draft, note: String, cx: &mut Context<Self>) -> Result<(), String> {
         let queue = self.of_main(cx, |main| main.ipc.events()).ok_or("The editor with the socket is closed")?;
         self.message = Some("Comment sent".into());
+        // Drawing takes a while, and the person may go to another pane.
+        let pane = self.events.pane();
         cx.background_executor().spawn(async move {
             let picture = kept(draw(&draft.scene, &draft.key), &draft.socket);
-            crate::nng::comment::tell(&queue, &draft.frame, &note, &json!(draft.key), &json!(picture));
+            crate::nng::comment::tell(&queue, pane, &draft.frame, &note, &json!(draft.key), &json!(picture));
         }).detach();
         Ok(())
     }

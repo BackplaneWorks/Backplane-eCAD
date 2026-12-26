@@ -75,9 +75,9 @@ fn encode(note: &str, api: bool, comment: &Value, picture: &Value) -> Vec<u8> {
     out
 }
 
-/// Tells the hosts of a comment that the person made. `about` and `picture` are as the pane answers them.
-pub(crate) fn tell(queue: &events::Queue, frame: &events::Frame, note: &str, about: &Value, picture: &Value) -> u64 {
-    queue.comment(frame, note, &names(about), &encode(note, false, about, picture))
+/// Tells the hosts of a comment that the person made in `pane`. `about` and `picture` are as the pane answers them.
+pub(crate) fn tell(queue: &events::Queue, pane: u64, frame: &events::Frame, note: &str, about: &Value, picture: &Value) -> u64 {
+    queue.comment(Some(pane), frame, note, &names(about), &encode(note, false, about, picture))
 }
 
 /// `probe` is the engine's answer to a harmless question by the same client: its refusal stands.
@@ -101,7 +101,7 @@ pub(super) fn select(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<
                 // No number for a capture, which makes no event.
                 let seq = if only { 0 } else {
                     let frame = serde_json::from_value(answer["frame"].clone()).unwrap_or_default();
-                    client.events().comment(&frame, &note, &names(&answer["comment"]), &comment)
+                    client.events().comment(answer["pane"].as_u64(), &frame, &note, &names(&answer["comment"]), &comment)
                 };
                 let data = [count(1, seq), field(2, &comment)].concat();
                 plan::response(&probe, "kiapi.backplane.embed.CommentSelectionResponse", &data)

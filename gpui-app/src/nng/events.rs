@@ -70,6 +70,9 @@ impl Checks {
     }
 }
 
+/// KiCad's `FK_GERBVIEW`
+const GERBVIEW: u8 = 7;
+
 /// An editor, KiCad's `FrameInfo`.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
@@ -144,13 +147,17 @@ pub(super) struct State {
 }
 
 impl State {
+    /// The tool and the idle time of a pane's editor are those of the document it has now. Of one that it left
+    /// for another, as when a job began before that, nothing is known.
     fn encode_frame(&self, pane: Option<u64>, f: &Frame, now: Instant) -> Vec<u8> {
-        let pane = pane.or_else(|| {
-            self.frames
-                .iter()
-                .find(|(_, open)| open.kind == f.kind && (f.document.is_empty() || open.document == f.document))
-                .map(|(p, _)| *p)
-        });
+        let has = |open: &Frame| f.document.is_empty() || open.document == f.document;
+        let pane = match pane {
+            Some(pane) => {
+                let mut open = self.frames.iter().filter(|(p, open)| *p == pane && open.kind == f.kind).peekable();
+                (open.peek().is_none() || open.any(|(_, open)| has(open))).then_some(pane)
+            }
+            None => self.frames.iter().find(|(_, open)| open.kind == f.kind && has(open)).map(|(p, _)| *p),
+        };
         let mut bytes = f.encode();
         let ago = pane
             .and_then(|p| self.frame_input.get(&(p, f.kind)))
@@ -231,9 +238,9 @@ impl Queue {
         state.after(since, most)
     }
     /// Tells of a comment, KiCad's `Comment` with its `ItemNames`, and gives the event's number.
-    pub(super) fn comment(&self, frame: &Frame, note: &str, names: &[u8], comment: &[u8]) -> u64 {
+    pub(super) fn comment(&self, pane: Option<u64>, frame: &Frame, note: &str, names: &[u8], comment: &[u8]) -> u64 {
         let mut state = self.state();
-        state.push(Kind::Comment, Some(frame), note, &[field(5, names), field(6, comment)].concat());
+        state.push_for(pane, Kind::Comment, Some(frame), note, &[field(5, names), field(6, comment)].concat());
         self.rang.notify_all();
         state.last
     }
@@ -269,6 +276,10 @@ impl Teller {
     /// For another pane that the same socket answers for.
     pub fn beside(&self) -> Self {
         Self::new(self.queue.clone())
+    }
+    /// The number that its events are told under.
+    pub fn pane(&self) -> u64 {
+        self.pane
     }
     pub fn heard(&self) -> bool {
         self.queue.heard()
@@ -312,7 +323,8 @@ impl Teller {
             entry.tool_name.push_str(name);
         }
     }
-    /// These editors are open now, one of a kind. Tells what changed.
+    /// These editors are open now, one of a kind but for the Gerber views, which are told apart by their file.
+    /// Tells what changed.
     pub fn frames(&self, now: Vec<Frame>) {
         let mut state = self.queue.state();
         let first = state.last;
@@ -320,14 +332,18 @@ impl Teller {
         if had == now {
             return;
         }
-        for old in had.iter().filter(|old| !now.iter().any(|f| f.kind == old.kind)) {
+        let same = |a: &Frame, b: &Frame| a.kind == b.kind && (a.kind != GERBVIEW || a.document == b.document);
+        // The events are about what is open now.
+        state.frames.retain(|(pane, _)| *pane != self.pane);
+        state.frames.extend(now.iter().map(|f| (self.pane, f.clone())));
+        for old in had.iter().filter(|old| !now.iter().any(|f| same(f, old))) {
             state.push_for(Some(self.pane), Kind::Closed, Some(old), "", &[]);
             state.frame_input.remove(&(self.pane, old.kind));
             state.tools.remove(&(self.pane, old.kind));
         }
         for frame in &now {
             let new = Frame { kind: frame.kind, document: frame.document.clone(), title: frame.title.clone(), modified: frame.modified, shown: false };
-            let old = had.iter().find(|f| f.kind == frame.kind).unwrap_or_else(|| {
+            let old = had.iter().find(|f| same(f, frame)).unwrap_or_else(|| {
                 state.push_for(Some(self.pane), Kind::Opened, Some(&new), "", &[]);
                 &new
             });
@@ -340,8 +356,6 @@ impl Teller {
                 if changed { state.push_for(Some(self.pane), kind, Some(frame), "", &[]) }
             }
         }
-        state.frames.retain(|(pane, _)| *pane != self.pane);
-        state.frames.extend(now.into_iter().map(|f| (self.pane, f)));
         if state.last != first { self.queue.rang.notify_all() }
     }
     pub fn chosen(&self, frame: &Frame, names: &Names) {
@@ -690,6 +704,65 @@ mod tests {
             assert_eq!(crate::engine::agents::number(ev_frame, 15), 1);
             assert_eq!(part(ev_frame, 16).unwrap(), b"Route");
         }
+    }
+
+    /// The idle time, whether a tool is busy, and its name, of each event after `since`.
+    fn activity(queue: &Queue, since: u64) -> Vec<(u64, u64, String)> {
+        let mut out = vec![];
+        plan::fields(&queue.next(since, Duration::ZERO, 64), |key, _, data| if key == 10 {
+            let f = part(data, 3).unwrap();
+            let number = |n| crate::engine::agents::number(f, n);
+            out.push((number(14), number(15), String::from_utf8(part(f, 16).unwrap_or_default().to_vec()).unwrap()));
+        }).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_document_that_was_left_has_no_tool_or_idle_time() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        pane.frames(vec![frame(2, "a", true)]);
+        pane.canvas_input(2, Instant::now());
+        let job = pane.job(Some(frame(2, "a", true)), "ERC", true);
+        pane.tool_state(2, true, "Wire");
+        let since = queue.state().last;
+        pane.frames(vec![frame(2, "b", true)]);
+        // The editor is the same one, now with another title and document.
+        let told = activity(&queue, since);
+        assert!(told.len() == 2 && told.iter().all(|t| t.0 < 5_000 && t.1 == 1 && t.2 == "Wire"), "{told:?}");
+        let since = queue.state().last;
+        drop(job);
+        assert_eq!(activity(&queue, since), [(u64::MAX, 0, String::new())]);
+        // Back at it, what is known counts again.
+        pane.frames(vec![frame(2, "a", true)]);
+        let since = queue.state().last;
+        drop(pane.job(Some(frame(2, "a", true)), "ERC", true));
+        assert!(activity(&queue, since).iter().all(|t| t.1 == 1));
+    }
+
+    #[test]
+    fn a_comment_is_about_the_pane_it_was_made_in() {
+        let queue = Arc::new(Queue::default());
+        let (a, b) = (Teller::new(queue.clone()), Teller::new(queue.clone()));
+        for pane in [&a, &b] { pane.frames(vec![frame(1, "board", true)]) }
+        b.canvas_input(1, Instant::now());
+        b.tool_state(1, true, "Route");
+        let since = queue.state().last;
+        for pane in [&a, &b] { queue.comment(Some(pane.pane()), &frame(1, "board", true), "", &[], &[]); }
+        let told = activity(&queue, since);
+        assert_eq!(told[0], (u64::MAX, 0, String::new()));
+        assert!(told[1].0 < 5_000 && told[1].1 == 1 && told[1].2 == "Route");
+    }
+
+    #[test]
+    fn two_gerber_views_are_told_apart() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        pane.frames(vec![frame(7, "top", true)]);
+        pane.frames(vec![frame(7, "top", true), frame(7, "bottom", true)]);
+        pane.frames(vec![frame(7, "bottom", true)]);
+        let told: Vec<_> = read(&queue.next(0, Duration::ZERO, 64)).0.into_iter().map(|e| (e.1, e.2)).collect();
+        assert_eq!(told, [(1, "top"), (3, "top"), (1, "bottom"), (3, "bottom"), (2, "top")].map(|(kind, title)| (kind, title.to_owned())));
     }
 
     #[test]
