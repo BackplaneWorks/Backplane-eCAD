@@ -162,7 +162,7 @@ def main():
         ours_dir, theirs_dir = os.path.join(tmp, key), os.path.join(a.cache or tmp, key + "-kicad")
         try:
             mine = run(a.ours, src, target, options, ours_dir, env)
-            if "unsupported" in mine[1] and mine[0] == 2:
+            if "downgrade: unsupported" in mine[1] and mine[0] == 2:
                 return job, "bridged", [mine[1].strip()]
             kept = os.path.join(theirs_dir, "answer")
             if os.path.exists(kept):

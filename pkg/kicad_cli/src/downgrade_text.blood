@@ -1,0 +1,149 @@
+/// Texts with variables, expressions or escapes that the older KiCad does not know: they are written out, or stop the export.
+namespace kicad_cli.downgrade;
+
+/// What became of the texts of one file. `said` has the new words of a text by its owner and old words.
+struct TextPlan { said: Map<str, str>, written: u64 = 0, stuck: u64 = 0 }
+
+/// The texts of a file, each with its owner, on the way through it.
+struct TextWalk { said: Map<str, str>, found: Vec<OwnedText> = [] }
+
+struct OwnedText { owner: eeschema.erc.TextOwner, part: str, id: str, text: str }
+
+priv const BAKED_BODY: str = "__KiCad9_body_"
+
+priv fn text_rules() -> Vec<Rule> {
+    [
+        Rule { since: "20260830", fate: .Drop, what: "Post-target text variables", note: "Dynamic evaluation of unsupported references and expressions is removed. Resolved literal values are kept." },
+        Rule { since: "20260830", fate: .Block, what: "Unresolved post-target text variables", note: "The target cannot preserve these references, literal escapes or page-border expressions and a reliable compatible value is unavailable." },
+    ]
+}
+
+/// Whether a file or project may hold a text that is new to the older version.
+priv fn newer_text(src: str, v9: bool) -> bool {
+    src.contains("PROPERTY.") || src.contains("SYMBOL_IS_POWER") || src.contains("SYMBOL_IS_LOCAL_POWER") || (v9 && (src.contains("@{") || src.contains(r#"\\${"#) || src.contains(r#"\\@{"#)))
+}
+
+priv fn text_key(t: OwnedText) -> str {
+    let kind = match t.owner { .Sheet => "sheet", .Symbol => "symbol", .Label => "label", .Page => "page", .Titles => "titles" }
+    "$kind ${t.part}\n${t.id}\n${t.text}"
+}
+
+/// `t` with its word `at` as the plan has it.
+fn TextWalk.word(mut w: TextWalk, t: kicad_sexpr.Tree, at: u64, owner: eeschema.erc.TextOwner, part: str, id: str) -> kicad_sexpr.Tree {
+    let text = t.arg(at)
+    if !text.contains(r"${") && !text.contains("@{") { return t.clone() }
+    let one = OwnedText { owner, part: part.clone(), id: id.clone(), text }
+    let now = w.said.lookup(text_key(one))
+    w.found.push(move one)
+    let .Some(s) = now else { return t.clone() }
+    let row = t.items().clone()
+    row[at + 1] = kicad_sexpr.quoted(s)
+    .List(move row)
+}
+
+/// Goes over what stands on a sheet, or in the library symbol `part`.
+fn TextWalk.over(mut w: TextWalk, t: kicad_sexpr.Tree, owner: eeschema.erc.TextOwner, part: str, id: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x is .Atom(_) { out.push(x.clone()); continue }
+        let own = x.value("uuid", 0)
+        match x.head() {
+            "text" | "text_box" | "table_cell" => out.push(w.word(x, 0, .Page, part, "")),
+            "label" | "global_label" | "hierarchical_label" | "directive_label" | "netclass_flag" => {
+                // The words of a label are the sheet's, those of its fields its own.
+                let named = w.word(x, 0, .Page, part, "")
+                out.push(w.over(named, .Label, part, own))
+            }
+            "table" | "cells" => out.push(w.over(x, .Page, part, "")),
+            "sheet" => out.push(w.over(x, .Sheet, part, own)),
+            "symbol" => out.push(if part.is_empty() { w.over(x, .Symbol, part, own) } else { w.over(x, owner, part, "") }),
+            "lib_symbols" => {
+                let rows: Vec<kicad_sexpr.Tree> = []
+                for y in x.parts() { rows.push(if y.is("symbol") { w.over(y, .Page, y.arg(0).split(BAKED_BODY)[0].clone(), "") } else { y.clone() }) }
+                out.push(.List(move rows))
+            }
+            "pin" => out.push(if owner == eeschema.erc.TextOwner.Sheet { w.word(x, 0, owner, part, id) } else { x.clone() }),
+            "property" => {
+                let at: u64 = if x.arg(0) == "private" { 1 } else { 0 }
+                let skip = !part.is_empty() && has(["ki_keywords", "ki_fp_filters"], x.arg(at))
+                out.push(if skip { x.clone() } else { w.word(x, at + 1, owner, part, id) })
+            }
+            _ => out.push(x.clone()),
+        }
+    }
+    .List(move out)
+}
+
+/// `t` with the new words of the plan. `part` is the name of a library symbol that stands alone.
+fn TextPlan.applied(p: TextPlan, t: kicad_sexpr.Tree, part: str = "") -> kicad_sexpr.Tree {
+    if p.said.is_empty() { return t.clone() }
+    let w = TextWalk { said: p.said.clone() }
+    w.over(t, .Page, part, "")
+}
+
+fn TextPlan.tell(p: TextPlan, mut losses: Vec<Loss>) {
+    let rows = text_rules()
+    count_loss(mut losses, rows[0].clone(), p.written)
+    count_loss(mut losses, rows[1].clone(), p.stuck)
+}
+
+fn TextPlan.note(mut p: TextPlan, t: OwnedText, now: Option<Option<str>>) {
+    let .Some(told) = now else { return }
+    if told is .Some(s) { p.said.insert(text_key(t), s.clone()); p.written += 1 } else { p.stuck += 1 }
+}
+
+/// The plan for the sheet file `path`, or for one library symbol `part`.
+priv fn plan_texts(t: kicad_sexpr.Tree, path: str, part: str, known: Option<eeschema.erc.OlderTexts>, v9: bool) -> TextPlan needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let p = TextPlan { said: Map.new() }
+    let w = TextWalk { said: Map.new() }
+    let _ = w.over(t, .Page, part, "")
+    let shown: Map<str, kicad_sexpr.Tree> = Map.new()
+    if !part.is_empty() { shown.insert(part.clone(), t.clone()) } else if t.find("lib_symbols") is .Some(all) { for x in all.parts() { if x.is("symbol") { shown.insert(x.arg(0), x.clone()) } } }
+    for one in w.found {
+        if one.part.is_empty() {
+            let .Some(o) = known else { fail refuse("a design whose texts cannot be read") }
+            if one.id.is_empty() && !(one.owner is .Page | .Titles) { fail refuse("a new text on an item without an id") }
+            p.note(one, o.said(path, one.owner, one.id, one.text))
+        } else if newer_text(one.text.replace("\\", "\\\\"), v9) {
+            let .Some(o) = alone(shown.lookup(one.part) ?? t.clone(), v9) else { fail refuse("a library symbol whose texts cannot be read") }
+            p.note(one, o.said_in_part(one.text))
+        }
+    }
+    if t.find("title_block") is .Some(b) {
+        for x in b.parts() {
+            if x is .Atom(_) { continue }
+            let text = x.arg(if x.is("comment") { 1 } else { 0 })
+            let .Some(o) = known else { continue }
+            if o.said(path, .Titles, "", text).is_some() { p.stuck += 1 }
+        }
+    }
+    move p
+}
+
+/// A design with nothing but one library symbol, placed once, to ask what that says of itself.
+priv fn alone(part: kicad_sexpr.Tree, v9: bool) -> Option<eeschema.erc.OlderTexts> needs { std.sys.Fs } {
+    let id = "00000000-0000-4000-8000-00000000000"
+    let placed = "(symbol (lib_id ${kicad_sexpr.quoted(part.arg(0)).raw()}) (at 0 0 0) (unit 1) (uuid \"${id}2\"))"
+    let file = "/$id/part.kicad_sch"
+    let texts: Map<str, str> = Map.new()
+    texts.insert(file.clone(), "(kicad_sch (version 20260830) (generator \"eeschema\") (uuid \"${id}1\") (paper \"A4\") (lib_symbols ${part.pretty()}) $placed)")
+    eeschema.erc.OlderTexts.open(file, texts, v9)
+}
+
+test "texts new to KiCad 9 are written out, or stop the export" {
+    let file = r#"(kicad_sch (version 20260830) (uuid "00000000-0000-4000-8000-000000000001") (paper "A4") (title_block (title "T")) (lib_symbols)
+        (text "@{1+2} ${TITLE}" (at 0 0 0) (uuid "00000000-0000-4000-8000-000000000002"))
+        (text "${U1:PROPERTY.Value}" (at 0 9 0) (uuid "00000000-0000-4000-8000-000000000003"))
+        (text "\\${TITLE}" (at 0 9 0) (uuid "00000000-0000-4000-8000-000000000004")))"#
+    provide { std.sys.MemFs() } {
+        let texts: Map<str, str> = Map.new()
+        texts.insert("/p/t.kicad_sch", file.clone())
+        let t = kicad_sexpr.tree(file)?
+        let nine = plan_texts(t, "/p/t.kicad_sch", "", eeschema.erc.OlderTexts.open("/p/t.kicad_sch", texts, true), true)?
+        assert nine.written == 1 && nine.stuck == 2
+        assert nine.applied(t).pretty().contains(r#""3 ${TITLE}""#)
+        // KiCad 10 knows expressions and escapes.
+        let ten = plan_texts(t, "/p/t.kicad_sch", "", eeschema.erc.OlderTexts.open("/p/t.kicad_sch", texts, false), false)?
+        assert ten.written == 0 && ten.stuck == 1
+    }
+}

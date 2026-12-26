@@ -26,8 +26,9 @@ fn read_oval(t: kicad_sexpr.Tree, open: bool, up: bool) -> Oval {
 
 /// The point at an angle in radians, from the centre.
 fn Oval.spot(o: Oval, angle: f64) -> PF {
-    let (s, c) = std.f64.sin_cos(angle)
-    let (ts, tc) = std.f64.sin_cos(o.turn * RADIANS)
+    // A corner on half a unit turns on the last bit.
+    let (s, c) = (exact_sin(angle), exact_cos(angle))
+    let (ts, tc) = (exact_sin(o.turn * RADIANS), exact_cos(o.turn * RADIANS))
     let x = o.major.to_f64() * c
     let y = o.minor.to_f64() * s
     PF { x: x * tc - y * ts, y: x * ts + y * tc }

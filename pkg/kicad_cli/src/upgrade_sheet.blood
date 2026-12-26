@@ -209,7 +209,11 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         if words[1].raw() == "\"Sheet file\"" { words[1] = kicad_sexpr.quoted("Sheetfile") }
         if words[1].raw() == "\"Intersheet References\"" { words[1] = kicad_sexpr.quoted("Intersheetrefs") }
         if words[1].raw() == "\"ki_fp_filters\"" { words[2] = kicad_sexpr.quoted(kicad_sexpr.unquote(words[2].raw()).replace("\n", " ")) }
-        if words[1].raw() == "\"Net Class\"" { words[1] = kicad_sexpr.quoted("Netclass") }
+        // KiCad once named the net class of a label in the language of the person who drew it.
+        if parent == "label" || parent == "global_label" || parent == "hierarchical_label" || parent == "directive_label" || parent == "netclass_flag" {
+            let name = kicad_sexpr.unquote(words[1].raw())
+            for known in eeschema.erc.NETCLASS_NAMES { if name == known { words[1] = kicad_sexpr.quoted("Netclass") } }
+        }
     }
     // Other than pins, only texts that say how they look were read for overbars.
     if on.old_bars && (t.find("effects") is .Some(_) || head == "name" || head == "number") {
@@ -236,9 +240,6 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
         for i in 0..children.len() { if is_list(children[i], "stroke") && children[i].value("type", 0) == "default" { children[i] = children[i].with("type", node("type", "dash")) } }
-    }
-    if head == "directive_label" {
-        for c in children { if is_list(c, "property") && c.arg(0) != "Netclass" && c.arg(0) != "Component Class" { fail NoUpgrade { what: "a net class label in another language" } } }
     }
     if (head == "label" || head == "global_label" || head == "hierarchical_label") && t.find("effects") is .Some(_) { children = facing(children) }
     if head == "text_box" && t.find("margins") is .None { children = with_margins(children) }

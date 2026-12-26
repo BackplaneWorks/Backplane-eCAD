@@ -10,7 +10,7 @@ struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
 struct Spot { ids: str, page: str, leaf: u64 }
 
-struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str }
+struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -310,7 +310,7 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
             return
         }
         let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
-        if new_words(src, v9) { fail refuse("text the older version reads differently") }
+        if newer_text(src, v9) { h.newer = true }
         let whole = h.given.lookup(path) ?? kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
         for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
         let early: Map<str, u64> = Map.new()
@@ -614,12 +614,30 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if !variants.contains(a.variant) { out.said.push("The schematic has no variant named '${a.variant}'."); out.code = BAD_ARGS; return out }
         if !conflict.is_empty() { out.said.push(conflict); out.code = REFUSED; return out }
     }
-    let brackets = member(project.json, "text_variables") is .Some(all) && sorted_json(all, 0).contains("[")
-    for l in h.leaves { brackets = brackets || bracket_values(l.tree) }
+    let design: Option<eeschema.erc.OlderTexts> = .None
+    if h.newer || newer_text(sorted_json(project.json, 0), v9) {
+        design = eeschema.erc.OlderTexts.open(path, given_texts(h.given), v9)
+    }
+    let plans: Vec<TextPlan> = []
     for l in h.leaves {
+        let plan = TextPlan { said: Map.new() }
+        if design.is_some() {
+            let raw = h.given.lookup(l.path) ?? kicad_sexpr.tree(std.sys.Fs.read_text(l.path) ?? "") catch { _ => fail refuse("a file that cannot be read") }
+            plan = plan_texts(raw, l.path, "", design, v9)?
+            // The time and version control are not asked here.
+            let all = "${raw.pretty()} ${sorted_json(project.json, 0)}"
+            if plan.written > 0 && (all.contains("CURRENT_") || all.contains("VCS")) { fail refuse("a time or a version to be written out") }
+        }
+        plan.tell(mut losses)
+        plans.push(move plan)
         let n = l.early.clone()
         sheet_tally(l.tree, "", mut n, v9)?
-        if brackets && n.contains(BY_NAME) { fail refuse("a label with a variable that may name a bus") }
+        if n.contains(BY_NAME) {
+            if design.is_none() { design = eeschema.erc.OlderTexts.open(path, given_texts(h.given), v9) }
+            let .Some(d) = design else { fail refuse("a design whose texts cannot be read") }
+            let odd = bus_names(l.tree, l.path, d, v9)?
+            for _ in 0..odd { add(mut n, OTHER) }
+        }
         for b in bus_rules() { count_loss(mut losses, b.clone(), n.lookup(b.what) ?? 0) }
         if n.lookup(STYLED) is .Some(count) { merge_losses(mut losses, [styled_loss(count, false)]) }
         for r in sheet_rules() {
@@ -666,12 +684,19 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             if here.is_empty() && spot.leaf == i { here = spot.ids.clone() }
         }
         let w = Lower { v9: v9, omit: a.omit, roots: roots.clone(), project: stem.clone(), here: move here, known: known.clone() }
-        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(h.leaves[i].tree, target, aliases, names, i == 0)?))
+        out.files.push((h.leaves[i].rel.clone(), w.sheet_file(plans[i].applied(h.leaves[i].tree), target, aliases, names, i == 0)?))
     }
     if !v9 {
         out.project = project.text(aliases)
         out.realiased = !same_aliases(project.aliases, aliases)
     }
+    out
+}
+
+/// The sheet files that a variant changed, as texts.
+priv fn given_texts(given: Map<str, kicad_sexpr.Tree>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for file in given.keys() { if given.lookup(file) is .Some(t) { out.insert(file.clone(), t.pretty()) } }
     out
 }
 

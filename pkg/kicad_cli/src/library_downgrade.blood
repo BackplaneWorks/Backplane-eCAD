@@ -5,15 +5,17 @@ namespace kicad_cli.downgrade;
 
 /// The library `src` for `target`, and what it loses. `omit` leaves out what could only be approximated.
 /// `by_depth` puts each symbol after the one it derives from, as KiCad does for the libraries of a project.
-pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = false) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = false) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.sheet < "20260101"
-    if new_words(src, v9) { fail refuse("text the older version reads differently") }
+    let newer = newer_text(src, v9)
+    let plans: Map<str, TextPlan> = Map.new()
     // First what the target has no word for goes, so that the rest gets the order it has at the end.
     let on = Early { v9: v9, omit: omit, up: true, usual: PLAIN_LINE }
     let counts: Map<str, Map<str, u64>> = Map.new()
     let bare: Vec<kicad_sexpr.Tree> = []
     for x in (kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }).parts() {
         if !x.is("symbol") { bare.push(x.clone()); continue }
+        if newer { plans.insert(x.arg(0), plan_texts(x, "", x.arg(0), .None, v9)?) }
         let n: Map<str, u64> = Map.new()
         if mapped(x) { add(mut n, "Pin-to-pad maps") }
         bare.push(on.part(unlocked(x.without(["pin_maps", "associated_footprints"]), mut n), mut n)?)
@@ -33,6 +35,8 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
                 let found: Vec<Loss> = []
                 let n = counts.lookup(x.arg(0)) ?? Map.new()
                 sheet_tally(x, "lib_symbols", mut n, v9)?
+                let plan = plans.lookup(x.arg(0)) ?? TextPlan { said: Map.new() }
+                plan.tell(mut found)
                 if n.lookup(STYLED) is .Some(count) { found.push(styled_loss(count, true)) }
                 for r in sheet_rules() {
                     if target.sheet >= r.since { continue }
@@ -41,7 +45,7 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
                     found.push(Loss { fate: if drop { .Drop } else { r.fate }, what: r.what.clone(), note: if drop { r.left_out.clone() } else { r.note.clone() }, count: count })
                 }
                 rows.insert(x.arg(0), move found)
-                parts.insert(x.arg(0), library_part(w, x)?)
+                parts.insert(x.arg(0), library_part(w, plan.applied(x, x.arg(0)))?)
             }
             _ => out.push(x.clone()),
         }
@@ -284,7 +288,8 @@ priv fn save_library(sym: bool, input: str, output: str, files: [(str, Vec<u8>)]
 test "a symbol library for KiCad 9 is sorted by name and loses new words" {
     let src = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"B\" (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27)) hide))) (symbol \"A\" (extends \"B\") (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27))))))"
     let .Some(target) = find_target("9.0") else { assert false; return }
-    let done = downgrade_symbols(src, target, false) catch { _ => { assert false; Lowered { text: "", losses: [] } } }
+    let done = Lowered { text: "", losses: [] }
+    provide { std.sys.MemFs() } { done = downgrade_symbols(src, target, false) catch { _ => { assert false; Lowered { text: "", losses: [] } } } }
     let t = kicad_sexpr.tree(done.text) catch { _ => .List([]) }
     let names: Vec<str> = []
     for x in t.parts() { if x.is("symbol") { names.push(x.arg(0)) } }
