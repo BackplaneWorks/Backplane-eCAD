@@ -86,7 +86,7 @@ fn leg_cu_layers(n: i64) -> Layers {
 }
 
 fn Leg.set_copper(mut g: Leg, n: i64) fails { Broken } {
-    if n < 0 || n > 16 { fail broken("") }
+    if n < 0 || n > 32 { fail broken("") }
     g.copper = n
     g.b.copper = leg_saved_copper(n)
     g.b.enabled = g.b.enabled.less(ALL_COPPER).either(leg_cu_layers(g.b.copper))
@@ -390,7 +390,7 @@ fn Leg.tracks(mut g: Leg, keep: bool) fails { Broken } {
         let net = g.net(code)
         let from = pt(v[0], v[1])
         if kind != 1 {
-            if layer != 15 && (layer >= g.copper || layer < 0) { continue }
+            if layer > 15 || (layer != 15 && (layer >= g.copper || layer < 0)) { continue }
             g.b.tracks.push(Track { a: from, m: from, b: pt(v[2], v[3]), center: from, round: false, width: v[4], layer: g.layer(layer), net, stamp })
             continue
         }
@@ -779,4 +779,11 @@ test "legacy PcbPlotParams diagnostics, nan setup size, and long pad name error"
     assert s9.pro.classes.len() == 0 || s9.pro.classes[0].track_width == 0
     let lp = try read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$MODULE R\nPo 0 0 0 15 0 0 ~~\n$$PAD\nSh \"12345678901234567890123456789012345678901234567890123456789\" R 10 10 0 0 0\n$$EndPAD\n$$EndMODULE R\n$$EndBOARD\n"), "lp.brd")
     assert lp is .Err(Broken { what }) && what == "Invalid floating point number in file: 'lp.brd'\nline: 5, offset: 64"
+}
+
+test "legacy clamped footprint text size and LayerCount 17 normalization" {
+    let f = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 2\n$$EndGENERAL\n$$MODULE R\nPo 0 0 0 15 0 0 ~~\nT9 0 0 99999999 1 0 12 N V -4 N \"big\"\n$$EndMODULE R\n$$EndBOARD\n"), "f.brd")?
+    assert f.foots.len() == 1 && f.foots[0].texts.len() == 1 && f.foots[0].texts[0].high == 250000000 && f.foots[0].texts[0].wide == 2540
+    let c17 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 17\n$$EndGENERAL\n$$TRACK\nPo 0 0 0 100 0 80 -1\nDe 1 0 1 1 0\nPo 0 0 0 100 0 80 -1\nDe 16 0 1 2 0\n$$EndTRACK\n$$EndBOARD\n"), "c17.brd")?
+    assert c17.copper == 18 && c17.tracks.len() == 1 && c17.tracks[0].layer == 32
 }
