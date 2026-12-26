@@ -86,6 +86,8 @@ struct OraLinks {
     at: Vec<u64> = []
     /// The knots that count, in the order in which KiCad goes through them.
     order: Vec<u64> = []
+    /// How many nets stand in for the lines of buses.
+    spare: u64 = 0
     names: Map<str, Vec<u64>> = Map.new(), codes: Map<str, u64> = Map.new(), depth: Vec<u64> = [], up: Vec<u64> = []
 }
 
@@ -192,6 +194,7 @@ fn ora_links(m: eeschema.erc.Model, turn: [u64]) -> OraLinks {
         g.knots.push(move k)
     }
     for i in 0..g.knots.len() { if g.knots[i].named { Map.push_entry(mut g.names, g.knots[i].tie.full(), i); if g.knots[i].tie.kind == ORA_TIE_BUS { Map.push_entry(mut g.names, "${g.knots[i].tie.full().split("[")[0]}[]", i) } } }
+    g.stand_in(m)
     g.join_on_sheets(m)
     for i in 0..g.knots.len() { g.knots[i].early = g.knots[i].tie.clone() }
     g.join_everywhere()
@@ -209,7 +212,7 @@ fn ora_links(m: eeschema.erc.Model, turn: [u64]) -> OraLinks {
     let deep: Vec<u64> = []
     for i in g.order {
         let k = g.knots[i]
-        if k.tie.kind != ORA_TIE_NET { continue }
+        if k.tie.kind != ORA_TIE_NET || k.claims.is_empty() { continue }
         let f = m.facts[k.claims[0].fact]
         if f.kind != eeschema.erc.Kind.SheetPin { continue }
         let .Some(s) = below.lookup((f.sheet, f.owner.clone())) else { continue }
@@ -222,6 +225,23 @@ fn ora_links(m: eeschema.erc.Model, turn: [u64]) -> OraLinks {
     }
     for i in deep { g.knots[i].tie.kind = ORA_TIE_BUS }
     g
+}
+
+/// KiCad's generateBusAliasMembers: each line of a bus that a label names has a net that stands in for it on the sheet.
+fn OraLinks.stand_in(mut g: OraLinks, m: eeschema.erc.Model) {
+    for i in 0..g.knots.len() {
+        let k = g.knots[i].clone()
+        if !k.named || k.tie.kind == ORA_TIE_NET || !m.facts[k.claims[0].fact].kind.is_label() { continue }
+        for l in k.tie.lines {
+            if l.kind != ORA_TIE_NET { continue }
+            let path = m.sheets[k.sheet].human_path.clone()
+            let one = OraKnot { sheet: k.sheet, claims: [], named: true, strong: true, tie: OraTie { path: move path, home: k.sheet, name: l.short(), local: l.short() } }
+            one.tie.code = g.code_of(one.tie.full())
+            g.spare = g.codes.len()
+            Map.push_entry(mut g.names, l.short(), g.knots.len())
+            g.knots.push(move one)
+        }
+    }
 }
 
 /// What an item itself is called. KiCad writes the name of a piece on its items twice, before and after it ties the
@@ -347,7 +367,7 @@ fn OraLinks.join_on_sheets(mut g: OraLinks, m: eeschema.erc.Model) {
         }
     }
     for i in grown {
-        if g.knots[i].absorbed.is_some() { continue }
+        if g.knots[i].absorbed.is_some() || g.knots[i].claims.is_empty() { continue }
         let k = g.knots[i].clone()
         k.resolve(m)
         g.knots[i] = move k

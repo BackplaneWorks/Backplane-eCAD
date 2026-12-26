@@ -18,7 +18,10 @@ struct OraGraph {
 }
 
 /// The sheets of the design as the graph reads them, before their wires and labels.
-struct OraBase { screens: Vec<eeschema.erc.Screen> = [], settings: eeschema.erc.Settings, paths: Map<str, u64> = Map.new(), order: Vec<(u64, str, u64)> = [] }
+struct OraBase { screens: Vec<eeschema.erc.Screen> = [], settings: eeschema.erc.Settings, paths: Map<str, u64> = Map.new(), order: Vec<(u64, str, u64)> = []
+    /// The place of each pin on its symbol or sheet, by id.
+    pins: Map<str, u64> = Map.new()
+}
 
 fn SchDesign.ora_way(d: SchDesign, source: str, s: u64) -> str {
     if d.sheets[s].way.is_empty() { return "/${ora_screen_id(source, s)}" }
@@ -49,7 +52,8 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
                 n += 1
                 let name = ora_look_key(t)
                 if d.looks.lookup(name) is .Some(look) {
-                    for p in ora_pins(t, look, source, role) { own.push(p.clone()) }
+                    let place: u64 = 0
+                    for p in ora_pins(t, look, source, role) { out.pins.insert(p.value("uuid", 0), place); place += 1; own.push(p.clone()) }
                     if known.insert(name.clone()) {
                         let items = look.items()
                         items[1] = kicad_sexpr.quoted(name)
@@ -61,7 +65,9 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
                 let placed: kicad_sexpr.Tree = .List(move own)
                 drawn.push(" ${placed.pretty()}")
             } else if t.is("junction") || t.is("no_connect") || t.is("bus_entry") {
-                let named = if t.find("uuid").is_some() { t.clone() } else { t.with("uuid", kicad_sexpr.strings("uuid", ["item $k"])) }
+                let own = t.items().clone()
+                if t.find("uuid").is_none() { own.push(kicad_sexpr.strings("uuid", ["item $k"])) }
+                let named: kicad_sexpr.Tree = .List(move own)
                 drawn.push(" ${named.pretty()}")
             } else if t.is("sheet") || t.is("label") || t.is("global_label") || t.is("hierarchical_label") { drawn.push(" ${t.pretty()}") }
         }
@@ -71,6 +77,7 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
             let unit = screen.symbols[i].unit
             screen.symbols[i].instances = [eeschema.erc.RawInstance { path: way.clone(), reference: who, unit }]
         }
+        for t in h.items { if t.is("sheet") { let place: u64 = 0; for q in t.parts() { if q.is("pin") { out.pins.insert(q.value("uuid", 0), place); place += 1 } } } }
         let k: u64 = 0
         for t in h.items { if t.is("sheet") { screen.sheets[k].pages = [(way.clone(), t.value("page", 0))]; k += 1 } }
         if h.top || s == 0 {
@@ -118,14 +125,14 @@ fn OraBase.graph(b: OraBase, laid: [OraLaid], source: str, d: SchDesign, less: S
     }
     let g = OraGraph { m: eeschema.erc.Model.build(move screens, b.settings, "") }
     for h in g.m.sheets { g.own.push(b.paths.lookup(h.uuid_path) ?? 0) }
-    let keyed: Vec<(u64, u64, u64)> = []
+    let keyed: Vec<(u64, u64, u64, u64)> = []
     for i in 0..g.m.facts.len() {
         let f = g.m.facts[i]
-        keyed.push((f.sheet, turns.lookup("${g.own[f.sheet]} ${if f.owner.is_empty() { f.id } else { f.owner }}") ?? NOWHERE, i))
+        keyed.push((f.sheet, turns.lookup("${g.own[f.sheet]} ${if f.owner.is_empty() { f.id } else { f.owner }}") ?? NOWHERE, b.pins.lookup(f.id) ?? 0, i))
     }
     keyed.sort()
     let turn: Vec<u64> = Vec.filled(keyed.len(), 0)
-    for n in 0..keyed.len() { turn[keyed[n].2] = n }
+    for n in 0..keyed.len() { turn[keyed[n].3] = n }
     g.links = ora_links(g.m, turn)
     for i in 0..g.m.facts.len() { let f = g.m.facts[i]; g.at.insert("${g.own[f.sheet]} ${ora_fact_key(f)}", i) }
     g
@@ -204,7 +211,8 @@ fn OraGraph.shares(g: OraGraph, given: Map<str, bool>, order: [(u64, str, u64)])
     let all: Vec<Option<OraShare>> = []
     for n in g.links.order {
         let t = g.links.knots[n].tie
-        let name = t.full()
+        // A stand-in has no name here.
+        let name = if g.links.knots[n].claims.is_empty() { "" } else { t.full() }
         let key = (name.clone(), t.code)
         let k = by.lookup(key) ?? all.len()
         if k == all.len() {
@@ -227,7 +235,7 @@ fn OraGraph.shares(g: OraGraph, given: Map<str, bool>, order: [(u64, str, u64)])
         all[k] = .Some(move o)
     }
     let full: Vec<OraShare> = []
-    for k in kicad_geom.hash_order(hashes) { if all[k] is .Some(o) { if !o.rows.is_empty() { let one = o.clone(); one.rows.sort(); one.given.sort(); full.push(move one) } } }
+    for k in kicad_geom.hash_order(hashes, g.links.spare) { if all[k] is .Some(o) { if !o.rows.is_empty() { let one = o.clone(); one.rows.sort(); one.given.sort(); full.push(move one) } } }
     full
 }
 

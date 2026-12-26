@@ -703,7 +703,15 @@ fn OraState.shelve_sheet(st: OraState, d: SchDesign, joined: Map<str, kicad_sexp
     for i in 0..l.tags.len() { ids.insert(ORA_SHELF_TAG + i, l.tags[i].id.clone()) }
     let far = l.far_ids(st.source_id, page)
     for i in 0..l.far.len() { ids.insert(ORA_SHELF_FAR + i, far[i].clone()); out.k.put(ora_tree(l.w.far[i].draw(l.first_far[i]))?, ORA_SHELF_FAR + i) }
-    for i in l.w.first_note + l.w.notes.len()..before { out.k.settle(d, st, joined, s, i) }
+    // The sheet of a block comes after what belongs to its pins.
+    let held: Option<u64> = .None
+    for i in l.w.first_note + l.w.notes.len()..before {
+        if d.sheets[s].items[i].is("sheet") {
+            if held is .Some(h) { out.k.put(d.sheets[s].items[h], h) }
+            held = .Some(i)
+        } else { out.k.settle(d, st, joined, s, i) }
+    }
+    if held is .Some(h) { out.k.put(d.sheets[s].items[h], h) }
     // Joined symbols come off and go back with their new unit.
     for spot in st.put_back {
         for i in parts {
@@ -781,6 +789,7 @@ fn OraShelves.order_symbols(o: OraShelves, mut d: SchDesign, passing: OraPassing
 /// Puts item `i` of a sheet in the tree as KiCad has it there first: a symbol that is joined later is that of its unit alone.
 fn OraShelf.settle(mut k: OraShelf, d: SchDesign, st: OraState, before: Map<str, kicad_sexpr.Tree>, s: u64, i: u64) {
     let t = d.sheets[s].items[i]
+    if t.is("image") { k.place(12, k.m.item(t), i); return }
     if !sch_drawn(t) && !t.is("no_connect") && !t.is("bus_entry") { return }
     if t.is("symbol") {
         let spot = "$s/$i"
