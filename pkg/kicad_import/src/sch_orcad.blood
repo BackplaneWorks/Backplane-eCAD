@@ -87,6 +87,8 @@ struct OraState {
     warnings: Vec<str> = []
     /// Pins of the file that the placed symbols do not have.
     unmapped: Vec<str> = []
+    /// The part variants of the design.
+    cis: Vec<OraCis> = []
     lost: Set<(u64, u64)> = Set.new()
     /// The names of sheets so far, and what sheets below blocks have for buses and pins.
     used: Set<str> = Set.new()
@@ -609,6 +611,7 @@ fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst:
 
     let sym_id = ora_fix_lib_id(libname)
     let mir_s = if mirror.is_empty() { "" } else { " (mirror $mirror)" }
+    let full_value = val_s.clone()
     // Capture's mark for a part that is not fitted.
     let fitted = true
     for k in eff.keys() { if ora_is_fitting_prop(k) && ora_ieq(eff.lookup(k) ?? "", "NI") { fitted = false } }
@@ -684,6 +687,9 @@ fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst:
         } else {
             s.push(" (property ${quoted(fname)} ${quoted(v)} (at ${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)} 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
         }
+    }
+    if !st.cis.is_empty() {
+        if scope.part_occ_ids.lookup(inst.db_id) is .Some(occ) { s.push(ora_cis_symbol(st.cis, occ, "$s)", full_value, "${ora_iu_mm(px_iu)} ${ora_iu_mm(py_iu)}")?) }
     }
     s.push(")")
     let lie = st.lie_of(mut pens, entry.units, ori, off)?
@@ -1009,11 +1015,6 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
         }
     }
 
-    // Variants of the design, which KiCad takes over.
-    for key in c.places.keys() {
-        if ora_lower(key).ends_with("variantstore\\bom\\bomdatastream") { if (c.stream(key) ?? []).len() > 5 { fail broken("") } }
-    }
-
     // The folders of the design, and those it shows in their order.
     let folder_pages: Map<str, Vec<(str, str)>> = Map.new()
     let folders: Vec<str> = []
@@ -1084,6 +1085,21 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
             if below.is_empty() || !tree.folders.contains(below) { design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.") }
         }
     }
+
+    let (cis, chosen) = c.ora_variants(st.occ_root) catch { e => {
+        for t in design.warnings { told.push(t.clone()) }
+        fail e
+    } }
+    if !chosen.is_empty() {
+        ora_core_design(mut parsed_pages)
+        ora_core_design(mut tree.pages)
+        for k in tree.folders.keys() { if tree.folders.lookup(k) is .Some(own) { let new = own.clone(); ora_core_design(mut new); tree.folders.insert(k.clone(), move new) } }
+        ora_core_design(mut spare)
+    }
+    for v in cis { design.project.variants.push(v.name.clone()) }
+    design.project.dashes = .Some(if st.lib.ver_major < 3 { ("67.0", "21.0") } else { ("3.0", "1.0") })
+    design.project.plain = true
+    st.cis = move cis
 
     let all: Vec<OraPage> = every.clone()
     for p in spare { all.push(p.clone()) }

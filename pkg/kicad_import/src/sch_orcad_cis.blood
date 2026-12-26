@@ -1,0 +1,320 @@
+namespace kicad_import
+
+// Part variants of OrCAD designs (Capture CIS): which parts a variant leaves out, and what it calls the others.
+
+/// A variant of the design. Its parts go by the number of their occurrence; one that is not there is as in the design.
+struct OraCis { name: str, installed: Map<u64, bool> = Map.new(), props: Map<u64, Map<str, str>> = Map.new() }
+
+/// Where KiCad finds the parts of a group: its members, its new properties, and its name on the pages.
+struct OraCisGroup { members: str, updates: str, on_pages: str }
+
+const ORA_NOWHERE: u64 = 0xFFFFFFFFFFFF
+
+fn ora_find(d: [u8], b: u8, from: u64) -> u64 { for i in from..d.len() { if d[i] == b { return i } }; ORA_NOWHERE }
+
+fn ora_pieces(d: [u8], by: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == by { out.push(d[from..i].to_vec()); from = i + 1 } }
+    out.push(d[from..d.len()].to_vec())
+    out
+}
+
+fn ora_cis_number(d: [u8], what: str) -> u64 fails { Broken } {
+    let v: u64 = 0
+    if d.is_empty() { fail broken(what) }
+    for c in d {
+        if c < '0' || c > '9' { fail broken(what) }
+        v = v * 10 + (c - '0').to_u64()
+        if v > 0xFFFFFFFF { fail broken(what) }
+    }
+    v
+}
+
+fn ora_cis_payload(d: [u8]) -> Vec<u8> fails { Broken } {
+    if d.len() < 4 { fail broken("OrCAD CIS stream is missing its length") }
+    if little(d, 0, 4) != d.len() - 4 { fail broken("OrCAD CIS stream length is invalid") }
+    d[4..d.len()].to_vec()
+}
+
+/// A list with its length before it.
+fn ora_cis_list(d: [u8]) -> Vec<str> fails { Broken } {
+    let text = ora_cis_payload(d)?
+    let out: Vec<str> = []
+    if text.len() == 1 && text[0] == 0xFB { return out }
+    let rows = ora_pieces(text, 0xF9)
+    let count = ora_cis_number(rows[0], "OrCAD CIS list count is invalid")?
+    if rows.len() - 1 != count { fail broken("OrCAD CIS list count does not match its contents") }
+    for i in 1..rows.len() {
+        // KiCad compares these bytes with names in UTF-8.
+        for c in rows[i] { if c >= 0x80 { fail broken("") } }
+        out.push(ora_cp1252(rows[i]))
+    }
+    out
+}
+
+/// Whether the `~` at `at` ends a record, as values can have some as well.
+fn ora_cis_ends(d: [u8], at: u64) -> bool {
+    if at + 1 == d.len() { return true }
+    let k = at + 1
+    while k < d.len() && d[k] >= '0' && d[k] <= '9' { k += 1 }
+    if k == at + 1 || k >= d.len() || d[k] != 0xB0 { return false }
+    let values = ora_find(d, 0xC0, k)
+    values != ORA_NOWHERE && ora_find(d, '~', k) > values
+}
+
+fn ora_cis_updates(d: [u8]) -> Map<u64, Map<str, str>> fails { Broken } {
+    let out: Map<u64, Map<str, str>> = Map.new()
+    let text = ora_cis_payload(d)?
+    let from: u64 = 0
+    while from < text.len() {
+        let names_at = ora_find(text, 0xB0, from)
+        let values_at = if names_at == ORA_NOWHERE { ORA_NOWHERE } else { ora_find(text, 0xC0, names_at + 1) }
+        if values_at == ORA_NOWHERE { fail broken("OrCAD CIS property update is malformed") }
+        let end = ora_find(text, '~', values_at)
+        while end != ORA_NOWHERE && !ora_cis_ends(text, end) { end = ora_find(text, '~', end + 1) }
+        let who = ora_cis_number(text[from..names_at], "OrCAD CIS occurrence ID is invalid")?
+        let names = ora_pieces(text[names_at + 1..values_at], '^')
+        let last = std.num.min(end, text.len())
+        let values = ora_pieces(text[values_at + 1..last], '^')
+        from = last + 1
+        // Capture cuts the last value of a stream at a `~`.
+        if names.len() != values.len() {
+            if from < text.len() { fail broken("OrCAD CIS property names and values have different counts") }
+            continue
+        }
+        let own = out.remove(who) ?? Map.new()
+        for i in 0..names.len() {
+            if names[i].is_empty() { fail broken("OrCAD CIS property name is empty") }
+            own.insert(ora_cp1252(names[i]), ora_cp1252(values[i]))
+        }
+        out.insert(who, move own)
+    }
+    out
+}
+
+fn ora_cis_members(d: [u8]) -> Map<u64, bool> fails { Broken } {
+    let out: Map<u64, bool> = Map.new()
+    let text = ora_cis_payload(d)?
+    let rows = ora_pieces(text, 0xB0)
+    for i in 1..rows.len() {
+        let r = rows[i]
+        if r.is_empty() { continue }
+        let at = ora_find(r, '~', 0)
+        if at == ORA_NOWHERE || at + 2 != r.len() || (r[at + 1] != '0' && r[at + 1] != '1') { fail broken("OrCAD CIS group membership is malformed") }
+        out.insert(ora_cis_number(r[0..at], "OrCAD CIS membership occurrence ID is invalid")?, r[at + 1] == '1')
+    }
+    out
+}
+
+fn Reader.ora_cis_words(mut r: Reader, what: str) -> Vec<str> fails { Broken } {
+    let n = r.uint(4)
+    if r.bad { fail broken("") }
+    if n > r.left() / 3 { fail broken(what) }
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(r.ora_lzt()?) }
+    out
+}
+
+/// What a page has the properties of its parts be in each group: by the group, then the number of the part.
+fn ora_cis_page(move d: Vec<u8>) -> Vec<(str, u64, Map<str, str>)> fails { Broken } {
+    let out: Vec<(str, u64, Map<str, str>)> = []
+    let r = Reader { d: move d }
+    let n = r.uint(4)
+    for _ in 0..n {
+        let part = r.uint(4)
+        let groups = r.ora_cis_words("OrCAD CIS group list is invalid")?
+        let states = r.ora_cis_words("OrCAD CIS group state list is invalid")?
+        let sets = r.uint(4)
+        if r.bad { fail broken("") }
+        if states.len() != groups.len() || sets != groups.len() { fail broken("OrCAD CIS schematic group counts do not match") }
+        for g in groups {
+            let names = r.ora_cis_words("OrCAD CIS schematic property names are invalid")?
+            let values = r.ora_cis_words("OrCAD CIS schematic property values are invalid")?
+            if names.len() != values.len() { fail broken("OrCAD CIS schematic property counts do not match") }
+            let own: Map<str, str> = Map.new()
+            for i in 0..names.len() {
+                if names[i].is_empty() { fail broken("OrCAD CIS schematic property name is empty") }
+                own.insert(names[i].clone(), values[i].clone())
+            }
+            let had = false
+            for k in 0..out.len() {
+                if out[k].0 == g && out[k].1 == part { for w in own.keys() { out[k].2.insert(w.clone(), own.lookup(w) ?? "") }; had = true }
+            }
+            if !had { out.push((g.clone(), part, move own)) }
+        }
+        r.uint(4)
+        if r.bad { fail broken("") }
+    }
+    if r.bad { fail broken("") }
+    if r.left() > 0 { fail broken("OrCAD CIS schematic stream has trailing data") }
+    out
+}
+
+fn OraCis.overlay(mut v: OraCis, who: u64, more: Map<str, str>) {
+    let own = v.props.remove(who) ?? Map.new()
+    let names: Vec<str> = []
+    for k in more.keys() { names.push(k.clone()) }
+    names.sort()
+    for k in names {
+        let same: Vec<str> = []
+        for had in own.keys() { if ora_ieq(had, k) { same.push(had.clone()) } }
+        for had in same { own.remove(had) }
+        own.insert(k.clone(), more.lookup(k) ?? "")
+    }
+    v.props.insert(who, move own)
+}
+
+fn OraOccScope.occurrences(s: OraOccScope, mut out: Map<u64, Vec<u64>>) {
+    for id in s.part_occ_ids.keys() { if s.part_occ_ids.lookup(id) is .Some(o) { Map.push_entry(mut out, id, o) } }
+    for b in s.blocks { b.scope.occurrences(mut out) }
+}
+
+/// The variants of the design, and the name of the one KiCad turns to.
+fn Compound.ora_variants(mut c: Compound, occ: OraOccScope) -> (Vec<OraCis>, str) fails { Broken } {
+    let none: Vec<OraCis> = []
+    let store = "CIS\\VariantStore"
+    let names = match c.stream("$store\\BOM\\BOMDataStream") { .Some(d) => ora_cis_list(d)?, .None => { return (none, "") } }
+    if names.is_empty() { return (none, "") }
+    let chosen = names[0].clone()
+    for n in names { if n < chosen { chosen = n.clone() } }
+    if chosen.is_empty() { return (none, "") }
+
+    let groups: Map<str, OraCisGroup> = Map.new()
+    for f in c.folders.clone() {
+        let w = f.split("\\")
+        if !f.starts_with("$store\\Groups\\") || w.len() < 4 || w.len() > 5 { continue }
+        let g = ora_normalize_cfb_name(w[3])
+        if w.len() == 4 { groups.insert(g.clone(), OraCisGroup { members: "$f\\$g", updates: "$f\\UpdateStorageGroupDataStream", on_pages: g.clone() }) } else {
+            let sub = ora_normalize_cfb_name(w[4])
+            groups.insert("${g}_$sub", OraCisGroup { members: "$f\\$sub", updates: "$f\\UpdateStorageSubGroupDataStream", on_pages: "$g-$sub" })
+        }
+    }
+
+    let pages: Map<(str, u64), Map<str, str>> = Map.new()
+    let paths: Vec<str> = []
+    for k in c.places.keys() { paths.push(k.clone()) }
+    for k in paths {
+        let w = k.split("\\")
+        if w.len() != 5 || w[0] != "Views" || w[2] != "CISSchematic" || w[3] != "SchematicInfoStorage" || w[4] == "SchematicInfoStream" { continue }
+        for r in ora_cis_page(c.stream(k) ?? [])? {
+            // Of two pages the one that comes last in the file would count.
+            if pages.contains((r.0.clone(), r.1)) { fail broken("") }
+            pages.insert((r.0.clone(), r.1), r.2.clone())
+        }
+    }
+    let of: Map<u64, Vec<u64>> = Map.new()
+    occ.occurrences(mut of)
+
+    let out: Vec<OraCis> = []
+    for name in names {
+        if out.any({ v => v.name == name }) { fail broken("") }
+        let v = OraCis { name: name.clone() }
+        let d = c.stream("$store\\BOM\\$name\\$name") ?? fail broken("The OrCAD CIS variant '$name' has no definition stream.")
+        for g in ora_cis_list(d)? {
+            let .Some(own) = groups.lookup(g) else {
+                if g == "Common" || g == "CommonNI" { continue }
+                fail broken("The OrCAD CIS variant '$name' references an unknown property group.")
+            }
+            if c.stream(own.members) is .Some(m) { let all = ora_cis_members(m)?; for k in all.keys() { v.installed.insert(k, all.lookup(k) ?? false) } }
+            if c.stream(own.updates) is .Some(u) { let all = ora_cis_updates(u)?; for k in all.keys() { if all.lookup(k) is .Some(p) { v.overlay(k, p) } } }
+            for k in pages.keys() {
+                if k.0 != own.on_pages { continue }
+                if pages.lookup(k) is .Some(p) { for o in of.lookup(k.1) ?? [] { v.overlay(o, p) } }
+            }
+        }
+        out.push(move v)
+    }
+    (out, chosen)
+}
+
+/// Capture shows the name of the variant where a title block has this.
+fn ora_core_design(mut pages: Vec<OraPage>) {
+    for i in 0..pages.len() { for t in 0..pages[i].title_blocks.len() {
+        let was = pages[i].title_blocks[t].props.clone()
+        for k in was.keys() {
+            let v = was.lookup(k) ?? ""
+            if v.contains("<Core Design>") { pages[i].title_blocks[t].props.insert(k.clone(), v.replace("<Core Design>", "$${VARIANT}")) }
+        }
+    } }
+}
+
+/// The field that a property is in; empty for those that are in none.
+fn ora_cis_field(name: str) -> str {
+    if ora_is_bookkeeping_prop(name) { return "" }
+    for w in ["Value", "Description", "Datasheet"] { if ora_ieq(name, w) { return w.clone() } }
+    if ora_ieq(name, "PCB Footprint") { "OrCAD Footprint" } else if ora_ieq(name, "Footprint") { "OrCAD Footprint Property" } else { name.clone() }
+}
+
+/// The fields that a part gets for its variants, and those variants. `symbol` is the part, `value` what it is called when
+/// it is fitted, and `at` where it is.
+fn ora_cis_symbol(all: [OraCis], occ: u64, symbol: str, value: str, at: str) -> str fails { Broken } {
+    let t = kicad_sexpr.tree(symbol) catch { _ => fail broken("") }
+    let fields: Vec<(str, str)> = []
+    for p in t.parts() { if p.is("property") { fields.push((p.arg(0), p.arg(1))) } }
+    let out = t.value("dnp", 0) == "yes"
+    let more = ""
+    let rows: Vec<(str, str)> = []
+    for v in all {
+        let left_out = match v.installed.lookup(occ) { .Some(on) => !on, .None => out }
+        let new: Map<str, str> = Map.new()
+        if out && !left_out && fields.any({ f => f.0 == "Value" && f.1 == "NI" }) { new.insert("Value", value.clone()) }
+        if v.props.lookup(occ) is .Some(props) {
+            let names: Vec<str> = []
+            for k in props.keys() { names.push(k.clone()) }
+            names.sort()
+            for k in names {
+                let said = props.lookup(k) ?? ""
+                let field = ora_cis_field(k)
+                if field.is_empty() || said == "UNDEFINED" { continue }
+                let text = if said == "<$k>" { "" } else { said.clone() }
+                let i: u64 = 0
+                while i < fields.len() && !ora_ieq(fields[i].0, field) { i += 1 }
+                if i == fields.len() {
+                    fields.push((field.clone(), ""))
+                    more.push(" (property ${quoted(field)} \"\" (at $at 0) (hide yes) (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))")
+                }
+                if fields[i].1 != text { new.insert(fields[i].0.clone(), text) }
+            }
+        }
+        if left_out == out && new.is_empty() { continue }
+        let s = " (variant (name ${quoted(v.name)})"
+        if left_out != out { s.push(" (dnp ${if left_out { "yes" } else { "no" }})") }
+        let names: Vec<str> = []
+        for k in new.keys() { names.push(k.clone()) }
+        names.sort()
+        for k in names { s.push(" (field (name ${quoted(k)}) (value ${quoted(new.lookup(k) ?? "")}))") }
+        s.push(")")
+        rows.push((v.name.clone(), move s))
+    }
+    rows.sort()
+    for r in rows { more.push(r.1) }
+    more
+}
+
+fn ora_framed(d: [u8]) -> Vec<u8> { let out: Vec<u8> = []; for k in 0..4u64 { out.push((d.len() >> (8 * k) & 255).to_u8()) }; for c in d { out.push(c) }; out }
+
+test "orcad part variants: lists, members and new properties" {
+    assert ora_cis_list(ora_framed([0xFB]))?.is_empty()
+    let l = ora_cis_list(ora_framed(['2', 0xF9, 'A', 0xF9, 'B']))?
+    assert l.len() == 2 && l[1] == "B"
+    assert (try ora_cis_list(ora_framed(['3', 0xF9, 'A']))).ok() is .None
+    let m = ora_cis_members(ora_framed(['1', 0xB0, '1', '7', '~', '0', 0xB0, '9', '~', '1']))?
+    assert (m.lookup(17) ?? true) == false && (m.lookup(9) ?? false)
+    // 5: V is `1~2`, and 6: V is cut off.
+    let u = ora_cis_updates(ora_framed(['5', 0xB0, 'V', '^', 'W', 0xC0, '1', '~', '2', '^', 'x', '~', '6', 0xB0, 'V', '^', 'W', 0xC0, '3', '~']))?
+    let five = u.lookup(5) ?? Map.new()
+    assert (five.lookup("V") ?? "") == "1~2" && (five.lookup("W") ?? "") == "x" && !u.contains(6)
+}
+
+test "orcad part variants: what a part says of them" {
+    let v = OraCis { name: "B" }
+    v.installed.insert(7, false)
+    let w = OraCis { name: "A" }
+    let p: Map<str, str> = Map.new()
+    for (k, t) in [("value", "2k"), ("Maker", "X"), ("Name", "no"), ("Price", "UNDEFINED")] { p.insert(k.clone(), t.clone()) }
+    w.overlay(7, p)
+    let s = ora_cis_symbol([v, w], 7, "(symbol (dnp no) (property \"Value\" \"1k\"))", "1k", "1 2")?
+    assert s.contains("(property \"Maker\" \"\" (at 1 2 0)") && s.contains("(variant (name \"B\") (dnp yes))")
+    assert s.contains("(variant (name \"A\") (field (name \"Maker\") (value \"X\")) (field (name \"Value\") (value \"2k\")))") && !s.contains("Price")
+}

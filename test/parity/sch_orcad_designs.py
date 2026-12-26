@@ -4,7 +4,7 @@
     sch_orcad_designs.py path/to/kicad_cli CLAYR6.DSN
 
 Where sch_orcad_cases.py changes bytes where they lie, this adds what that design does not have: off-page connectors,
-ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, and references with a #. SEED, N, ONLY, KEEP and
+ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, references with a #, and part variants. SEED, N, ONLY, KEEP and
 SHOW as there. An exit of 254 counts as left to KiCad.
 """
 import concurrent.futures, os, random, re, struct, sys, tempfile
@@ -262,6 +262,87 @@ def prefixes(tree, page, rng, done):
     tree[ROOT + ("Hierarchy", "Hierarchy")] = table.data()
 
 
+def said_of(r):
+    """The properties of a record, as numbers in the table of words."""
+    q = 9 * LONG.get(r[0], 2) + 1
+    n = max(struct.unpack_from("<h", r, q)[0], 0)
+    return [struct.unpack_from("<2I", r, q + 2 + 8 * i) for i in range(n)]
+
+
+def variants(tree, page, strings, rng, done):
+    """Part variants: who is left out, and new properties by group and by page."""
+    framed = lambda b: struct.pack("<I", len(b)) + b
+    listed = lambda names: framed(b"\xf9".join([b"%d" % len(names)] + names) if names else b"\xfb")
+    words = lambda all: struct.pack("<I", len(all)) + b"".join(word(w) for w in all)
+    parts = Occurrences(tree[ROOT + ("Hierarchy", "Hierarchy")]).root["parts"]
+    called = [strings.words[n] for r in page.parts for n, _ in said_of(r)]
+    if called and rng.random() < .5:
+        # Some parts are not fitted in the design itself.
+        n, v = rng.choice([p for r in page.parts for p in said_of(r)])
+        strings.words[n], strings.words[v] = b"Installed Component", b"NI"
+        done.append("some not fitted")
+    if rng.random() < .5:
+        # The title block names the design, which stands for the variant.
+        for i, r in enumerate(page.titles):
+            r, at = bytearray(r), 9 * LONG.get(r[0], 2) + 3
+            for k in range(len(said_of(r))):
+                if rng.random() < .5:
+                    new = rng.choice([b"<Core Design>", b"A <Core Design> x <Core Design>"])
+                    struct.pack_into("<I", r, at + 8 * k + 4, strings.of(new))
+                    done.append(f"title {k} {new.decode()}")
+            page.titles[i] = bytes(r)
+    names = [b"Value", b"value", b"PCB Footprint", b"Footprint", b"Maker", b"MAKER", b"Description", b"Datasheet", b"Name", b"Reference", b"Voltage", b"\xb5F"] + called[:6]
+    values = [b"10k", b"", b"UNDEFINED", b"NI", b"<Maker>", b"a~b", b"1~2", b"\xb5\xe9 {slash}", b'"q" \\', b"0603", b"x y"]
+    some = lambda: {rng.choice(names): rng.choice(values) for _ in range(rng.randint(1, 4))}
+    groups = rng.sample(["Common", "G1", "g1", "Alt", "Low cost"], rng.randint(1, 3))
+    store, shown = ("CIS", "VariantStore"), []
+
+    def group(path, own, on_page):
+        who = rng.sample(parts, rng.randint(1, min(8, len(parts))))
+        if rng.random() < .85:
+            tree[path + (own,)] = framed(b"\xb0".join([b"1"] + [b"%d~%d" % (p["id"][0], rng.random() < .4) for p in who]))
+        if rng.random() < .7:
+            rows = [(p, some()) for p in rng.sample(who, rng.randint(1, len(who)))]
+            tree[path + ("UpdateStorageGroupDataStream" if len(path) == 4 else "UpdateStorageSubGroupDataStream",)] = framed(b"".join(
+                b"%d\xb0" % p["id"][0] + b"^".join(o) + b"\xc0" + b"^".join(o.values()) + b"~" for p, o in rows)[:None if rng.random() < .8 else -1])
+        tree.setdefault(path)
+        if rng.random() < .6:
+            shown.append((on_page, [(p, some()) for p in rng.sample(who, rng.randint(1, len(who)))]))
+
+    every = []
+    for g in groups:
+        path = store + ("Groups", g)
+        group(path, g, g)
+        every.append(g)
+        for s in rng.sample(["a", "NI"], rng.choice([0, 0, 1, 2])):
+            group(path + (s,), s, f"{g}-{s}")
+            every.append(f"{g}_{s}")
+    if shown:
+        rows = {}
+        for g, own in shown:
+            for p, o in own:
+                rows.setdefault(p["id"][1], []).append((g.encode(), o))
+        body = struct.pack("<I", len(rows))
+        for who, own in rows.items():
+            body += struct.pack("<I", who) + words([g for g, _ in own]) + words([b"1"] * len(own)) + struct.pack("<I", len(own))
+            body += b"".join(words(list(o)) + words(list(o.values())) for _, o in own) + bytes(4)
+        tree[ROOT + ("CISSchematic", "SchematicInfoStorage", "PAGE1")] = body
+        tree[ROOT + ("CISSchematic", "SchematicInfoStorage", "SchematicInfoStream")] = b"?"
+    called = rng.sample([b"Full", b"Lite", b"EU version", b"b", b"A-1"], rng.randint(0 if rng.random() < .1 else 1, 3))
+    tree[store + ("BOM", "BOMDataStream")] = listed(called)
+    for n in called:
+        used = [g.encode() for g in rng.sample(every, rng.randint(0, len(every)))] + [b"CommonNI"] * (rng.random() < .3)
+        tree[store + ("BOM", n.decode(), n.decode())] = listed(used)
+        done.append(f"variant {n.decode()} {[u.decode() for u in used]}")
+    if rng.random() < .15:
+        k = rng.choice([k for k in tree if k[0] == "CIS" or "CISSchematic" in k])
+        if tree[k]:
+            b = bytearray(tree[k])
+            b[rng.randrange(len(b))] ^= rng.choice([1, 2, 16])
+            tree[k] = bytes(b) if rng.random() < .7 else bytes(b[:-1])
+            done.append(f"damaged {k}")
+
+
 def without(page, rng, part):
     """The page with only some of its things."""
     for name in ("wires", "parts", "globals", "graphics"):
@@ -361,6 +442,10 @@ def build(data, seed, only):
         prefixes(tree, page, rng, done)
         if rng.random() < .5:
             kinds.append(rng.choice(["block", "pages", "part"]))
+    if "cis" in kinds:
+        variants(tree, page, strings, rng, done)
+        if rng.random() < .3:
+            kinds.append(rng.choice(["block", "pages", "part", "hash"]))
     if "picture" in kinds:
         pictures(tree, page, rng, done)
     if "busblock" in kinds:

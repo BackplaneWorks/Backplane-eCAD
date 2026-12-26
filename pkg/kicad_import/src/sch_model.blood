@@ -11,6 +11,7 @@ namespace kicad_import
 //     `looks` holds under its `lib_id`. The keys are the reader's own; what is written is worked out from them.
 //   - A symbol without `instances` gets one for every way to its sheet, with its `Reference` and `unit`. Those a
 //     reader gives stay as they are, also with a `Reference` that says something else.
+//   - A symbol may have `(variant ...)` in it, which goes to each of those places. Only without `instances`.
 //   - A sheet symbol names its file in the property `Sheetfile`, and may give its number as `(page "3")`.
 //   - `lib_symbols`, `sheet_instances` and `version` are not the reader's to give.
 
@@ -41,6 +42,10 @@ pub struct SchSheet {
 /// A symbol of the design's own libraries: `(symbol "name" ...)`.
 pub struct SchPart { pub library: str, pub name: str, pub tree: kicad_sexpr.Tree }
 
+/// What a reader sets in the project of a design: the names of the part variants, the lengths of dashes and gaps in line
+/// widths, and whether parts that are not fitted are marked.
+pub struct SchProject { pub variants: Vec<str> = [], pub dashes: Option<(str, str)> = .None, pub plain: bool = false }
+
 pub struct SchDesign {
     pub sheets: Vec<SchSheet> = []
     /// How the placed symbols look, as `(symbol ...)`; the name in it does not count.
@@ -66,6 +71,8 @@ pub struct SchDesign {
     pub noted: Vec<str> = []
     pub warnings: Vec<str> = []
     pub errors: Vec<str> = []
+    /// For `import`, which makes a project.
+    pub project: SchProject = SchProject {}
     /// How many nets of the board go by another name in the schematic.
     pub renamed: u64 = 0
 }

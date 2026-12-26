@@ -15,6 +15,8 @@ pub struct Compound {
     small_sector: u64
     limit: u64
     places: Map<str, (u64, u64)>
+    /// The paths of its folders.
+    folders: Vec<str> = []
 }
 
 const LAST: u64 = 0xFFFFFFFA
@@ -75,7 +77,7 @@ pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {
         todo.push((little(names, at + 72, 4), folder.clone()))
         todo.push((little(names, at + 68, 4), folder.clone()))
         let kind = little(names, at + 66, 1)
-        if kind == 1 { todo.push((little(names, at + 76, 4), move path)) }
+        if kind == 1 { c.folders.push(path.clone()); todo.push((little(names, at + 76, 4), move path)) }
         else if kind == 2 { c.places.insert(move path, (little(names, at + 116, 4), little(names, at + 120, 8))) }
     }
     c

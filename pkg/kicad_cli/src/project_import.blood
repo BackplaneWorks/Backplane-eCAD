@@ -335,6 +335,51 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
     out.into_str_lossy()
 }
 
+/// The project with what the reader of the schematic sets in it. Variants that it has already stay as they are.
+fn apply_look(text: str, look: kicad_import.SchProject) -> str {
+    if look.variants.is_empty() && look.dashes.is_none() && !look.plain { return text.clone() }
+    let root = std.json.Value.parse(text) catch { _ => return text.clone() }
+    let sch: std.json.Value = jobj([])
+    if root.get_view("schematic") is .Some(s) { sch = s.to_owned() }
+    let drawing: std.json.Value = jobj([])
+    if sch.get_view("drawing") is .Some(d) { drawing = d.to_owned() }
+    if look.dashes is .Some((dash, gap)) {
+        drawing = obj_set_sorted(drawing, "dashed_lines_dash_length_ratio", std.json.Value.parse(dash) catch { _ => .Null })
+        drawing = obj_set_sorted(drawing, "dashed_lines_gap_length_ratio", std.json.Value.parse(gap) catch { _ => .Null })
+    }
+    if look.plain { drawing = obj_set_sorted(drawing, "show_dnp_markers", std.json.Value.parse("false") catch { _ => .Null }) }
+    sch = obj_set_sorted(sch, "drawing", drawing)
+    if !look.variants.is_empty() {
+        let names: Vec<str> = []
+        let had: Map<str, std.json.Value> = Map.new()
+        if sch.get_view("variants") is .Some(old) { if old is .List { items } { for i in 0..items.len() {
+            let v = items[i]
+            if v.get_view("name") is .Some(n) { if n is .Str { value } { names.push(value.clone()); had.insert(value.clone(), v.clone()) } }
+        } } }
+        for n in look.variants { if !had.contains(n) { names.push(n.clone()); had.insert(n.clone(), jobj([("name", std.json.Value.Str { value: n.clone() })])) } }
+        names.sort()
+        let all: Vec<std.json.Value> = []
+        for n in names { if had.lookup(n) is .Some(v) { all.push(v) } }
+        sch = obj_set_sorted(sch, "variants", jlist(all))
+    }
+    root = obj_set(root, "schematic", sch)
+    let out = std.bytes.Bytes.new()
+    format_json(root, 0, mut out)
+    out.push_str("\n")
+    out.into_str_lossy()
+}
+
+test "a project takes over what the schematic's reader sets" {
+    let had = "{\n  \"schematic\": {\n    \"drawing\": {\n      \"show_dnp_markers\": true\n    },\n    \"variants\": [\n      {\n        \"description\": \"mine\",\n        \"name\": \"B\"\n      }\n    ]\n  }\n}\n"
+    assert apply_look(had, kicad_import.SchProject {}) == had
+    let t = apply_look(had, kicad_import.SchProject { variants: ["C", "B", "A"], dashes: .Some(("3.0", "1.0")), plain: true })
+    assert t.contains("\"dashed_lines_dash_length_ratio\": 3.0") && t.contains("\"show_dnp_markers\": false") && t.contains("\"mine\"")
+    let v = std.json.Value.parse(t) catch { _ => .Null }
+    let count: u64 = 0
+    if v.get_view("schematic") is .Some(s) { if s.get_view("variants") is .Some(l) { if l is .List { items } { count = items.len() } } }
+    assert count == 3
+}
+
 fn merge_existing_pro(existing: str, boards: [(str, str)], sheets: [kicad_cli.sch_import.ProjectSheet], have_board: bool, have_sch: bool) -> Option<str> {
     let root = std.json.Value.parse(existing) catch { _ => return .None }
     if have_board {
@@ -499,6 +544,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let epro_root_last = false
     let board_files: Vec<str> = []
     let sch_sheets: Vec<kicad_cli.sch_import.ProjectSheet> = []
+    let sch_look = kicad_import.SchProject {}
     let ret: u8 = 0
 
     for idx in 0..inputs.len() {
@@ -566,7 +612,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
 
         if !have_sch {
             let sargs: Vec<str> = ["-o", sch_path.clone(), raw_in.clone()]
-            let (src, meta) = if group {
+            let (src, meta, look) = if group {
                 kicad_cli.sch_import.run_project(sargs.view_of(), altium[1..altium.len()])
             } else { kicad_cli.sch_import.run_project(sargs.view_of(), []) }
             if src == 254 {
@@ -578,6 +624,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             } else if src == 0 {
                 have_sch = true
                 sch_sheets = move meta
+                sch_look = move look
                 accepted = true
             } else if !accepted {
                 if src != 3 { ret = src; break }
@@ -673,6 +720,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             }
             p
         }
+        pro_txt = apply_look(pro_txt, sch_look)
         kicad_cli.paths.save_bytes(pro_path, std.bytes.of_str(pro_txt)) catch { _ => {
             std.sys.Stdio.eprintln("Failed to write project file: $pro_path")
             return 4

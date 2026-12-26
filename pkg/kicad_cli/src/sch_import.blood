@@ -219,11 +219,12 @@ fn settle(mut d: kicad_import.SchDesign, out_leaf: str, stem: str, seed: str) {
                         let unit = t.value("unit", 0)
                         head.push(kicad_sexpr.strings("reference", [property(t, "Reference")]))
                         head.push(kicad_sexpr.atoms("unit", [if unit.is_empty() { "1" } else { unit }]))
+                        for v in t.parts() { if v.is("variant") { head.push(v.clone()) } }
                     }
                     places.push(.List(move head))
                 }
             }
-            let items = t.without(["page"]).items()
+            let items = t.without(["page", "variant"]).items()
             if !given && places.len() > 2 { items.push(.List([kicad_sexpr.atom("instances"), .List(move places)])) }
             d.sheets[s].items[i] = .List(move items)
         }
@@ -333,26 +334,26 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
 }
 
 /// Like `run`, but suppresses the standalone multi-root warning and returns written sheet metadata.
-pub fn run_project(args: [str], others: [str]) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn run_project(args: [str], others: [str]) -> (u8, Vec<ProjectSheet>, kicad_import.SchProject) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     run_inner(args, true, others)
 }
 
-fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectSheet>, kicad_import.SchProject) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let empty: Vec<ProjectSheet> = []
     let a = kicad_cli.import_job.read_args(args)
-    if a.file.is_empty() { return (254, empty) }
-    if a.format != "auto" && !KINDS.any({ k => k.0 == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty) }
-    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty) }
+    if a.file.is_empty() { return (254, empty, kicad_import.SchProject {}) }
+    if a.format != "auto" && !KINDS.any({ k => k.0 == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty, kicad_import.SchProject {}) }
+    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty, kicad_import.SchProject {}) }
     let path = full_path(kicad_cli.paths.portable(a.file))
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
-    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return (3, empty) }
-    let data = std.sys.Fs.read(path) catch { _ => return (254, empty) }
+    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return (3, empty, kicad_import.SchProject {}) }
+    let data = std.sys.Fs.read(path) catch { _ => return (254, empty, kicad_import.SchProject {}) }
     let kind = ""
     if a.format == "auto" {
         match find_kind(path, data) {
             .Kind(k) => { kind = k }
-            .Unsure => return (254, empty),
-            .Nothing => { kicad_cli.import_job.say("No schematic importer recognizes the file format of '${a.file}'\n"); return (3, empty) }
+            .Unsure => return (254, empty, kicad_import.SchProject {}),
+            .Nothing => { kicad_cli.import_job.say("No schematic importer recognizes the file format of '${a.file}'\n"); return (3, empty, kicad_import.SchProject {}) }
         }
     } else { for k in KINDS { if k.0 == a.format { kind = k.1.clone() } } }
     let out = full_path(kicad_cli.paths.portable(if a.out.is_empty() { kicad_cli.import_job.with_ending(a.file, "kicad_sch") } else { a.out.clone() }))
@@ -361,28 +362,28 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let start = "Importing '$path' using $kind format...\n"
     let told: Vec<str> = []
     let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here(), others: others.to_vec() }, mut told) catch { kicad_import.Broken { what } => {
-        if what.is_empty() { return (254, empty) }
+        if what.is_empty() { return (254, empty, kicad_import.SchProject {}) }
         kicad_cli.import_job.say(start)
         for t in told { kicad_cli.import_job.say("$t\n") }
         std.sys.Stdio.eprintln("Error during import: $what")
-        return (3, empty)
+        return (3, empty, kicad_import.SchProject {})
     } }
-    if d.sheets.is_empty() { kicad_cli.import_job.say(start); std.sys.Stdio.eprintln("Failed to load schematic"); return (3, empty) }
+    if d.sheets.is_empty() { kicad_cli.import_job.say(start); std.sys.Stdio.eprintln("Failed to load schematic"); return (3, empty, kicad_import.SchProject {}) }
     let seed = "import ${kicad_cli.import_job.stem_of(path)}"
     settle(mut d, kicad_cli.paths.leaf(out), stem, seed)
-    let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return (254, empty) }
-    let (texts, symbols) = written(d, stem, seed) catch { _ => return (254, empty) }
+    let shelves = shelve(mut d, folder, path, kicad_cli.erc.packaged_home()) catch { _ => return (254, empty, kicad_import.SchProject {}) }
+    let (texts, symbols) = written(d, stem, seed) catch { _ => return (254, empty, kicad_import.SchProject {}) }
 
     kicad_cli.import_job.say(start)
     if kind == "LTspice" { lt_models(kicad_cli.paths.parent(path),folder) }
     for t in d.said { std.sys.Stdio.eprintln(t) }
     for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(text)) catch { _ => {
         std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")
-        return (1, empty)
+        return (1, empty, kicad_import.SchProject {})
     } } }
     if !shelves.table.is_empty() { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, "sym-lib-table"), std.bytes.of_str(shelves.table)) catch { _ => {
         std.sys.Stdio.eprintln("Error saving project symbol library table; imported symbols left unresolved.")
-        return (1, empty)
+        return (1, empty, kicad_import.SchProject {})
     } } }
     for (weight, text) in shelves.notes { if weight == 2 { std.sys.Stdio.eprintln(text) } else { kicad_cli.import_job.say("$text\n") } }
     let tops: u64 = 0
@@ -407,7 +408,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
         let to = if s == 0 { out.clone() } else { kicad_cli.paths.join(folder, d.sheets[s].file) }
         kicad_cli.paths.save_bytes(to, std.bytes.of_str(texts[s])) catch { _ => {
             std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '$to'.")
-            return (1, empty)
+            return (1, empty, kicad_import.SchProject {})
         } }
         if for_project {
             let sname = if !d.sheets[s].name.is_empty() {
@@ -429,19 +430,19 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     if a.report == "none" {
         for w in d.warnings { kicad_cli.import_job.say("${kicad_cli.import_job.trimmed(w)}\n") }
         for e in d.errors { std.sys.Stdio.eprintln(kicad_cli.import_job.trimmed(e)) }
-        return (0, meta)
+        return (0, meta, d.project.clone())
     }
     let warnings: Vec<str> = []
     let errors: Vec<str> = []
     for w in d.warnings { warnings.push(kicad_cli.import_job.trimmed(w)) }
     for e in d.errors { errors.push(kicad_cli.import_job.trimmed(e)) }
     let report = sch_report(a.report == "json", kicad_cli.paths.leaf(path), kind, kicad_cli.paths.leaf(out), [symbols, sheet_count(d), d.renamed], warnings, errors)
-    if a.report_file.is_empty() { kicad_cli.import_job.say("$report\n"); return (0, meta) }
+    if a.report_file.is_empty() { kicad_cli.import_job.say("$report\n"); return (0, meta, d.project.clone()) }
     kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
         std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
-        return (4, empty)
+        return (4, empty, kicad_import.SchProject {})
     } }
-    (0, meta)
+    (0, meta, d.project.clone())
 }
 
 fn found(name: str, text: str) -> str { match find_kind(name, std.bytes.of_str(text)) { .Kind(k) => k, .Nothing => "-", .Unsure => "?" } }
