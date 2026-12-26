@@ -971,11 +971,11 @@ impl Check {
     /// The other open schematics as they stand. An error when what an agent has in one cannot be read now.
     fn take_open_sheets(&mut self) -> Result<(), String> {
         let _turn = agents::person();
-        for sheet in super::sheets_beside(&self.path) {
-            let key = normalize_sheet_path(&sheet.path);
-            self.open_sheets.insert(key.clone(), super::text_of(&sheet.path)?);
+        for (path, origin) in super::schematics_beside(&self.path) {
+            let key = normalize_sheet_path(&path);
+            self.open_sheets.insert(key.clone(), super::text_of(&path)?);
             // Reading can take over what an agent has, which is a newer revision.
-            self.open_stamps.insert(key, (sheet.origin.handle(), sheet.origin.revision()?));
+            self.open_stamps.insert(key, (origin.handle(), origin.revision()?));
         }
         Ok(())
     }

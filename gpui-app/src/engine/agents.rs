@@ -359,7 +359,9 @@ pub(crate) fn discard_lazy_children(root_path: &Path) -> Result<(), String> {
     let Some(code) = (unsafe { a.ipc_discard_lazy(server, name.as_ptr(), name.len()) }) else {
         return Err("engine does not support kb_ipc_discard_lazy".into());
     };
-    status("discard lazy children", code)
+    status("discard lazy children", code)?;
+    ring();
+    Ok(())
 }
 
 /// Explicitly discard one server-owned lazy sheet (`sheet_path`) on behalf of `root_path`
@@ -383,11 +385,14 @@ pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<
     let Some(code) = (unsafe { a.ipc_discard_sheet(server, r.as_ptr(), r.len(), s.as_ptr(), s.len()) }) else {
         return Err("engine does not support kb_ipc_discard_sheet".into());
     };
-    status("discard lazy sheet", code)
+    status("discard lazy sheet", code)?;
+    ring();
+    Ok(())
 }
 
 /// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
 /// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
+/// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.
 pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
     let server = lock(&DESK).server;
     if server == 0 {
@@ -399,7 +404,13 @@ pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), S
     let a = library()?;
     let doc_type = if kind_word == "sch" { 1u8 } else { 3u8 };
     let spec = [vec![8, doc_type], field(4, s.as_bytes())].concat();
-    let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
+    let mut body = field(1, &spec);
+    if kind_word == "sch" {
+        // `only_this_sheet`
+        varint(100 << 3, &mut body);
+        varint(1, &mut body);
+    }
+    let req = call("", "kiapi.common.commands.SaveDocument", &body);
     match dispatch(a, server, &req, Duration::ZERO)? {
         Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
             remember_api_saves(a);

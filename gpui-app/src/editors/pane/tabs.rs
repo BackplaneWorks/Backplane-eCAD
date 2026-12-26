@@ -524,7 +524,7 @@ impl KicadBloodPane {
         }
     }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {
-        self.make_sheets()?;
+        self.make_sheets_on(Some(files))?;
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter(|s| files.iter().any(|f| f == s.doc.path())) {
             if sheet.doc.unsaved_now() {
                 sheet.doc.save()?;

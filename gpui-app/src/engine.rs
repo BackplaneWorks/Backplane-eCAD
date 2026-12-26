@@ -687,7 +687,7 @@ pub(crate) fn save_apart(files: &[PathBuf]) -> Result<(), String> {
     let _turn = agents::person();
     let mut failed = vec![];
     for file in files {
-        // A save takes the sheets below along.
+        // An older engine's save takes the sheets below along.
         if unsaved_apart()?.contains(file) && let Err(why) = agents::save_engine_document(file, "sch") {
             failed.push(format!("{}: {why}", file.file_name().unwrap_or_default().to_string_lossy()));
         }
@@ -715,18 +715,23 @@ struct OpenSheet {
 }
 /// The open schematics but the one at `path`, in the view found last where there are several.
 fn sheets_beside(path: &Path) -> Vec<OpenSheet> {
+    let open = schematics_beside(path).into_iter();
+    open.filter_map(|(path, origin)| origin.revision().ok().map(|revision| OpenSheet { path, origin, revision })).collect()
+}
+/// The same without their revisions, so none is missing when its cannot be read.
+fn schematics_beside(path: &Path) -> Vec<(PathBuf, Arc<dyn Origin>)> {
     let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
     let open: Vec<_> = lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
     let mut seen = vec![real(path)];
-    let mut out: Vec<OpenSheet> = vec![];
+    let mut out = vec![];
     for (path, origin) in open {
         let path = real(&path);
         if path.extension().is_some_and(|e| e == "kicad_sch") && !seen.contains(&path) {
             seen.push(path.clone());
-            out.extend(origin.revision().ok().map(|revision| OpenSheet { path, origin, revision }));
+            out.push((path, origin));
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 /// The text of a file as it stands: with what is unsaved, when it is open somewhere.
