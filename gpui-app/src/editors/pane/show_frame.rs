@@ -338,21 +338,23 @@ impl KicadBloodPane {
     fn hide_local(&mut self, kind: u64, cx: &mut Context<Self>) -> bool {
         let Some(mode) = page(kind) else { return false };
         if kind == 8 {
-            if (!self.spice_sim.is_open && !self.spice_sim_hidden) || self.schematic_root_path().is_none() {
+            let Some(root) = self.schematic_root_path() else { return false };
+            if !self.spice_sim.is_open && self.spice_sim_hidden.as_deref() != Some(root.as_path()) {
                 return false;
             }
             self.spice_sim.is_open = false;
-            self.spice_sim_hidden = true;
+            self.spice_sim_hidden = Some(root);
             cx.notify();
             return true;
         }
         let open = match mode {
             EditorMode::Pcb | EditorMode::Schematic => self.sheets.contains_key(&mode),
             EditorMode::Symbol | EditorMode::Footprint => self.libraries.contains_key(&mode),
-            EditorMode::Viewer3D => {
-                (self.mode() == EditorMode::Viewer3D || self.viewer_3d_opened || self.viewer.is_some())
-                    && self.sheets.contains_key(&EditorMode::Pcb)
-            }
+            EditorMode::Viewer3D => self.sheets.get(&EditorMode::Pcb).is_some_and(|b| {
+                self.mode() == EditorMode::Viewer3D
+                    || self.viewer_3d_opened.as_deref() == Some(b.doc.path())
+                    || self.viewer.is_some()
+            }),
             EditorMode::Project => false,
         };
         if !open {
@@ -482,7 +484,7 @@ impl KicadBloodPane {
         self.keep_focus = !asked.focus && !self.focus.contains_focused(window, cx);
         self.spice_sim.is_open &= asked.kind == 8;
         if asked.kind == 8 {
-            self.spice_sim_hidden = false;
+            self.spice_sim_hidden = None;
         }
         if self.group.main.entity_id() == self.id() && !self.group.shows(self.id()) {
             let (group, at) = (self.group.clone(), self.group.active.get());

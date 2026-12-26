@@ -337,6 +337,12 @@ impl KicadBloodPane {
                 }
                 if mode == EditorMode::Pcb {
                     self.viewer = None;
+                    self.viewer_3d_opened = None;
+                }
+                if mode == EditorMode::Schematic
+                    && self.schematic_root_path().as_deref() != self.spice_sim_hidden.as_deref()
+                {
+                    self.spice_sim_hidden = None;
                 }
             }
         }

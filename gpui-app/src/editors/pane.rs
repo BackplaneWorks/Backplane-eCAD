@@ -1104,8 +1104,8 @@ pub struct KicadBloodPane {
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     studio_generation: u64,
-    /// True once the 3D viewer has been opened on this pane, even if hidden before first load finishes.
-    viewer_3d_opened: bool,
+    /// Board path whose 3D viewer has been opened on this pane, even if hidden before first load finishes.
+    viewer_3d_opened: Option<PathBuf>,
     message: Option<String>,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
@@ -1158,8 +1158,8 @@ pub struct KicadBloodPane {
     back_annotation: Option<back_annotate::BackAnnotation>,
     /// SPICE simulation runner & waveform viewer modal state.
     spice_sim: SpiceSimState,
-    /// True after `HideFrame(FK_SIMULATOR)` so the simulator stays listed as hidden until shown again.
-    spice_sim_hidden: bool,
+    /// Schematic root path whose SPICE simulator was hidden via `HideFrame(FK_SIMULATOR)`.
+    spice_sim_hidden: Option<PathBuf>,
     spice_run_seq: u64,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
@@ -1421,7 +1421,7 @@ impl KicadBloodPane {
             reading: false,
             stale_3d: false,
             studio_generation: 0,
-            viewer_3d_opened: false,
+            viewer_3d_opened: None,
             message,
             loading: None,
             load_seq: 0,
@@ -1461,7 +1461,7 @@ impl KicadBloodPane {
             bulk: None,
             board_setup: BoardSetup::default(),
             spice_sim: SpiceSimState::default(),
-            spice_sim_hidden: false,
+            spice_sim_hidden: None,
             spice_run_seq: 0,
             options,
         };
@@ -1881,6 +1881,7 @@ impl KicadBloodPane {
                             }
                             if mode == EditorMode::Pcb {
                                 this.viewer = None;
+                                this.viewer_3d_opened = None;
                             }
                             if mode == EditorMode::Schematic {
                                 if let Some(sch_sheet) = this.sheets.get(&EditorMode::Schematic) {
@@ -1967,7 +1968,7 @@ impl KicadBloodPane {
             self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
-            self.viewer_3d_opened = true;
+            self.viewer_3d_opened = self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.path().to_path_buf());
             self.open_3d(cx);
         }
         self.sync();
@@ -6852,6 +6853,7 @@ impl KicadBloodPane {
         let loaded = Sheet::load(&board, self.canvas_frame.get())?;
         self.sheets.insert(EditorMode::Pcb, Sheet::new(loaded));
         self.viewer = None;
+        self.viewer_3d_opened = None;
         Ok(())
     }
     fn open_update_pcb_dialog(&mut self) {

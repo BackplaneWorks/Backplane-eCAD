@@ -28,12 +28,16 @@ impl KicadBloodPane {
             let (path, modified) = (&library.doc.path, library.dirty());
             out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode, ..Default::default() });
         }
-        if (on == EditorMode::Viewer3D || self.viewer_3d_opened || self.viewer.is_some()) && let Some(board) = self.sheets.get(&EditorMode::Pcb) {
+        if let Some(board) = self.sheets.get(&EditorMode::Pcb)
+            && (on == EditorMode::Viewer3D || self.viewer_3d_opened.as_deref() == Some(board.doc.path()) || self.viewer.is_some())
+        {
             let path = board.doc.path();
             out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: on == EditorMode::Viewer3D, ..Default::default() });
         }
         out.extend(self.em_frame(cx));
-        if (self.spice_sim.is_open || self.spice_sim_hidden) && let Some(root) = self.schematic_root_path() {
+        if let Some(root) = self.schematic_root_path()
+            && (self.spice_sim.is_open || self.spice_sim_hidden.as_deref() == Some(root.as_path()))
+        {
             out.push(Frame { kind: 8, document: root.display().to_string(), title: title(&file(&root), false, "SPICE Simulator"), modified: false, shown: self.spice_sim.is_open && on == EditorMode::Schematic, ..Default::default() });
         }
         // The main pane speaks for the views of other files.
