@@ -8,7 +8,11 @@ pub(crate) const MOD_ALT: u32 = 1;
 pub(crate) const MOD_CONTROL: u32 = 2;
 pub(crate) const MOD_SHIFT: u32 = 4;
 pub(crate) const MOD_META: u32 = 8;
+/// Matches `wxMOD_RAW_CONTROL` (`wx/defs.h:2595-2604`): distinct on macOS, aliased to `MOD_CONTROL` elsewhere.
+#[cfg(target_os = "macos")]
 pub(crate) const MOD_RAW_CONTROL: u32 = 16;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const MOD_RAW_CONTROL: u32 = MOD_CONTROL;
 
 const WXK_BACK: u32 = 8;
 const WXK_TAB: u32 = 9;
@@ -137,6 +141,7 @@ pub(crate) fn format_chord(modifiers: u32, key_code: u32) -> String {
     if modifiers & MOD_CONTROL != 0 {
         text.push_str("Ctrl+");
     }
+    #[cfg(target_os = "macos")]
     if modifiers & MOD_RAW_CONTROL != 0 {
         text.push_str("RawCtrl+");
     }
@@ -281,6 +286,19 @@ mod tests {
         let del = parse_chord("Super+Del").unwrap();
         assert_eq!(del.text, "Meta+Delete");
         assert_eq!(del.key_code, WXK_DELETE);
+
+        let raw = parse_chord("RawCtrl+X").unwrap();
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(raw.text, "Ctrl+X");
+            assert_eq!(raw.modifiers, MOD_CONTROL);
+            assert_eq!(gpui_key_to_wx("x", true, false, false, false), Some((raw.modifiers, raw.key_code)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(raw.text, "RawCtrl+X");
+            assert_eq!(raw.modifiers, MOD_RAW_CONTROL);
+        }
 
         assert!(parse_chord("").is_none());
         assert!(parse_chord("Bogus+K").is_none());
