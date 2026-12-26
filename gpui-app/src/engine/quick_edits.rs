@@ -400,26 +400,22 @@ pub(crate) fn has_symbol_attr(item: &Sexpr, attr: SymbolAttr) -> bool {
 
 fn find_instance_path<'a>(item: &'a Sexpr, sheet_path: Option<&str>) -> Option<&'a Sexpr> {
     let inst = item.get("instances")?;
-    let mut first = None;
     for proj in inst.all("project") {
         for p in proj.all("path") {
-            if first.is_none() {
-                first = Some(p);
-            }
-            if let Some(want) = sheet_path
-                && p.arg(0) == want
-            {
-                return Some(p);
+            match sheet_path {
+                Some(want) if p.arg(0) == want => return Some(p),
+                Some(_) => {}
+                None => return Some(p),
             }
         }
     }
-    first
+    None
 }
 
 fn find_instance_path_mut<'a>(item: &'a mut Sexpr, sheet_path: Option<&str>) -> Option<&'a mut Sexpr> {
     let inst = item.get_mut("instances")?;
     let mut found: Option<(usize, usize)> = None;
-    for (pi, proj) in inst.items().iter().enumerate() {
+    'outer: for (pi, proj) in inst.items().iter().enumerate() {
         if proj.key() != "project" {
             continue;
         }
@@ -427,14 +423,16 @@ fn find_instance_path_mut<'a>(item: &'a mut Sexpr, sheet_path: Option<&str>) -> 
             if p.key() != "path" {
                 continue;
             }
-            if found.is_none() {
-                found = Some((pi, ki));
-            }
-            if let Some(want) = sheet_path
-                && p.arg(0) == want
-            {
-                found = Some((pi, ki));
-                break;
+            match sheet_path {
+                Some(want) if p.arg(0) == want => {
+                    found = Some((pi, ki));
+                    break 'outer;
+                }
+                Some(_) => {}
+                None => {
+                    found = Some((pi, ki));
+                    break 'outer;
+                }
             }
         }
     }
@@ -496,13 +494,16 @@ fn set_symbol_variant_attr(
     sheet_path: Option<&str>,
     vname: &str,
     excluded: bool,
-) -> bool {
+) -> R<bool> {
     if !attr.uses_variant_on(item.key()) {
-        return set_symbol_attr(item, attr, excluded);
+        return Ok(set_symbol_attr(item, attr, excluded));
     }
     let base = has_symbol_attr(item, attr);
     let Some(path_node) = find_instance_path_mut(item, sheet_path) else {
-        return set_symbol_attr(item, attr, excluded);
+        return Err(format!(
+            "{}: symbol has no instance for the active sheet",
+            attr.label()
+        ));
     };
     let want_val = if attr.inverted() {
         if excluded { "no" } else { "yes" }
@@ -521,22 +522,22 @@ fn set_symbol_variant_attr(
             let before = v.items().len();
             v.items_mut().retain(|c| c.key() != attr.key());
             if v.items().len() == before {
-                return false;
+                return Ok(false);
             }
             if v.items().len() <= 2 {
                 path_node.items_mut().remove(v_idx);
             }
-            return true;
+            return Ok(true);
         }
         let v = &mut path_node.items_mut()[v_idx];
         if v.get(attr.key()).is_some_and(|e| e.arg(0) == want_val) {
-            return false;
+            return Ok(false);
         }
         v.set(list(attr.key(), [atom(want_val)]));
-        return true;
+        return Ok(true);
     }
     if excluded == base {
-        return false;
+        return Ok(false);
     }
     path_node.items_mut().push(list(
         "variant",
@@ -545,7 +546,7 @@ fn set_symbol_variant_attr(
             list(attr.key(), [atom(want_val)]),
         ],
     ));
-    true
+    Ok(true)
 }
 
 fn symbol_ref_for_path(sym: &Sexpr, sheet_path: Option<&str>) -> String {
@@ -635,7 +636,7 @@ pub(crate) fn plan_toggle_symbol_attr(
     for idx in collected {
         let mut copy = sheet_items[idx].clone();
         let changed = match active_variant {
-            Some(vname) => set_symbol_variant_attr(&mut copy, attr, sheet_path, vname, new_state),
+            Some(vname) => set_symbol_variant_attr(&mut copy, attr, sheet_path, vname, new_state)?,
             None => set_symbol_attr(&mut copy, attr, new_state),
         };
         if changed {
@@ -1020,6 +1021,17 @@ mod tests {
         let sh_d = parse(r#"(symbol (lib_id "Amp:LM358") (unit 2) (dnp no) (property "Reference" "U9") (instances (project "p" (path "/r/c" (reference "U2") (unit 2)))))"#).unwrap();
         let (_, put_same) = plan_toggle_symbol_attr(None, &[sh_c, sh_d], &[0], SymbolAttr::Dnp, Some("/r/c"), None).unwrap();
         assert_eq!(put_same.len(), 2);
+
+        // Explicit missing sheet path `/B` when only `/A` exists: reads base ref/unit (`U1`, 1)
+        // and refuses variant writes before commit rather than mutating `/A` or base!
+        let only_a = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (dnp no) (property "Reference" "U1") (instances (project "p" (path "/A" (reference "U9") (unit 2)))))"#).unwrap();
+        assert_eq!(symbol_ref_for_path(&only_a, Some("/B")), "U1");
+        assert_eq!(symbol_unit_for_path(&only_a, Some("/B")), 1);
+        assert!(plan_toggle_symbol_attr(None, &[only_a], &[0], SymbolAttr::Dnp, Some("/B"), Some("V")).is_err());
+
+        // Symbol with no `(instances ...)` at all also refuses variant writes rather than mutating base.
+        let no_inst = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (dnp no) (property "Reference" "U1"))"#).unwrap();
+        assert!(plan_toggle_symbol_attr(None, &[no_inst], &[0], SymbolAttr::Dnp, Some("/B"), Some("V")).is_err());
     }
 
     #[test]
