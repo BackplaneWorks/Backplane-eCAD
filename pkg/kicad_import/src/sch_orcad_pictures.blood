@@ -71,6 +71,17 @@ fn OraPrim.metafiles(p: OraPrim, mut out: Vec<Vec<u8>>) {
     for q in p.children { q.metafiles(mut out) }
 }
 
+/// Those of a symbol, with its other drawings.
+fn OraSymDef.metafiles(s: OraSymDef, mut out: Vec<Vec<u8>>) {
+    for p in s.primitives { p.metafiles(mut out) }
+    for v in s.variants { v.metafiles(mut out) }
+}
+
+fn OraPage.metafiles(q: OraPage, mut out: Vec<Vec<u8>>) {
+    for g in q.graphics { g.nested.metafiles(mut out) }
+    for t in q.title_blocks { t.nested.metafiles(mut out) }
+}
+
 /// A picture on a page, turned like the part it is in. Notes those that cannot be read.
 fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fails { Broken } {
     pens.from_newer = false

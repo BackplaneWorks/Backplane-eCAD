@@ -448,6 +448,12 @@ def build(data, seed, only):
             kinds.append(rng.choice(["block", "pages", "part", "hash"]))
     if "picture" in kinds or "emf" in kinds:
         pictures(tree, page, rng, done, "emf" in kinds)
+    if "elsewhere" in kinds:
+        # Pictures on the pages of other folders and not on the first page.
+        other = Page(source)
+        pictures(tree, other, rng, done, rng.random() < .3)
+        source = other.data()
+        kinds.append(rng.choice(["spare", "block"]))
     if "busblock" in kinds:
         # Buses that go into blocks.
         bus_pins(page, rng, done)

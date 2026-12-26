@@ -49,6 +49,8 @@ struct Wmf {
     here: (i64, i64)
     // The box of all that is drawn, found on the first way through.
     seen: bool
+    // Whether anything but floods made it.
+    shaped: bool = false
     low: WmfPoint
     high: WmfPoint
     // The picture, drawn on the second.
@@ -136,11 +138,14 @@ fn wmf_reach(pen: WmfPen) -> f32 { (if pen.w > pen.h { pen.w } else { pen.h }).t
 fn Wmf.reach(mut w: Wmf, p: WmfPoint, round: f32) {
     if !w.seen { w.seen = true; w.low = p.clone(); w.high = p.clone() }
     let r = f32_abs(round)
+    w.shaped = true
     if w.low.x > p.x - r { w.low.x = p.x - r }
     if w.low.y > p.y - r { w.low.y = p.y - r }
     if w.high.x < p.x + r { w.high.x = p.x + r }
     if w.high.y < p.y + r { w.high.y = p.y + r }
 }
+
+fn Wmf.flat(w: Wmf) -> bool { w.seen && (w.high.x == w.low.x || w.high.y == w.low.y) }
 
 fn wmf_pixel(v: f32, low: f32, high: f32, size: i64) -> i64 { std.f64.floor((v.to_f64() - low.to_f64()) / (high.to_f64() - low.to_f64()) * size.to_f64()).to_i64() }
 fn Wmf.pixel(w: Wmf, p: WmfPoint) -> (i64, i64) { (wmf_pixel(p.x, w.low.x, w.high.x, w.w), wmf_pixel(p.y, w.low.y, w.high.y, w.h)) }
@@ -486,7 +491,7 @@ fn Wmf.record(mut w: Wmf, kind: u64, r: WmfRecord) fails { WmfEnd } {
         0x419 | 0x548 => {
             let p = w.point(w.short(r, 4)?, w.short(r, 3)?)?
             let (color, way) = (wmf_color(w.word(r, 1)?, w.word(r, 2)?), w.word(r, 0)?)
-            if w.draw { w.flood(w.pixel(p), color, kind == 0x548 && way == 1) } else { w.reach(p, 0.0) }
+            if w.draw { w.flood(w.pixel(p), color, kind == 0x548 && way == 1) } else { let before = w.shaped; w.reach(p, 0.0); w.shaped = before }
         }
         0x521 | 0xa32 => w.text(kind, r)?
         _ => {}
@@ -556,7 +561,7 @@ fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters, shape: f6
     let inch: f64 = if placeable { w.dpi.to_f64() } else if fw * fh < 1048576.0 { 72.0 } else { 1440.0 }
     let own = (std.f64.trunc(fw.to_f64() * 144.0 / inch), std.f64.trunc(fh.to_f64() * 144.0 / inch))
     if own.0 < 1.0 || own.1 < 1.0 { return .None }
-    if own.0 > 2147483647.0 || own.1 > 2147483647.0 || w.seen && (w.high.x == w.low.x || w.high.y == w.low.y) { fail broken("") }
+    if own.0 > 2147483647.0 || own.1 > 2147483647.0 || w.flat() && w.shaped { fail broken("") }
     let scale = std.f64.min(std.f64.min(most_w.to_f64() / own.0, most_h.to_f64() / own.1), 1.0)
     w.w = std.num.max(1i64, nearest(own.0 * scale))
     w.h = std.num.max(1i64, nearest(own.1 * scale))
@@ -567,6 +572,8 @@ fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters, shape: f6
         w.h = std.num.max(1i64, nearest(up))
     }
     w.rgb = Vec.filled((w.w * w.h * 3).to_u64(), 255)
+    // Floods that all lie in one column or row are nowhere once libwmf has divided by its size, and paint nothing.
+    if w.flat() { return .Some(kicad_plot.Pixels { w: w.w.to_u64(), h: w.h.to_u64(), rgb: w.rgb.clone(), alpha: [] }) }
     w.draw = true
     w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }
     .Some(kicad_plot.Pixels { w: w.w.to_u64(), h: w.h.to_u64(), rgb: w.rgb.clone(), alpha: [] })
@@ -579,6 +586,12 @@ test "a filled square in a metafile" {
     for w in words { d.push((w & 255).to_u8()); d.push((w >> 8).to_u8()) }
     let k = (try wmf_picture(d, 100, 100, wmf_no_letters())).ok()
     assert k is .Some(.Some(p)) && p.w == 10 && p.h == 10 && p.rgb[55 * 3] == 0 && p.rgb[55 * 3 + 1] == 255 && p.rgb[55 * 3 + 2] == 0
+    // Only a flood: the picture stays empty.
+    let one: Vec<u64> = [0xCDD7, 0x9AC6, 0, 0, 0, 40, 40, 72, 0, 0, 0, 1, 9, 0x300, 0, 0, 1, 8, 0, 0, 8, 0, 0x419, 0, 0xff, 0, 5, 5, 3, 0, 0]
+    let f: Vec<u8> = []
+    for v in one { f.push((v & 255).to_u8()); f.push((v >> 8).to_u8()) }
+    let blank = (try wmf_picture(f, 100, 100, wmf_no_letters())).ok()
+    assert blank is .Some(.Some(q)) && q.w == 80 && q.h == 80 && q.rgb.all({ v => v == 255 })
     // One that ends in the middle of a record has no picture, one with a text and no font for it is left to KiCad.
     assert (try wmf_picture(d[0..60], 100, 100, wmf_no_letters())).ok() is .Some(.None)
     d[(9 + 2) * 2] = 0x21

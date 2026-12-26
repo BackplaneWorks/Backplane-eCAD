@@ -1071,8 +1071,10 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
     let pens = OraPens.new(lib, places)
     let drawings: Vec<Vec<u8>> = []
-    for k in syms.keys() { if syms.lookup(k) is .Some(def) { for p in def.primitives { p.metafiles(mut drawings) } } }
-    for q in parsed_pages { for g in q.graphics { for p in g.nested.primitives { p.metafiles(mut drawings) } }; for t in q.title_blocks { for p in t.nested.primitives { p.metafiles(mut drawings) } } }
+    for k in syms.keys() { if syms.lookup(k) is .Some(def) { def.metafiles(mut drawings) } }
+    for q in parsed_pages { q.metafiles(mut drawings) }
+    for k in tree.folders.keys() { for q in tree.folders.lookup(k) ?? [] { q.metafiles(mut drawings) } }
+    for q in spare { q.metafiles(mut drawings) }
     for d in drawings { pens.letters.fetch(d, places); pens.newer.fetch(d, places) }
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
 
