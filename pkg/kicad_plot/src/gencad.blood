@@ -859,7 +859,11 @@ pub fn BoardPlot.gencad(mut b: BoardPlot, path: str, build: str, o: GencadOption
                 g.say("TEXT ${inches(spot.x)} ${inches(-spot.y)} ${inches(label_of.w)} ${plain_angle(angle)} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"${in_quotes(b.d.said(i, 1))}\" 0 0 ${inches(area.w)} ${inches(area.h)}")
             }
             // Every part has both texts in KiCad, empty ones of its usual size where the file has none.
-            if !found { g.say("TEXT 0 0 0.05 ${if l.over { "180" } else { "0" }} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"\" 0 0 0.01875 0.02193751968503937") }
+            if !found {
+                let own_angle = turn(b.parts[k].angle)
+                let shown_angle = if l.over { turn(180.0 - own_angle) } else { own_angle }
+                g.say("TEXT 0 0 0.05 ${plain_angle(shown_angle)} $mirror ${if l.over { "SILKSCREEN_BOTTOM" } else { "SILKSCREEN_TOP" }} \"\" 0 0 0.01875 0.02193751968503937")
+            }
         }
         g.say("SHEET \"RefDes: ${p.reference}, Value: ${p.value}\"")
     }
@@ -1172,4 +1176,29 @@ test "a board ends with its last bracket" {
     assert board_nodes(mut text)?.len() == 5 && text == "(kicad_pcb (version 1))\n"
     let broken = "(kicad_pcb (version 1)"
     assert (try board_nodes(mut broken)).ok() is .None
+}
+
+test "gencad implicit fields follow rotated footprints" {
+    let board = r#"
+(kicad_pcb (version 20260206) (generator pcbnew)
+  (layers
+    (0 "F.Cu" signal)
+    (2 "B.Cu" signal)
+    (25 "Edge.Cuts" user)
+  )
+  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R:A" (layer "F.Cu") (at 5 5 30)
+    (pad "1" smd rect (at 0 0 30) (size 1 1) (layers "F.Cu"))
+  )
+  (footprint "R:A" (layer "B.Cu") (at 10 10 30)
+    (pad "1" smd rect (at 0 0 30) (size 1 1) (layers "B.Cu"))
+  )
+)
+"#
+    provide { std.sys.MemFs() } {
+        let b = board_from(board, "t.kicad_pcb", BoardOptions { frame: false, drill: 0, gerber: true })?
+        let got = b.gencad("t.kicad_pcb", "10.99.0-bp.17.4", GencadOptions { flip_bottom_pads: false, use_drill_origin: false, store_origin_coord: false })?
+        assert got.contains("TEXT 0 0 0.05 30 0 SILKSCREEN_TOP \"\" 0 0 0.01875 0.02193751968503937")
+        assert got.contains("TEXT 0 0 0.05 150 MIRRORX SILKSCREEN_BOTTOM \"\" 0 0 0.01875 0.02193751968503937")
+    }
 }
