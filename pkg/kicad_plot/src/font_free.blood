@@ -1,0 +1,63 @@
+/// Letters as they are drawn, with nothing fitted to pixels, for pictures that hold texts.
+namespace kicad_plot
+
+/// A font at some size, and the letters drawn with it so far.
+pub struct FreeFont { s: SizedFont, drawn: Map<u64, Outline> }
+
+/// A letter of a line: how far the pen goes on after it and how much higher it sits, in 64ths of a pixel, and the first
+/// character it stands for.
+@derive(Copy)
+pub struct FreeLetter { pub g: u64, pub wide: i64, pub tall: i64, pub from: u64 }
+
+/// Reads a font file. It has no useful size yet.
+pub fn FreeFont.read(move d: Vec<u8>) -> FreeFont fails { Unsupported } { FreeFont { s: size_font(move d, 768)?, drawn: Map.new() } }
+
+/// Picks a size in 64ths of a pixel; FreeType has none below one pixel.
+pub fn FreeFont.size(mut f: FreeFont, tall: i64) {
+    let asked = div_fix(high(tall, 64), f.s.f.upem)
+    if asked != f.s.asked || f.s.scale != asked { f.drawn = Map.new() }
+    f.s.asked = asked
+    f.s.scale = asked
+    f.s.across = 0
+    f.s.hinted = false
+    f.s.bare = false
+}
+
+/// The letters for a line of characters. When `apart`, the usual ligatures are left out.
+pub fn FreeFont.line(f: FreeFont, text: [u64], apart: bool) -> Vec<FreeLetter> fails { Unsupported } {
+    let out: Vec<FreeLetter> = []
+    for c in f.s.f.shape_chars(text, f.s.asked, (f.s.asked * f.s.f.upem + 32768) >> 16, "", false, apart, true)? { out.push(FreeLetter { g: c.g, wide: c.wide, tall: c.tall, from: c.from }) }
+    out
+}
+
+/// The outline of a letter in 64ths of a pixel.
+pub fn FreeFont.outline(mut f: FreeFont, g: u64) -> Outline fails { Unsupported } {
+    if f.drawn.lookup(g) is .Some(o) { return o.clone() }
+    let o = Outline.new()
+    if f.s.f.cff.is_empty() {
+        let ends = f.s.load(g, 0, mut o)?
+        if ends.left != 0 { for i in 0..o.x.len() { o.x[i] -= ends.left } }
+    } else { o = f.s.cff_outline(g, true)? }
+    f.drawn.insert(g, o.clone())
+    o
+}
+
+/// The first character that leads to each letter, 0 for letters without one.
+pub fn FreeFont.first_chars(f: FreeFont) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(f.s.f.glyphs, 0)
+    let m = f.s.f.map
+    let runs: Vec<(u64, u64)> = []
+    if f.s.f.map_kind == 12 {
+        for i in 0..low(f.s.f.u32(m + 12).to_i64(), 100000).to_u64() { runs.push((f.s.f.u32(m + 16 + 12 * i), f.s.f.u32(m + 20 + 12 * i))) }
+    } else if f.s.f.map_kind == 6 { runs.push((f.s.f.u16(m + 6), f.s.f.u16(m + 6) + f.s.f.u16(m + 8))) } else {
+        let twice = f.s.f.u16(m + 6)
+        for i in 0..twice / 2 { runs.push((f.s.f.u16(m + 16 + twice + 2 * i), f.s.f.u16(m + 14 + 2 * i))) }
+    }
+    for (a, b) in runs {
+        for c in a..std.num.min(b, 0x10FFFFu64) + 1 {
+            let g = f.s.f.glyph_of(c)
+            if g > 0 && g < out.len() && c > 0 && (out[g] == 0 || out[g] > c) { out[g] = c }
+        }
+    }
+    out
+}

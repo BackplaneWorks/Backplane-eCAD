@@ -1,0 +1,834 @@
+namespace kicad_import
+
+// The shapes in the SVG text of an enhanced metafile, as KiCad's copy of NanoSVG reads them: only what such texts have.
+// Numbers have single precision there, and here for the same rounding.
+
+/// How things are drawn at some depth of the text.
+struct NanoStyle {
+    axes: [f32; 6]
+    fill: Option<u64>
+    line: Option<u64>
+    wide: f32
+    dashes: Vec<f32>
+    /// 0 for corners that are drawn out, 1 round, 2 cut off.
+    join: u64
+    /// 0 for ends that are cut off, 1 round, 2 square.
+    cap: u64
+    limit: f32
+    tall: f32
+    family: Vec<u8>
+    weight: i64
+    slant: bool
+    anchor: u64
+    keep: bool
+}
+
+/// Curves: a first point and then three for each.
+struct NanoPath { p: Vec<(f32, f32)>, closed: bool }
+
+struct NanoShape { paths: Vec<NanoPath>, axes: [f32; 6], fill: Option<u64>, line: Option<u64>, wide: f32, dashes: Vec<f32>, join: u64, cap: u64, limit: f32 }
+
+struct NanoFact { name: Vec<u8>, value: Vec<u8> }
+
+struct NanoReader {
+    styles: Vec<NanoStyle>
+    /// The points of the path being read, and the paths of the shape.
+    p: Vec<(f32, f32)>
+    paths: Vec<NanoPath>
+    shapes: Vec<NanoShape>
+    wide: f32
+    tall: f32
+    /// Texts: the places for their letters, the shapes since the last place, and where the pen is.
+    places: Vec<[Vec<f32>; 4]>
+    from: u64
+    lost: u64
+    chunk: u64
+    active: bool
+    anchor: u64
+    start: f32
+    x: f32
+    y: f32
+    space: bool
+    began: bool
+}
+
+const NANO_PI: f32 = 3.14159265358979323846264338327
+const NANO_ROUND: f32 = 0.5522847493
+
+fn nano_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+fn nano_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn nano_is(v: [u8], s: str) -> bool {
+    if v.len() != s.len() { return false }
+    for i in 0..v.len() { if v[i] != s.byte(i) { return false } }
+    true
+}
+
+/// Whether `s` is in `v` at `at`.
+fn nano_at(v: [u8], at: u64, s: str) -> bool { at + s.len() <= v.len() && nano_is(v[at..at + s.len()], s) }
+
+fn f32_root(v: f32) -> f32 { std.f32.sqrt(v) }
+/// 4 over pi in steps of a byte.
+const NANO_TURNS: [u64; 24] = [
+    0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415, 0x4e441529, 0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1
+    0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0, 0x34ddc0db, 0xddc0db62, 0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041
+]
+
+/// glibc's sinf and cosf, which are off by one in the last place at times. `turn` is 0 for a sine and 1 for a cosine.
+fn f32_wave(v: f32, turn: u64) -> f32 {
+    let bits = std.f32.to_bits(v).to_u64()
+    let size = bits >> 20 & 0x7ff
+    let x = v.to_f64()
+    let (n, q) = (0u64, 0u64)
+    if size < 0x398 { return if turn == 1 { 1.0 } else { v } }
+    if size >= 0x42f {
+        let k = bits >> 26 & 15
+        let m = ((bits & 0xffffff | 0x800000) << (bits >> 23 & 7)) & 0xffffffff
+        // The part below a whole turn, in 62 bits.
+        let low = (m * NANO_TURNS[k] & 0xffffffff) << 32 | m * NANO_TURNS[k + 8] >> 32
+        let more = m * NANO_TURNS[k + 4]
+        let half = (low >> 1) + (more >> 1) + (low & more & 1)
+        let sum = (half & 0x7fffffffffffffff) << 1 | (low ^ more) & 1
+        n = ((sum >> 1) + 0x1000000000000000 & 0x7fffffffffffffff) >> 61
+        let rest = sum & 0x3fffffffffffffff
+        x = (if rest >= 0x2000000000000000 { rest.to_i64() - 0x4000000000000000 } else { rest.to_i64() }).to_f64() * 3.4061215800865545e-19
+        q = n + (bits >> 31)
+    } else if size >= 0x3f4 {
+        let whole = std.f64.trunc(x * 10680707.430881744).to_i64() + 0x800000 >> 24
+        x -= whole.to_f64() * 1.5707963267948966
+        n = (whole & 3).to_u64()
+        q = n
+    }
+    let xx = x * x
+    if (n + turn) % 2 == 0 {
+        if q & 3 is 1 | 2 { x = -x }
+        let cube = x * xx
+        return (x + cube * -0.16666654943701084 + cube * xx * (0.008332178146138854 + xx * -0.00019517298981385725)).to_f32()
+    }
+    let four = xx * xx
+    let c = 1.0 + xx * -0.49999999725108224 + four * 0.041666623324344516 + four * xx * (-0.001388676379437604 + xx * 2.4390450703564542e-05)
+    (if q & 2 != 0 { -c } else { c }).to_f32()
+}
+
+fn f32_cos(v: f32) -> f32 { f32_wave(v, 1) }
+fn f32_sin(v: f32) -> f32 { f32_wave(v, 0) }
+
+/// Where the number that starts at `at` ends.
+fn nano_number_end(v: [u8], at: u64) -> u64 {
+    let i = at
+    let n = v.len()
+    if i < n && (v[i] == '-' || v[i] == '+') { i += 1 }
+    while i < n && nano_digit(v[i]) { i += 1 }
+    if i < n && v[i] == '.' {
+        i += 1
+        while i < n && nano_digit(v[i]) { i += 1 }
+    }
+    if i + 1 < n && (v[i] == 'e' || v[i] == 'E') && v[i + 1] != 'm' && v[i + 1] != 'x' {
+        i += 1
+        if i < n && (v[i] == '-' || v[i] == '+') { i += 1 }
+        while i < n && nano_digit(v[i]) { i += 1 }
+    }
+    i
+}
+
+/// Digits as a whole number, which stops at the largest there is.
+fn nano_whole(v: [u8], from: u64, to: u64) -> f64 {
+    let sum: u64 = 0
+    for i in from..to {
+        if sum > 922337203685477580 { return 9223372036854775807i64.to_f64() }
+        sum = sum * 10 + (v[i] - '0').to_u64()
+        if sum > 9223372036854775807 { return 9223372036854775807i64.to_f64() }
+    }
+    sum.to_i64().to_f64()
+}
+
+/// A number of 63 letters at most. There are no exponents in these texts.
+fn nano_value(whole: [u8], from: u64, to: u64) -> f32 {
+    let v = whole[from..std.num.min(to, from + 63)]
+    let n = v.len()
+    let i: u64 = if n > 0 && (v[0] == '-' || v[0] == '+') { 1 } else { 0 }
+    let minus = n > 0 && v[0] == '-'
+    let (sum, some): (f64, bool) = (0.0, false)
+    let a = i
+    while i < n && nano_digit(v[i]) { i += 1 }
+    if i > a { sum = nano_whole(v, a, i); some = true }
+    if i < n && v[i] == '.' {
+        let b = i + 1
+        i = b
+        while i < n && nano_digit(v[i]) { i += 1 }
+        if i > b { sum += nano_whole(v, b, i) / std.f64.pow(10.0, (i - b).to_f64()); some = true }
+    }
+    if !some { return 0.0 }
+    (if minus { -sum } else { sum }).to_f32()
+}
+
+/// A length. All of them are in pixels here.
+fn nano_length(v: [u8]) -> f32 { nano_value(v, 0, nano_number_end(v, 0)) }
+
+/// The items of a list, between blanks and commas.
+fn nano_list(v: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    loop {
+        while i < v.len() && (nano_space(v[i]) || v[i] == ',') { i += 1 }
+        let from = i
+        while i < v.len() && !nano_space(v[i]) && v[i] != ',' { i += 1 }
+        if i == from { return out }
+        out.push(nano_length(v[from..i]))
+    }
+}
+
+fn nano_by(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+}
+
+fn nano_put(t: [f32; 6], x: f32, y: f32) -> (f32, f32) { (x * t[0] + y * t[2] + t[4], x * t[1] + y * t[3] + t[5]) }
+
+fn nano_moved(x: f32, y: f32) -> [f32; 6] { [1.0, 0.0, 0.0, 1.0, x, y] }
+
+/// The numbers between brackets, or nothing when there are more than `most`.
+fn nano_numbers(v: [u8], most: u64) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    let i: u64 = 0
+    while i < v.len() && v[i] != '(' { i += 1 }
+    let end = i
+    while end < v.len() && v[end] != ')' { end += 1 }
+    if end >= v.len() { return .Some(out) }
+    while i < end {
+        if v[i] == '-' || v[i] == '+' || v[i] == '.' || nano_digit(v[i]) {
+            if out.len() >= most { return .None }
+            let to = nano_number_end(v, i)
+            out.push(nano_value(v, i, to))
+            i = to
+        } else { i += 1 }
+    }
+    .Some(out)
+}
+
+/// A matrix or a turn about a point: these texts have just one of them at a time.
+fn nano_axes(v: [u8]) -> [f32; 6] fails { EmfEnd } {
+    if nano_at(v, 0, "matrix") {
+        // Numbers without an end make for too few of them, and then KiCad takes what is in memory.
+        let .Some(n) = nano_numbers(v, 6) else { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+        if n.len() != 6 { fail .Beyond }
+        return [n[0], n[1], n[2], n[3], n[4], n[5]]
+    }
+    if nano_at(v, 0, "translate") {
+        let .Some(n) = nano_numbers(v, 2) else { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+        if n.is_empty() { fail .Beyond }
+        return nano_moved(n[0], if n.len() > 1 { n[1] } else { 0.0 })
+    }
+    if !nano_at(v, 0, "rotate") { fail .Beyond }
+    let .Some(n) = nano_numbers(v, 3) else { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+    if !(n.len() is 1 | 3) { fail .Beyond }
+    let m: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    if n.len() > 1 { m = nano_by(m, nano_moved(-n[1], -n[2])) }
+    let a: f32 = n[0] / 180.0 * NANO_PI
+    let (c, s) = (f32_cos(a), f32_sin(a))
+    m = nano_by(m, [c, s, -s, c, 0.0, 0.0])
+    if n.len() > 1 { m = nano_by(m, nano_moved(n[1], n[2])) }
+    m
+}
+
+fn nano_hex(c: u8) -> Option<u64> { if nano_digit(c) { .Some((c - '0').to_u64()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u64() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u64() + 10) } else { .None } }
+
+/// A colour with red lowest, grey for what is none.
+fn nano_color(v: [u8]) -> u64 {
+    if v.len() != 7 || v[0] != '#' { return 0x808080 }
+    let sum: u64 = 0
+    for i in 0..3 {
+        let (a, b) = (nano_hex(v[1 + 2 * i]) ?? return 0x808080, nano_hex(v[2 + 2 * i]) ?? return 0x808080)
+        sum |= (a * 16 + b) << (8 * i)
+    }
+    sum
+}
+
+fn nano_ink(v: [u8]) -> Option<u64> { if nano_is(v, "none") || nano_at(v, 0, "url(") { .None } else { .Some(nano_color(v)) } }
+
+/// Whether a fact is one about how things are drawn, which it then changes.
+fn NanoReader.fact(mut r: NanoReader, name: [u8], v: [u8]) -> bool fails { EmfEnd } {
+    let k = r.styles.len() - 1
+    if nano_is(name, "style") { r.style(v)?; return true }
+    if nano_is(name, "fill") { r.styles[k].fill = nano_ink(v); return true }
+    if nano_is(name, "stroke") { r.styles[k].line = nano_ink(v); return true }
+    if nano_is(name, "stroke-width") { r.styles[k].wide = nano_length(v); return true }
+    if nano_is(name, "stroke-dasharray") {
+        let list: Vec<f32> = []
+        if !(v.len() > 0 && v[0] == 'n') { for x in nano_list(v) { if list.len() < 8 { list.push(f32_abs(x)) } } }
+        let sum: f32 = 0.0
+        for x in list { sum += x }
+        if sum <= 0.000001 { list = [] }
+        r.styles[k].dashes = move list
+        return true
+    }
+    if nano_is(name, "stroke-linecap") { r.styles[k].cap = if nano_is(v, "round") { 1 } else if nano_is(v, "square") { 2 } else { 0 }; return true }
+    if nano_is(name, "stroke-linejoin") { r.styles[k].join = if nano_is(v, "round") { 1 } else if nano_is(v, "bevel") { 2 } else { 0 }; return true }
+    if nano_is(name, "stroke-miterlimit") { let x = nano_length(v); r.styles[k].limit = if x < 0.0 { 0.0 } else { x }; return true }
+    if nano_is(name, "font-family") { r.styles[k].family = v[0..std.num.min(v.len(), 255)].to_vec(); return true }
+    if nano_is(name, "font-weight") {
+        let minus = v.len() > 0 && v[0] == '-'
+        let n = nano_whole(v, if minus { 1 } else { 0 }, v.len()).to_i64()
+        r.styles[k].weight = emf_weight(if minus || n == 0 { 400 } else { n })
+        return true
+    }
+    if nano_is(name, "font-style") { r.styles[k].slant = nano_is(v, "italic"); return true }
+    if nano_is(name, "text-anchor") { r.styles[k].anchor = if nano_is(v, "middle") { 1 } else if nano_is(v, "end") { 2 } else { 0 }; return true }
+    if nano_is(name, "white-space") { r.styles[k].keep = nano_is(v, "pre"); return true }
+    if nano_is(name, "font-size") { r.styles[k].tall = nano_length(v); return true }
+    if nano_is(name, "transform") { r.styles[k].axes = nano_by(nano_axes(v)?, r.styles[k].axes); return true }
+    // Facts that nothing here writes, but that a font's name may bring in.
+    for s in ["display", "opacity", "fill-opacity", "stroke-dashoffset", "stroke-opacity", "fill-rule", "xml:space", "paint-order", "class"] { if nano_is(name, s) { fail .Beyond } }
+    false
+}
+
+fn NanoReader.style(mut r: NanoReader, v: [u8]) fails { EmfEnd } {
+    let i: u64 = 0
+    while i < v.len() {
+        while i < v.len() && nano_space(v[i]) { i += 1 }
+        let from = i
+        while i < v.len() && v[i] != ';' { i += 1 }
+        let to = i
+        while to > from && nano_space(v[to - 1]) { to -= 1 }
+        let mid = from
+        while mid < to && v[mid] != ':' { mid += 1 }
+        if mid < to {
+            let at = mid + 1
+            while at < to && (v[at] == ':' || nano_space(v[at])) { at += 1 }
+            while mid > from && nano_space(v[mid - 1]) { mid -= 1 }
+            let _ = r.fact(v[from..mid], v[at..to])?
+        }
+        i += 1
+    }
+}
+
+/// All facts about how things are drawn, with the style last.
+fn NanoReader.facts(mut r: NanoReader, facts: [NanoFact]) fails { EmfEnd } {
+    for f in facts { if !nano_is(f.name, "style") { let _ = r.fact(f.name, f.value)? } }
+    for f in facts { if nano_is(f.name, "style") { r.style(f.value)? } }
+}
+
+fn NanoReader.push(mut r: NanoReader) { if r.styles.len() < 128 { r.styles.push(r.styles[r.styles.len() - 1].clone()) } }
+fn NanoReader.pop(mut r: NanoReader) { if r.styles.len() > 1 { let _ = (try r.styles.pop()).ok() } }
+
+fn NanoReader.go(mut r: NanoReader, x: f32, y: f32) { if r.p.is_empty() { r.p.push((x, y)) } else { r.p[r.p.len() - 1] = (x, y) } }
+
+fn NanoReader.line(mut r: NanoReader, x: f32, y: f32) {
+    if r.p.is_empty() { return }
+    let (px, py) = r.p[r.p.len() - 1]
+    let (dx, dy) = (x - px, y - py)
+    let three: f32 = 3.0
+    r.p.push((px + dx / three, py + dy / three))
+    r.p.push((x - dx / three, y - dy / three))
+    r.p.push((x, y))
+}
+
+fn NanoReader.curve(mut r: NanoReader, a: (f32, f32), b: (f32, f32), c: (f32, f32)) { if !r.p.is_empty() { r.p.push(a); r.p.push(b); r.p.push(c) } }
+
+/// Takes the points as a path of the shape.
+fn NanoReader.path(mut r: NanoReader, closed: bool) {
+    if r.p.len() < 4 { return }
+    if closed { let (x, y) = r.p[0]; r.line(x, y) }
+    if r.p.len() % 3 != 1 { return }
+    let t = r.styles[r.styles.len() - 1].axes
+    let out: Vec<(f32, f32)> = []
+    for (x, y) in r.p { out.push(nano_put(t, x, y)) }
+    r.paths.push(NanoPath { p: move out, closed })
+}
+
+/// Takes the paths as a shape. The last comes first.
+fn NanoReader.shape(mut r: NanoReader) {
+    if r.paths.is_empty() { return }
+    let s = r.styles[r.styles.len() - 1].clone()
+    let t = s.axes
+    let half: f32 = 0.5
+    let scale: f32 = (f32_root(t[0] * t[0] + t[2] * t[2]) + f32_root(t[1] * t[1] + t[3] * t[3])) * half
+    let paths: Vec<NanoPath> = []
+    let n = r.paths.len()
+    for i in 0..n { paths.push(r.paths[n - 1 - i].clone()) }
+    let dashes: Vec<f32> = []
+    for d in s.dashes { dashes.push(d * scale) }
+    r.shapes.push(NanoShape { paths: move paths, axes: t, fill: s.fill, line: s.line, wide: s.wide * scale, dashes: move dashes, join: s.join, cap: s.cap, limit: s.limit })
+    r.paths = []
+}
+
+fn f32_angle(ux: f32, uy: f32, vx: f32, vy: f32) -> f32 {
+    let c: f32 = (ux * vx + uy * vy) / (f32_root(ux * ux + uy * uy) * f32_root(vx * vx + vy * vy))
+    if c < -1.0 { c = -1.0 }
+    if c > 1.0 { c = 1.0 }
+    let a = std.f64.acos(c.to_f64()).to_f32()
+    if ux * vy < uy * vx { -a } else { a }
+}
+
+/// An arc from where the pen is, as curves of a quarter at most.
+fn NanoReader.arc(mut r: NanoReader, x1: f32, y1: f32, n: [f32]) {
+    let (rx, ry, x2, y2) = (f32_abs(n[0]), f32_abs(n[1]), n[5], n[6])
+    let turn: f32 = n[2] / 180.0 * NANO_PI
+    let (large, sweep) = (f32_abs(n[3]) > 0.000001, f32_abs(n[4]) > 0.000001)
+    let (dx, dy) = (x1 - x2, y1 - y2)
+    let d: f32 = f32_root(dx * dx + dy * dy)
+    if d < 0.000001 || rx < 0.000001 || ry < 0.000001 { r.line(x2, y2); return }
+    let (sr, cr) = (f32_sin(turn), f32_cos(turn))
+    let (zero, one, two): (f32, f32, f32) = (0.0, 1.0, 2.0)
+    let xp: f32 = cr * dx / two + sr * dy / two
+    let yp: f32 = -sr * dx / two + cr * dy / two
+    d = (xp * xp) / (rx * rx) + (yp * yp) / (ry * ry)
+    if d > 1.0 {
+        d = f32_root(d)
+        rx *= d
+        ry *= d
+    }
+    let s: f32 = 0.0
+    let sa: f32 = (rx * rx) * (ry * ry) - (rx * rx) * (yp * yp) - (ry * ry) * (xp * xp)
+    let sb: f32 = (rx * rx) * (yp * yp) + (ry * ry) * (xp * xp)
+    if sa < 0.0 { sa = 0.0 }
+    if sb > 0.0 { s = f32_root(sa / sb) }
+    if large == sweep { s = -s }
+    let cxp: f32 = s * rx * yp / ry
+    let cyp: f32 = s * -ry * xp / rx
+    let cx: f32 = (x1 + x2) / two + cr * cxp - sr * cyp
+    let cy: f32 = (y1 + y2) / two + sr * cxp + cr * cyp
+    let (ux, uy, vx, vy) = ((xp - cxp) / rx, (yp - cyp) / ry, (-xp - cxp) / rx, (-yp - cyp) / ry)
+    let a1 = f32_angle(one, zero, ux, uy)
+    let da = f32_angle(ux, uy, vx, vy)
+    if !sweep && da > 0.0 { da -= two * NANO_PI } else if sweep && da < 0.0 { da += two * NANO_PI }
+    let t: [f32; 6] = [cr, sr, -sr, cr, cx, cy]
+    let half: f32 = 0.5
+    let parts = cut_whole((f32_abs(da) / (NANO_PI * half) + one).to_f64())
+    let count: f32 = parts.to_f64().to_f32()
+    let h: f32 = (da / count) / two
+    if h < 0.001 && h > -0.001 { h *= half } else { h = (one - f32_cos(h)) / f32_sin(h) }
+    let third: f32 = 4.0 / 3.0
+    let k: f32 = f32_abs(third * h)
+    if da < 0.0 { k = -k }
+    let (px, py, tx, ty) = (zero, zero, zero, zero)
+    for i in 0..parts + 1 {
+        let a: f32 = a1 + da * (i.to_f64().to_f32() / count)
+        let (c, s2) = (f32_cos(a), f32_sin(a))
+        let (x, y) = nano_put(t, c * rx, s2 * ry)
+        let (bx, by) = (-s2 * rx * k, c * ry * k)
+        let (qx, qy) = (bx * t[0] + by * t[2], bx * t[1] + by * t[3])
+        if i > 0 { r.curve((px + tx, py + ty), (x - qx, y - qy), (x, y)) }
+        px = x
+        py = y
+        tx = qx
+        ty = qy
+    }
+}
+
+/// The steps of a path.
+fn NanoReader.steps(mut r: NanoReader, v: [u8]) fails { EmfEnd } {
+    r.p = []
+    let (i, cmd, need, began): (u64, u8, u64, bool) = (0, 0, 0, false)
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let n: Vec<f32> = []
+    loop {
+        while i < v.len() && (nano_space(v[i]) || v[i] == ',') { i += 1 }
+        if i >= v.len() { break }
+        let from = i
+        if cmd == 'A' && n.len() is 3 | 4 && (v[i] == '0' || v[i] == '1') { i += 1 } else if v[i] == '-' || v[i] == '+' || v[i] == '.' || nano_digit(v[i]) { i = nano_number_end(v, i) } else { i += 1 }
+        let first = if (v[from] == '-' || v[from] == '+') && i > from + 1 { v[from + 1] } else { v[from] }
+        if cmd != 0 && (nano_digit(first) || first == '.') {
+            if n.len() < 10 { n.push(nano_value(v, from, i)) }
+            if n.len() < need { continue }
+            match cmd {
+                'M' => { x = n[0]; y = n[1]; r.go(x, y); cmd = 'L'; need = 2; began = true }
+                'L' => { x = n[0]; y = n[1]; r.line(x, y) }
+                'C' => { x = n[4]; y = n[5]; r.curve((n[0], n[1]), (n[2], n[3]), (x, y)) }
+                'A' => { r.arc(x, y, n); x = n[5]; y = n[6] }
+                'Z' => {}
+                _ => fail .Beyond
+            }
+            n = []
+            continue
+        }
+        cmd = v[from]
+        if cmd == 'M' {
+            if !r.p.is_empty() { r.path(false) }
+            r.p = []
+            n = []
+        } else if !began { cmd = 0 }
+        if cmd == 'Z' {
+            if !r.p.is_empty() {
+                let at = r.p[0]
+                x = at.0
+                y = at.1
+                r.path(true)
+            }
+            r.p = []
+            r.go(x, y)
+            n = []
+        }
+        need = match cmd { 'M' | 'L' => 2, 'C' => 6, 'A' | 'a' => 7, 'Z' => 0, _ => { cmd = 0; 0u64 } }
+    }
+    if !r.p.is_empty() { r.path(false) }
+}
+
+fn NanoReader.box(mut r: NanoReader, facts: [NanoFact]) fails { EmfEnd } {
+    let (x, y, w, h, rx, ry): (f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, -1.0, -1.0)
+    for f in facts {
+        if r.fact(f.name, f.value)? { continue }
+        if nano_is(f.name, "x") { x = nano_length(f.value) }
+        if nano_is(f.name, "y") { y = nano_length(f.value) }
+        if nano_is(f.name, "width") { w = nano_length(f.value) }
+        if nano_is(f.name, "height") { h = nano_length(f.value) }
+        if nano_is(f.name, "rx") { rx = f32_abs(nano_length(f.value)) }
+        if nano_is(f.name, "ry") { ry = f32_abs(nano_length(f.value)) }
+    }
+    let half: f32 = 0.5
+    if rx < 0.0 && ry > 0.0 { rx = ry }
+    if ry < 0.0 && rx > 0.0 { ry = rx }
+    if rx < 0.0 { rx = 0.0 }
+    if ry < 0.0 { ry = 0.0 }
+    if rx > w * half { rx = w * half }
+    if ry > h * half { ry = h * half }
+    if w == 0.0 || h == 0.0 { return }
+    r.p = []
+    if rx < 0.00001 || ry < 0.0001 {
+        r.go(x, y)
+        r.line(x + w, y)
+        r.line(x + w, y + h)
+        r.line(x, y + h)
+    } else {
+        let one: f32 = 1.0
+        let (kx, ky) = (rx * (one - NANO_ROUND), ry * (one - NANO_ROUND))
+        r.go(x + rx, y)
+        r.line(x + w - rx, y)
+        r.curve((x + w - kx, y), (x + w, y + ky), (x + w, y + ry))
+        r.line(x + w, y + h - ry)
+        r.curve((x + w, y + h - ky), (x + w - kx, y + h), (x + w - rx, y + h))
+        r.line(x + rx, y + h)
+        r.curve((x + kx, y + h), (x, y + h - ky), (x, y + h - ry))
+        r.line(x, y + ry)
+        r.curve((x, y + ky), (x + kx, y), (x + rx, y))
+    }
+    r.path(true)
+    r.shape()
+}
+
+fn NanoReader.ellipse(mut r: NanoReader, facts: [NanoFact]) fails { EmfEnd } {
+    let (x, y, a, b): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for f in facts {
+        if r.fact(f.name, f.value)? { continue }
+        if nano_is(f.name, "cx") { x = nano_length(f.value) }
+        if nano_is(f.name, "cy") { y = nano_length(f.value) }
+        if nano_is(f.name, "rx") { a = f32_abs(nano_length(f.value)) }
+        if nano_is(f.name, "ry") { b = f32_abs(nano_length(f.value)) }
+    }
+    if !(a > 0.0 && b > 0.0) { return }
+    let (ka, kb) = (a * NANO_ROUND, b * NANO_ROUND)
+    r.p = []
+    r.go(x + a, y)
+    r.curve((x + a, y + kb), (x + ka, y + b), (x, y + b))
+    r.curve((x - ka, y + b), (x - a, y + kb), (x - a, y))
+    r.curve((x - a, y - kb), (x - ka, y - b), (x, y - b))
+    r.curve((x + ka, y - b), (x + a, y - kb), (x + a, y))
+    r.path(true)
+    r.shape()
+}
+
+/// The letters since the last place go to where the text ends or has its middle.
+fn NanoReader.end_chunk(mut r: NanoReader) {
+    let half: f32 = 0.5
+    let by: f32 = -(r.x - r.start) * r.anchor.to_i64().to_f64().to_f32() * half
+    for i in r.chunk..r.shapes.len() {
+        let (dx, dy) = (by * r.shapes[i].axes[0], by * r.shapes[i].axes[1])
+        for k in 0..r.shapes[i].paths.len() {
+            for j in 0..r.shapes[i].paths[k].p.len() {
+                let (x, y) = r.shapes[i].paths[k].p[j]
+                r.shapes[i].paths[k].p[j] = (x + dx, y + dy)
+            }
+        }
+    }
+    r.chunk = r.shapes.len()
+    r.active = false
+    r.start = r.x
+}
+
+fn NanoReader.begin_text(mut r: NanoReader, facts: [NanoFact]) fails { EmfEnd } {
+    if r.lost > 0 || r.styles.len() == 128 { r.lost += 1; return }
+    if r.places.is_empty() {
+        r.x = 0.0
+        r.y = 0.0
+        r.start = 0.0
+        r.began = false
+        r.space = false
+        r.from = 0
+        r.chunk = r.shapes.len()
+    } else { fail .Beyond }
+    r.push()
+    r.facts(facts)?
+    let at: [Vec<f32>; 4] = [[], [], [], []]
+    let names = ["x", "y", "dx", "dy"]
+    for f in facts { for i in 0..4 { if nano_is(f.name, names[i]) { for v in nano_list(f.value) { at[i].push(v) } } } }
+    r.places.push(move at)
+}
+
+fn NanoReader.end_text(mut r: NanoReader) {
+    if r.lost > 0 { r.lost -= 1; return }
+    if r.places.is_empty() { return }
+    r.places = []
+    r.pop()
+    r.end_chunk()
+}
+
+/// The font families of a list, without quotes and blanks around them.
+fn nano_families(v: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < v.len() {
+        let to = from
+        while to < v.len() && v[to] != ',' { to += 1 }
+        let (a, b) = (from, to)
+        while a < b && (v[a] == ' ' || v[a] == 9 || v[a] == '"' || v[a] == 39) { a += 1 }
+        while b > a && (v[b - 1] == ' ' || v[b - 1] == 9 || v[b - 1] == '"' || v[b - 1] == 39) { b -= 1 }
+        if b > a {
+            let s = std.bytes.Bytes.new()
+            for i in a..b { s.push_byte(v[i]) }
+            out.push(s.into_str_lossy())
+        }
+        from = to + 1
+    }
+    out
+}
+
+fn NanoReader.letters(mut r: NanoReader, v: [u8], mut fonts: EmfFonts) fails { EmfEnd } {
+    if r.places.is_empty() || r.lost > 0 { return }
+    let s = r.styles[r.styles.len() - 1].clone()
+    let .Some(told) = emf_letters(v, false) else { fail .Beyond }
+    let text: Vec<u64> = []
+    for c in told {
+        let blank = c is 32 | 9 | 13 | 10
+        if !s.keep && blank { r.space = r.began || !text.is_empty(); continue }
+        if r.space { text.push(32) }
+        r.space = false
+        text.push(if blank { 32u64 } else { c })
+    }
+    if text.is_empty() || s.tall <= 0.0 || s.tall > 1000000.0 { return }
+    if s.tall > 65000.0 { fail .Beyond }
+    let i = fonts.at(emf_font(nano_families(s.family), s.weight, s.slant))?
+    let all: f32 = 64.0
+    fonts.files[i].size(cut_whole((s.tall * all).to_f64()))
+    let spread = false
+    for list in r.places[0] { spread = spread || list.len() > 1 }
+    let line = (try fonts.files[i].line(text, spread)).ok() ?? fail .Beyond
+    let last: u64 = 0xffffffff
+    for g in line {
+        let at: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let has = [false, false, false, false]
+        if g.from != last {
+            let k = r.from + g.from
+            for axis in 0..4 { if k < r.places[0][axis].len() { at[axis] = r.places[0][axis][k]; has[axis] = true } }
+        }
+        last = g.from
+        if has[0] || has[1] { r.end_chunk() }
+        if has[0] { r.x = at[0] }
+        if has[1] { r.y = at[1] }
+        if !r.active {
+            r.start = r.x
+            r.anchor = s.anchor
+            r.active = true
+        }
+        r.x += at[2]
+        r.y += at[3]
+        let higher: f32 = g.tall.to_f64().to_f32() / all
+        let o = (try fonts.files[i].outline(g.g)).ok() ?? fail .Beyond
+        r.outline(o, r.x, r.y - higher)
+        r.shape()
+        let on: f32 = g.wide.to_f64().to_f32() / all
+        r.x += on
+    }
+    r.from += text.len()
+    r.began = true
+}
+
+/// The outline of a letter as paths, at `x` and `y`.
+fn NanoReader.outline(mut r: NanoReader, o: kicad_plot.Outline, x: f32, y: f32) {
+    r.p = []
+    let first: u64 = 0
+    for end in o.ends {
+        let from = first
+        first = end + 1
+        if end < from { continue }
+        let n = end - from + 1
+        // Where a curve starts between two points off the outline, FreeType takes the middle.
+        let (sx, sy, left, i) = (o.x[from], o.y[from], n, 1u64)
+        if !o.on[from] {
+            i = 0
+            if o.on[end] { sx = o.x[end]; sy = o.y[end]; left = n - 1 } else { sx = half_cut(sx + o.x[end]); sy = half_cut(sy + o.y[end]) }
+        }
+        if !r.p.is_empty() { r.path(true) }
+        r.p = []
+        let (mx, my) = nano_dot(x, y, sx, sy)
+        r.go(mx, my)
+        let shut = false
+        while i < left {
+            let k = from + i
+            if o.on[k] { let (px, py) = nano_dot(x, y, o.x[k], o.y[k]); r.line(px, py); i += 1; continue }
+            if o.cubic {
+                let (ex, ey) = if i + 2 < left { (o.x[k + 2], o.y[k + 2]) } else { (sx, sy) }
+                shut = i + 2 >= left
+                if i + 1 >= left { break }
+                r.curve(nano_dot(x, y, o.x[k], o.y[k]), nano_dot(x, y, o.x[k + 1], o.y[k + 1]), nano_dot(x, y, ex, ey))
+                i += 3
+                continue
+            }
+            let (ex, ey) = (sx, sy)
+            if i + 1 < left {
+                let on = o.on[k + 1]
+                ex = if on { o.x[k + 1] } else { half_cut(o.x[k] + o.x[k + 1]) }
+                ey = if on { o.y[k + 1] } else { half_cut(o.y[k] + o.y[k + 1]) }
+                i += if o.on[k + 1] { 2 } else { 1 }
+            } else { shut = true; i += 1 }
+            let (two, three): (f32, f32) = (2.0, 3.0)
+            let (px, py) = r.p[r.p.len() - 1]
+            let (cx, cy) = nano_dot(x, y, o.x[k], o.y[k])
+            let (qx, qy) = nano_dot(x, y, ex, ey)
+            r.curve((px + (cx - px) * two / three, py + (cy - py) * two / three), (qx + (cx - qx) * two / three, qy + (cy - qy) * two / three), (qx, qy))
+        }
+        if !shut { r.line(mx, my) }
+    }
+    if !r.p.is_empty() { r.path(true) }
+}
+
+/// A point of an outline that is at `x` and `y`.
+fn nano_dot(x: f32, y: f32, a: i64, b: i64) -> (f32, f32) {
+    let all: f32 = 64.0
+    (x + a.to_f64().to_f32() / all, y - b.to_f64().to_f32() / all)
+}
+
+fn half_cut(v: i64) -> i64 { if v < 0 { -(-v / 2) } else { v / 2 } }
+
+/// A mark between < and >.
+fn NanoReader.mark(mut r: NanoReader, v: [u8]) fails { EmfEnd } {
+    let (i, n) = (0u64, v.len())
+    while i < n && nano_space(v[i]) { i += 1 }
+    let end = i < n && v[i] == '/'
+    if end { i += 1 }
+    let begin = !end
+    if i >= n || v[i] == '?' || v[i] == '!' { return }
+    let from = i
+    while i < n && !nano_space(v[i]) { i += 1 }
+    let name = v[from..i].to_vec()
+    let facts: Vec<NanoFact> = []
+    while !end && i < n && facts.len() < 126 {
+        while i < n && nano_space(v[i]) { i += 1 }
+        if i >= n { break }
+        if v[i] == '/' { end = true; break }
+        let a = i
+        while i < n && !nano_space(v[i]) && v[i] != '=' { i += 1 }
+        let b = i
+        if i < n { i += 1 }
+        while i < n && v[i] != '"' && v[i] != 39 { i += 1 }
+        if i >= n { break }
+        let quote = v[i]
+        i += 1
+        let c = i
+        while i < n && v[i] != quote { i += 1 }
+        facts.push(NanoFact { name: v[a..b].to_vec(), value: v[c..i].to_vec() })
+        if i < n { i += 1 }
+    }
+    if nano_is(name, "text") {
+        if begin { r.begin_text(facts)? }
+        if end { r.end_text() }
+    } else if nano_is(name, "g") {
+        if begin { r.push(); r.facts(facts)? }
+        if end { r.pop() }
+    } else if nano_is(name, "svg") {
+        for f in facts {
+            if !begin { break }
+            if nano_is(f.name, "width") { r.wide = nano_length(f.value) }
+            if nano_is(f.name, "height") { r.tall = nano_length(f.value) }
+        }
+    } else if begin && (nano_is(name, "path") || nano_is(name, "rect") || nano_is(name, "ellipse")) {
+        r.push()
+        if nano_is(name, "rect") { r.box(facts)? } else if nano_is(name, "ellipse") { r.ellipse(facts)? } else {
+            r.facts(facts)?
+            for k in 0..facts.len() {
+                // The last one counts.
+                let f = facts[facts.len() - 1 - k]
+                if nano_is(f.name, "d") { r.steps(f.value)?; break }
+            }
+            r.shape()
+        }
+        r.pop()
+    } else if begin { fail .Beyond }
+}
+
+/// How far the curves of the shapes reach.
+fn NanoReader.reach(r: NanoReader) -> [f32; 4] {
+    let (out, first): ([f32; 4], bool) = ([0.0, 0.0, 0.0, 0.0], true)
+    for s in r.shapes { for q in s.paths { for k in 0..(q.p.len() - 1) / 3 {
+        let c = q.p[3 * k..3 * k + 4]
+        for axis in 0..2 {
+            let v: Vec<f32> = []
+            for (x, y) in c { v.push(if axis == 0 { x } else { y }) }
+            let low = if v[0] < v[3] { v[0] } else { v[3] }
+            let high = if v[0] > v[3] { v[0] } else { v[3] }
+            if first { out[axis] = low; out[axis + 2] = high }
+            let p = [v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64()]
+            let (a, b, d) = (-3.0 * p[0] + 9.0 * p[1] - 9.0 * p[2] + 3.0 * p[3], 6.0 * p[0] - 12.0 * p[1] + 6.0 * p[2], 3.0 * p[1] - 3.0 * p[0])
+            let turns: Vec<f64> = []
+            if std.f64.abs(a) < 1e-12 { if std.f64.abs(b) > 1e-12 { turns.push(-d / b) } } else {
+                let e = b * b - 4.0 * d * a
+                if e > 1e-12 { turns.push((-b + std.f64.sqrt(e)) / (2.0 * a)); turns.push((-b - std.f64.sqrt(e)) / (2.0 * a)) }
+            }
+            for t in turns {
+                if t <= 1e-12 || t >= 1.0 - 1e-12 { continue }
+                let u = 1.0 - t
+                let at = (u * u * u * p[0] + 3.0 * u * u * t * p[1] + 3.0 * u * t * t * p[2] + t * t * t * p[3]).to_f32()
+                if at < low { low = at }
+                if at > high { high = at }
+            }
+            if low < out[axis] { out[axis] = low }
+            if high > out[axis + 2] { out[axis + 2] = high }
+        }
+        first = false
+    } } }
+    out
+}
+
+/// Reads the text. The shapes come out in the order in which they are drawn.
+fn nano_read(d: [u8], mut fonts: EmfFonts) -> NanoReader fails { EmfEnd } {
+    let family: Vec<u8> = []
+    for i in 0..10 { family.push("sans-serif".byte(i)) }
+    let style = NanoStyle { axes: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], fill: .Some(0), line: .None, wide: 0.0, dashes: [], join: 0, cap: 0, limit: 4.0, tall: 16.0, family: move family, weight: 80, slant: false, anchor: 0, keep: false }
+    let r = NanoReader { styles: [move style], p: [], paths: [], shapes: [], wide: 0.0, tall: 0.0, places: [], from: 0, lost: 0, chunk: 0, active: false, anchor: 0, start: 0.0, x: 0.0, y: 0.0, space: false, began: false }
+    let (i, mark, tag) = (0u64, 0u64, false)
+    while i < d.len() {
+        if d[i] == '<' && !tag {
+            // Bare text only follows a text that has the end of its quotes in it.
+            if i > mark && !r.places.is_empty() && r.lost == 0 { fail .Beyond }
+            i += 1
+            if nano_at(d, i, "![CDATA[") {
+                let from = i + 8
+                let to = from
+                while to < d.len() && !nano_at(d, to, "]]>") { to += 1 }
+                if to >= d.len() { break }
+                r.letters(d[from..to], mut fonts)?
+                i = to + 3
+                mark = i
+                continue
+            }
+            if nano_at(d, i, "!--") { fail .Beyond }
+            mark = i
+            tag = true
+        } else if d[i] == '>' && tag {
+            r.mark(d[mark..i])?
+            i += 1
+            mark = i
+            tag = false
+        } else { i += 1 }
+    }
+    // A size of nothing is taken from what is drawn.
+    let has = r.reach()
+    let (dx, dy): (f32, f32) = (0.0, 0.0)
+    if r.wide == 0.0 { dx = -has[0]; r.wide = has[2] - has[0] }
+    if r.tall == 0.0 { dy = -has[1]; r.tall = has[3] - has[1] }
+    if dx != 0.0 || dy != 0.0 {
+        for s in 0..r.shapes.len() { for k in 0..r.shapes[s].paths.len() { for j in 0..r.shapes[s].paths[k].p.len() {
+            let (x, y) = r.shapes[s].paths[k].p[j]
+            r.shapes[s].paths[k].p[j] = (x + dx, y + dy)
+        } } }
+    }
+    r
+}

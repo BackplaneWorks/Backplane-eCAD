@@ -446,8 +446,8 @@ def build(data, seed, only):
         variants(tree, page, strings, rng, done)
         if rng.random() < .3:
             kinds.append(rng.choice(["block", "pages", "part", "hash"]))
-    if "picture" in kinds:
-        pictures(tree, page, rng, done)
+    if "picture" in kinds or "emf" in kinds:
+        pictures(tree, page, rng, done, "emf" in kinds)
     if "busblock" in kinds:
         # Buses that go into blocks.
         bus_pins(page, rng, done)
@@ -497,14 +497,18 @@ def build(data, seed, only):
     return compound(tree), done
 
 
-def pictures(tree, page, rng, done):
-    """Bitmaps, files behind bitmaps and OLE objects: on the page, in the title block and in the symbols of parts."""
+def pictures(tree, page, rng, done, newer=False):
+    """Bitmaps, files behind bitmaps and OLE objects: on the page, in the title block and in the symbols of parts.
+    With `newer`, only metafiles that hold an EMF, and more of them."""
     import importlib.util, io
     # A copy of its own, as designs are made at the same time.
     of = importlib.util.spec_from_file_location("picture_cases", Path(__file__).with_name("sch_pads_picture_cases.py"))
     other = importlib.util.module_from_spec(of)
     of.loader.exec_module(other)
     other.R = rng
+    of = importlib.util.spec_from_file_location("emf_cases", Path(__file__).with_name("emf_cases.py"))
+    within = importlib.util.module_from_spec(of)
+    of.loader.exec_module(within)
 
     def payload():
         """The data of a picture, and what it is."""
@@ -515,7 +519,7 @@ def pictures(tree, page, rng, done):
                 if struct.unpack_from("<I", d, 16)[0] != 3:
                     return d
 
-        how = rng.choice(["dib", "dib", "own", "own", "wmf", "wmf", "wmf", "contents", "native", "packed", "shown", "none", "odd"])
+        how = rng.choice(["dib", "dib", "own", "own", "wmf", "wmf", "wmf", "contents", "native", "packed", "shown", "none", "odd", "emf"]) if not newer else "emf"
         if how == "dib":
             return dib(), how
         if how == "odd":
@@ -535,7 +539,12 @@ def pictures(tree, page, rng, done):
             size = str(len(made)).encode()
             return struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, 0, 0, 0, 0, 0) + rng.randbytes((w * 24 + 31) // 32 * 4 * h) + b"~~CI_IMAGE~~\0" + bytes([len(size)]) + size + made, how + kind
         native = lambda d: struct.pack("<I", len(d)) + d
+        def holds():
+            d = within.carried(rng, within.emf(rng), other.metafile() if rng.random() < .3 else None)
+            return {("\2OlePres000",): bytes(4) + struct.pack("<I", 3) + bytes(32) + d} if rng.random() < .6 else {("CONTENTS",): d}
+
         inside = {
+            "emf": holds,
             "wmf": lambda: {("\2OlePres000",): bytes(4) + struct.pack("<I", 3) + bytes(32) + other.metafile()} if rng.random() < .6 else {("CONTENTS",): other.metafile()},
             "contents": lambda: {("CONTENTS",): rng.choice([made, other.bitmap(), dib()])},
             "shown": lambda: {("\2OlePres000",): bytes(4) + struct.pack("<I", 8) + bytes(32) + dib()},
@@ -554,13 +563,13 @@ def pictures(tree, page, rng, done):
         done.append(f"picture {how} {w}x{h}")
         return bytes([47, 47] if old else [90, 90]) + struct.pack("<2I", len(body) + 8, 0) + body + MARK + bytes(4)
 
-    for _ in range(rng.randint(1, 2)):
+    for _ in range(6 if newer else rng.randint(1, 2)):
         x, y = rng.randint(50, 1500), rng.randint(50, 1000)
         shape = record(2, word(b"") + word(b"") + struct.pack("<IH", 48, 1) + drawn(x, y, 300) + bytes(8))
         kind = rng.choice([62, 89, 89])
         page.graphics.append(record(kind, bytes(8) + word(b"") + struct.pack("<I6h", rng.randrange(1 << 20), y, x, y, x, x, y) + bytes([rng.choice([48, 8, 47]), 0, 0, 0]) + bytes(2) + b"\2" + shape))
         done.append(f"on page {kind}")
-    if rng.random() < .8:
+    if rng.random() < (.1 if newer else .8):
         lists = cache_items(tree[("Cache",)])
         for name in rng.sample([b"TitleBlock0", b"VCC", b"RESISTOR.Normal", b"LED.Normal", b"CON_2PIN.Normal", b"ZENER.Normal"], 2):
             for group in lists:

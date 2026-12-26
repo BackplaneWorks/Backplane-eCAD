@@ -373,13 +373,14 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         let by: i64 = if framed { 10 } else { 0 }
         p.x1 += ox + by; p.y1 += oy + by; p.x2 += ox; p.y2 += oy
         pens.picture(p, 0, mut sh)?
-        // KiCad moves the first corner only.
-        if framed { ora_emit_page_prim(mut pens, lib, OraPrim { kind: 1, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }, c, 0, 0, mut sh, is_page_width)? }
+        // KiCad moves the first corner only. Around a newer metafile a frame without a colour is red.
+        let around = if pens.from_newer && (color <= 0 || color >= 47) { 8 } else { c }
+        if framed { ora_emit_page_prim(mut pens, lib, OraPrim { kind: 1, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }, around, 0, 0, mut sh, is_page_width)? }
         return
     }
     if prim.kind == 0 {
         for ch in prim.children {
-            ora_emit_page_prim(mut pens, lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical, framed)?
+            ora_emit_page_prim(mut pens, lib, ch, color, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical, framed)?
         }
         return
     }
@@ -1072,7 +1073,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     let drawings: Vec<Vec<u8>> = []
     for k in syms.keys() { if syms.lookup(k) is .Some(def) { for p in def.primitives { p.metafiles(mut drawings) } } }
     for q in parsed_pages { for g in q.graphics { for p in g.nested.primitives { p.metafiles(mut drawings) } }; for t in q.title_blocks { for p in t.nested.primitives { p.metafiles(mut drawings) } } }
-    for d in drawings { pens.letters.fetch(d, places) }
+    for d in drawings { pens.letters.fetch(d, places); pens.newer.fetch(d, places) }
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
 
     let every = tree.every_page()
@@ -1185,6 +1186,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     let before: Map<str, kicad_sexpr.Tree> = Map.new()
     for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
     design.ora_name_items(st.source_id, before)
+    pens.strange(mut design)
     st.order_symbols(mut design, before, passing, move pens)?
     move design
 }

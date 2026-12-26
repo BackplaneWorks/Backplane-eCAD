@@ -73,6 +73,7 @@ fn OraPrim.metafiles(p: OraPrim, mut out: Vec<Vec<u8>>) {
 
 /// A picture on a page, turned like the part it is in. Notes those that cannot be read.
 fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fails { Broken } {
+    pens.from_newer = false
     let (w, h) = (ora_abs(p.x2 - p.x1), ora_abs(p.y2 - p.y1))
     if w < 2 || h < 2 || p.image.is_empty() { return }
     // What it is as a file, or as drawn from a metafile.
@@ -84,7 +85,13 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
         let object = ora_object(p.image)
         if !object.is_empty() { if pb_picture_in(open_compound(object) catch { _ => fail broken("") }) is .Some((kind, data)) {
             if kind == "wmf" {
-                if wmf_picture(data, std.num.min(w * 4, 4096), std.num.min(h * 4, 4096), pens.letters, w.to_f64() / h.to_f64())? is .Some(k) { drawn = .Some(kicad_plot.LoosePicture { k, said: [] }) }
+                let (most_w, most_h, shape) = (std.num.min(w * 4, 4096), std.num.min(h * 4, 4096), w.to_f64() / h.to_f64())
+                let k: Option<kicad_plot.Pixels> = .None
+                // A newer metafile in it is drawn instead, if it can be.
+                let inner = wmf_inner(data)
+                if !inner.is_empty() { k = emf_picture(inner, most_w, most_h, mut pens.newer, shape)?; pens.from_newer = k.is_some() }
+                if k.is_none() { k = wmf_picture(data, most_w, most_h, pens.letters, shape)? }
+                if move k is .Some(k) { drawn = .Some(kicad_plot.LoosePicture { k, said: [] }) }
             } else { file = if kind == "dib" { dib_file(data) ?? file } else { data } }
         } }
     }
@@ -115,6 +122,9 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
 
 /// Takes over what was said about pictures.
 fn OraState.hear(mut st: OraState, mut pens: OraPens) { for t in pens.notes { st.warnings.push(t.clone()) }; pens.notes = [] }
+
+/// What KiCad says on stderr about the records of newer metafiles.
+fn OraPens.strange(pens: OraPens, mut design: SchDesign) { for _ in 0..pens.newer.strange { design.said.push("EMF WARNING:  could not safety check record because that type has not been implemented!") } }
 
 /// The pictures in the symbol of a placed part.
 fn OraPens.part_pictures(mut pens: OraPens, def: OraSymDef, x: i64, y: i64, ori: i64, mut sh: SchSheet) fails { Broken } {

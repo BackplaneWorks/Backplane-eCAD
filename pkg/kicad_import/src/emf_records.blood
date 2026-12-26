@@ -1,0 +1,129 @@
+namespace kicad_import
+
+// The records of an enhanced metafile (EMF): whether they are as long as what they hold, as libemf2svg checks it,
+// and the metafile that is packed into the comments of an older one (WMF).
+
+/// The least length of a record by its kind; 8 for those that are not looked at.
+const EMF_LEAST: [u64; 123] = [
+    8, 88, 28, 28, 28, 28, 28, 32, 32, 16, 16, 16, 16, 16, 16, 20, 12, 12, 12, 12, 12, 12, 12, 32, 12, 12, 16, 16, 8, 24, 24, 24, 24, 8, 12, 32, 36, 12, 28, 24
+    12, 28, 24, 24, 32, 40, 40, 40, 12, 16, 20, 16, 8, 24, 16, 40, 28, 12, 12, 8, 8, 8, 24, 24, 24, 8, 8, 12, 8, 8, 12, 32, 40, 28, 28, 16, 100, 108, 128, 140
+    76, 80, 104, 56, 56, 28, 28, 28, 28, 28, 32, 32, 28, 32, 32, 52, 8, 8, 12, 1104, 12, 12, 8, 8, 48, 8, 8, 8, 36, 8, 8, 8, 8, 8, 108, 12, 108, 8, 36, 8
+    8, 8, 2136
+]
+
+/// A number of 32 bits with its sign.
+fn emf_whole(d: [u8], at: u64) -> i64 {
+    let v = little(d, at, 4).to_i64()
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+/// Whether what a record `r` says of a block of `rgn` bytes at `at` is so: rectangles after a head of 32 bytes.
+fn emf_region_fits(r: [u8], size: i64, at: u64) -> bool {
+    if size < 0 || at + size.to_u64() > r.len() || size < 32 { return false }
+    little(r, at + 8, 4) <= (size.to_u64() - 32) / 16
+}
+
+/// Whether a bitmap is inside its record: `at` is where the record says where its head is.
+fn emf_bitmap_fits(r: [u8], at: u64) -> bool {
+    let (head, head_size, bits, bits_size) = (little(r, at, 4), little(r, at + 4, 4), little(r, at + 8, 4), little(r, at + 12, 4))
+    if head_size == 0 { return bits_size == 0 }
+    if head % 4 != 0 || head + head_size > r.len() || head_size < 40 { return false }
+    let own = little(r, head, 4)
+    if own < 40 || own > head_size { return false }
+    let (wide, tall) = (emf_whole(r, head + 4), size_of(emf_whole(r, head + 8)))
+    if wide <= 0 || tall == 0 || wide * tall > 0x7fffffff / 4 { return false }
+    let (deep, packed, image) = (little(r, head + 14, 2), little(r, head + 16, 4), little(r, head + 20, 4))
+    let colors = emf_whole(r, head + 32)
+    if colors == 0 {
+        if deep is 1 | 4 | 8 { colors = 1i64 << deep.to_i64() }
+        colors = std.num.min(colors, wide * tall)
+    }
+    if colors < 0 || own + colors.to_u64() * 4 > head_size { return false }
+    if bits + bits_size > r.len() || packed is 1 | 2 { return false }
+    let listed = if packed == 0 { colors != 0 } else if packed == 3 { false } else { image != 0 }
+    if listed == (deep >= 16) { return false }
+    if packed is 0 | 3 {
+        if !(deep is 1 | 4 | 8 | 16 | 24 | 32) { return false }
+        let line = (wide.to_u64() * deep + 31) / 32 * 4
+        if tall.to_u64() > bits_size / line { return false }
+    }
+    true
+}
+
+fn emf_text_fits(r: [u8], kind: u64) -> bool {
+    let how = little(r, 52, 4)
+    let after = 56 + if how & 0x100 == 0 { 16 } else { 0u64 }
+    if after + 4 > r.len() { return false }
+    let (count, from, steps) = (little(r, 44, 4), little(r, 48, 4), little(r, after, 4))
+    let each: u64 = if kind == 83 && how & 16 == 0 { 1 } else { 2 }
+    if from > r.len() || count > (r.len() - from) / each { return false }
+    steps == 0 || steps <= r.len() && count <= (r.len() - steps) / (if how & 0x2000 != 0 { 8 } else { 4 })
+}
+
+/// Whether KiCad says about each such record that it does not know its kind.
+fn emf_strange(kind: u64) -> bool { kind is 0 | 69 | 96 | 97 | 102 | 103 | 105 | 106 | 107 | 109 | 110 | 111 | 112 | 113 | 117 | 119 | 120 | 121 || kind > 122 }
+
+/// U_emf_record_safe.
+fn emf_record_fits(r: [u8]) -> bool {
+    let kind = little(r, 0, 4)
+    if r.len() < (if kind < 123 { EMF_LEAST[kind] } else { 8 }) { return false }
+    let full = r.len()
+    match kind {
+        2 | 3 | 4 | 5 | 6 | 56 => 28 + little(r, 24, 4) * 8 <= full
+        85 | 86 | 87 | 88 | 89 | 92 => 28 + little(r, 24, 4) * 4 <= full
+        // The table of counts and the points are looked at one after the other.
+        7 | 8 => 32 + little(r, 24, 4) * 4 + little(r, 28, 4) * 8 <= full
+        90 | 91 => 32 + little(r, 24, 4) * 4 + little(r, 28, 4) * 4 <= full
+        14 => (little(r, 8, 4) == 0 || little(r, 12, 4) + 4 <= full) && 20 + 4 * little(r, 8, 4) <= full
+        70 => 12 + little(r, 8, 4) <= full
+        71 => emf_region_fits(r, emf_whole(r, 24), 32)
+        72 => emf_region_fits(r, emf_whole(r, 24), 40)
+        73 | 74 => emf_region_fits(r, emf_whole(r, 24), 28)
+        75 => little(r, 12, 4) == 5 && little(r, 8, 4) == 0 || emf_region_fits(r, emf_whole(r, 8), 16)
+        76 | 77 | 114 | 116 => emf_bitmap_fits(r, 84)
+        78 => emf_bitmap_fits(r, 84) && emf_bitmap_fits(r, 112)
+        79 => emf_bitmap_fits(r, 96) && emf_bitmap_fits(r, 124)
+        80 | 81 => emf_bitmap_fits(r, 48)
+        83 | 84 => emf_text_fits(r, kind)
+        93 | 94 => emf_bitmap_fits(r, 16)
+        95 => emf_bitmap_fits(r, 12) && 52 + little(r, 48, 4) * 4 <= full
+        // A rectangle is counted here even when there is none.
+        108 => 52 + little(r, 16, 4) <= full
+        118 => {
+            let (corners, parts, how) = (little(r, 24, 4) * 16, little(r, 28, 4), little(r, 32, 4))
+            corners <= full && corners + parts * (if how == 2 { 12 } else if how < 2 { 8 } else { 0u64 }) <= full
+        }
+        _ => true
+    }
+}
+
+/// OleExtractEmbeddedEmf: the newer metafile in the comments of an older one, empty if there is none or it is not whole.
+fn wmf_inner(d: [u8]) -> Vec<u8> {
+    let none: Vec<u8> = []
+    let at: u64 = if little(d, 0, 4) == 0x9AC6CDD7 { 22 } else { 0 }
+    if d.len() < at + 18 || little(d, at + 2, 2) != 9 { return none }
+    at += 18
+    let out: Vec<u8> = []
+    let (all, parts, seen) = (0u64, 0u64, 0u64)
+    while at + 6 <= d.len() {
+        let (size, kind) = (little(d, at, 4) * 2, little(d, at + 4, 2))
+        if size < 6 || size > d.len() - at { return none }
+        if kind == 0 { break }
+        if kind == 0x626 && size >= 44 && little(d, at + 6, 2) == 15 {
+            let bytes = little(d, at + 8, 2)
+            if bytes < 34 || bytes + 10 > size || little(d, at + 10, 4) != 0x43464D57 || little(d, at + 14, 4) != 1 { return none }
+            let (count, piece, rest, whole) = (little(d, at + 28, 4), little(d, at + 32, 4), little(d, at + 36, 4), little(d, at + 40, 4))
+            if piece > bytes - 34 || whole < rest { return none }
+            if seen == 0 {
+                if whole > d.len() { return none }
+                all = whole
+                parts = count
+            } else if whole != all || count != parts { return none }
+            if piece > all - out.len() || rest != all - out.len() - piece { return none }
+            for b in d[at + 44..at + 44 + piece] { out.push(b) }
+            seen += 1
+        }
+        at += size
+    }
+    if seen == 0 || seen != parts || out.len() != all || all < 52 || little(out, 0, 4) != 1 || little(out, 40, 4) != 0x464D4520 || little(out, 48, 4) != all { none } else { out }
+}

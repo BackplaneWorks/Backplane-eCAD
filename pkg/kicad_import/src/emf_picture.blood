@@ -1,0 +1,57 @@
+namespace kicad_import
+
+// The newer metafile (EMF) that an older one (WMF) can carry along, drawn as KiCad draws it: turned into SVG text, and
+// that painted on white.
+
+const EMF_LARGEST: u64 = 16777216
+
+/// The picture made smaller both ways: the mean of the pixels that fall into each.
+fn boxed_down(k: kicad_plot.Pixels, w: u64, h: u64) -> kicad_plot.Pixels {
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        let (top, low) = (k.h * y / h, (k.h * (y + 1) + h - 1) / h)
+        for x in 0..w {
+            let (left, right) = (k.w * x / w, (k.w * (x + 1) + w - 1) / w)
+            for c in 0..3 {
+                let sum: u64 = 0
+                for j in top..low { for i in left..right { sum += k.rgb[(j * k.w + i) * 3 + c].to_u64() } }
+                rgb.push((sum / ((low - top) * (right - left))).to_u8())
+            }
+        }
+    }
+    kicad_plot.Pixels { w, h, rgb: move rgb, alpha: [] }
+}
+
+/// OleRenderEmf: the picture in at most so many pixels, or none for one that is broken or has bitmaps in it.
+/// `shape` is as for `wmf_picture`.
+fn emf_picture(d: [u8], most_w: i64, most_h: i64, mut fonts: EmfFonts, shape: f64 = 0.0) -> Option<kicad_plot.Pixels> fails { Broken } {
+    if d.len() < 108 || d.len() > 67108864 || little(d, 0, 4) != 1 || little(d, 4, 4) < 88 || little(d, 40, 4) != 0x464D4520 || little(d, 48, 4) != d.len() { return .None }
+    let (wide, tall) = (emf_whole(d, 16) - emf_whole(d, 8), emf_whole(d, 20) - emf_whole(d, 12))
+    if wide <= 0 || tall <= 0 || wide > 0x7fffffff || tall > 0x7fffffff { return .None }
+    let at: u64 = 0
+    while at < d.len() {
+        let size = little(d, at + 4, 4)
+        if d.len() - at < 8 || size < 8 || size % 4 != 0 || size > d.len() - at { return .None }
+        at += size
+    }
+    let scale = std.f64.min(std.f64.min(most_w.to_f64() / wide.to_f64(), most_h.to_f64() / tall.to_f64()), 1.0)
+    let (across, down) = (wide.to_f64() * scale, tall.to_f64() * scale)
+    if shape > 0.0 {
+        across = most_w.to_f64()
+        down = across / shape
+        if down > most_h.to_f64() { down = most_h.to_f64(); across = down * shape }
+    }
+    let (w, h) = (std.num.max(1i64, nearest(across)), std.num.max(1i64, nearest(down)))
+    if (w * h).to_u64() > EMF_LARGEST { return .None }
+    let text = emf_svg(d, w, h, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
+    let drawing = nano_read(text, mut fonts) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
+    let (dw, dh) = (drawing.wide.to_f64(), drawing.tall.to_f64())
+    if drawing.shapes.is_empty() || !(dw > 0.0 && dh > 0.0 && dw <= most_w.to_f64() + 1.0 && dh <= most_h.to_f64() + 1.0) { return .None }
+    let (own_w, own_h) = (std.num.max(1i64, nearest(dw)).to_u64(), std.num.max(1i64, nearest(dh)).to_u64())
+    if own_w * own_h > EMF_LARGEST { return .None }
+    let k = nano_paint(drawing.shapes, own_w, own_h) catch { EmfEnd.Bad => return .None, EmfEnd.Beyond => fail broken("") }
+    let (to_w, to_h) = (w.to_u64(), h.to_u64())
+    if own_w == to_w && own_h == to_h { return .Some(k) }
+    if to_w < own_w && to_h < own_h { return .Some(boxed_down(k, to_w, to_h)) }
+    .Some(kicad_plot.resized(kicad_plot.LoosePicture { k, said: [] }, to_w, to_h).k)
+}

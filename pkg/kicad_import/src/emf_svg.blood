@@ -1,0 +1,861 @@
+namespace kicad_import
+
+// Enhanced metafiles (EMF) turned into the SVG text that libemf2svg writes, which is what KiCad draws them from.
+// Its misreadings are kept, as the picture depends on them. What it writes about clipping is left out: nothing reads that.
+
+/// Why there is no text: KiCad has none either, or it needs more than is known here.
+enum EmfEnd { Bad, Beyond }
+
+/// What is drawn with. `clip` is whether there is a clipping path, `clipped` whether shapes name one.
+struct EmfPens {
+    family: Option<str>, tall: u64, weight: u64, slant: bool, under: bool, strike: bool, turn: u64, letters: u64
+    limit: u64, arc: i64, line: u64, line_color: u64, line_wide: f64, fill: u64, fill_color: u64, fill_image: u64
+    ink: u64, align: u64, world: [f32; 6], clip: bool, clipped: bool
+}
+
+/// An object that can be picked: a brush, a pen, a font, or what is left of several.
+struct EmfThing { brush: bool, pen: bool, font: bool, p: EmfPens }
+
+/// What is known beforehand of a path: how it is painted, and changes of the axes in it.
+struct EmfPath { fill: bool, line: bool, both: bool, before: Option<(u64, [f32; 6])>, after: Option<(u64, [f32; 6])> }
+
+struct EmfText {
+    d: Vec<u8>
+    // Where the record starts that is being drawn.
+    at: u64
+    out: std.bytes.Bytes
+    // Text goes from right to left.
+    leftward: bool
+    p: EmfPens
+    saved: Vec<EmfPens>
+    things: Map<u64, EmfThing>
+    slots: u64
+    paths: Vec<EmfPath>
+    path: u64
+    in_path: bool
+    any_path: bool
+    moved: bool
+    images: u64
+    scale: f64
+    mode: u64
+    dots: f64
+    from: (f64, f64)
+    span: Option<(f64, f64)>
+    to: (f64, f64)
+    view: Option<(f64, f64)>
+    flipped: bool
+    here: (f64, f64)
+}
+
+fn emf_pens() -> EmfPens {
+    EmfPens { family: .None, tall: 0, weight: 0, slant: false, under: false, strike: false, turn: 0, letters: 0, limit: 0, arc: 0, line: 0, line_color: 0, line_wide: 0.0, fill: 0, fill_color: 0, fill_image: 0, ink: 0, align: 0, world: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], clip: false, clipped: false }
+}
+
+/// Four decimals as C's printf writes them, however large the number is.
+fn push_four(mut out: std.bytes.Bytes, v: f64) {
+    let minus = v.to_bits() >> 63 == 1
+    if !std.f64.is_finite(v) {
+        if minus { out.push_byte('-') }
+        let name = if v != v { "nan" } else { "inf" }
+        for i in 0..3 { out.push_byte(name.byte(i)) }
+        return
+    }
+    if std.f64.abs(v) < 9007199254740992.0 { kicad_plot.push_fixed(mut out, v, 4); return }
+    // A whole number, worked out nine digits at a time.
+    let bits = v.to_bits()
+    let parts: Vec<u64> = [(bits & 0xFFFFFFFFFFFFF | 0x10000000000000) % 1000000000, (bits & 0xFFFFFFFFFFFFF | 0x10000000000000) / 1000000000]
+    for _ in 0..(bits >> 52 & 0x7ff) - 1075 {
+        let more: u64 = 0
+        for i in 0..parts.len() {
+            let sum = parts[i] * 2 + more
+            parts[i] = sum % 1000000000
+            more = sum / 1000000000
+        }
+        if more > 0 { parts.push(more) }
+    }
+    if minus { out.push_byte('-') }
+    let n = parts.len()
+    for i in 0..n {
+        let digits = "${parts[n - 1 - i]}"
+        if i > 0 { for _ in 0..9 - digits.len() { out.push_byte('0') } }
+        for k in 0..digits.len() { out.push_byte(digits.byte(k)) }
+    }
+    out.push_byte('.')
+    for _ in 0..4 { out.push_byte('0') }
+}
+
+/// A number cut to 32 bits, as C does.
+fn whole_of(v: i64) -> i64 { let low = v & 0xffffffff; if low >= 0x80000000 { low - 0x100000000 } else { low } }
+
+/// A number turned to a whole one of 32 bits, as the processor does.
+fn cut_whole(v: f64) -> i64 { if v > -2147483649.0 && v < 2147483648.0 { std.f64.trunc(v).to_i64() } else { -2147483648 } }
+
+fn emf_single(d: [u8], at: u64) -> f32 { std.f32.from_bits(little(d, at, 4).to_u32()) }
+
+fn emf_axes(d: [u8], at: u64) -> [f32; 6] { [emf_single(d, at), emf_single(d, at + 4), emf_single(d, at + 8), emf_single(d, at + 12), emf_single(d, at + 16), emf_single(d, at + 20)] }
+
+fn emf_axes_by(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    let (none, one): (f32, f32) = (0.0, 1.0)
+    [
+        a[0] * b[0] + a[1] * b[2] + none * b[4], a[0] * b[1] + a[1] * b[3] + none * b[5]
+        a[2] * b[0] + a[3] * b[2] + none * b[4], a[2] * b[1] + a[3] * b[3] + none * b[5]
+        a[4] * b[0] + a[5] * b[2] + one * b[4], a[4] * b[1] + a[5] * b[3] + one * b[5]
+    ]
+}
+
+fn EmfText.say(mut e: EmfText, text: str) { for i in 0..text.len() { e.out.push_byte(text.byte(i)) } }
+fn EmfText.num(mut e: EmfText, v: f64) { push_four(mut e.out, v) }
+
+/// `name="number" `
+fn EmfText.fact(mut e: EmfText, name: str, v: f64) { e.say(name); e.say("=\""); e.num(v); e.say("\" ") }
+
+/// `#RRGGBB` of a colour that has red lowest.
+fn EmfText.color(mut e: EmfText, v: u64, small: bool = false) {
+    let digits = if small { "0123456789abcdef" } else { "0123456789ABCDEF" }
+    e.out.push_byte('#')
+    for at in [4u64, 0, 12, 8, 20, 16] { e.out.push_byte(digits.byte(v >> at & 15)) }
+}
+
+/// How large a step along each axis is, without its direction.
+fn EmfText.steps(e: EmfText) -> (f64, f64) {
+    let one = match e.mode {
+        2 => e.dots * 0.1
+        3 => e.dots * 0.01
+        4 => e.dots * 0.01 * 25.4
+        5 => e.dots * 0.001 * 25.4
+        6 => e.dots / 1440.0 * 25.4
+        _ => 1.0
+    }
+    if !(e.mode is 7 | 8) { return (one, one) }
+    let .Some(span) = e.span else { return (1.0, 1.0) }
+    let .Some(view) = e.view else { return (1.0, 1.0) }
+    let x = view.0 / span.0
+    (x, if e.mode == 7 { x } else { view.1 / span.1 })
+}
+
+fn EmfText.across(e: EmfText, v: f64) -> f64 { v * e.steps().0 * e.scale }
+fn EmfText.along(e: EmfText, v: f64) -> f64 { v * e.steps().1 * e.scale }
+
+/// point_cal: where a place is in the picture.
+fn EmfText.place(e: EmfText, x: f64, y: f64) -> (f64, f64) {
+    let (sx, sy) = e.steps()
+    if e.mode >= 2 && e.mode <= 6 { sy = -sy }
+    if e.mode == 8 && (e.span is .None || e.view is .None) && e.flipped { sy = -1.0 }
+    let (from, to): ((f64, f64), (f64, f64)) = if e.mode is 7 | 8 { (e.from, e.to) } else { ((0.0, 0.0), (0.0, 0.0)) }
+    (((x - from.0) * sx + to.0) * e.scale, ((y - from.1) * sy + to.1) * e.scale)
+}
+
+/// Writes a place, and is there then.
+fn EmfText.dot(mut e: EmfText, x: f64, y: f64) {
+    let (a, b) = e.place(x, y)
+    e.here = (x, y)
+    e.num(a)
+    e.out.push_byte(',')
+    e.num(b)
+    e.out.push_byte(' ')
+    e.any_path = e.any_path || e.in_path
+}
+
+fn EmfText.spot(mut e: EmfText, d: [u8], at: u64, small: bool) {
+    if small { e.dot(wmf_short(little(d, at, 2)).to_f64(), wmf_short(little(d, at + 2, 2)).to_f64()) } else { e.dot(emf_whole(d, at).to_f64(), emf_whole(d, at + 4).to_f64()) }
+}
+
+fn EmfText.clip(mut e: EmfText) { if e.p.clipped { e.say(" clip-path=\"url(#clip-1)\" ") } }
+
+/// startPathDraw: a shape of its own starts where the last one ended.
+fn EmfText.start(mut e: EmfText) {
+    if e.in_path { return }
+    e.say("<path ")
+    e.clip()
+    e.say("d=\"M ")
+    e.dot(cut_whole(e.here.0).to_f64(), cut_whole(e.here.1).to_f64())
+}
+
+fn EmfText.stop(mut e: EmfText) {
+    if e.in_path { return }
+    e.say("\" ")
+    let _ = e.stroke()
+    e.say(" fill=\"none\" />\n")
+}
+
+/// The same for an area.
+fn EmfText.stop_area(mut e: EmfText) {
+    if e.in_path { return }
+    e.say("\" ")
+    let lined = e.stroke()
+    e.paint()
+    e.clip()
+    if !lined { e.say("stroke=\"none\" ") }
+    e.say(" />\n")
+}
+
+/// fill_draw.
+fn EmfText.paint(mut e: EmfText) {
+    if e.p.fill == 1 { e.say("fill=\"none\" "); return }
+    if e.p.fill == 9 { e.say("fill=\"#img-${e.p.fill_image}-ref\" "); return }
+    if e.p.fill == 0 { e.say(" ") }
+    e.say("fill=\"")
+    e.color(e.p.fill_color)
+    e.say("\" ")
+}
+
+fn EmfText.wide(mut e: EmfText, v: f64) {
+    let w = e.across(v)
+    if w / e.scale < 1.0 { e.say("stroke-width=\"1px\" ") } else { e.fact("stroke-width", w) }
+}
+
+/// stroke_draw. Whether it wrote a colour.
+fn EmfText.stroke(mut e: EmfText) -> bool {
+    let line = e.p.line
+    if line & 255 == 5 {
+        if e.p.fill == 1 { e.say("stroke=\"none\" stroke-width=\"0.0\" "); return true }
+        e.say("stroke-width=\"1px\" stroke=\"")
+        e.color(e.p.fill_color)
+        e.say("\" ")
+        return true
+    }
+    let kind = line & 0xF0000
+    if kind is 0 | 0x10000 {
+        e.say("stroke=\"")
+        e.color(e.p.line_color)
+        e.say("\" ")
+        e.wide(if kind == 0 { 1.0 } else { e.p.line_wide })
+    }
+    let dot: f32 = (e.p.line_wide * e.scale).to_f32()
+    let dash: f32 = dot * 5.0
+    let (a, b) = (dash.to_f64(), dot.to_f64())
+    let parts: Vec<f64> = match line & 255 { 1 => [a, a], 2 => [b, b], 3 => [a, a, b, a], 4 => [a, a, b, b, b, a], _ => [] }
+    if !parts.is_empty() {
+        e.say("stroke-dasharray=\"")
+        for i in 0..parts.len() { if i > 0 { e.say(",") }; e.num(parts[i]) }
+        e.say("\" ")
+    }
+    match line & 0xF00 { 0 => e.say(" stroke-linecap=\"round\" "), 0x100 => e.say(" stroke-linecap=\"square\" "), 0x200 => e.say(" stroke-linecap=\"butt\" "), _ => {} }
+    match line & 0xF000 {
+        0 => e.say(" stroke-linejoin=\"round\" ")
+        0x1000 => e.say(" stroke-linejoin=\"bevel\" ")
+        0x2000 => {
+            e.say(" stroke-linejoin=\"miter\" ")
+            if e.p.limit != 0 { e.say(" "); e.fact("stroke-miterlimit", e.scale * e.p.limit.to_f64()) }
+        }
+        _ => {}
+    }
+    kind is 0 | 0x10000
+}
+
+/// int_el_rad: where the line from the middle of a box to a point meets the ellipse in it.
+fn emf_on_ellipse(x: i64, y: i64, b: [i64; 4]) -> (f64, f64) {
+    let (mx, my) = ((whole_of(b[2] + b[0]) / 2).to_f64(), (whole_of(b[3] + b[1]) / 2).to_f64())
+    let (rx, ry) = ((whole_of(b[2] - b[0]) / 2).to_f64(), (whole_of(b[3] - b[1]) / 2).to_f64())
+    if rx == 0.0 || ry == 0.0 { return (mx, my) }
+    let (dx, dy) = (x.to_f64() - mx, y.to_f64() - my)
+    let (sx, sy): (f64, f64) = (if dx >= 0.0 { 1.0 } else { -1.0 }, if dy >= 0.0 { 1.0 } else { -1.0 })
+    if dx == 0.0 { return (mx, sy * ry + my) }
+    if dy == 0.0 { return (sx * rx + mx, my) }
+    let slope = dy / dx
+    let (a, b2, c, d2) = (1.0 / rx, slope / ry, 1.0 / (slope * rx), 1.0 / ry)
+    (sx * std.f64.sqrt(1.0 / (a * a + b2 * b2)) + mx, sy * std.f64.sqrt(1.0 / (c * c + d2 * d2)) + my)
+}
+
+fn emf_box(r: [u8], at: u64) -> [i64; 4] { [emf_whole(r, at), emf_whole(r, at + 4), emf_whole(r, at + 8), emf_whole(r, at + 12)] }
+
+/// arc_draw. A pie goes back to the middle, a chord to its start.
+fn EmfText.arc(mut e: EmfText, r: [u8], kind: u64) {
+    e.start()
+    let b = emf_box(r, 8)
+    let way = if e.p.arc > 0 { "0 1 1 " } else { "0 0 0 " }
+    e.say("M ")
+    let from = emf_on_ellipse(emf_whole(r, 24), emf_whole(r, 28), b)
+    e.dot(from.0, from.1)
+    e.say("A ")
+    e.dot((whole_of(b[2] - b[0]) / 2).to_f64(), (whole_of(b[3] - b[1]) / 2).to_f64())
+    e.say(way)
+    let to = emf_on_ellipse(emf_whole(r, 32), emf_whole(r, 36), b)
+    e.dot(to.0, to.1)
+    if kind == 47 {
+        e.say("L ")
+        e.dot((whole_of(b[2] + b[0]) / 2).to_f64(), (whole_of(b[3] + b[1]) / 2).to_f64())
+    }
+    if kind is 46 | 47 { e.say("Z "); e.stop_area() } else { e.stop() }
+}
+
+fn EmfText.turned_arc(mut e: EmfText, r: [u8]) {
+    e.start()
+    let (x, y) = (emf_whole(r, 8).to_f64(), emf_whole(r, 12).to_f64())
+    let radius = little(r, 16, 4).to_f64()
+    let (from, by) = (emf_single(r, 20), emf_single(r, 24))
+    let pi = 3.14159265358979323846
+    let a = from.to_f64() * pi / 180.0
+    e.say("M ")
+    e.dot(radius * std.f64.cos(a) + x, radius * std.f64.sin(a) + y)
+    e.say("A ")
+    let whole = whole_of(little(r, 16, 4).to_i64()).to_f64()
+    e.dot(whole, whole)
+    e.say(if e.p.arc > 0 { "0 1 1 " } else { "0 0 0 " })
+    let sum: f32 = from + by
+    let b = sum.to_f64() * pi / 180.0
+    e.dot(radius * std.f64.cos(b) + x, radius * std.f64.sin(b) + y)
+    e.stop()
+}
+
+/// The points of a line, of an area or of curves.
+fn EmfText.points(mut e: EmfText, r: [u8], kind: u64, small: bool) {
+    let count = little(r, 24, 4)
+    let each: u64 = if small { 4 } else { 8 }
+    if kind is 2 | 5 {
+        // Curves, from a point of their own or from where the pen is.
+        e.start()
+        let first: u64 = if kind == 2 { 1 } else { 0 }
+        // The first point is written even when there is none, from what comes after.
+        if first == 1 {
+            e.say("M ")
+            let from = e.at + 28
+            if small { e.dot(wmf_short(little(e.d, from, 2)).to_f64(), wmf_short(little(e.d, from + 2, 2)).to_f64()) } else { e.dot(emf_whole(e.d, from).to_f64(), emf_whole(e.d, from + 4).to_f64()) }
+        }
+        for i in first..count {
+            if i % 3 == first { e.say("C ") }
+            e.spot(r, 28 + i * each, small)
+        }
+        e.stop()
+        return
+    }
+    let own = kind != 6 && !e.in_path
+    if own { e.in_path = true; e.say("<path "); e.clip(); e.say("d=\"") }
+    e.start()
+    for i in 0..count {
+        e.say(if kind != 6 && i == 0 { "M " } else { "L " })
+        e.spot(r, 28 + i * each, small)
+    }
+    e.stop()
+    if !own { return }
+    e.in_path = false
+    e.say(if kind == 3 { "Z\" " } else { "\" " })
+    let lined = e.stroke()
+    if kind == 3 { e.paint() } else { e.say("fill=\"none\" ") }
+    if !lined { e.say("stroke=\"none\" ") }
+    e.say("/>\n")
+}
+
+/// Several lines or areas in one.
+fn EmfText.many(mut e: EmfText, r: [u8], areas: bool, small: bool) {
+    let own = !e.in_path
+    if own { e.in_path = true; e.say("<path "); e.clip(); e.say("d=\"") }
+    let (parts, count) = (little(r, 24, 4), little(r, 28, 4))
+    let (n, which) = (0u64, 0u64)
+    for i in 0..count {
+        e.say(if n == 0 { "M " } else { "L " })
+        e.spot(r, 32 + 4 * parts + i * (if small { 4 } else { 8 }), small)
+        n += 1
+        if little(r, 32 + 4 * which, 4) == n {
+            if areas { e.say("Z ") }
+            n = 0
+            which += 1
+        }
+    }
+    if !own { return }
+    e.in_path = false
+    e.say("\" ")
+    if areas { e.paint() }
+    let lined = e.stroke()
+    if !areas { e.say("fill=\"none\" ") }
+    if !lined { e.say("stroke=\"none\" ") }
+    e.say("/>\n")
+}
+
+fn EmfText.box(mut e: EmfText, r: [u8], kind: u64) {
+    let a = e.place(emf_whole(r, 8).to_f64(), emf_whole(r, 12).to_f64())
+    let b = e.place(emf_whole(r, 16).to_f64(), emf_whole(r, 20).to_f64())
+    if kind == 42 {
+        e.say("<ellipse ")
+        e.fact("cx", (a.0 + b.0) / 2.0)
+        e.fact("cy", (a.1 + b.1) / 2.0)
+        e.fact("rx", (b.0 - a.0) / 2.0)
+        e.fact("ry", (b.1 - a.1) / 2.0)
+    } else {
+        let (top, tall) = (a.1, b.1 - a.1)
+        if e.flipped && tall < 0.0 { tall = -tall; top -= tall }
+        e.say("<rect ")
+        e.fact("x", a.0)
+        e.fact("y", top)
+        e.fact("width", b.0 - a.0)
+        e.fact("height", tall)
+        if kind == 44 {
+            e.fact("rx", e.across(emf_whole(r, 24).to_f64()))
+            e.fact("ry", e.across(emf_whole(r, 28).to_f64()))
+        }
+    }
+    e.paint()
+    let lined = e.stroke()
+    e.clip()
+    if !lined { e.say("stroke=\"none\" ") }
+    e.say("/>\n")
+}
+
+/// transform_draw: the axes hold for what follows, but not inside a path.
+fn EmfText.axes(mut e: EmfText) {
+    if e.in_path { return }
+    if e.moved { e.say("</g>\n") }
+    let w = e.p.world
+    e.say("<g transform=\"matrix(")
+    for i in 0..4 { e.num(w[i].to_f64()); e.say(" ") }
+    e.num(e.across(w[4].to_f64()))
+    e.say(" ")
+    e.num(e.along(w[5].to_f64()))
+    e.say(")\">\n")
+    e.moved = true
+}
+
+fn EmfText.turn_axes(mut e: EmfText, how: u64, by: [f32; 6]) {
+    match how {
+        1 => e.p.world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        2 => e.p.world = emf_axes_by(by, e.p.world)
+        3 => e.p.world = emf_axes_by(e.p.world, by)
+        4 => e.p.world = by
+        _ => return
+    }
+    e.axes()
+}
+
+fn EmfText.begin(mut e: EmfText) fails { EmfEnd } {
+    if e.path >= e.paths.len() { fail .Bad }
+    if e.paths[e.path].before is .Some((how, by)) { if how != 0 { e.turn_axes(how, by) } else { e.p.world = by; e.axes() } }
+    e.say("<path d=\"")
+    e.any_path = false
+    e.in_path = true
+}
+
+fn EmfText.end(mut e: EmfText) fails { EmfEnd } {
+    e.say("\" ")
+    e.in_path = false
+    if e.path >= e.paths.len() { fail .Bad }
+    let k = e.paths[e.path].clone()
+    let lined = false
+    if k.fill { e.paint() }
+    if k.line { lined = e.stroke() }
+    if k.both { e.paint(); lined = e.stroke() || lined }
+    if !k.fill && !k.both { e.say("fill=\"none\" ") }
+    if !lined { e.say("stroke=\"none\" ") }
+    e.say("/>\n")
+    if k.after is .Some((how, by)) {
+        // It looks at how the axes changed before the path, not after it.
+        let first = if k.before is .Some((h, _)) { h } else { 0 }
+        if first != 0 { e.turn_axes(how, by) } else { e.p.world = by; e.axes() }
+    }
+    e.path += 1
+}
+
+/// The first way through: what each path is painted with, which comes after it.
+fn EmfText.look(mut e: EmfText, mut fonts: EmfFonts) fails { EmfEnd } {
+    let (at, first, drawn) = (0u64, true, false)
+    loop {
+        if e.d.len() < at + 8 { fail .Bad }
+        let (kind, size) = (little(e.d, at, 4), little(e.d, at + 4, 4))
+        if size < 8 || at + size > e.d.len() { fail .Bad }
+        if emf_strange(kind) { fonts.strange += 1 }
+        if first != (kind == 1) || !emf_record_fits(e.d[at..at + size]) { fail .Bad }
+        first = false
+        let n = e.paths.len()
+        match kind {
+            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 54 | 55 | 56 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 => if e.in_path { drawn = true }
+            14 => return
+            59 => { e.paths.push(EmfPath { fill: false, line: false, both: false, before: .None, after: .None }); e.in_path = true }
+            60 => { e.in_path = false; drawn = false }
+            62 => if n > 0 { e.paths[n - 1].fill = true }
+            63 => if n > 0 { e.paths[n - 1].both = true }
+            64 => if n > 0 { e.paths[n - 1].line = true }
+            35 | 36 => if e.in_path {
+                let change: Option<(u64, [f32; 6])> = .Some((if kind == 36 { little(e.d, at + 32, 4) } else { 0u64 }, emf_axes(e.d, at + 8)))
+                if drawn { e.paths[n - 1].before = change } else { e.paths[n - 1].after = change }
+            }
+            _ => {}
+        }
+        at += size
+    }
+}
+
+fn EmfText.head(mut e: EmfText, r: [u8], w: i64, h: i64) fails { EmfEnd } {
+    let (count, about) = (little(r, 60, 4), little(r, 64, 4))
+    if about != 0 {
+        if about + 4 * count > e.d.len() { fail .Bad }
+        let n: u64 = 0
+        while about + 2 * n + 2 <= e.d.len() && little(e.d, about + 2 * n, 2) != 0 { n += 1 }
+        if about + 2 + 2 * n + 4 * count > e.d.len() { fail .Bad }
+    }
+    e.slots = little(r, 56, 2)
+    let b = emf_box(r, 8)
+    let (wide, tall) = ((b[2] - b[0]).to_f64(), (b[3] - b[1]).to_f64())
+    let shape = wide / tall
+    e.flipped = b[1] < 0 && b[3] > 0 || b[1] > 0 && b[3] < 0
+    let (out_w, out_h) = (w.to_f64(), h.to_f64())
+    if out_h * shape > out_w { out_h = out_w / shape } else { out_w = out_h * shape }
+    e.scale = out_w / wide
+    e.dots = emf_whole(r, 72).to_f64() / emf_whole(r, 80).to_f64()
+    e.say("<?xml version=\"1.0\"  encoding=\"UTF-8\" standalone=\"no\"?>\n<svg version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" ")
+    let more = if e.flipped { 1.0 } else { 0.0 }
+    e.fact("width", out_w + more)
+    e.say("height=\"")
+    e.num(out_h + more)
+    if e.flipped { e.say("\">\n<g transform=\"translate(0.0000, 0.00 00)\">\n"); return }
+    e.say("\">\n<g transform=\"translate(")
+    e.num(-1.0 * b[0].to_f64() * e.scale)
+    e.say(", ")
+    e.num(-1.0 * b[1].to_f64() * e.scale)
+    e.say(")\">\n")
+}
+
+/// The object of a number, for a change of it.
+fn EmfText.thing(e: EmfText, i: u64) -> EmfThing fails { EmfEnd } {
+    if i > e.slots { fail .Bad }
+    if e.things.lookup(i) is .Some(t) { t.clone() } else { EmfThing { brush: false, pen: false, font: false, p: emf_pens() } }
+}
+
+fn EmfText.objects(mut e: EmfText, r: [u8], kind: u64) fails { EmfEnd } {
+    let i = little(r, 8, 4)
+    // Only pens know numbers above 16 bits.
+    let low = i & 0xffff
+    match kind {
+        38 | 95 => {
+            let t = e.thing(i)?
+            t.pen = true
+            t.p.line = little(r, if kind == 38 { 12 } else { 28 }, 4)
+            t.p.line_wide = if kind == 38 { emf_whole(r, 16).to_f64() } else { little(r, 32, 4).to_f64() }
+            t.p.line_color = little(r, if kind == 38 { 24 } else { 40 }, 4) & 0xffffff
+            e.things.insert(i, move t)
+        }
+        39 => {
+            let t = e.thing(low)?
+            t.brush = true
+            t.p.fill = little(r, 12, 4)
+            t.p.fill_color = little(r, 16, 4) & 0xffffff
+            e.things.insert(low, move t)
+        }
+        40 => { let _ = e.thing(low)?; e.things.insert(low, EmfThing { brush: false, pen: false, font: false, p: emf_pens() }) }
+        82 => {
+            let t = e.thing(low)?
+            t.font = true
+            t.p.family = if emf_letters(r[40..104], true) is .Some(s) { .Some(emf_told(s)) } else { .None }
+            let tall = emf_whole(r, 12)
+            t.p.tall = size_of(tall).to_u64()
+            t.p.turn = (emf_whole(r, 20) % 3600 & 0xffffffff).to_u64()
+            t.p.weight = little(r, 28, 4)
+            t.p.slant = r[32] != 0
+            t.p.under = r[33] != 0
+            t.p.strike = r[34] != 0
+            t.p.letters = r[35].to_u64()
+            e.things.insert(low, move t)
+        }
+        93 | 94 => {
+            // A brush with a bitmap writes that, and then KiCad does not take the text. One without gets the first there was.
+            if little(r, 20, 4) != 0 { fail .Bad }
+            if e.images == 0 {
+                let at = e.at + little(r, 16, 4)
+                if at + 40 > e.d.len() || little(e.d, at + 4, 4) != 0 && little(e.d, at + 8, 4) != 0 || e.at + little(r, 24, 4) > e.d.len() { fail .Bad }
+                e.images = 1
+            }
+            let t = e.thing(low)?
+            t.brush = true
+            t.p.fill = 9
+            t.p.fill_image = 1
+            t.p.fill_color = e.p.fill_color
+            e.things.insert(low, move t)
+        }
+        _ => {}
+    }
+}
+
+fn EmfText.pick(mut e: EmfText, i: u64) fails { EmfEnd } {
+    if i >= 0x80000000 {
+        match i & 0x7fffffff {
+            0 => { e.p.fill = 0; e.p.fill_color = 0xffffff }
+            1 => { e.p.fill = 0; e.p.fill_color = 0xc0c0c0 }
+            2 => { e.p.fill = 0; e.p.fill_color = 0x808080 }
+            3 => { e.p.fill = 0; e.p.fill_color = 0x404040 }
+            4 => { e.p.fill = 0; e.p.fill_color = 0 }
+            5 => e.p.fill = 1
+            6 => { e.p.line = 0; e.p.line_color = 0xffffff }
+            7 => { e.p.line = 0; e.p.line_color = 0 }
+            8 => e.p.line = 5
+            _ => {}
+        }
+        return
+    }
+    let t = e.thing(i)?
+    if t.brush {
+        e.p.fill = t.p.fill
+        e.p.fill_color = t.p.fill_color
+        e.p.fill_image = t.p.fill_image
+    } else if t.pen {
+        e.p.line = t.p.line
+        e.p.line_color = t.p.line_color
+        e.p.line_wide = t.p.line_wide
+    } else if t.font {
+        e.p.family = t.p.family.clone()
+        e.p.tall = t.p.tall
+        e.p.weight = t.p.weight
+        e.p.slant = t.p.slant
+        e.p.under = t.p.under
+        e.p.strike = t.p.strike
+        e.p.turn = t.p.turn
+        e.p.letters = t.p.letters
+    }
+}
+
+/// Clipping only shows in the shapes that name it.
+fn EmfText.clip_now(mut e: EmfText) { if !e.in_path && e.p.clip { e.p.clipped = true } }
+
+/// The second way through.
+fn EmfText.record(mut e: EmfText, r: [u8], kind: u64, mut fonts: EmfFonts) fails { EmfEnd } {
+    let two = (emf_whole(r, 8).to_f64(), emf_whole(r, 12).to_f64())
+    let one = little(r, 8, 4)
+    match kind {
+        2 | 3 | 4 | 5 | 6 => e.points(r, kind, false)
+        85 | 86 | 87 | 88 | 89 => e.points(r, kind - 83, true)
+        7 | 8 => e.many(r, kind == 8, false)
+        90 | 91 => e.many(r, kind == 91, true)
+        9 => e.span = .Some(two)
+        10 => e.from = two
+        11 => e.view = .Some(two)
+        12 => e.to = two
+        17 => e.mode = one & 0xffff
+        22 => e.p.align = one & 0xffff
+        24 => e.p.ink = one & 0xffffff
+        26 => e.clip_now()
+        27 => if e.in_path { e.say("M "); e.spot(r, 8, false) } else { e.here = two }
+        29 | 30 => { e.p.clip = true; e.clip_now() }
+        33 => e.saved.push(e.p.clone())
+        34 => {
+            let back = -emf_whole(r, 8)
+            if back < 1 || back.to_u64() > e.saved.len() { fail .Bad }
+            e.p = e.saved[e.saved.len() - back.to_u64()].clone()
+        }
+        35 => { e.p.world = emf_axes(r, 8); e.axes() }
+        36 => e.turn_axes(little(r, 32, 4), emf_axes(r, 8))
+        37 => e.pick(one)?
+        38 | 39 | 40 | 82 | 93 | 94 | 95 => e.objects(r, kind)?
+        41 => e.turned_arc(r)
+        42 | 43 | 44 => e.box(r, kind)
+        45 | 46 | 47 | 55 => e.arc(r, kind)
+        54 => { e.start(); e.say("L "); e.spot(r, 8, false); e.stop() }
+        57 => if one == 1 { e.p.arc = -1 } else if one == 2 { e.p.arc = 1 }
+        58 => e.p.limit = one
+        59 => e.begin()?
+        60 => e.end()?
+        61 => e.say("Z ")
+        67 => { e.p.clip = e.any_path; e.clip_now() }
+        68 => e.any_path = false
+        75 => if little(r, 12, 4) == 5 { e.p.clip = false; e.p.clipped = false }
+        76 => {
+            // Without a bitmap it paints with the brush, with one KiCad does not take the text.
+            if little(r, 96, 4) != 0 { fail .Bad }
+            if little(r, 40, 4) == 0x00aa0029 || !(e.p.fill is 0 | 9) { return }
+            let a = e.place(emf_whole(r, 24).to_f64(), emf_whole(r, 28).to_f64())
+            let s = e.place(emf_whole(r, 32).to_f64(), emf_whole(r, 36).to_f64())
+            e.say("<path style=\"fill:")
+            if e.p.fill == 9 { e.say("url(#img-${e.p.fill_image}-ref);") } else { e.color(e.p.fill_color, true) }
+            e.say("\" d=\"M ")
+            for (x, y, after) in [(a.0, a.1, " L "), (a.0 + s.0, a.1, " L "), (a.0 + s.0, a.1 + s.1, " L "), (a.0, a.1 + s.1, " Z\" />")] { e.num(x); e.say(","); e.num(y); e.say(after) }
+        }
+        77 | 81 | 114 => fail .Bad
+        83 | 84 => e.text(r, kind, mut fonts)?
+        108 => e.small_text(r)?
+        115 => e.leftward = one == 1
+        _ => {}
+    }
+}
+
+/// The characters of a text in UTF-16 or UTF-8, up to the first 0, or nothing when it is not sound.
+fn emf_letters(d: [u8], wide: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let (at, over) = (0u64, false)
+    while at < d.len() {
+        let c: u64 = 0
+        if wide {
+            if at + 2 > d.len() { return .None }
+            c = little(d, at, 2)
+            at += 2
+            if c >= 0xDC00 && c < 0xE000 { return .None }
+            if c >= 0xD800 && c < 0xDC00 {
+                let low = little(d, at, 2)
+                if at + 2 > d.len() || low < 0xDC00 || low >= 0xE000 { return .None }
+                c = 0x10000 + ((c - 0xD800) << 10) + low - 0xDC00
+                at += 2
+            }
+        } else {
+            c = d[at].to_u64()
+            let more: u64 = if c < 0x80 { 0 } else if c >= 0xC2 && c < 0xE0 { 1 } else if c >= 0xE0 && c < 0xF0 { 2 } else if c >= 0xF0 && c < 0xF5 { 3 } else { return .None }
+            if at + more >= d.len() { return .None }
+            if more > 0 { c = c & (0x3f >> more) }
+            for k in 0..more {
+                let next = d[at + 1 + k].to_u64()
+                if next & 0xC0 != 0x80 { return .None }
+                c = c << 6 | next & 0x3f
+            }
+            if more == 2 && c < 0x800 || more == 3 && c < 0x10000 || c > 0x10FFFF || c >= 0xD800 && c < 0xE000 { return .None }
+            at += more + 1
+        }
+        over = over || c == 0
+        if !over { out.push(c) }
+    }
+    .Some(out)
+}
+
+fn push_letter(mut out: std.bytes.Bytes, c: u64) {
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    if c < 0x800 { out.push_byte((0xC0 | c >> 6).to_u8()) } else {
+        if c < 0x10000 { out.push_byte((0xE0 | c >> 12).to_u8()) } else {
+            out.push_byte((0xF0 | c >> 18).to_u8())
+            out.push_byte((0x80 | c >> 12 & 63).to_u8())
+        }
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+    }
+    out.push_byte((0x80 | c & 63).to_u8())
+}
+
+fn emf_told(s: [u64]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in s { push_letter(mut b, c) }
+    b.into_str_lossy()
+}
+
+/// What a text record says, or why it cannot be drawn.
+fn EmfText.told(e: EmfText, r: [u8], kind: u64, mut fonts: EmfFonts) -> Vec<u64> fails { EmfEnd } {
+    let (count, from) = (little(r, 44, 4), little(r, 48, 4))
+    let out: Vec<u64> = []
+    if little(r, 52, 4) & 16 != 0 {
+        // The numbers of the letters in the font.
+        let .Some(family) = e.p.family.clone() else { fail .Bad }
+        let known = fonts.known(family, e.p.weight, e.p.slant)?
+        for i in 0..count {
+            let g = little(r, from + 2 * i, 2)
+            if g == 3 && family == "Calibri" { out.push(0xA0) } else if g >= known.len() || known[g] == 0 { fail .Bad } else { out.push(known[g]) }
+        }
+        if e.p.letters is 177 | 178 {
+            let n = out.len()
+            for i in 0..n / 2 { let c = out[i]; out[i] = out[n - 1 - i]; out[n - 1 - i] = c }
+        }
+    } else if kind == 83 {
+        for i in 0..count {
+            let c = r[from + i].to_u64()
+            if c == 0 { break }
+            out.push(if c > 0x7F { 32u64 } else { c })
+        }
+    } else {
+        let .Some(s) = emf_letters(r[from..from + 2 * count], true) else { fail .Bad }
+        out = s
+    }
+    for i in 0..out.len() { if out[i] < 32 && !(out[i] is 9 | 10 | 11) { out[i] = 32 } }
+    out
+}
+
+fn EmfText.text(mut e: EmfText, r: [u8], kind: u64, mut fonts: EmfFonts) fails { EmfEnd } {
+    let how = little(r, 52, 4)
+    if r.len() < 56 || !emf_text_fits(r, kind) { fail .Bad }
+    if little(r, 44, 4) == 0 { return }
+    let told = e.told(r, kind, mut fonts)?
+    e.say("<text ")
+    e.clip()
+    let steps = little(r, if how & 0x100 != 0 { 56 } else { 72 }, 4)
+    e.style(e.place(emf_whole(r, 36).to_f64(), emf_whole(r, 40).to_f64()), if steps != 0 { .Some((r.to_vec(), steps, kind == 84 && how & 16 == 0)) } else { .None })
+    e.say("><![CDATA[")
+    for c in told { push_letter(mut e.out, c) }
+    e.say("]]></text>\n")
+}
+
+fn EmfText.small_text(mut e: EmfText, r: [u8]) fails { EmfEnd } {
+    let (count, how) = (little(r, 16, 4), little(r, 20, 4))
+    let from = e.at + 36 + (if how & 0x100 == 0 { 16 } else { 0u64 })
+    // What it checks for is 36 times as far on as the text reaches.
+    if e.at + 36 * (from - e.at + count) > e.d.len() { fail .Bad }
+    let wide = how & 0x200 == 0
+    let each: u64 = if wide { 2 } else { 1 }
+    if count == 0 {
+        while from + count * each < e.d.len() && little(e.d, from + count * each, each) != 0 { count += 1 }
+        count += 1
+    }
+    if from + count * each > e.d.len() { fail .Beyond }
+    let told = emf_letters(e.d[from..from + count * each], wide)
+    e.say("<text ")
+    e.clip()
+    e.style(e.place(emf_whole(r, 8).to_f64(), emf_whole(r, 12).to_f64()), .None)
+    e.say("><![CDATA[")
+    if told is .Some(s) { for c in s { push_letter(mut e.out, c) } } else { e.say("(null)") }
+    e.say("]]></text>\n")
+}
+
+/// text_style. `steps` is a record that says how far it is from letter to letter, where, and whether it is in UTF-16.
+fn EmfText.style(mut e: EmfText, at: (f64, f64), steps: Option<(Vec<u8>, u64, bool)>) {
+    let tall = std.f64.abs(e.across(e.p.tall.to_f64()))
+    if e.p.family.clone() is .Some(s) { e.say("font-family=\""); e.say(s); e.say("\" ") }
+    e.say("fill=\"")
+    e.color(e.p.ink)
+    e.say("\" ")
+    if e.p.turn != 0 {
+        e.say("transform=\"rotate(")
+        e.num((if e.along(1.0) > 0.0 { -1.0 } else { 1.0 }) * (e.p.turn.to_f64() / 10.0))
+        e.say(", ")
+        e.num(at.0)
+        e.say(", ")
+        e.num(at.1)
+        e.say(")\" ")
+    }
+    if e.leftward { e.say("writing-mode=\"rl-tb\" ") }
+    if e.p.slant { e.say("font-style=\"italic\" ") }
+    e.say("style =\"white-space:pre;\" ")
+    if e.p.under || e.p.strike { e.say("text-decoration=\""); e.say(if !e.p.under { "line-through" } else if e.p.strike { "line-through,underline" } else { "underline" }); e.say("\" ") }
+    if e.p.weight != 0 { let w = whole_of(e.p.weight.to_i64()); e.say("font-weight=\"$w\" ") }
+    let down = if e.p.align & 0x18 != 0 { 0.0 } else { tall * 0.9 }
+    let (anchor, part): (str, f64) = if e.p.align & 4 == 4 || e.p.align & 6 == 6 { ("middle", 0.5) } else if e.p.align & 2 == 2 { ("end", 1.0) } else { ("start", 0.0) }
+    if steps is .Some((r, from, wide)) {
+        let (count, text) = (little(r, 44, 4), little(r, 48, 4))
+        let both = little(r, 52, 4) & 0x2000 != 0
+        let each: u64 = if both { 8 } else { 4 }
+        e.say("text-anchor=\"start\" ")
+        for axis in 0..2 {
+            let used = axis == 0 || both
+            let all: i64 = 0
+            if used { for i in 0..count { all += emf_whole(r, from + i * each + 4 * axis) } }
+            let pen = -part * all.to_f64()
+            e.say(if axis == 0 { "x=\"" } else { "y=\"" })
+            let i: u64 = 0
+            while i < count {
+                e.num(if axis == 0 { at.0 + e.across(pen) } else { at.1 + down + e.along(pen) })
+                e.say(" ")
+                if used { pen += emf_whole(r, from + i * each + 4 * axis).to_f64() }
+                let c = if wide { little(r, text + 2 * i, 2) } else { 0u64 }
+                if c >= 0xd800 && c <= 0xdbff && i + 1 < count {
+                    i += 1
+                    if used { pen += emf_whole(r, from + i * each + 4 * axis).to_f64() }
+                }
+                i += 1
+            }
+            e.say("\" ")
+        }
+    } else {
+        e.say("text-anchor=\"")
+        e.say(anchor)
+        e.say("\" ")
+        e.fact("x", at.0)
+        e.fact("y", at.1 + down)
+    }
+    e.fact("font-size", tall)
+}
+
+/// The SVG text for a metafile that is drawn `w` by `h` large.
+fn emf_svg(d: [u8], w: i64, h: i64, mut fonts: EmfFonts) -> Vec<u8> fails { EmfEnd } {
+    let e = EmfText {
+        d: d.to_vec(), at: 0, out: std.bytes.Bytes.new(), leftward: false, p: emf_pens(), saved: [], things: Map.new(), slots: 0
+        paths: [], path: 0, in_path: false, any_path: false, moved: false, images: 0, scale: 1.0, mode: 0, dots: 0.0
+        from: (0.0, 0.0), span: .None, to: (0.0, 0.0), view: .None, flipped: false, here: (0.0, 0.0)
+    }
+    e.look(mut fonts)?
+    loop {
+        let (kind, size) = (little(d, e.at, 4), little(d, e.at + 4, 4))
+        let r = d[e.at..e.at + size]
+        if emf_strange(kind) { fonts.strange += 1 }
+        if kind == 1 { e.head(r, w, h)? } else if kind == 14 { break } else { e.record(r, kind, mut fonts)? }
+        e.at += size
+    }
+    if e.moved { e.say("</g>\n") }
+    e.say("</g>\n</svg>\n")
+    e.out.into_vec()
+}
