@@ -1924,7 +1924,209 @@ fn parse_gerber_or_excellon(path: &Path, text: &str) -> Result<GerbLayer, String
     }
 }
 
-/// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
+/// Maximum uncompressed size of a single `.zip` archive member (64 MiB).
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total uncompressed bytes read from one `.zip` archive (256 MiB).
+const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Reads stored (method 0) and deflate-compressed (method 8) regular file members from a ZIP
+/// archive in central-directory order, verifying CRC32 and enforcing per-entry and total size caps.
+fn read_zip_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read as _;
+    if bytes.len() < 22 {
+        return Err("not a valid ZIP archive (file too small)".into());
+    }
+    let min_eocd = bytes.len().saturating_sub(22 + 65535);
+    let eocd_pos = (min_eocd..=bytes.len() - 22)
+        .rev()
+        .find(|&pos| {
+            read_u32_le(bytes, pos) == Some(0x0605_4b50)
+                && read_u16_le(bytes, pos + 20)
+                    .is_some_and(|clen| pos + 22 + clen as usize == bytes.len())
+        })
+        .ok_or_else(|| "not a valid ZIP archive (missing end of central directory)".to_string())?;
+
+    let disk_no = read_u16_le(bytes, eocd_pos + 4).unwrap_or(0);
+    let cd_disk = read_u16_le(bytes, eocd_pos + 6).unwrap_or(0);
+    if disk_no != 0 || cd_disk != 0 {
+        return Err("multi-disk ZIP archives are not supported".into());
+    }
+    let cd_entries = read_u16_le(bytes, eocd_pos + 10).unwrap_or(0);
+    let cd_size = read_u32_le(bytes, eocd_pos + 12).unwrap_or(0);
+    let cd_offset = read_u32_le(bytes, eocd_pos + 16).unwrap_or(0);
+    if cd_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err("ZIP64 archives are not supported".into());
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start
+        .checked_add(cd_size as usize)
+        .ok_or_else(|| "corrupt ZIP central directory offset".to_string())?;
+    if cd_end > eocd_pos {
+        return Err("corrupt ZIP central directory bounds".into());
+    }
+
+    let mut pos = cd_start;
+    let mut total_uncomp: usize = 0;
+    let mut entries = Vec::new();
+    for _ in 0..cd_entries {
+        if pos + 46 > cd_end || read_u32_le(bytes, pos) != Some(0x0201_4b50) {
+            return Err("corrupt ZIP central directory entry".into());
+        }
+        let flags = read_u16_le(bytes, pos + 8).unwrap_or(0);
+        let method = read_u16_le(bytes, pos + 10).unwrap_or(0);
+        let expected_crc = read_u32_le(bytes, pos + 16).unwrap_or(0);
+        let comp_size = read_u32_le(bytes, pos + 20).unwrap_or(0) as usize;
+        let uncomp_size = read_u32_le(bytes, pos + 24).unwrap_or(0) as usize;
+        let name_len = read_u16_le(bytes, pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(bytes, pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(bytes, pos + 32).unwrap_or(0) as usize;
+        let local_offset = read_u32_le(bytes, pos + 42).unwrap_or(0) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "corrupt ZIP entry name length".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "corrupt ZIP entry header length".to_string())?;
+        if next_pos > cd_end {
+            return Err("truncated ZIP central directory entry".into());
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
+        pos = next_pos;
+
+        // Skip directory entries and macOS Finder metadata forks.
+        let normalized = name.replace('\\', "/");
+        let base = normalized.rsplit('/').next().unwrap_or("");
+        if normalized.ends_with('/')
+            || normalized.starts_with("__MACOSX/")
+            || base.is_empty()
+            || base.starts_with("._")
+        {
+            continue;
+        }
+        if flags & 1 != 0 {
+            return Err(format!("encrypted ZIP entry '{name}' is not supported"));
+        }
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            return Err(format!("ZIP entry '{name}' exceeds size limit"));
+        }
+        total_uncomp = total_uncomp
+            .checked_add(uncomp_size)
+            .filter(|&t| t <= MAX_ZIP_TOTAL_BYTES)
+            .ok_or_else(|| "ZIP archive exceeds total uncompressed size limit".to_string())?;
+
+        if local_offset.checked_add(30).is_none_or(|e| e > cd_start)
+            || read_u32_le(bytes, local_offset) != Some(0x0403_4b50)
+        {
+            return Err(format!("corrupt ZIP local header for '{name}'"));
+        }
+        let local_name_len = read_u16_le(bytes, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_u16_le(bytes, local_offset + 28).unwrap_or(0) as usize;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| format!("corrupt ZIP data offset for '{name}'"))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| format!("corrupt ZIP compressed size for '{name}'"))?;
+        if data_end > cd_start {
+            return Err(format!("truncated ZIP entry data for '{name}'"));
+        }
+        let raw = &bytes[data_start..data_end];
+        let out = match method {
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(format!("corrupt stored ZIP entry '{name}'"));
+                }
+                raw.to_vec()
+            }
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(raw)
+                    .take((MAX_ZIP_ENTRY_BYTES as u64) + 1);
+                let mut buf = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("failed to deflate ZIP entry '{name}': {e}"))?;
+                if buf.len() > MAX_ZIP_ENTRY_BYTES || buf.len() != uncomp_size {
+                    return Err(format!("corrupt deflate ZIP entry '{name}' (size mismatch)"));
+                }
+                buf
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported ZIP compression method {method} for '{name}'"
+                ));
+            }
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(&out);
+        if crc.sum() != expected_crc {
+            return Err(format!("CRC32 mismatch for ZIP entry '{name}'"));
+        }
+        entries.push((normalized, out));
+    }
+    Ok(entries)
+}
+
+/// Loads Gerber and Excellon plot members from a `.zip` archive up to `max_layers`,
+/// skipping non-plot files (READMEs, manifests, nested archives, binary attachments) as
+/// KiCad `GERBVIEW_FRAME::unarchiveFiles` (`gerbview/files.cpp:635`) does.
+/// Returns `Ok((layers, truncated_error))` when at least one plot layer loaded, or `Err`
+/// when the archive is unreadable, corrupt, or contains no recognized plot layers.
+fn load_gerber_zip_partial(
+    path: &Path,
+    max_layers: usize,
+) -> Result<(Vec<GerbLayer>, Option<String>), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let entries = read_zip_entries(&bytes)?;
+    let mut layers = Vec::new();
+    let mut truncated = None;
+    for (member_name, data) in entries {
+        let member_path = Path::new(&member_name);
+        let member_ext = member_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(member_ext.as_str(), "gbrjob" | "zip") {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        let Ok(mut layer) = parse_gerber_or_excellon(member_path, text) else {
+            continue;
+        };
+        if layers.len() >= max_layers {
+            truncated = Some(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            break;
+        }
+        layer.path = path.to_path_buf();
+        layers.push(layer);
+    }
+    if layers.is_empty() {
+        return Err(
+            truncated.unwrap_or_else(|| {
+                format!("No recognized Gerber or Excellon layers in {}", path.display())
+            }),
+        );
+    }
+    Ok((layers, truncated))
+}
+
+/// Loads one Gerber, Excellon drill, `.gbrjob`, or `.zip` archive file from disk.
 /// Returns an error if any file referenced by a `.gbrjob` is missing or unreadable.
 pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     let ext = path
@@ -1932,6 +2134,13 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if ext == "zip" {
+        let (layers, truncated) = load_gerber_zip_partial(path, MAX_GERBER_LAYERS)?;
+        if let Some(err) = truncated {
+            return Err(err);
+        }
+        return Ok(layers);
+    }
     if ext == "gbrjob" {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
@@ -1968,6 +2177,13 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"))
             {
                 return Err(format!("{rel}: nested .gbrjob is not a valid plot file"));
+            }
+            if child
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                return Err(format!("{rel}: nested .zip is not a valid plot file"));
             }
             if layers.len() >= MAX_GERBER_LAYERS {
                 return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
@@ -2008,11 +2224,12 @@ pub fn reload_gerber_layers(
     extra_paths: &[PathBuf],
     existing: &[GerbLayer],
 ) -> Result<Vec<GerbLayer>, String> {
-    let mut occ_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
-    let mut vis_map: BTreeMap<(PathBuf, usize), bool> = BTreeMap::new();
+    let mut occ_counts: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
+    let mut vis_map: BTreeMap<(PathBuf, String, usize), bool> = BTreeMap::new();
     for l in existing {
-        let occ = occ_counts.entry(l.path.clone()).or_insert(0);
-        vis_map.insert((l.path.clone(), *occ), l.visible);
+        let key = (l.path.clone(), l.name.clone());
+        let occ = occ_counts.entry(key).or_insert(0);
+        vis_map.insert((l.path.clone(), l.name.clone(), *occ), l.visible);
         *occ += 1;
     }
     let mut fresh = load_gerber_path(path)?;
@@ -2025,10 +2242,11 @@ pub fn reload_gerber_layers(
             return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
         }
     }
-    let mut replay_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut replay_counts: BTreeMap<(PathBuf, String), usize> = BTreeMap::new();
     for l in &mut fresh {
-        let occ = replay_counts.entry(l.path.clone()).or_insert(0);
-        if let Some(&vis) = vis_map.get(&(l.path.clone(), *occ)) {
+        let key = (l.path.clone(), l.name.clone());
+        let occ = replay_counts.entry(key).or_insert(0);
+        if let Some(&vis) = vis_map.get(&(l.path.clone(), l.name.clone(), *occ)) {
             l.visible = vis;
         }
         *occ += 1;
@@ -2744,6 +2962,10 @@ fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>),
             member_errors.push(format!("{rel}: nested .gbrjob is not a valid plot file"));
             continue;
         }
+        if child_ext == "zip" {
+            member_errors.push(format!("{rel}: nested .zip is not a valid plot file"));
+            continue;
+        }
         let text = match std::fs::read_to_string(&child) {
             Ok(t) => t,
             Err(e) => {
@@ -2806,6 +3028,35 @@ pub fn load_gerber_files_batch(
                         errors.push((raw, member_errors.join("; ")));
                     }
                     layers.extend(new_layers);
+                }
+                Err(why) => {
+                    errors.push((
+                        raw,
+                        if why.is_empty() { "could not be read".into() } else { why },
+                    ));
+                }
+            }
+            continue;
+        }
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if is_zip {
+            let remaining = MAX_GERBER_LAYERS.saturating_sub(layers.len());
+            if remaining == 0 {
+                errors.push((raw, format!("layer limit ({MAX_GERBER_LAYERS}) reached")));
+                continue;
+            }
+            match load_gerber_zip_partial(path, remaining) {
+                Ok((new_layers, truncated)) => {
+                    layers.extend(new_layers);
+                    active_paths.push(path.clone());
+                    if let Some(err) = truncated {
+                        errors.push((raw, err));
+                    } else {
+                        loaded.push(raw);
+                    }
                 }
                 Err(why) => {
                     errors.push((
@@ -4838,5 +5089,146 @@ M02*
         assert_eq!(j_loaded.len(), 1);
         assert_eq!(j_layers.len(), 1);
         assert!(!is_drill_layer(&j_layers[0]));
+    }
+
+    #[test]
+    fn zip_archives_load_stored_and_deflated_gerbers_and_drills_skip_junk_and_reload() {
+        use std::io::Write as _;
+
+        // Minimal ZIP writer supporting Stored (0) and Deflate (8) entries.
+        let build_zip = |entries: &[(&str, &[u8], u16)]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data, method) in entries {
+                let local_off = out.len() as u32;
+                let mut crc = flate2::Crc::new();
+                crc.update(data);
+                let crc_val = crc.sum();
+                let compressed = match method {
+                    0 => data.to_vec(),
+                    8 => {
+                        let mut enc = flate2::write::DeflateEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        enc.write_all(data).unwrap();
+                        enc.finish().unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                // Local file header
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&method.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc_val.to_le_bytes());
+                out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&compressed);
+
+                // Central directory header
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&crc_val.to_le_bytes());
+                cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&local_off.to_le_bytes());
+                cd.extend_from_slice(name.as_bytes());
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // EOCD
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("fab.zip");
+        let zip_bytes = build_zip(&[
+            ("gerbers/", b"", 0),
+            ("__MACOSX/._board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/README.txt", b"Send to fab house\n", 8),
+            ("gerbers/board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/board-PTH.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+        ]);
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let (mut layers, active, loaded, errors) = load_gerber_files_batch(&[zip_path.clone()]);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(loaded, vec![zip_path.display().to_string()]);
+        assert_eq!(active, vec![zip_path.clone()]);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].name, "board-F_Cu.gbr");
+        assert_eq!(layers[0].path, zip_path);
+        assert!(!is_drill_layer(&layers[0]));
+        assert_eq!(layers[1].name, "board-PTH.drl");
+        assert!(is_drill_layer(&layers[1]));
+
+        // Toggle visibility on the drill layer, update the zip with a new layer prepended, and reload (F5).
+        layers[1].visible = false;
+        let updated_zip = build_zip(&[
+            ("gerbers/board-B_Cu.gbr", SAMPLE_GERBER.as_bytes(), 8),
+            ("gerbers/board-F_Cu.gbr", SAMPLE_GERBER.as_bytes(), 0),
+            ("gerbers/board-PTH.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+        ]);
+        std::fs::write(&zip_path, &updated_zip).unwrap();
+        let reloaded = reload_gerber_layers(&zip_path, &[], &layers).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(reloaded[0].visible);
+        assert!(reloaded[1].visible);
+        assert!(!reloaded[2].visible);
+
+        // Corrupt and junk-only archives fail cleanly.
+        let bad_zip = tmp.path().join("corrupt.zip");
+        std::fs::write(&bad_zip, b"not a zip archive at all!").unwrap();
+        assert!(load_gerber_path(&bad_zip).is_err());
+
+        let junk_zip = tmp.path().join("junk.zip");
+        std::fs::write(&junk_zip, build_zip(&[("notes.txt", b"hello world\n", 8)])).unwrap();
+        assert!(load_gerber_path(&junk_zip).is_err());
+
+        // 128-layer cap: 127 loose files + 2-layer zip fills slot 128 and reports the cap error.
+        let single_gbr = tmp.path().join("single.gbr");
+        std::fs::write(&single_gbr, SAMPLE_GERBER).unwrap();
+        let two_zip = tmp.path().join("two.zip");
+        std::fs::write(
+            &two_zip,
+            build_zip(&[
+                ("a.gbr", SAMPLE_GERBER.as_bytes(), 0),
+                ("b.drl", SAMPLE_EXCELLON.as_bytes(), 8),
+            ]),
+        )
+        .unwrap();
+        let mut batch: Vec<PathBuf> = (0..127).map(|_| single_gbr.clone()).collect();
+        batch.push(two_zip.clone());
+        let (cap_layers, _, cap_loaded, cap_errors) = load_gerber_files_batch(&batch);
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(cap_loaded.len(), 127);
+        assert_eq!(cap_errors.len(), 1);
+        assert!(cap_errors[0].1.contains("layer limit"));
     }
 }
