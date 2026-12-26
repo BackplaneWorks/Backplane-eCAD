@@ -216,6 +216,8 @@ fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
 
 /// Expat's XML prolog error for a file that does not begin with `<`, or `.None` when left to KiCad.
 fn xml_prolog_error(d: [u8]) -> Option<(str, u64)> {
+    // Expat's UTF-16 auto-detection can trigger on tiny inputs containing NUL.
+    if d.len() < 4 { for b in d { if b == 0 { return .None } } }
     let (i, line): (u64, u64) = (0, 1)
     while i < d.len() {
         let c = d[i]
@@ -236,15 +238,17 @@ fn xml_prolog_error(d: [u8]) -> Option<(str, u64)> {
         }
         if i >= d.len() { return .Some(("syntax error", line)) }
         let k = d[i]
+        if k >= 0x80 { return .None }
         if k == ' ' || k == '\t' || k == '\r' || k == '\n' || k == '(' || k == ')' || k == ',' || k == '|' || k == '*' || k == '+' || k == '?' || k == '>' || k == '[' || k == ']' || k == '=' || k == '<' {
             return .Some(("syntax error", line))
         }
         return .Some(("not well-formed (invalid token)", line))
     }
     if c < 0x80 { return .Some(("not well-formed (invalid token)", line)) }
-    // Invalid UTF-8 lead or truncated sequence is always an invalid token in expat.
+    // Expat reports "partial character" when a valid UTF-8 lead lacks enough trailing bytes before EOF.
     let need: u64 = if c >= 0xc2 && c <= 0xdf { 2 } else if c >= 0xe0 && c <= 0xef { 3 } else if c >= 0xf0 && c <= 0xf4 { 4 } else { 0 }
-    if need == 0 || i + need > d.len() { return .Some(("not well-formed (invalid token)", line)) }
+    if need == 0 { return .Some(("not well-formed (invalid token)", line)) }
+    if i + need > d.len() { return .Some(("partial character", line)) }
     for j in 1..need { if (d[i + j] & 0xc0) != 0x80 { return .Some(("not well-formed (invalid token)", line)) } }
     .None
 }
@@ -617,4 +621,8 @@ test "a file that is no board is refused in KiCad's words" {
     assert xml_prolog_error(std.bytes.of_str("A!B!C!\n")) == .Some(("not well-formed (invalid token)", 1))
     assert xml_prolog_error(std.bytes.of_str("{\"a\": 1}")) == .Some(("not well-formed (invalid token)", 1))
     assert xml_prolog_error(std.bytes.of_str("<?xml version=\"1.0\"?>\n<a/>\n")) is .None
+    assert xml_prolog_error([0xe2, 0x82]) == .Some(("partial character", 1))
+    assert xml_prolog_error([0xc2]) == .Some(("partial character", 1))
+    assert xml_prolog_error([0xf0, 0x90, 0x80]) == .Some(("partial character", 1))
+    assert xml_prolog_error([0x00]) is .None && xml_prolog_error([65, 0xc3, 0xa9]) is .None
 }
