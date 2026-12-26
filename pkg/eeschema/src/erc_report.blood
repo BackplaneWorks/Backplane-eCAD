@@ -25,6 +25,14 @@ pub struct Row {
     pub lost: Option<str> = .None
 }
 
+/// The embed API chooses the sheet by item id. A stale exclusion may
+/// have lost its main item, leaving the auxiliary item first in the report.
+fn Violation.item_sheet(v: Violation, id: str) -> u64 {
+    let main = !v.items.is_empty() && v.items[0] == id
+    let sheet = if main { v.main_sheet } else { v.aux_sheet }
+    if sheet == NONE { v.sheet } else { sheet }
+}
+
 /// The first sheet that shows the same file.
 priv fn first_use(m: Model, sheet: u64) -> u64 {
     for i in 0..sheet { if m.sheets[i].screen == m.sheets[sheet].screen { return i } }

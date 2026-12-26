@@ -97,7 +97,7 @@ Programmatic read/write schematic engine with strict hierarchical discipline (**
 | `SchUpsertLocalLabel` | Create/update local net labels and hierarchical labels (rejects `global_label` unless explicitly overridden) |
 | `SchUpsertSymbol` | Place/update schematic symbols from library IDs with exact pin coordinates, unit selection, and BOM properties (`MPN`, `Value`, `Footprint`, `DNP`) |
 | `SchAnnotate` | Deterministic reference designator annotation across sheet hierarchy (`keep_existing`, `sheet_order`, `xy_order`) |
-| `SchRunErc` | In-process ERC returning structured diagnostics (`code`, `severity`, `message`, `sheet_path`, `uuids`, `at_nm`, `fix_hint`) |
+| `SchRunErc` | In-process ERC returning `code`, `severity`, `message`, human `sheet_path`, `sheet_uuid_path`, `uuids`, `at_nm`, `fix_hint` and `items`. Each item carries its own UUID path in `sheet_path`. Excluded findings include `comment` and, for a missing sheet, `unresolved_sheet_path`. The same fields appear in streamed changes. |
 | `SchExportNetlist` | In-process KiCad S-expr / SPICE netlist extraction (no subprocess) |
 | `SchRunSpiceSim` | Run schematic SPICE deck (`op`, `dc`, `ac`, `tran`) with bounded point-cap & min-max thinning (`sim-run`, `sim-thin-minmax`) |
 

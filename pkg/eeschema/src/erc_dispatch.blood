@@ -267,11 +267,14 @@ priv fn Row.sent(w: Row, m: Model, key: str) -> Sent {
     o.push(",\"message\":${std.json.encode(v.message)},\"excluded\":${w.excluded}")
     o.push(",\"sheet_path\":${std.json.encode(m.sheets[v.sheet].human_path)}")
     o.push(",\"sheet_uuid_path\":${std.json.encode(m.sheets[v.sheet].uuid_path)}")
+    if w.excluded { o.push(",\"comment\":${std.json.encode(w.comment)}") }
+    if w.lost is .Some(p) { if !p.is_empty() { o.push(",\"unresolved_sheet_path\":${std.json.encode(p)}") } }
     let ids = ""
     let items = ""
     for i in w.items {
         if !items.is_empty() { items.push(",") }
-        items.push("{\"uuid\":${if i.id.starts_with("~") { "null" } else { std.json.encode(i.id) }},\"text\":${std.json.encode(i.text)},\"at_nm\":[${i.at.x},${i.at.y}]}")
+        let path = m.sheets[v.item_sheet(i.id)].uuid_path
+        items.push("{\"sheet_path\":${std.json.encode(path)},\"uuid\":${if i.id.starts_with("~") { "null" } else { std.json.encode(i.id) }},\"text\":${std.json.encode(i.text)},\"at_nm\":[${i.at.x},${i.at.y}]}")
         if i.id.starts_with("~") { continue }
         if !ids.is_empty() { ids.push(",") }
         ids.push(std.json.encode(i.id))
@@ -378,4 +381,33 @@ priv fn format_dispatch_reply(name: str, v: std.json.Value, r: ErcRun) -> Option
     }
     o.push_str("}")
     .Some(o.to_str() ?? "")
+}
+
+test "ERC item paths follow ids and exclusion metadata changes the stream revision" {
+    let m = Model.new()
+    m.sheets.push(Sheet { uuid_path: "/root", human_path: "/", screen: 0, id: "root", depth: 1 })
+    m.sheets.push(Sheet { uuid_path: "/root/p", human_path: "/Power/", screen: 1, id: "p", depth: 2 })
+    let at = Point { x: 0, y: 0 }
+    let v = Violation { rule: Rule.PinTableError, message: "conflict", sheet: 0, at, items: ["a", "b"], main_sheet: 1, aux_sheet: 0 }
+    let a = Shown { id: "a", text: "A", at }
+    let b = Shown { id: "b", text: "B", at }
+    let w = Row { violation: v.clone(), given: v.clone(), severity: Severity.Error, excluded: false, comment: "", items: [a, b], key: "key" }
+    let first = w.sent(m, w.key)
+    assert first.text.contains(r#""sheet_path":"/root/p","uuid":"a""#)
+    assert first.text.contains(r#""sheet_path":"/root","uuid":"b""#)
+    assert !first.text.contains("comment") && !first.text.contains("unresolved_sheet_path")
+    w.violation.main_sheet = NONE
+    assert w.sent(m, w.key).text.contains(r#""sheet_path":"/root","uuid":"a""#)
+    w.violation.aux_sheet = 1
+    let _ = w.items.remove(0)?
+    w.excluded = true
+    w.comment = "reviewed"
+    let second = w.sent(m, w.key)
+    assert second.text.contains(r#""sheet_path":"/root/p","uuid":"b""#)
+    assert second.text.contains(r#""comment":"reviewed""#)
+    w.comment = "changed"
+    assert second.rev != w.sent(m, w.key).rev
+    w.items = []
+    w.lost = .Some("/gone")
+    assert w.sent(m, w.key).text.contains(r#""unresolved_sheet_path":"/gone""#)
 }
