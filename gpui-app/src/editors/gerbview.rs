@@ -2500,10 +2500,81 @@ impl Focusable for GerbView {
     }
 }
 
+/// Parses a `.gbrjob` manifest and loads its members individually without recursing into
+/// nested `.gbrjob` files (matching KiCad `job_file_reader.cpp:212–225` and `files.cpp:305–326`).
+/// Returns `Err` only when the manifest itself cannot be read or parsed; otherwise returns
+/// `Ok((loaded_layers, member_errors))` so callers can clear prior layers and keep valid members
+/// even when some members are missing or invalid.
+fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid .gbrjob JSON in {}: {e}", path.display()))?;
+    let Some(files) = val.get("FilesAttributes").and_then(|v| v.as_array()) else {
+        return Err(format!(
+            "Invalid .gbrjob in {}: missing FilesAttributes array",
+            path.display()
+        ));
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut layers = Vec::new();
+    let mut member_errors = Vec::new();
+    for (idx, entry) in files.iter().enumerate() {
+        let Some(rel) = entry
+            .get("Path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            member_errors.push(format!("FilesAttributes[{idx}] is missing a string Path"));
+            continue;
+        };
+        let child = dir.join(rel);
+        if !child.is_file() {
+            member_errors.push(format!("{rel}: no such file"));
+            continue;
+        }
+        let child_ext = child
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if child_ext == "gbrjob" {
+            member_errors.push(format!("{rel}: nested .gbrjob is not a valid plot file"));
+            continue;
+        }
+        let text = match std::fs::read_to_string(&child) {
+            Ok(t) => t,
+            Err(e) => {
+                member_errors.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let parsed = if child_ext == "drl" || child_ext == "xln" {
+            parse_excellon(child.clone(), &text)
+        } else {
+            parse_gerber(child.clone(), &text)
+        };
+        match parsed {
+            Ok(mut layer) => {
+                if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
+                    if layer.function.is_empty() {
+                        layer.function = func.to_owned();
+                        layer.color_rgb = layer_color_rgb(func, &layer.name);
+                    }
+                }
+                layers.push(layer);
+            }
+            Err(why) => member_errors.push(format!("{rel}: {why}")),
+        }
+    }
+    Ok((layers, member_errors))
+}
+
 /// Loads a batch of Gerber/drill/job files for `OpenGerbers`, matching KiCad 17.4
 /// `GERBVIEW_FRAME::EmbedOpenFiles` (`gerbview/files.cpp:826–879`, `job_file_reader.cpp:212–225`):
-/// each input is tried in order; a valid `.gbrjob` clears prior layers before adding its own
-/// (an invalid `.gbrjob` leaves prior layers intact).
+/// each input is tried in order; a syntactically valid `.gbrjob` clears prior layers and keeps
+/// every valid member even if another member fails (reporting the `.gbrjob` in `errors`), while
+/// an unreadable/invalid `.gbrjob` leaves prior layers intact.
 /// Returns `(layers, active_paths, loaded_inputs, errors)`.
 pub fn load_gerber_files_batch(
     files: &[PathBuf],
@@ -2518,16 +2589,39 @@ pub fn load_gerber_files_batch(
             errors.push((raw, "no such file".into()));
             continue;
         }
-        match load_gerber_path(path) {
-            Ok(new_layers) => {
-                let is_job = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
-                if is_job {
+        let is_job = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"));
+        if is_job {
+            match load_gerber_job_partial(path) {
+                Ok((new_layers, member_errors)) => {
                     layers.clear();
                     active_paths.clear();
+                    if member_errors.is_empty() {
+                        active_paths.push(path.clone());
+                        loaded.push(raw);
+                    } else {
+                        for l in &new_layers {
+                            if !active_paths.contains(&l.path) {
+                                active_paths.push(l.path.clone());
+                            }
+                        }
+                        errors.push((raw, member_errors.join("; ")));
+                    }
+                    layers.extend(new_layers);
                 }
+                Err(why) => {
+                    errors.push((
+                        raw,
+                        if why.is_empty() { "could not be read".into() } else { why },
+                    ));
+                }
+            }
+            continue;
+        }
+        match load_gerber_path(path) {
+            Ok(new_layers) => {
                 layers.extend(new_layers);
                 active_paths.push(path.clone());
                 loaded.push(raw);
@@ -4316,5 +4410,36 @@ M02*
         assert_eq!(errors3[0].0, bad_job.display().to_string());
         assert!(errors3[0].1.contains("Invalid .gbrjob"));
         assert_eq!(errors3[1], (missing.display().to_string(), "no such file".into()));
+
+        // Syntactically valid .gbrjob with one valid member and one missing member:
+        // clears a.gbr, keeps b.gbr in layers, reports a.gbr loaded and job failed.
+        let partial_job = tmp.path().join("partial.gbrjob");
+        std::fs::write(
+            &partial_job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"},{"Path":"missing.gbr","FileFunction":"Copper,L2,Bot"}]}"#,
+        )
+        .unwrap();
+        let (layers4, _, loaded4, errors4) =
+            load_gerber_files_batch(&[a.clone(), partial_job.clone()]);
+        assert_eq!(loaded4, vec![a.display().to_string()]);
+        assert_eq!(errors4.len(), 1);
+        assert_eq!(errors4[0].0, partial_job.display().to_string());
+        assert!(errors4[0].1.contains("missing.gbr"));
+        assert_eq!(layers4.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![b.clone()]);
+
+        // Nested .gbrjob member is rejected as an invalid plot file instead of recursing.
+        let nested_job = tmp.path().join("nested.gbrjob");
+        std::fs::write(
+            &nested_job,
+            r#"{"FilesAttributes":[{"Path":"b.gbr","FileFunction":"Copper,L1,Top"},{"Path":"board.gbrjob","FileFunction":"Other"}]}"#,
+        )
+        .unwrap();
+        let (layers5, _, loaded5, errors5) =
+            load_gerber_files_batch(&[a.clone(), nested_job.clone()]);
+        assert_eq!(loaded5, vec![a.display().to_string()]);
+        assert_eq!(errors5.len(), 1);
+        assert_eq!(errors5[0].0, nested_job.display().to_string());
+        assert!(errors5[0].1.contains("nested .gbrjob"));
+        assert_eq!(layers5.iter().map(|l| l.path.clone()).collect::<Vec<_>>(), vec![b]);
     }
 }
