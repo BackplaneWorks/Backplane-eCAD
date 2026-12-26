@@ -93,7 +93,7 @@ impl KicadBloodPane {
         let Some(turn) = crate::engine::try_idle_turn() else { return false };
         if !self.idle_here(cx)
             || self.other_panes().iter().any(|p| !p.update(cx, |p, cx| p.idle_here(cx)))
-            || self.group.guests().iter().any(|g| g.unsaved(cx))
+            || self.group.all_guests().iter().any(|g| g.unsaved(cx))
         {
             return false;
         }
@@ -308,6 +308,18 @@ impl KicadBloodPane {
                 this.drop_tab(at, window, cx);
             }
         });
+    }
+    pub(super) fn drop_tabs_of_mode(&mut self, mode: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
+        let indices: Vec<usize> = self
+            .tabs
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.mode == mode).then_some(i))
+            .collect();
+        for at in indices.into_iter().rev() {
+            self.drop_tab(at, window, cx);
+        }
     }
     fn drop_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         if at == self.tabs.at {

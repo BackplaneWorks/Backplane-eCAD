@@ -512,6 +512,12 @@ impl Group {
     pub fn parked_em_sims(&self) -> Vec<Entity<EmSim>> {
         self.parked_em_sims.borrow().clone()
     }
+    pub fn forget_guest_order(&self, id: EntityId) {
+        self.guest_order.borrow_mut().retain(|x| *x != id);
+    }
+    pub fn unpark_em_sim(&self, id: EntityId) {
+        self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != id);
+    }
     pub fn park_em_sim(&self, view: Entity<EmSim>) {
         self.remember_guest_order(view.entity_id());
         let mut parked = self.parked_em_sims.borrow_mut();
@@ -544,6 +550,21 @@ impl Group {
     }
     pub fn guests(&self) -> Vec<Rc<dyn Guest>> {
         self.leaves().into_iter().filter_map(|l| if let Leaf::Guest(g) = l { Some(g) } else { None }).collect()
+    }
+    /// Every open guest, including parked `GerbView` and `EmSim` entities (for save/unsaved/close checks).
+    pub fn all_guests(&self) -> Vec<Rc<dyn Guest>> {
+        let mut out = self.guests();
+        for g in self.parked_gerbviews.borrow().iter() {
+            if !out.iter().any(|x| x.id() == g.entity_id()) {
+                out.push(Rc::new(g.clone()));
+            }
+        }
+        for v in self.parked_em_sims.borrow().iter() {
+            if !out.iter().any(|x| x.id() == v.entity_id()) {
+                out.push(Rc::new(v.clone()));
+            }
+        }
+        out
     }
     /// Puts a pane beside or below another, or at the far side of all.
     pub fn put(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, cx: &mut App) {

@@ -1495,7 +1495,7 @@ impl KicadBloodPane {
         for pane in self.other_panes() {
             all.extend(pane.update(cx, |p, cx| p.unsaved_here(cx)));
         }
-        all.extend(self.group.guests().iter().filter(|g| g.unsaved(cx)).map(|g| g.path(cx)));
+        all.extend(self.group.all_guests().iter().filter(|g| g.unsaved(cx)).map(|g| g.path(cx)));
         let mut seen = HashSet::new();
         all.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
         all
@@ -1505,7 +1505,7 @@ impl KicadBloodPane {
         for pane in self.other_panes() {
             pane.update(cx, |p, cx| p.save_here(cx))?;
         }
-        self.group.guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
+        self.group.all_guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
     }
     fn unsaved_sheets(&mut self) -> Vec<PathBuf> {
         self
@@ -4777,6 +4777,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.hide") {
             return self.route_hide(request, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.close") {
+            return self.route_close(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "items.select") {
             return self.route_select(request, window, cx);

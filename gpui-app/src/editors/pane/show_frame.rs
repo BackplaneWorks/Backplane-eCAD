@@ -427,6 +427,289 @@ impl KicadBloodPane {
         request.reply_ok(json!({"status": 0}));
     }
 
+    fn close_local(
+        &mut self,
+        kind: u64,
+        mode_code: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Vec<Frame>, Refused>> {
+        let mode = page(kind)?;
+        if kind == 8 {
+            if !self.spice_sim.is_open && self.spice_sim_hidden.is_none() {
+                return None;
+            }
+            self.spice_sim.is_open = false;
+            self.spice_sim_hidden = None;
+            cx.notify();
+            return Some(Ok(vec![]));
+        }
+        if mode == EditorMode::Viewer3D {
+            let open = self.sheets.get(&EditorMode::Pcb).is_some_and(|b| {
+                self.mode() == EditorMode::Viewer3D
+                    || self.viewer_3d_opened.as_deref() == Some(b.doc.path())
+                    || self.viewer.is_some()
+            });
+            if !open {
+                return None;
+            }
+            self.viewer = None;
+            self.viewer_3d_opened = None;
+            self.drop_tabs_of_mode(EditorMode::Viewer3D, window, cx);
+            if self.mode() == EditorMode::Viewer3D {
+                let target = if self.sheets.contains_key(&EditorMode::Pcb) {
+                    EditorMode::Pcb
+                } else {
+                    EditorMode::Project
+                };
+                self.enter(target, cx);
+            }
+            cx.notify();
+            return Some(Ok(vec![]));
+        }
+        let open = match mode {
+            EditorMode::Pcb | EditorMode::Schematic => self.sheets.contains_key(&mode),
+            EditorMode::Symbol | EditorMode::Footprint => self.libraries.contains_key(&mode),
+            _ => false,
+        };
+        if !open {
+            return None;
+        }
+        if self.at_work(mode) {
+            return Some(Err((3, "KiCad did not close (a save failed or a frame is busy)".into())));
+        }
+        let frame = self
+            .frames(cx)
+            .into_iter()
+            .find(|f| u64::from(f.kind) == kind)
+            .unwrap_or_else(|| blank(kind));
+        if frame.modified {
+            if mode_code == 0 {
+                return Some(Err((3, format!("unsaved changes in '{}'", frame.title))));
+            }
+            if mode_code == 1 {
+                let saved = match mode {
+                    EditorMode::Pcb => self
+                        .sheets
+                        .get_mut(&EditorMode::Pcb)
+                        .map_or(Ok(()), |s| s.doc.save_changed()),
+                    EditorMode::Schematic => self
+                        .make_sheets()
+                        .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc))),
+                    EditorMode::Symbol | EditorMode::Footprint => self
+                        .libraries
+                        .get(&mode)
+                        .cloned()
+                        .map_or(Ok(()), |l| l.update(cx, |l, cx| l.save_unasked(cx))),
+                    _ => Ok(()),
+                };
+                if let Err(why) = saved {
+                    return Some(Err((
+                        3,
+                        format!("KiCad did not close (a save failed or a frame is busy): {why}"),
+                    )));
+                }
+            }
+        }
+        self.drop_tabs_of_mode(mode, window, cx);
+        if mode == EditorMode::Schematic {
+            self.spice_sim.is_open = false;
+            self.spice_sim_hidden = None;
+            for (_, mut s) in self.parked_schematics.drain() {
+                s.doc.withdraw();
+                cx.background_executor().spawn(async move { drop(s.doc) }).detach();
+            }
+        }
+        if let Some(mut sheet) = self.sheets.remove(&mode) {
+            sheet.doc.withdraw();
+            cx.background_executor().spawn(async move { drop(sheet.doc) }).detach();
+            if mode == EditorMode::Pcb {
+                self.viewer = None;
+                self.viewer_3d_opened = None;
+            }
+        }
+        self.libraries.remove(&mode);
+        if self.mode() == mode {
+            self.enter(EditorMode::Project, cx);
+        }
+        cx.notify();
+        Some(Ok(if frame.modified { vec![frame] } else { vec![] }))
+    }
+
+    fn collect_modified_frames(&mut self, cx: &App) -> Vec<Frame> {
+        let mut out: Vec<Frame> = self.frames(cx).into_iter().filter(|f| f.modified).collect();
+        for lib in &self.parked_libraries {
+            let l = lib.read(cx);
+            if l.dirty() {
+                let doc = l.doc.path.display().to_string();
+                if !out.iter().any(|f| f.document == doc) {
+                    let kind = if l.doc.symbols { 3 } else { 4 };
+                    let editor = if l.doc.symbols { "Symbol Editor" } else { "Footprint Editor" };
+                    let stem = l.doc.path.file_stem().unwrap_or_default().to_string_lossy();
+                    out.push(Frame {
+                        kind,
+                        document: doc,
+                        title: format!("*{stem} — {editor}"),
+                        modified: true,
+                        shown: false,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn route_close(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let mode_code = params["mode"].as_u64().unwrap_or(0);
+        let kind = params["kind"].as_u64().unwrap_or(0);
+        let window_id = params["window"].as_u64().unwrap_or(0);
+        if window_id != 0 {
+            return refuse(request, (3, "no such frame".into()));
+        }
+        if kind == 0 {
+            // Close everything and exit after replying.
+            let mut modified = self.collect_modified_frames(cx);
+            let mut busy = self.at_work(EditorMode::Pcb) || self.at_work(EditorMode::Schematic);
+            for peer in self.other_panes() {
+                let (peer_mod, peer_busy) = peer.update(cx, |p, cx| {
+                    (
+                        p.collect_modified_frames(cx),
+                        p.at_work(EditorMode::Pcb) || p.at_work(EditorMode::Schematic),
+                    )
+                });
+                modified.extend(peer_mod);
+                busy |= peer_busy;
+            }
+            for (em, shown) in self.group.em_sims() {
+                if em.read(cx).unsaved() {
+                    modified.push(Frame {
+                        kind: 9,
+                        document: em.read(cx).path().display().to_string(),
+                        title: "EM Simulator".into(),
+                        modified: true,
+                        shown,
+                        ..Default::default()
+                    });
+                }
+            }
+            if mode_code == 0 && !modified.is_empty() {
+                let list = modified
+                    .iter()
+                    .map(|f| format!("'{}'", f.title))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return refuse(request, (3, format!("unsaved changes in {list}")));
+            }
+            if busy {
+                return refuse(
+                    request,
+                    (3, "KiCad did not close (a save failed or a frame is busy)".into()),
+                );
+            }
+            if mode_code == 1 && !modified.is_empty()
+                && let Err(why) = self.save_all(cx)
+            {
+                return refuse(
+                    request,
+                    (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
+                );
+            }
+            for (em, _) in self.group.em_sims() {
+                em.read(cx).stop();
+            }
+            request.reply_ok(json!({"status": 0, "modified": modified, "exiting": true}));
+            window.defer(cx, |_, cx| cx.quit());
+            return;
+        }
+        if kind == 7 {
+            let Some((view, shown)) = self.group.gerbview() else {
+                return refuse(request, (3, "no such frame".into()));
+            };
+            let id = view.entity_id();
+            self.group.unpark_gerbview(id);
+            if shown {
+                self.group.take(id, cx);
+            }
+            self.group.forget_guest_order(id);
+            self.sync_all_frames(cx);
+            return request.reply_ok(json!({"status": 0, "modified": [], "exiting": false}));
+        }
+        if kind == 9 {
+            let Some((em, shown)) = self.group.em_sims().into_iter().next() else {
+                return refuse(request, (3, "no such frame".into()));
+            };
+            let unsaved = em.read(cx).unsaved();
+            let frame = Frame {
+                kind: 9,
+                document: em.read(cx).path().display().to_string(),
+                title: "EM Simulator".into(),
+                modified: unsaved,
+                shown,
+                ..Default::default()
+            };
+            if unsaved {
+                if mode_code == 0 {
+                    return refuse(request, (3, format!("unsaved changes in '{}'", frame.title)));
+                }
+                if mode_code == 1
+                    && let Err(why) = em.update(cx, |v, _| v.save())
+                {
+                    return refuse(
+                        request,
+                        (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
+                    );
+                }
+            }
+            em.read(cx).stop();
+            let id = em.entity_id();
+            self.group.unpark_em_sim(id);
+            if shown {
+                self.group.take(id, cx);
+            }
+            self.group.forget_guest_order(id);
+            self.sync_all_frames(cx);
+            let modified = if unsaved { vec![frame] } else { vec![] };
+            return request.reply_ok(json!({"status": 0, "modified": modified, "exiting": false}));
+        }
+        if page(kind).is_none() {
+            return refuse(request, (3, "no such frame".into()));
+        }
+        // Close the first matching registration in `GetFrames` order.
+        let mut outcome: Option<Result<Vec<Frame>, Refused>> = None;
+        if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
+            if self.events.pane_id() == first_pane {
+                outcome = self.close_local(kind, mode_code, window, cx);
+            } else if let Some(peer) = self
+                .other_panes()
+                .into_iter()
+                .find(|p| p.read(cx).events.pane_id() == first_pane)
+            {
+                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, window, cx));
+            }
+        }
+        if outcome.is_none() {
+            outcome = self.close_local(kind, mode_code, window, cx);
+        }
+        if outcome.is_none() {
+            for peer in self.other_panes() {
+                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, window, cx)) {
+                    outcome = Some(res);
+                    break;
+                }
+            }
+        }
+        match outcome {
+            None => refuse(request, (3, "no such frame".into())),
+            Some(Err(err)) => refuse(request, err),
+            Some(Ok(modified)) => {
+                self.sync_all_frames(cx);
+                request.reply_ok(json!({"status": 0, "modified": modified, "exiting": false}));
+            }
+        }
+    }
+
     pub(super) fn route_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let words = |key: &str| params[key].as_str().unwrap_or_default().to_owned();

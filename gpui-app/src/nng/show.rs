@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub(super) const SHOW: &str = "kiapi.backplane.embed.ShowFrame";
 pub(super) const HIDE: &str = "kiapi.backplane.embed.HideFrame";
+pub(super) const CLOSE: &str = "kiapi.backplane.embed.Close";
 pub(super) const SELECT: &str = "kiapi.backplane.embed.SelectItems";
 
 fn words(data: &[u8]) -> Option<String> {
@@ -49,6 +50,17 @@ fn hide(raw: &[u8]) -> Option<Value> {
         _ => {}
     })?;
     Some(json!({"kind": kind, "window": window}))
+}
+
+fn close_req(raw: &[u8]) -> Option<Value> {
+    let (mut mode, mut kind, mut window) = (0, 0, 0);
+    plan::fields(raw, |key, value, _| match key {
+        8 => mode = value,
+        16 => kind = value,
+        24 => window = value,
+        _ => {}
+    })?;
+    Some(json!({"mode": mode, "kind": kind, "window": window}))
 }
 
 fn select(raw: &[u8]) -> Option<Value> {
@@ -97,24 +109,52 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
     let req_kind = kind(request);
     let showing = req_kind == Some(SHOW);
     let hiding = req_kind == Some(HIDE);
-    let Some(params) = (if showing { show(raw) } else if hiding { hide(raw) } else { select(raw) }) else {
+    let closing = req_kind == Some(CLOSE);
+    let Some(params) = (if showing {
+        show(raw)
+    } else if hiding {
+        hide(raw)
+    } else if closing {
+        close_req(raw)
+    } else {
+        select(raw)
+    }) else {
         return action::refusal(
             &probe,
             3,
-            if showing { "Malformed ShowFrame" } else if hiding { "Malformed HideFrame" } else { "Malformed SelectItems" },
+            if showing {
+                "Malformed ShowFrame"
+            } else if hiding {
+                "Malformed HideFrame"
+            } else if closing {
+                "Malformed Close"
+            } else {
+                "Malformed SelectItems"
+            },
         );
     };
     if showing && !matches!(params["kind"].as_u64(), Some(1..=5 | 7 | 8)) {
         return action::refusal(&probe, 3, "ShowFrame needs one of FK_PCB, FK_SCH, FK_SYMBOL_EDITOR, FK_FOOTPRINT_EDITOR, FK_PCB_3D, FK_GERBVIEW, FK_SIMULATOR or FK_EM_SIMULATOR");
     }
-    if hiding && params["window"].as_u64().unwrap_or(0) != 0 {
+    if (hiding || closing) && params["window"].as_u64().unwrap_or(0) != 0 {
         return action::refusal(&probe, 3, "no such frame");
     }
-    if !showing && !hiding && !matches!(params["kind"].as_u64(), Some(1 | 2)) {
+    if closing && params["mode"].as_u64().unwrap_or(99) > 2 {
+        return action::refusal(&probe, 3, "Unknown CloseMode");
+    }
+    if !showing && !hiding && !closing && !matches!(params["kind"].as_u64(), Some(1 | 2)) {
         return action::refusal(&probe, 5, "SelectItems is for FK_PCB and FK_SCH");
     }
     // The file of an editor that was not open yet may be large.
-    let cmd = if showing { "frame.show" } else if hiding { "frame.hide" } else { "items.select" };
+    let cmd = if showing {
+        "frame.show"
+    } else if hiding {
+        "frame.hide"
+    } else if closing {
+        "frame.close"
+    } else {
+        "items.select"
+    };
     let answer = match client.call_with(IpcCommand::Raw { cmd: cmd.into(), params }, IpcContext::default(), Duration::from_secs(65)) {
         Ok(answer) => answer,
         Err(why) => return action::refusal(&probe, 9, &why),
@@ -134,6 +174,18 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
             // All frames from Teller, preserving fields 14–16 (canvas_input_ago_ms, tool_busy, tool_name).
             _ = plan::fields(&client.events().frames(), |key, _, data| if key == 10 { body.extend(field(1, data)) });
             plan::response(&probe, "kiapi.backplane.embed.HideFrameResponse", &body)
+        }
+        Some(0) if closing => {
+            let mut body = Vec::new();
+            if let Some(list) = answer["modified"].as_array() {
+                for item in list {
+                    if let Ok(frame) = serde_json::from_value::<events::Frame>(item.clone()) {
+                        body.extend(field(1, &frame.encode()));
+                    }
+                }
+            }
+            body.extend(events::count(2, (answer["exiting"] == true).into()));
+            plan::response(&probe, "kiapi.backplane.embed.CloseResponse", &body)
         }
         Some(0) => {
             let lost = listed(&answer, "ids_not_found").flat_map(|id| field(4, &field(1, id.as_bytes())));
@@ -194,6 +246,9 @@ mod tests {
             (SHOW, &[8], 3),
             (HIDE, &[8], 3),
             (HIDE, &[8, 7, 16, 42], 3),
+            (CLOSE, &[8], 3),
+            (CLOSE, &[8, 9], 3),
+            (CLOSE, &[8, 0, 16, 1, 24, 99], 3),
             (SELECT, &[8, 3], 5),
             (SELECT, &[8], 3),
         ] {
@@ -222,6 +277,20 @@ mod tests {
             plan::fields(&hide_frames[0], |key, value, _| if key == (14 << 3) { idle = Some(value); }).unwrap();
             assert_eq!(idle, Some(u64::MAX));
             assert_eq!(status(&serve(&ask(HIDE, &[8, 0]), probe.clone(), &client)), 3);
+            let reply = serve(&ask(CLOSE, &[8, 2, 16, 0]), probe.clone(), &client);
+            let any = part(&reply, 3).unwrap();
+            assert!(part(any, 1).unwrap().ends_with(b"embed.CloseResponse"));
+            let close_body = part(any, 2).unwrap();
+            let mut modified_frames = Vec::new();
+            let mut exiting = 0;
+            plan::fields(close_body, |key, value, data| match key {
+                10 => modified_frames.push(data.to_vec()),
+                16 => exiting = value,
+                _ => {}
+            }).unwrap();
+            assert_eq!(modified_frames.len(), 1);
+            assert_eq!(exiting, 1);
+            assert_eq!(status(&serve(&ask(CLOSE, &[8, 0, 16, 1]), probe.clone(), &client)), 3);
             let reply = serve(&ask(SELECT, &[8, 2]), probe.clone(), &client);
             let any = part(&reply, 3).unwrap();
             assert!(part(any, 1).unwrap().ends_with(b"embed.SelectItemsResponse"));
@@ -233,6 +302,8 @@ mod tests {
             ("frame.show", json!({"status": 7, "error": "busy"})),
             ("frame.hide", json!({"status": 0})),
             ("frame.hide", json!({"status": 3, "error": "no such frame"})),
+            ("frame.close", json!({"status": 0, "modified": [untouched_pcb], "exiting": true})),
+            ("frame.close", json!({"status": 3, "error": "unsaved changes in 'a — PCB Editor'"})),
             ("items.select", json!({"status": 0, "kind": 2, "found": {"references": ["R1"], "pins": ["U1.2"]}, "not_found": {"nets": ["X"]}, "ids_not_found": ["id"]})),
         ] {
             rx.recv_timeout(Duration::from_secs(3)).unwrap();
