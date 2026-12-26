@@ -45,6 +45,7 @@ python3 "$ROOT/test/parity/compare_parity.py" "$BIN"
 echo "==> Exporting files that are no board or schematic..."
 BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/unreadable_exports.py" "$BIN" "$ROOT/test/parity/pcb_shapes/escapes/escapes.kicad_pcb"
 BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/unreadable_files.py" "$BIN"
+BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/missing_fonts.py" "$BIN"
 
 echo "==> Comparing file format upgrades with kicad-cli..."
 BP_TMP="$BP_TMP" python3 "$ROOT/test/parity/upgrade_diff.py" "$BIN"
