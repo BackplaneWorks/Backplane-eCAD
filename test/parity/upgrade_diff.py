@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """pcb/sch upgrade against kicad-cli: same exit status, output and file, and
-no change at all when KiCad's writer is needed but not available."""
+no change at all when KiCad's writer is needed but not available, or when
+KiCad would lose data and --allow-data-loss is not given."""
 import concurrent.futures, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -29,6 +30,9 @@ def version(path):
 
 def cases():
     out = [WORK / f"{r}.kicad_{k}" for r in REAL for k in ("pcb", "sch")]
+    for f in out:
+        if not f.exists(): print(f"not here, left out: {f}")
+    out = [f for f in out if f.exists()]
     # One file of every format version KiCad keeps for its own tests.
     for kind in ("pcb", "sch"):
         seen = {}
@@ -46,14 +50,14 @@ def cases():
     return [f for f in dict.fromkeys(out) if f != PRESERVED]
 
 
-def run(cli, src, folder, env):
+def run(cli, src, folder, env, flags=()):
     folder.mkdir()
     f = folder / src.name
     shutil.copy(src, f)
     kind = src.suffix[-3:]
     # Places in a schematic name the project beside it: have one every other time.
     if kind == "sch" and int(re.match(r"\d+", folder.name)[0]) % 2: f.with_suffix(".kicad_pro").write_text("{}\n")
-    r = subprocess.run([cli, kind, "upgrade", src.name], cwd=folder, env=env, capture_output=True, text=True)
+    r = subprocess.run([cli, kind, "upgrade", *flags, src.name], cwd=folder, env=env, capture_output=True, text=True)
     # KiCad gives items without a UUID a random one and sorts by it, so two of
     # its own runs differ in those UUIDs and in line order.
     text = re.sub(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", b"UUID", f.read_bytes()).split(b"\n")
@@ -62,12 +66,37 @@ def run(cli, src, folder, env):
     return r.returncode, r.stdout, err, text, f.read_bytes()
 
 
+LOSS = "--allow-data-loss"
+
+
+def check_loss(src, folder, env, want, linked, alone):
+    """Where KiCad loses data ours refuses, also with KiCad at hand and with --force. With the option it does as KiCad does."""
+    was, kind = src.read_bytes(), src.suffix[-3:]
+    bad = [f"changed or not refused {n}" for n, r in (("with KiCad", linked), ("alone", alone)) if r[0] != 2 or r[4] != was or r[1]]
+    if linked[2] != alone[2]: bad.append("other words with KiCad")
+    folder.mkdir()
+    # Something in KiCad's place that leaves a mark when it is called.
+    fake = folder / "fake"
+    fake.write_text(f"#!/bin/sh\ntouch {folder}/called\n"); fake.chmod(0o755)
+    f = folder / src.name
+    for flags in (["--force", f.name], [f.name, "--force"], [f.name]):
+        shutil.copy(src, f)
+        r = subprocess.run([BIN, kind, "upgrade", *flags], cwd=folder, env=env | {"BLOOD_KICAD_BRIDGE": str(fake)}, capture_output=True)
+        if r.returncode != 2 or f.read_bytes() != was or (folder / "called").exists(): bad.append(f"not refused: {flags}")
+    f.unlink()
+    lossy = run(BIN, src, folder / folder.name, env | {"BLOOD_KICAD_NO_BRIDGE": "1"}, [LOSS])
+    if lossy[:2] != want[:2] or lossy[3] != want[3]: bad.append(f"{LOSS} gives another result: {lossy[0]}")
+    if "as in KiCad" not in lossy[2]: bad.append("losses not named")
+    return src, True, bad, lossy[4] != was
+
+
 def check(args):
     i, src, tmp = args
     base = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_KICAD")}
     want = run(ORACLE, src, tmp / f"{i}o", base)
     linked = run(BIN, src, tmp / f"{i}b", base | {"BLOOD_KICAD_BRIDGE": ORACLE})
     alone = run(BIN, src, tmp / f"{i}n", base | {"BLOOD_KICAD_NO_BRIDGE": "1"})
+    if LOSS in alone[2]: return check_loss(src, tmp / f"{i}l", base, want, linked, alone)
     bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
@@ -96,6 +125,8 @@ def check_force(args):
     said = [subprocess.run([cli, kind, "upgrade", *flags], env=env, capture_output=True, text=True)
             for cli, flags in ((ORACLE, ["--force", out[0]]), (BIN, ["--force", out[1]] if i % 2 else [out[1], "--force"]))]
     after = [f.read_bytes() for f in out]
+    # Left to KiCad, as in check().
+    if said[1].returncode == 2 and after[1] == before and src not in TARGETS and LOSS not in said[1].stderr: return src, False, [], False
     # KiCad changes a few of its own files every time.
     steady = after[0] == before
     bad = [] if (said[0].returncode, said[0].stdout) == (said[1].returncode, said[1].stdout) else [f"--force: {said[1].stderr.strip()}"]
@@ -138,7 +169,7 @@ def main():
     for src, _, why, _ in bad: print(f"FAIL {src}: {', '.join(why)}")
     native = sum(r[1] for r in results)
     migrated = sum(r[3] for r in results)
-    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge), {sum(not r[2] for r in forced)}/{len(forced)} with --force")
+    print(f"upgrade: {len(results) - len(bad)}/{len(results)} match kicad-cli ({native} natively including {migrated} migrations, {len(results) - native} through the bridge), {sum(not r[2] for r in forced)}/{len(forced)} with --force ({sum(not r[1] for r in forced)} left to KiCad)")
     sys.exit(bool(bad) or any(r[2] for r in forced) or migrated < 15)
 
 

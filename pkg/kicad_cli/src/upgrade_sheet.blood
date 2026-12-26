@@ -114,7 +114,7 @@ priv fn sheet_defaults(parent: str, t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree
 
 /// What the items of a file need to know about it. `sorts` is how often KiCad has sorted the shapes of a symbol it only just
 /// made before it writes them, 0 where that is not known.
-struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0 }
+struct Sheet { root: str, project: str, wide_bold: bool, tilde_empty: bool, bom_turned: bool, dashed: bool, rename: bool, mend_arcs: bool, old_bars: bool, pins_alike: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false }
 
 /// Whether a library symbol has more than one unit.
 priv fn many_units(t: kicad_sexpr.Tree) -> bool {
@@ -238,7 +238,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "project" && words.len() == 2 && on.rename && !on.fresh {
         for c in children { if c.head() == "path" && (kicad_sexpr.unquote(c.parts()[1].raw()) == "/${on.root}" || kicad_sexpr.unquote(c.parts()[1].raw()).starts_with("/${on.root}/")) { words[1] = kicad_sexpr.quoted(on.project) } }
     }
-    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.sorts)? }
+    if parent == "part" && head == "symbol" { children = drawings(children, on.mend_arcs, on.fresh, on.sorts, on.lossy)? }
     if parent == "lib_symbols" { children = every_unit(children, kicad_sexpr.unquote(words[1].raw())) }
     if parent == "lib_symbols" || (head == "symbol" && parent != "part") { children = every_field(children, t, parent == "lib_symbols", on.fresh)? }
     if head == "polyline" && parent == "kicad_sch" && on.dashed {
@@ -357,7 +357,7 @@ priv fn drawing_key(t: kicad_sexpr.Tree) -> str fails { NoUpgrade } {
 priv fn step_key(x: i64, y: i64) -> str { "${wide((x + 1000000000000).to_u64(), 14)}${wide((y + 1000000000000).to_u64(), 14)}" }
 
 /// The drawings of one unit in KiCad's order: shapes, texts, then pins by number. `sorts`: see `Sheet`.
-priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 = 0) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
+priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 = 0, lossy: bool = false) -> Vec<kicad_sexpr.Tree> fails { NoUpgrade } {
     let keys: Vec<str> = []
     let made: Vec<kicad_sexpr.Tree> = []
     let own = ""
@@ -374,7 +374,7 @@ priv fn drawings(items: [kicad_sexpr.Tree], mend: bool, fresh: bool, sorts: u64 
             }
             key = "3${if x.find("custom_property") is .None { "0" } else { "1" }}${natural(number)} ${pin_rest(x)}"
         } else if is_list(x, "text") {
-            if x.find("hide") is .Some(_) && x.parts()[1].raw() == "private" { fail NoUpgrade { what: "a private hidden text in a library symbol" } }
+            if !lossy && x.find("hide") is .Some(_) && x.parts()[1].raw() == "private" { fail NoUpgrade { what: "a private hidden text in a library symbol" } }
             // Texts in one place go by their words, capital or not, and then by how wide and tall they are.
             let size = ("0", "0")
             if x.find("effects") is .Some(e) { if e.find("font") is .Some(f) { if f.find("size") is .Some(z) { size = (z.arg(1), z.arg(0)) } } }
@@ -795,10 +795,8 @@ test "unknown sheet tokens differ from unsupported records and future formats" {
     assert !unknown_sheet_record("(kicad_sch (version 20260629) (net_chain A (from U1 1) (to U2 1)) (ellipse) (ellipse_arc) (directive_label) (bus_alias A))")
 }
 
-/// The schematic `src`, which lies at `path`, in KiCad's newest format.
-pub fn upgrade_schematic_at(path: str, src: str) -> str needs { std.sys.Fs } fails { NoUpgrade } {
-    let stem = path[0..path.len() - 10]
-    let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
+/// The bus aliases that the projects beside the schematic at `path` hold, and whether these have a table of them.
+priv fn aliases_beside(path: str, src: str) -> (Map<str, Vec<str>>, bool) needs { std.sys.Fs } {
     let aliases: Map<str, Vec<str>> = Map.new()
     let (tables, silent) = (false, false)
     let folder = kicad_cli.paths.parent(path)
@@ -811,7 +809,21 @@ pub fn upgrade_schematic_at(path: str, src: str) -> str needs { std.sys.Fs } fai
             for name in s.bus_aliases.keys() { aliases.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
         }
     }
-    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", tables && !silent)?
+    (move aliases, tables && !silent)
+}
+
+/// What the schematic `src`, which lies at `path`, loses in KiCad's upgrade.
+pub fn sheet_losses_at(path: str, src: str) -> Vec<str> needs { std.sys.Fs } {
+    let (aliases, table) = aliases_beside(path, src)
+    sheet_losses(src, aliases, table)
+}
+
+/// The schematic `src`, which lies at `path`, in KiCad's newest format. With `lossy` what KiCad loses is lost.
+pub fn upgrade_schematic_at(path: str, src: str, lossy: bool = false) -> str needs { std.sys.Fs } fails { NoUpgrade } {
+    let stem = path[0..path.len() - 10]
+    let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
+    let (aliases, table) = aliases_beside(path, src)
+    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", table, lossy)?
 }
 
 /// A bus alias with its overbars as they are written now.
@@ -837,12 +849,12 @@ priv fn alias_recorded(t: kicad_sexpr.Tree, aliases: Map<str, Vec<str>>) -> bool
 /// Without `rename` the places of symbols and sheets keep the project names they have,
 /// and variants that change nothing stay and the lists of the root sheet are dropped, as `sch downgrade` does.
 /// `seed` is given for a sheet that was only just made; the ids it lacks come from it.
-pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "", table: bool = false) -> str fails { NoUpgrade } {
+pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "", table: bool = false, lossy: bool = false) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "schematic format $version" } }
-    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN, fresh: !seed.is_empty(), sorts: if seed.is_empty() { 0 } else { 3 } }
+    let on = Sheet { root: kicad_sexpr.unquote(whole.value("uuid", 0)), project: project.clone(), wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: version < VARIANT_BOM_RIGHT, dashed: version < LINES_PLAIN, rename: rename, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: version < PIN_IDS_OWN, fresh: !seed.is_empty(), sorts: if seed.is_empty() { 0 } else { 3 }, lossy: lossy }
     let keyed: Map<str, u64> = Map.new()
     let rows: Vec<kicad_sexpr.Tree> = [node("version", SCHEMATIC_FORMAT), kicad_sexpr.strings("generator", ["eeschema"]), kicad_sexpr.strings("generator_version", ["10.99"])]
     for x in whole.parts() {
@@ -851,14 +863,22 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
             "version" | "generator" | "generator_version" => {}
             "host" | "page" => {}
             // Standalone upgrade loses even chains with both terminals.
-            "net_chain" => fail NoUpgrade { what: "a net chain which KiCad would lose" },
-            "bus_alias" => if !table && !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
+            "net_chain" => if !lossy { fail NoUpgrade { what: "a net chain which KiCad would lose" } },
+            "bus_alias" => if !lossy && !table && !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
             "sheet_instances" => {
-                if rename { for p in x.parts() { if is_list(p, "path") && kicad_sexpr.unquote(p.parts()[1].raw()) != "/" && (kicad_sexpr.unquote(p.parts()[1].raw()) != "/${on.root}" || p.value("page", 0) != "1") { fail NoUpgrade { what: "page numbers that KiCad would lose" } } } }
-                if version >= PAGES_READ { rows.push(sheet_item(x, "kicad_sch", on)?) }
+                if rename && !lossy { for p in x.parts() { if is_list(p, "path") && page_lost(p, on.root) { fail NoUpgrade { what: "page numbers that KiCad would lose" } } } }
+                if version >= PAGES_READ {
+                    let pages = sheet_item(x, "kicad_sch", on)?
+                    if !rename { rows.push(move pages) } else {
+                        // KiCad keeps the page of the whole project alone.
+                        let kept: Vec<kicad_sexpr.Tree> = []
+                        for p in pages.parts() { if !is_list(p, "path") || kicad_sexpr.unquote(p.parts()[1].raw()) == "/" { kept.push(p.clone()) } }
+                        if kept.len() > 1 { rows.push(.List(move kept)) }
+                    }
+                }
             }
-            "symbol_instances" => if rename && !references_known(x, whole) { fail NoUpgrade { what: "a list of references that KiCad would lose" } },
-            "embedded_files" => if rename && seed.is_empty() { fail NoUpgrade { what: "embedded files, which KiCad would lose" } } else { rows.push(x.clone()) },
+            "symbol_instances" => if rename && !lossy && !unknown_references(x, whole).is_empty() { fail NoUpgrade { what: "a list of references that KiCad would lose" } },
+            "embedded_files" => if rename && seed.is_empty() { if !files_whole(x) { fail NoUpgrade { what: "a damaged embedded file" } }; if !lossy { fail NoUpgrade { what: "embedded files, which KiCad would lose" } } } else { rows.push(x.clone()) },
             "embedded_fonts" => if x.arg(0) == "yes" { fail NoUpgrade { what: "embedded fonts" } },
             "lib_symbols" => rows.push(library(sheet_item(x, "kicad_sch", on)?)),
             _ => rows.push(sheet_item(x, "kicad_sch", on)?),
@@ -885,6 +905,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     for x in rows { if is_list(x, "symbol") { for name in overrides(x) { if !parts.contains(name) { fail NoUpgrade { what: "a variant with a symbol that the sheet does not hold" } } } } }
     for i in 0..rows.len() {
         if !is_list(rows[i], "symbol") { continue }
+        if rename && lossy && unit_lost(rows[i]) { rows[i] = rows[i].with("unit", node("unit", "1")) }
         if rename && rows[i].value("unit", 0) != "1" && rows[i].find("instances") is .None { fail NoUpgrade { what: "a unit without a place, which KiCad would reset" } }
         let name = rows[i].value("lib_name", 0)
         if name.is_empty() { name = rows[i].value("lib_id", 0) }
@@ -924,19 +945,17 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     kicad_sexpr.Tree.List(move out).pretty()
 }
 
-/// Whether each reference in the old list at the end of a file is also in its symbol on this sheet.
-priv fn references_known(list: kicad_sexpr.Tree, sheet: kicad_sexpr.Tree) -> bool {
+/// The references in a list of symbols that the symbols of the sheet do not have themselves.
+priv fn unknown_references(list: kicad_sexpr.Tree, sheet: kicad_sexpr.Tree) -> Vec<str> {
     let own: Map<str, str> = Map.new()
-    for s in sheet.parts() {
-        if !is_list(s, "symbol") { continue }
-        for p in s.parts() { if is_list(p, "property") && p.arg(0) == "Reference" { own.insert("/${kicad_sexpr.unquote(s.value("uuid", 0))}", p.arg(1)) } }
-    }
+    for s in sheet.parts() { if is_list(s, "symbol") { own.insert("/${kicad_sexpr.unquote(s.value("uuid", 0))}", reference_of(s)) } }
+    let out: Vec<str> = []
     for p in list.parts() {
         if p is .Atom(_) { continue }
-        let known = own.get(kicad_sexpr.unquote(p.parts()[1].raw())) catch { _ => return false }
-        if known != p.value("reference", 0) { return false }
+        let name = p.value("reference", 0)
+        if (own.lookup(kicad_sexpr.unquote(p.parts()[1].raw())) ?? "\u{1}") != name { out.push(name) }
     }
-    true
+    out
 }
 
 /// A placed symbol lists each pin of its library symbol, whatever its unit: its own first, then the ones it left out.

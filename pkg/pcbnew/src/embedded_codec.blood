@@ -101,7 +101,8 @@ pub fn encode(data: [u8]) -> Encoded {
     Encoded { checksum:checksum(data, false),base64:base64(bytes.view_of()) }
 }
 
-priv fn verified(data: [u8], expected: str) -> bool {
+/// Whether a checksum is of these bytes, made by any KiCad release.
+pub fn verified(data: [u8], expected: str) -> bool {
     if expected.len() != 64 {
         return checksum(data, false) == expected || checksum(data, true) == expected
     }

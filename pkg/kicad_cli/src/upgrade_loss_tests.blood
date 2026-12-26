@@ -1,0 +1,46 @@
+namespace kicad_cli.upgrade;
+
+const LOST_SHEET: str = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "10000000-0000-0000-0000-000000000000") (paper "A4") (lib_symbols)
+    (net_chain "A" (from U1 1) (to U2 1)) (bus_alias "B" (members "C"))
+    (sheet_instances (path "/" (page "1")) (path "/20000000-0000-0000-0000-000000000000" (page "7")))
+    (embedded_files (file (name "f.txt") (type other) (data))))"#
+
+test "upgrade names all that KiCad would lose, once for each kind" {
+    let lost = sheet_losses(LOST_SHEET, Map.new(), false)
+    assert lost == ["1 net chain: A", "1 bus alias that no project here holds: B", "1 page number of a sheet: 7", "1 embedded file: f.txt"]
+    // The project has the alias, or a table of its own.
+    let held: Map<str, Vec<str>> = Map.new()
+    held.insert("B", ["C"])
+    assert sheet_losses(LOST_SHEET, held, false).len() == 3 && sheet_losses(LOST_SHEET, Map.new(), true).len() == 3
+    assert sheet_losses("(kicad_sch (version 20250114) (sheet_instances (path \"/\" (page \"1\"))))", Map.new(), false).is_empty()
+    assert counted("x", "xs", ["1", "2", "3", "4", "5", "6"]) == "6 xs: 1, 2, 3, 4, 5, ..."
+}
+
+test "what is lost is gone when that is allowed" {
+    assert (try upgrade_schematic(LOST_SHEET, "")).is_err()
+    let text = upgrade_schematic(LOST_SHEET, "", Map.new(), true, "", false, true) catch { NoUpgrade { what } => what }
+    assert text.starts_with("(kicad_sch") && sheet_losses(text, Map.new(), false).is_empty()
+    // KiCad does not load a sheet with a file that cannot be unpacked.
+    let what = upgrade_schematic(LOST_SHEET.replace("(data)", "(data |KLUv/SAA|)"), "", Map.new(), true, "", false, true) catch { NoUpgrade { what } => what }
+    assert what == "a damaged embedded file"
+}
+
+priv fn one(word: str, end: str) -> str {
+    "(kicad_symbol_lib (version 20241209) (symbol \"X\" (symbol \"X_0_1\" (text $word \"T\" (at 0 0 0) (effects (font (size 1 1)) $end)))))"
+}
+
+test "a private hidden text of a library symbol counts, a visible one or a public one does not" {
+    assert library_losses(one("private", "(hide yes)")) == ["1 private hidden text of a library symbol: T"] && library_losses(one("private", "hide")).len() == 1
+    assert library_losses(one("private", "")).is_empty() && library_losses(one("private", "(hide no)")).is_empty() && library_losses(one("", "(hide yes)")).is_empty()
+}
+
+test "the option belongs to upgrade alone, wherever it stands" {
+    for args in [["sch", "upgrade", ALLOW_LOSS, "a.kicad_sch"], ["sch", "upgrade", "a.kicad_sch", ALLOW_LOSS]] {
+        let (rest, allow) = loss_choice(args)
+        assert allow && rest == ["sch", "upgrade", "a.kicad_sch"]
+    }
+    let (rest, allow) = loss_choice(["sch", "erc", ALLOW_LOSS])
+    assert !allow && rest.len() == 3
+    let (_, forced) = loss_choice(["sch", "upgrade", "--force", "a.kicad_sch"])
+    assert !forced
+}

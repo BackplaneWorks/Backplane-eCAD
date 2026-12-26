@@ -2,15 +2,15 @@
 namespace kicad_cli.upgrade;
 
 /// A symbol library as KiCad 10.99 would save it, or why this cannot do it.
-pub fn upgrade_symbols(src: str) -> str fails { NoUpgrade } { symbols_made(src, false)? }
+pub fn upgrade_symbols(src: str, lossy: bool = false) -> str fails { NoUpgrade } { symbols_made(src, false, 0, lossy)? }
 
 /// `fresh` is a library that was only just made from another kind, and never read as a file. `sorts`: see `Sheet`.
-priv fn symbols_made(src: str, fresh: bool, sorts: u64 = 0) -> str fails { NoUpgrade } {
+priv fn symbols_made(src: str, fresh: bool, sorts: u64 = 0, lossy: bool = false) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_symbol_lib" { fail NoUpgrade { what: "a file that is no symbol library" } }
     if version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { fail NoUpgrade { what: "library format $version" } }
-    let on = Sheet { root: "", project: "", wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: false, dashed: false, rename: false, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: false, fresh: fresh, sorts: sorts }
+    let on = Sheet { root: "", project: "", wide_bold: version < STROKE_KEPT, tilde_empty: version < TILDE_KEPT, bom_turned: false, dashed: false, rename: false, mend_arcs: version <= ARCS_MENDED, old_bars: version < BARS_NEW, pins_alike: false, fresh: fresh, sorts: sorts, lossy: lossy }
     // A name used again takes the place of the first.
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     for x in whole.parts() {
@@ -144,7 +144,7 @@ priv fn rollback_created(created: [(str, str)]) needs { std.sys.Fs, std.sys.Stdi
 }
 
 /// `sym upgrade [-o OUTPUT] [--force] LIBRARY`
-pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
+pub fn run_symbols(args: [str], lossy: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Symbol library does not exist or is not accessible"); return 3 }
     if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
@@ -155,7 +155,10 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     let src = std.sys.Fs.read_text(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
-    let text = upgrade_symbols(src)?
+    let lost = library_losses(src)
+    if !lost.is_empty() && !lossy { say_losses("sym upgrade", input, lost, true); return 2 }
+    let text = upgrade_symbols(src, lossy)?
+    if !lost.is_empty() { say_losses("sym upgrade", input, lost, false) }
     if out_is_dir {
         let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
         let input_resolved = (try std.sys.Fs.resolve(input)).ok() ?? kicad_cli.paths.normalize(input)
