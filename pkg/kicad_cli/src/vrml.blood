@@ -497,7 +497,6 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
             }
         }
         let dest = if variant.is_empty() { out_path.clone() } else { out_path.replace(r#"${VARIANT}"#, variant) }
-        dest = kicad_cli.board_vars.output_path_with(dest, src, board_path, defined)
         let (board, _) = kicad_cli.model.checked_board_with_nodes(src, leaf, false, kicad_cli.model.Settled {}, true) catch { _ => {
             // KiCad reads no further than the end of the board, whatever comes there.
             let _ = kicad_plot.board_nodes(mut src) catch { _ => {

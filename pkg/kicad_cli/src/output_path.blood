@@ -8,8 +8,8 @@ const NO_DEFINES: str = "pcb export pdf"
 /// Whether `out` has anything to fill in.
 fn has_names(out: str) -> bool { out.contains("$") || out.contains("@{") || out.starts_with("~") || std.path.host_flavor() is .Windows && out.contains("%") }
 
-/// What the names in the output path of a command about `file` stand for. `defines` are `NAME=value`.
-fn names_for(out: str, file: str, defines: [str]) -> kicad_cli.job_paths.Names needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+/// What the names in an output path stand for, for the board or schematic `source` of `file`. `defines` are `NAME=value`.
+fn names_for(out: str, source: str, file: str, defines: [str]) -> kicad_cli.job_paths.Names needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let whole = kicad_cli.paths.from_root(file)
     let dir = kicad_cli.paths.parent(whole)
     let leaf = kicad_cli.paths.leaf(whole)
@@ -33,12 +33,18 @@ fn names_for(out: str, file: str, defines: [str]) -> kicad_cli.job_paths.Names n
     }
     for k in own.keys() { if !names.project.contains(k) { names.project.insert(k.clone(), own.lookup(k) ?? "") } }
     names.project.insert("PROJECTNAME", stem.clone())
-    names.title = kicad_cli.job_paths.title_of(std.sys.Fs.read_text(file) ?? "")
+    names.title = kicad_cli.job_paths.title_of(source)
     for d in defines {
         let eq = d.find("=") ?? continue
         names.title.insert(d[0..eq].clone(), d[eq + 1..d.len()].clone())
     }
     names
+}
+
+/// `out` with its names filled in, for the board or schematic `source` of `file`. KiCad's own folders that are not set stay.
+pub fn filled_path(out: str, source: str, file: str, defines: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !has_names(out) { return out.clone() }
+    kicad_cli.job_paths.path(out, names_for(out, source, file, defines)) ?? out.clone()
 }
 
 /// `args`, which are `spelled`, with the names in the output path filled in.
@@ -64,10 +70,9 @@ pub fn settled(args: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys
         i += 1
     }
     for at in outs {
-        let out = words[at].clone()
-        if !has_names(out) { continue }
-        // KiCad's own folders that are not set are left as they stand.
-        all[n + at] = kicad_cli.job_paths.path(out, names_for(out, kicad_cli.paths.portable(about), defines)) ?? out.clone()
+        if !has_names(words[at]) { continue }
+        let file = kicad_cli.paths.portable(about)
+        all[n + at] = filled_path(words[at], std.sys.Fs.read_text(file) ?? "", file, defines)
     }
     all
 }

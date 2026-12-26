@@ -258,27 +258,8 @@ priv fn read_title(mut w: Words, src: str, nodes: [kicad_sexpr.Node], i: u64) {
     }
 }
 
-/// An output path of the board at `path` with its variables filled in: the board's, the project's, then the system's.
-pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } { output_path_with(out, src, path, []) }
-
-/// The same, with variables that go before the project's.
-pub fn output_path_with(out: str, src: str, path: str, defined: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    if !out.contains("$${") { return out.clone() }
-    let w = project_words(path, defined, ("", ""), false)
-    let nodes = kicad_sexpr.parse(src) catch { _ => return out.clone() }
-    let i: u64 = 2
-    while i < nodes[0].after {
-        if nodes[i].list && kicad_cli.model.list_head(src, nodes, i) == "title_block" { read_title(mut w, src, nodes, i) }
-        i = nodes[i].after
-    }
-    let s = fill(w, out, .None, "", 0)
-    for piece in s.split("$${") {
-        let end = piece.find("}") ?? continue
-        let name = piece[0..end].clone()
-        if std.sys.Env.var(name) is .Some(v) { s = s.replace("$${$name}", v) }
-    }
-    s
-}
+/// An output path of the board or schematic `src` at `path` with its variables filled in, as for a command.
+pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } { kicad_cli.usage.filled_path(out, src, path, []) }
 
 /// The same, with variables that go before the project's.
 pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str)) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {

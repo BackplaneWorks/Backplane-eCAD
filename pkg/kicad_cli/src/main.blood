@@ -887,7 +887,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             return 1
         }
         let .Some(v) = kicad_cli.board_variant.applied(src, pos_variants[0]) else { return bridge_reason(args, "this variant") }
-        out_path = out_path.replace(r#"${VARIANT}"#, v.name)
+        out_path = out_path.replace(r#"${VARIANT}"#, if v.name.is_empty() { pos_variants[0].clone() } else { v.name.clone() })
         src = v.text.clone()
         varied = move v
     }

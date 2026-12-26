@@ -281,10 +281,10 @@ test "sch export python-bom uses GNL_OPT_BOM exclusions, default -bom.xml name, 
         // R1 (in_bom yes, on_board no) IS kept; R2 (in_bom no, on_board yes) is excluded from both components and nets.
         assert xml.contains("<comp ref=\"R1\">") && !xml.contains("<comp ref=\"R2\">")
         assert xml.contains("<node ref=\"R1\" pin=\"1\"") && !xml.contains("<node ref=\"R2\"")
-        // Output path expands ${PROJECTNAME}
+        // A file of its own name. The names in a path are filled in before the command starts (`usage.settled`).
         let p_said: Vec<str> = []
         let p_told: Vec<str> = []
-        assert export_python_bom(["-o", r"/out/${PROJECTNAME}.xml", "/pb.kicad_sch"], mut p_said, mut p_told) == 0
+        assert export_python_bom(["-o", "/out/pb.xml", "/pb.kicad_sch"], mut p_said, mut p_told) == 0
         assert p_said.is_empty()
         assert p_told.contains("Wrote bill of materials to '/out/pb.xml'.")
         assert (std.sys.Fs.read_text("/out/pb.xml") ?? "").contains("<comp ref=\"R1\">")

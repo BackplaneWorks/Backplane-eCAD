@@ -25,6 +25,9 @@ WAYS = OrderedDict([
     ("system", ("e-${OUT_HERE}", [])), ("bare", ("b-$OUT_HERE", [])), ("round", ("r-$(OUT_HERE)", [])), ("folder", ("${KIPRJMOD}/k", [])), ("variant", ("w-${VARIANT}-", [])),
     ("one variant", ("w-${VARIANT}-", ["--variant", "Lite"])), ("escape", ("\\${MINE}", [])), ("date", ("d-${CURRENT_DATE}", []))])
 
+# KiCad writes all variants to one file with ${VARIANT} in its name; here each has its own.
+KNOWN = {(c, "one variant") for c in ("pcb export vrml", "pcb export ipc2581", "pcb render")}
+
 def run(exe, cmd, way):
     file, extra = COMMANDS[cmd]
     out, more = WAYS[way]
@@ -58,7 +61,7 @@ def main():
     look = "--kicad" in words
     cli, *words = [w for w in words if w != "--kicad"]
     jobs = [(c, w) for c in COMMANDS for w in WAYS if all(x in c + " " + w or x == c.split()[-1] for x in words)]
-    same = 0
+    same = known = 0
     with ThreadPoolExecutor(int(os.environ.get("JOBS", "5"))) as pool:
         theirs = [pool.submit(run, KICAD, *j) for j in jobs]
         ours = [] if look else [pool.submit(run, os.path.abspath(cli), *j) for j in jobs]
@@ -68,8 +71,9 @@ def main():
         for j, a, b in zip(jobs, theirs, ours):
             a, b = a.result(), b.result()
             if a[:2] == b[:2]: same += 1
+            elif j in KNOWN: known += 1
             else: print(f"{j[0]}, {j[1]}\n    KiCad {a[0]} {a[1][:3]} {a[2]}\n    ours  {b[0]} {b[1][:3]} {b[2]}")
-    print(f"{same} of {len(jobs)} the same")
-    sys.exit(same != len(jobs))
+    print(f"{same} of {len(jobs)} the same, {known} different on purpose")
+    sys.exit(same + known != len(jobs))
 
 if __name__ == "__main__": main()
