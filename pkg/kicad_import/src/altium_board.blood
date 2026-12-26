@@ -13,6 +13,23 @@ enum Origin { Track(TrackRecord), Arc(Arc), Fill(Fill), Region(Area, u64) }
 
 pub struct Model { id: str, name: str, stream: str }
 
+/// Project-level netclass settings populated by a PCB importer for `.kicad_pro`.
+/// Negative nm values mean "unset" (keep KiCad's default on Default, omit on sparse classes).
+pub struct ProNetClass {
+    name: str, full: bool = true
+    clearance: i64 = -1, track_width: i64 = -1, via_diameter: i64 = -1, via_drill: i64 = -1
+    diff_pair_gap: i64 = -1, diff_pair_width: i64 = -1
+}
+
+/// Project-level board design rules and netclass settings populated by a PCB importer for `.kicad_pro`.
+pub struct ProSettings {
+    has_rules: bool = false
+    min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
+    min_hole_to_hole: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
+    min_via_annular_width: i64 = -1, min_via_diameter: i64 = -1, solder_mask_to_copper_clearance: i64 = -1
+    classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = []
+}
+
 pub struct Board {
     layers: Map<u64, i64>, given: Map<str, str>, chosen: Set<str>, late: Vec<str>, known: Vec<Foot>, dru: str = "", tiers: Vec<Tier>, stack: Vec<u64>, copper: i64 = 2, enabled: Layers, names: Map<i64, str>, kinds: Map<i64, str>
     layer_names: Vec<(str, i64)>, spots: Map<i64, u64>
@@ -25,6 +42,7 @@ pub struct Board {
     /// `paper` is KiCad's word for the sheet when it is not A4, `title` what its title block says. `bare` when only the enabled layers are listed.
     /// `plot` are settings for plotting other than the usual ones, `grid` the origin of the grid when it is one of its own.
     paper: str = "", title: Vec<(str, str)> = [], bare: bool = false, plot: Vec<(str, str)> = [], tents: bool = true, mask_least: i64 = 0, share: f64 = 0.0, grid: Option<kicad_plot.P> = .None, targets: Vec<Target> = []
+    pro: ProSettings = ProSettings {}
 }
 
 fn Board.new() -> Board {
@@ -229,6 +247,36 @@ fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broke
     b.rules = in_priority(b.rules)
     if b.rule(Kind.Solder) is .Some(x) { b.mask = x.solder }
     if b.rule(Kind.Paste) is .Some(x) { b.paste = x.paste }
+    b.pro.has_rules = true
+    let def_nc = ProNetClass { name: "Default", full: true }
+    if b.rule(Kind.Clearance) is .Some(x) { b.pro.min_clearance = x.gap; def_nc.clearance = x.gap }
+    if b.rule(Kind.Width) is .Some(x) { b.pro.min_track_width = x.least; def_nc.track_width = x.preferred }
+    if b.rule(Kind.Vias) is .Some(x) {
+        b.pro.min_via_diameter = x.least_width
+        b.pro.min_through_hole_diameter = x.least_hole
+        def_nc.via_diameter = x.width
+        def_nc.via_drill = x.hole
+    }
+    if b.rule(Kind.HoleToHole) is .Some(x) { b.pro.min_hole_to_hole = x.gap }
+    if b.rule(Kind.Outline) is .Some(x) { b.pro.min_copper_edge_clearance = x.gap }
+    b.pro.classes.push(def_nc)
+    let seen_nc: Set<str> = Set.new()
+    seen_nc.insert("Default")
+    for c in classes {
+        if c.kind != 0 || c.name.is_empty() || seen_nc.contains(c.name) { continue }
+        seen_nc.insert(c.name.clone())
+        let nc = ProNetClass { name: c.name.clone(), full: false }
+        for x in b.rules.clone() {
+            if !x.enabled || !all_scope(x.two) || x.one != "InNetClass('${c.name}')" { continue }
+            match x.kind {
+                .Clearance => { if nc.clearance < 0 { nc.clearance = x.gap } }
+                .Width => { if nc.track_width < 0 { nc.track_width = x.preferred } }
+                .Vias => { if nc.via_diameter < 0 { nc.via_diameter = x.width; nc.via_drill = x.hole } }
+                _ => {}
+            }
+        }
+        b.pro.classes.push(nc)
+    }
     // KiCad goes through the kinds in the order Altium numbers them.
     for kind in [Kind.Clearance, Kind.Width, Kind.Vias] {
         for x in b.rules.clone() {

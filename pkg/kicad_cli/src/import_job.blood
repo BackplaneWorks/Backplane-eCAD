@@ -1,7 +1,7 @@
 /// Native `pcb import`: boards of other tools, saved as KiCad's.
 namespace kicad_cli.import_job
 
-struct Asked { file: str = "", out: str = "", format: str = "auto", report: str = "none", report_file: str = "", map: str = "", pcb_id: str = "", multi_board: bool = false }
+struct Asked { file: str = "", out: str = "", format: str = "auto", report: str = "none", report_file: str = "", map: str = "", pcb_id: str = "", multi_board: bool = false, pro: kicad_import.ProSettings = kicad_import.ProSettings {} }
 
 fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => {} } }
 
@@ -137,39 +137,45 @@ pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 
 /// Like `run_pcb`, selecting a specific PCB ID in multi-board archives (e.g. EasyEDA Pro).
 pub fn run_pcb_id(args: [str], pcb_id: str, multi_board: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_pcb_with_pro(args, pcb_id, multi_board).0
+}
+
+/// Like `run_pcb_id`, also returning imported project-level design rules & netclass settings.
+pub fn run_pcb_with_pro(args: [str], pcb_id: str, multi_board: bool) -> (u8, kicad_import.ProSettings) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let empty = kicad_import.ProSettings {}
     let a = read_args(args)
     a.pcb_id = pcb_id.clone()
     a.multi_board = multi_board
-    if a.file.is_empty() { return 254 }
-    if !FORMATS.any({ f => f == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return 1 }
-    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return 1 }
+    if a.file.is_empty() { return (254, empty) }
+    if !FORMATS.any({ f => f == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty) }
+    if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty) }
     let map: Vec<(str, str)> = []
     if a.map != "" {
-        let text = std.sys.Fs.read_text(kicad_cli.paths.portable(a.map)) catch { std.Malformed { .. } => return 254, _ => {
+        let text = std.sys.Fs.read_text(kicad_cli.paths.portable(a.map)) catch { std.Malformed { .. } => return (254, empty), _ => {
             std.sys.Stdio.eprintln("Could not open layer map file '${a.map}'")
-            return 1
+            return (1, empty)
         } }
         let v = std.json.Value.parse(text) catch { _ => {
             std.sys.Stdio.eprintln("Layer map file '${a.map}' is not valid JSON")
-            return 1
+            return (1, empty)
         } }
-        if read_map(v, mut map) is .Some(wrong) { std.sys.Stdio.eprintln(wrong.replace("%FILE%", a.map)); return 1 }
+        if read_map(v, mut map) is .Some(wrong) { std.sys.Stdio.eprintln(wrong.replace("%FILE%", a.map)); return (1, empty) }
     }
     let path = kicad_cli.paths.portable(a.file)
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir
-    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return 3 }
-    let code = run_kind(a, path, map)
-    if code != 254 { return code }
-    let data = std.sys.Fs.read(path) catch { _ => return 254 }
+    if !there { std.sys.Stdio.eprintln("Input file not found: '${a.file}'"); return (3, empty) }
+    let code = run_kind(mut a, path, map)
+    if code != 254 { return (code, a.pro) }
+    let data = std.sys.Fs.read(path) catch { _ => return (254, empty) }
     if a.format == "auto" {
-        if may_be_board(a.file, data) { return 254 }
+        if may_be_board(a.file, data) { return (254, empty) }
         say("No PCB importer recognizes the file format of '${a.file}'\n")
-        return 3
+        return (3, empty)
     }
-    let (kind, wrong) = refusal(a.format, a.file, data) ?? return 254
+    let (kind, wrong) = refusal(a.format, a.file, data) ?? return (254, empty)
     say("Importing '${a.file}' using $kind format...\n")
     std.sys.Stdio.eprintln("Failed to load board: $wrong")
-    3
+    (3, empty)
 }
 
 fn ends_in(name: str, all: [str]) -> bool { all.any({ e => name.ends_with(e) }) }
@@ -208,46 +214,46 @@ fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
 }
 
 /// A board by what it is. 254 for what only KiCad reads, or nobody.
-fn run_kind(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     if a.format == "fabmaster" || (a.format == "auto" && (lower(a.file).ends_with(".txt") || lower(a.file).ends_with(".fab"))) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        if kicad_import.is_fabmaster(data) { return run_plain(a, move data, map, Plain.Fab) }
+        if kicad_import.is_fabmaster(data) { return run_plain(mut a, move data, map, Plain.Fab) }
         if a.format == "fabmaster" { return 254 }
     }
     // P-CAD's boards are known by what they hold, whatever their name; those of the usual names are looked at below.
     let usual: [str; 6] = [".pcb", ".asc", ".pcbdoc", ".lay6", ".lay", ".kicad_pcb"]
     if a.format == "pcad" || (a.format == "auto" && !usual.any({ e => lower(a.file).ends_with(e) }) && !kicad_import.is_easy_name(a.file)) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        if kicad_import.is_pcad(data) { return run_plain(a, move data, map, Plain.Pcad) }
+        if kicad_import.is_pcad(data) { return run_plain(mut a, move data, map, Plain.Pcad) }
         if a.format == "pcad" { return 254 }
     }
     if a.format == "auto" && lower(a.file).ends_with(".brd") {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        if kicad_import.is_legacy(data) { return run_plain(a, move data, map, Plain.Legacy) }
-        if kicad_import.is_allegro(data) { return run_allegro(a, move data, map) }
+        if kicad_import.is_legacy(data) { return run_plain(mut a, move data, map, Plain.Legacy) }
+        if kicad_import.is_allegro(data) { return run_allegro(mut a, move data, map) }
     }
-    if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(a, path, map) }
+    if (a.format == "auto" && lower(a.file).ends_with(".brd")) || a.format == "eagle" { return run_eagle(mut a, path, map) }
     if a.format == "auto" && lower(a.file).ends_with(".dip") {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_diptrace(data) { run_plain(a, move data, map, Plain.Dip) } else { 254 }
+        return if kicad_import.is_diptrace(data) { run_plain(mut a, move data, map, Plain.Dip) } else { 254 }
     }
     if a.format == "auto" && (lower(a.file).ends_with(".lay6") || lower(a.file).ends_with(".lay")) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_sprint(data) { run_plain(a, move data, map, Plain.Sprint) } else { 254 }
+        return if kicad_import.is_sprint(data) { run_plain(mut a, move data, map, Plain.Sprint) } else { 254 }
     }
-    if a.format == "auto" && kicad_import.is_easy_name(a.file) { return run_easyeda(a, path, map) }
-    if (a.format == "auto" && (lower(a.file).ends_with(".asc") || lower(a.file).ends_with(".pcb"))) || a.format == "pads" { return run_pads(a, path, map) }
+    if a.format == "auto" && kicad_import.is_easy_name(a.file) { return run_easyeda(mut a, path, map) }
+    if (a.format == "auto" && (lower(a.file).ends_with(".asc") || lower(a.file).ends_with(".pcb"))) || a.format == "pads" { return run_pads(mut a, path, map) }
     if a.format == "cadstar" || (a.format == "auto" && lower(a.file).ends_with(".cpa")) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_cadstar(data) { run_cadstar(a, move data, map) } else { 254 }
+        return if kicad_import.is_cadstar(data) { run_cadstar(mut a, move data, map) } else { 254 }
     }
     if a.format == "target3001" || (a.format == "auto" && lower(a.file).ends_with(".t3001")) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_target3001_pcb(data) { run_plain(a, move data, map, Plain.Target) } else { 254 }
+        return if kicad_import.is_target3001_pcb(data) { run_plain(mut a, move data, map, Plain.Target) } else { 254 }
     }
     if a.format == "easypc" {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
-        return if kicad_import.is_easypc_pcb(data) { run_easypc(a, move data, map) } else { 254 }
+        return if kicad_import.is_easypc_pcb(data) { run_easypc(mut a, move data, map) } else { 254 }
     }
     if a.format != "auto" && a.format != "altium" && a.format != "solidworks" { return 254 }
     let maker: u64 = 0
@@ -271,11 +277,11 @@ fn run_kind(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
         return 3
     } }
     let kept = models_of(b, file) ?? return 254
-    finish(a, move b, kept, kind, start, mut pens, maker != 3)
+    finish(mut a, move b, kept, kind, start, mut pens, maker != 3)
 }
 
 /// A CADSTAR board archive. 254 for what only KiCad reads.
-fn run_cadstar(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_cadstar(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let kind = "CADSTAR PCB Archive"
     let start = "Importing '${a.file}' using $kind format...\n"
     let told: Vec<str> = []
@@ -287,11 +293,11 @@ fn run_cadstar(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs {
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], kind, start, mut pens)
+    finish(mut a, move b, [], kind, start, mut pens)
 }
 
 /// An Easy-PC or DesignSpark board. 254 for what only KiCad reads.
-fn run_easypc(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_easypc(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let kind = "Easy-PC"
     let start = "Importing '${a.file}' using $kind format...\n"
     let b = kicad_import.read_easypc_pcb(move data, map, a.report != "none" || !map.is_empty()) catch { kicad_import.Broken { what } => {
@@ -301,11 +307,11 @@ fn run_easypc(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { 
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], kind, start, mut pens, false)
+    finish(mut a, move b, [], kind, start, mut pens, false)
 }
 
 /// An Allegro board. 254 for what only KiCad reads.
-fn run_allegro(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_allegro(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let start = "Importing '${a.file}' using Allegro format...\n"
     let b = kicad_import.read_allegro(move data, map) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
@@ -314,7 +320,7 @@ fn run_allegro(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 needs {
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], "Allegro", start, mut pens)
+    finish(mut a, move b, [], "Allegro", start, mut pens)
 }
 
 fn eagle_board(move data: Vec<u8>, map: Vec<(str, str)>) -> kicad_import.Board fails { kicad_import.Broken } {
@@ -327,7 +333,7 @@ fn eagle_board(move data: Vec<u8>, map: Vec<(str, str)>) -> kicad_import.Board f
 }
 
 /// An Eagle board. 254 for what is another program's, or only KiCad reads.
-fn run_eagle(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_eagle(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     let start = "Importing '${a.file}' using Eagle format...\n"
     let b = eagle_board(move data, map) catch { kicad_import.Broken { what } => {
@@ -337,7 +343,7 @@ fn run_eagle(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs
         return 3
     } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], "Eagle", start, mut pens)
+    finish(mut a, move b, [], "Eagle", start, mut pens)
 }
 
 fn pads_board(binary: bool, data: Vec<u8>, map: Vec<(str, str)>, asked: bool) -> kicad_import.Board fails { kicad_import.Broken } {
@@ -346,14 +352,14 @@ fn pads_board(binary: bool, data: Vec<u8>, map: Vec<(str, str)>, asked: bool) ->
 }
 
 /// A PADS board, in text or binary. 254 for what is another program's, or only KiCad reads.
-fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_pads(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     // KiCad goes by what a file holds, also when it is asked for PADS.
-    if a.format == "auto" && kicad_import.is_pcad(data) { return run_plain(a, move data, map, Plain.Pcad) }
+    if a.format == "auto" && kicad_import.is_pcad(data) { return run_plain(mut a, move data, map, Plain.Pcad) }
     if a.format == "auto" && lower(a.file).ends_with(".pcb") {
-        if kicad_import.is_easypc_pcb(data) { return run_easypc(a, move data, map) }
+        if kicad_import.is_easypc_pcb(data) { return run_easypc(mut a, move data, map) }
         let geda = kicad_import.is_geda(data)
-        if geda || kicad_import.is_autotrax(data) { return run_plain(a, move data, map, if geda { Plain.Geda } else { Plain.Trax }) }
+        if geda || kicad_import.is_autotrax(data) { return run_plain(mut a, move data, map, if geda { Plain.Geda } else { Plain.Trax }) }
     }
     let binary = lower(a.file).ends_with(".pcb") && kicad_import.is_binary_pads(data)
     if !binary && ((a.format == "auto" && !lower(a.file).ends_with(".asc")) || !kicad_import.is_pads(data)) { return 254 }
@@ -374,14 +380,14 @@ fn run_pads(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs,
         b.dru = ""
     }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], kind, start, mut pens, false)
+    finish(mut a, move b, [], kind, start, mut pens, false)
 }
 
 @derive(Copy, Eq)
 enum Plain { Geda, Trax, Sprint, Pcad, Fab, Dip, Legacy, Target }
 
 /// A board of a program without layer maps. 254 for what only KiCad reads.
-fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let kind = match of { .Geda => "gEDA / Lepton EDA", .Trax => "Protel Autotrax", .Sprint => "Sprint Layout", .Pcad => "P-Cad", .Fab => "Fabmaster", .Dip => "DipTrace", .Legacy => "Legacy", .Target => "TARGET 3001!" }
     let start = "Importing '${a.file}' using $kind format...\n"
     let told: Vec<kicad_import.Note> = []
@@ -401,7 +407,7 @@ fn run_plain(a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) -> u
     }
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
-    finish(a, move b, [], kind, start, mut pens, of == Plain.Target)
+    finish(mut a, move b, [], kind, start, mut pens, of == Plain.Target)
 }
 
 fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board fails { kicad_import.Broken } {
@@ -417,7 +423,7 @@ fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str = "") -> kicad
 }
 
 /// A board of EasyEDA's. 254 for what is another program's, or only KiCad reads.
-fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     let version = kicad_import.pro_version(a.file, data)
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
@@ -431,11 +437,12 @@ fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     if version != 0 { b.meet_fonts(mut pens) }
-    finish(a, move b, [], kind, start, mut pens)
+    finish(mut a, move b, [], kind, start, mut pens)
 }
 
 /// Writes the board with its library and tells of it, as `a` asks.
-fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    a.pro = b.pro.clone()
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
     let lib_source = if a.multi_board { out.clone() } else { a.file.clone() }

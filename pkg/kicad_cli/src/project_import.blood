@@ -212,6 +212,116 @@ fn obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
     std.json.Value.Object { keys: nk, values: nv }
 }
 
+fn nm_to_json(nm: i64) -> std.json.Value {
+    let neg = nm < 0
+    let abs = if neg { -nm } else { nm }
+    let whole = abs / 1000000
+    let frac = abs % 1000000
+    let fs = "$frac"
+    while fs.len() < 6 { fs = "0$fs" }
+    let end = fs.len()
+    while end > 1 && fs.byte(end - 1) == '0' { end -= 1 }
+    let txt = "${if neg { "-" } else { "" }}$whole.${fs[0..end]}"
+    std.json.Value.parse(txt) catch { _ => std.json.Value.Null }
+}
+
+fn jint(n: i64) -> std.json.Value { std.json.Value.parse("$n") catch { _ => std.json.Value.Null } }
+
+fn obj_set_sorted(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let pairs: Vec<(str, std.json.Value)> = []
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] == key { pairs.push((keys[i].clone(), val.clone())); found = true }
+        else { pairs.push((keys[i].clone(), values[i].clone())) }
+    }
+    if !found { pairs.push((key.clone(), val.clone())) }
+    pairs.sort_by() { a, b => a.0.cmp(b.0) }
+    jobj(pairs.view_of())
+}
+
+fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) -> std.json.Value {
+    let obj = if nc.full {
+        obj_set(template.clone(), "name", std.json.Value.Str { value: nc.name.clone() })
+    } else {
+        jobj([
+            ("name", std.json.Value.Str { value: nc.name.clone() }),
+            ("pcb_color", std.json.Value.Str { value: "rgba(0, 0, 0, 0.000)" }),
+            ("priority", jint(-1)),
+            ("schematic_color", std.json.Value.Str { value: "rgba(0, 0, 0, 0.000)" }),
+            ("tuning_profile", std.json.Value.Str { value: "" }),
+        ])
+    }
+    if nc.clearance >= 0 { obj = obj_set_sorted(obj, "clearance", nm_to_json(nc.clearance)) }
+    if nc.diff_pair_gap >= 0 { obj = obj_set_sorted(obj, "diff_pair_gap", nm_to_json(nc.diff_pair_gap)) }
+    if nc.diff_pair_width >= 0 { obj = obj_set_sorted(obj, "diff_pair_width", nm_to_json(nc.diff_pair_width)) }
+    if nc.track_width >= 0 { obj = obj_set_sorted(obj, "track_width", nm_to_json(nc.track_width)) }
+    if nc.via_diameter >= 0 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
+    if nc.via_drill >= 0 { obj = obj_set_sorted(obj, "via_drill", nm_to_json(nc.via_drill)) }
+    obj
+}
+
+fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings) -> str {
+    if !ps.has_rules && ps.classes.is_empty() && ps.patterns.is_empty() { return pro_txt.clone() }
+    let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
+    if ps.has_rules {
+        if root.get_view("board") is .Some(brd) {
+            if brd.get_view("design_settings") is .Some(ds) {
+                if ds.get_view("rules") is .Some(rules) {
+                    let r = rules.clone()
+                    if ps.min_clearance >= 0 { r = obj_set(r, "min_clearance", nm_to_json(ps.min_clearance)) }
+                    if ps.min_copper_edge_clearance >= 0 { r = obj_set(r, "min_copper_edge_clearance", nm_to_json(ps.min_copper_edge_clearance)) }
+                    if ps.min_hole_clearance >= 0 { r = obj_set(r, "min_hole_clearance", nm_to_json(ps.min_hole_clearance)) }
+                    if ps.min_hole_to_hole >= 0 { r = obj_set(r, "min_hole_to_hole", nm_to_json(ps.min_hole_to_hole)) }
+                    if ps.min_through_hole_diameter >= 0 { r = obj_set(r, "min_through_hole_diameter", nm_to_json(ps.min_through_hole_diameter)) }
+                    if ps.min_track_width >= 0 { r = obj_set(r, "min_track_width", nm_to_json(ps.min_track_width)) }
+                    if ps.min_via_annular_width >= 0 { r = obj_set(r, "min_via_annular_width", nm_to_json(ps.min_via_annular_width)) }
+                    if ps.min_via_diameter >= 0 { r = obj_set(r, "min_via_diameter", nm_to_json(ps.min_via_diameter)) }
+                    if ps.solder_mask_to_copper_clearance >= 0 { r = obj_set(r, "solder_mask_to_copper_clearance", nm_to_json(ps.solder_mask_to_copper_clearance)) }
+                    let ds2 = obj_set(ds.clone(), "rules", r)
+                    let brd2 = obj_set(brd.clone(), "design_settings", ds2)
+                    root = obj_set(root, "board", brd2)
+                }
+            }
+        }
+    }
+    if !ps.classes.is_empty() || !ps.patterns.is_empty() {
+        if root.get_view("net_settings") is .Some(ns) {
+            let ns2 = ns.clone()
+            if !ps.classes.is_empty() {
+                let tmpl = std.json.Value.Null
+                if ns.get_view("classes") is .Some(.List { items }) && items.len() > 0 { tmpl = items[0].clone() }
+                let carr = std.buf.new<std.json.Value>()
+                for nc in ps.classes { carr.push(make_netclass_json(nc, tmpl)) }
+                ns2 = obj_set(ns2, "classes", std.json.Value.List { items: carr })
+            }
+            if !ps.patterns.is_empty() {
+                let parr = std.buf.new<std.json.Value>()
+                let seen_pat: Set<str> = Set.new()
+                for (pat, cls) in ps.patterns {
+                    let mems = eeschema.erc.bus_members(pat)
+                    if mems.is_empty() { mems.push(pat.clone()) }
+                    for m in mems {
+                        let key = "$m\n$cls"
+                        if seen_pat.contains(key) { continue }
+                        seen_pat.insert(key)
+                        parr.push(jobj([
+                            ("netclass", std.json.Value.Str { value: cls.clone() }),
+                            ("pattern", std.json.Value.Str { value: m.clone() }),
+                        ]))
+                    }
+                }
+                ns2 = obj_set(ns2, "netclass_patterns", std.json.Value.List { items: parr })
+            }
+            root = obj_set(root, "net_settings", ns2)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    format_json(root, 0, mut out)
+    out.push_str("\n")
+    out.into_str_lossy()
+}
+
 fn merge_existing_pro(existing: str, boards: [(str, str)], sheets: [kicad_cli.sch_import.ProjectSheet], have_board: bool, have_sch: bool) -> Option<str> {
     let root = std.json.Value.parse(existing) catch { _ => return .None }
     if have_board {
@@ -455,12 +565,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         break
     }
 
+    let board_pro = kicad_import.ProSettings {}
     if ret == 0 && !board_input.is_empty() {
         let pargs: Vec<str> = ["-o", pcb_path.clone()]
         if !layer_map.is_empty() { pargs.push("--layer-map"); pargs.push(layer_map.clone()) }
         pargs.push(board_input.clone())
-        let prc = kicad_cli.import_job.run_pcb(pargs.view_of())
+        let (prc, ps) = kicad_cli.import_job.run_pcb_with_pro(pargs.view_of(), "", false)
         if prc == 254 { return 254 }
+        board_pro = move ps
         ret = prc
     }
 
@@ -514,6 +626,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                     .replace("        \"track_width\": 0.2,\n", "        \"track_width\": 0.254,\n")
                     .replace("        \"via_diameter\": 0.6,\n", "        \"via_diameter\": 0.6096,\n")
                     .replace("        \"via_drill\": 0.3,\n", "        \"via_drill\": 0.3048,\n")
+            } else {
+                p = apply_pro_settings(p, board_pro)
             }
             p
         }

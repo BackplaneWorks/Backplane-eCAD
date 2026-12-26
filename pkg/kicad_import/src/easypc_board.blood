@@ -800,15 +800,57 @@ fn Board.epc_rule(mut b: Board, name: str, limit: str, when: str) {
 
 fn EpcBoard.rules(mut o: EpcBoard) {
     o.b.mask_least = std.num.max(0, o.e.setting(38)) * 100
+    o.b.pro.has_rules = true
+    o.b.pro.min_clearance = 0
+    o.b.pro.min_hole_clearance = 0
+    o.b.pro.min_hole_to_hole = 0
+    o.b.pro.min_copper_edge_clearance = 0
+    o.b.pro.min_track_width = std.num.max(0, o.e.setting(7)) * 100
+    o.b.pro.min_through_hole_diameter = std.num.max(0, o.e.setting(27)) * 100
+    o.b.pro.min_via_annular_width = std.num.max(0, o.e.setting(28)) * 100
+    o.b.pro.solder_mask_to_copper_clearance = std.num.max(0, o.e.setting(39)) * 100
+    let track_space = std.num.max(0, if o.e.has_spaces() { o.e.space_between(2, 2) } else { 0 }) * 100
+    let def_nc = ProNetClass { name: "Default", full: true, clearance: track_space }
+    let extra_nc: Vec<ProNetClass> = []
+    let class_names: Map<u64, str> = Map.new()
     if o.e.setting(4) > 0 { o.b.epc_rule("Easy-PC minimum pad annular ring", "(constraint annular_width (min ${epc_mm(o.e.setting(4))}))", "A.Type == 'Pad'") }
     if o.e.setting(37) > 0 { o.b.epc_rule("Easy-PC minimum text size", "(constraint text_height (min ${epc_mm(o.e.setting(37))}))", "A.Type == 'Text'") }
     for c in o.e.of(o.e.classes, "CNetClass") {
         let name = o.e.all[c].name.clone()
-        let known = if epc_same(name, "Default") { "EasyPC_Default" } else { name }
+        let known = if epc_same(name, "Default") { "EasyPC_Default" } else { name.clone() }
+        class_names.insert(c, known.clone())
+        let nc = ProNetClass { name: known.clone(), full: true, clearance: track_space }
+        let nominal: i64 = 0
         let least: i64 = 0x7fffffff
-        for s in [o.e.all[c].style, o.e.all[c].shape] { if s != 0 { least = std.num.min(least, o.e.all[s].size) } }
+        for s in [o.e.all[c].style, o.e.all[c].shape] {
+            if s != 0 {
+                nominal = std.num.max(nominal, o.e.all[s].size)
+                least = std.num.min(least, o.e.all[s].size)
+            }
+        }
+        if nominal > 0 { nc.track_width = nominal * 100; nc.diff_pair_width = nominal * 100 }
+        let via = o.e.all[c].node
+        if o.e.is(via, "CPadStyle") {
+            nc.via_diameter = o.e.all[via].size * 100
+            if o.e.all[via].nums.len() > 1 && o.e.all[via].nums[1] > 0 { nc.via_drill = o.e.all[via].nums[1] * 100 }
+        }
+        if o.e.all[c].size > 0 { nc.diff_pair_gap = o.e.all[c].size * 100 }
+        extra_nc.push(nc)
         if least > 0 && least != 0x7fffffff && !known.ends_with("\\") { o.b.epc_rule("Easy-PC net class $name minimum width", "(constraint track_width (min ${epc_mm(least)}))", "A.NetClass == '${known.replace("'", "\\'")}'") }
     }
+    o.b.pro.classes.push(def_nc)
+    for nc in extra_nc { o.b.pro.classes.push(nc.clone()) }
+    let pats: Vec<(str, str)> = []
+    for n in o.e.of(o.e.nets, "CNet") {
+        let cls = o.e.all[n].label
+        if class_names.lookup(cls) is .Some(cname) {
+            if o.nets.lookup(n) is .Some(nid) {
+                if nid > 0 && nid < o.b.nets.len() { pats.push((o.b.nets[nid].clone(), cname.clone())) }
+            }
+        }
+    }
+    pats.sort_by() { a, b => a.0.cmp(b.0) }
+    o.b.pro.patterns = move pats
     if !o.e.has_spaces() { return }
     for i in 0..5u64 { for j in i..5u64 {
         let (a, b) = (EPC_KINDS[i], EPC_KINDS[j])
