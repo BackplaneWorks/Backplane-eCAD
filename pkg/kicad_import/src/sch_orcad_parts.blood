@@ -789,7 +789,12 @@ fn OraShelves.order_symbols(o: OraShelves, mut d: SchDesign, passing: OraPassing
 /// Puts item `i` of a sheet in the tree as KiCad has it there first: a symbol that is joined later is that of its unit alone.
 fn OraShelf.settle(mut k: OraShelf, d: SchDesign, st: OraState, before: Map<str, kicad_sexpr.Tree>, s: u64, i: u64) {
     let t = d.sheets[s].items[i]
-    if t.is("image") { k.place(12, k.m.item(t), i); return }
+    if t.is("image") {
+        let e = k.m.item(t)
+        if st.rooms.lookup("$s/$i") is .Some(q) { e.x0 -= q.x / 2; e.y0 -= q.y / 2; e.x1 = e.x0 + q.x; e.y1 = e.y0 + q.y }
+        k.place(12, e, i)
+        return
+    }
     if !sch_drawn(t) && !t.is("no_connect") && !t.is("bus_entry") { return }
     if t.is("symbol") {
         let spot = "$s/$i"

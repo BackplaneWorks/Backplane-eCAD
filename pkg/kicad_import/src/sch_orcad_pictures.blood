@@ -128,6 +128,9 @@ fn OraPens.picture(mut pens: OraPens, p: OraPrim, ori: i64, mut sh: SchSheet) fa
     }
     let dot = 254000.0 / dots.to_f64()
     let scale = std.f64.min((w * ORA_IU_PER_DBU).to_f64() / nearest(to_w.to_f64() * dot).to_f64(), (h * ORA_IU_PER_DBU).to_f64() / nearest(to_h.to_f64() * dot).to_f64())
+    // The room it takes is that of what KiCad stretched, not of what it writes.
+    let room = pt(nearest(to_w.to_f64() * (dot * scale)), nearest(to_h.to_f64() * (dot * scale)))
+    pens.rooms.push((sh.items.len(), if turns % 2 == 1 { pt(room.y, room.x) } else { room }))
     sh.ora_add(image_item(pt((p.x1 + p.x2) * (ORA_IU_PER_DBU / 2), (p.y1 + p.y2) * (ORA_IU_PER_DBU / 2)), scale, file, turns * 90))?
 }
 

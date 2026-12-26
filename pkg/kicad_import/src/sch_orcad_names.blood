@@ -38,7 +38,7 @@ fn ora_screen_id(source: str, page: u64) -> str { ora_id(source, "screen:$page")
 
 /// The fonts of this computer, and the number of each one asked for.
 /// `letters` are for metafiles, and `notes` say what could not be drawn.
-struct OraPens { font: kicad_plot.Font, faces: Map<str, u64>, letters: WmfLetters = wmf_no_letters(), newer: EmfFonts = EmfFonts.new(), from_newer: bool = false, notes: Vec<str> = [] }
+struct OraPens { font: kicad_plot.Font, faces: Map<str, u64>, letters: WmfLetters = wmf_no_letters(), newer: EmfFonts = EmfFonts.new(), from_newer: bool = false, notes: Vec<str> = [], rooms: Vec<(u64, kicad_plot.P)> = [] }
 
 fn ora_face_key(face: str, bold: bool, italic: bool) -> str { "${if bold { "b" } else { "-" }}${if italic { "i" } else { "-" }}$face" }
 

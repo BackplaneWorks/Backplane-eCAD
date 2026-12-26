@@ -109,6 +109,8 @@ struct OraState {
     joined: Map<str, Vec<OraUnitInfo>> = Map.new()
     put_back: Vec<str> = []
     first_unit: Map<str, str> = Map.new()
+    /// How large the pictures are, by sheet and place on it.
+    rooms: Map<str, kicad_plot.P> = Map.new()
     /// The library symbol of each symbol on a sheet and the units it had then.
     seen_with: Map<str, OraSeen> = Map.new()
     keeps: Map<u64, OraKeep> = Map.new()
@@ -827,6 +829,8 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
     // Power symbols (globals)
     for i in 0..page.globals.len() { st.place_power(page.globals[i], wiring.power[i], page.power_spot(page.globals[i], st.syms), mut sh)? }
     st.wirings.push(move wiring)
+    for q in pens.rooms { st.rooms.insert("$at/${q.0}", q.1) }
+    pens.rooms = []
 
     sh.items
 }
