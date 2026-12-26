@@ -28,6 +28,10 @@ fn read_for(doc: Document, looks: Option<Looks>) -> Result<Read, String> {
     }
     Ok(read)
 }
+/// Fitted to the whole document, which can be larger when it is read again.
+fn shows_all(sheet: &Sheet) -> bool {
+    sheet.view.fitted().is_some_and(|area| area == sheet.scene.bounds())
+}
 fn give_up((read, others): Again) {
     others.into_iter().flatten().chain([read]).for_each(|mut r| r.0.withdraw());
 }
@@ -89,7 +93,7 @@ impl Outside {
 impl Sheet {
     /// Shows `read`, the same file read again, where this was. Gives what was here before.
     pub(super) fn take_over(&mut self, read: Read) -> Sheet {
-        let camera = (!self.view.is_fitted()).then(|| self.view.camera());
+        let (camera, fitted, whole) = (self.view.camera(), self.view.fitted(), shows_all(self));
         let chosen: Vec<_> = self.uuids(&self.tools.ordered()).into_iter().flatten().collect();
         let mut old = std::mem::replace(self, Sheet::new(read));
         // With the layer, the grid and the sizes that the person has set.
@@ -101,8 +105,11 @@ impl Sheet {
         self.scene.veiled = old.scene.veiled;
         (self.tools.start, self.tools.laid, self.tools.figure) = (None, None, None);
         self.tools.selection = chosen.iter().filter_map(|u| self.doc.find(u).ok()).collect();
-        if let Some((center, scale)) = camera {
-            self.view.set_camera(center, scale);
+        // As it is by now, not as it was when the reading began.
+        match fitted {
+            _ if whole => self.view.fit(self.scene.bounds()),
+            Some(area) => self.view.fit(area),
+            None => _ = self.view.set_camera(camera.0, camera.1),
         }
         self.stale = true;
         old
@@ -205,7 +212,7 @@ impl KicadBloodPane {
             newer = s.doc.superseded();
             (s.doc.handle(), s.doc.mark(), s.tools.doing())
         });
-        let of = |s: &Sheet| Some((s.view.looks()?, s.scene.hidden.clone(), s.scene.veiled));
+        let of = |s: &Sheet| Some(((s.view.frame()?, (!shows_all(s)).then(|| s.view.camera())), s.scene.hidden.clone(), s.scene.veiled));
         let looks = self.watched().find(|(_, s)| s.doc.path() == path).and_then(|(_, s)| of(s));
         let (peers, theirs): (Vec<_>, Vec<_>) = self.other_panes().into_iter().filter_map(|p| {
             let pane = p.read(cx);
@@ -584,6 +591,28 @@ mod tests {
         assert_eq!(file.next(c, at(1300), || true, || true), Next::Wait);
         assert_eq!(file.next(c, at(1700), || true, || true), Next::Ask);
         assert_eq!(file.next(c, at(2000), || true, || false), Next::Nothing);
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn a_view_keeps_what_it_shows_over_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, BOARD).unwrap();
+        let frame = [0., 0., 800., 600.];
+        let read = |camera| read_for(Document::open(&path).unwrap(), Some(((frame, camera), Default::default(), 0))).unwrap();
+        let mut sheet = Sheet::new(read(None));
+        assert!(shows_all(&sheet));
+        // Fitted while the picture was drawn for another camera, and the other way round.
+        sheet.take_over(read(Some(([1., 2.], 3.))));
+        assert!(shows_all(&sheet) && sheet.view.frame() == Some(frame));
+        sheet.view.set_camera([5., 6.], 7.);
+        sheet.take_over(read(None));
+        assert_eq!((sheet.view.camera(), sheet.view.fitted()), (([5., 6.], 7.), None));
+        // Something chosen, that the view was fitted to.
+        sheet.view.fit([1., 1., 2., 2.]);
+        sheet.take_over(read(None));
+        assert_eq!(sheet.view.fitted(), Some([1., 1., 2., 2.]));
     }
 
     #[test]

@@ -1643,23 +1643,18 @@ fn a_file_read_again_is_drawn_where_the_view_looks() {
     last.measure([44., 32., 1208., 894.]);
     last.fit(dots().bounds());
     last.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
-    let (frame, camera) = last.looks().unwrap();
+    let (frame, camera) = (last.frame().unwrap(), last.camera());
     // With a layer off, as it was.
     let mut again = dots();
     again.hidden.insert(7);
     let mut view = Viewport::default();
-    view.adopt(Prepared::at(&again, frame, camera));
-    assert_eq!(view.looks(), last.looks());
+    view.adopt(Prepared::at(&again, frame, Some(camera)));
+    assert_eq!((view.frame(), view.camera(), view.fitted()), (last.frame(), last.camera(), None));
     let first = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
     ensure_mesh(None, &view, &view.cache, &again, frame);
     let cache = view.cache.take().unwrap();
     assert!(cache.stream.is_none() && cache.previous.is_none() && Arc::ptr_eq(&first, &cache.mesh.chunks[0]));
-    assert!(Viewport::default().looks().is_none());
-    // A fitted view stays fitted, also when its size changes later.
-    last.fit(dots().bounds());
-    let (frame, camera) = last.looks().unwrap();
-    view.adopt(Prepared::at(&again, frame, camera));
-    assert!(camera.is_none() && view.is_fitted());
+    assert!(Viewport::default().frame().is_none());
 }
 
 #[test]
