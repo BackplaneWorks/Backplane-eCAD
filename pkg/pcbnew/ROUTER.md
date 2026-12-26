@@ -361,6 +361,7 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | Right onto vias, tracks and pads | 696 of 700 | In 2 KiCad takes the longer way around although the shorter one is free; the cause is not known. 1 joins two pieces of one line. 1 was a lost mouse action of the script, the same when repeated |
 | Right onto arcs | 231 of 280 | In 48 the cursor had no clear place. KiCad then halves the way back to the last place that worked, so where it ends depends on how the mouse moved. With the same movement ours gives the same line, within 10 nm. 1 is the same line for a place that KiCad's halving reaches and the tried movements do not |
 | Right onto rule areas | 278 of 280 | In 2 KiCad takes a way that ours takes for a cursor a little further on; the cause is not known |
+| Tracks with rounded corners of their own | 256 of 256, 116 of them right onto other copper | Counted the same: an arc that KiCad cuts in two |
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 7 of 7 | |
 
@@ -769,15 +770,19 @@ for each preview in a drag. Discard a refused preview.
   segment shifts sideways to the cursor, its neighbors get longer or
   shorter, and corners are smoothed near the change. The ends of the
   line stay where they are, with a 45-degree leg back to them where one
-  is needed. A line ends at a loose end, pad, via, arc, branch, locked
+  is needed. A line ends at a loose end, pad, via, branch, locked
   track, or a track of another width, mask layer or mask margin. The
   replacements take over the mask layer and margin of the track they
   replace, as via drags and shoves do. Tracks that do not change keep
   their UUIDs, where KiCad writes new ones. The track may jump over
   other copper if there is room at the cursor. If there is none, it goes
   around what is in the way, as KiCad's walk-around does, and else stops
-  short. That holds for rule areas and arcs too. A line that has an arc
-  of its own is the exception: it only stops short. KiCad gives up on time (100 ms),
+  short. That holds for rule areas and arcs too. The line goes on past
+  arcs of its own, and the arcs keep their place. As in KiCad, corners
+  are not merged while the line has an arc in it. KiCad cuts an arc in
+  two where the cursor is nearest to it; ours stays whole, the copper is
+  the same. Where the way around would use up part of an arc, ours stops
+  short and KiCad makes the arc shorter. KiCad gives up on time (100 ms),
   which depends on the machine; ours after 300 hulls per drag, so the same
   drag always gives the same result. If a branch ends in
   the middle of the segment, the drag stops before the branch comes

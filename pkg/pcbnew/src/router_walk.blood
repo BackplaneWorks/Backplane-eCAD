@@ -109,15 +109,16 @@ priv fn shape_hull(points: Vec<Point>,gap: i64) -> Option<Vec<Point>> {
 
 const DEGREES: f64 = 57.29577951308232
 
-// SHAPE_ARC::ConvertToPolyline with the coarse error the hulls use.
-priv fn arc_line(a: Point,m: Point,z: Point,width: i64) -> Option<Vec<Point>> {
+// SHAPE_ARC::ConvertToPolyline. The hulls use a coarse error, a line that
+// has the arc in it a fine one.
+priv fn arc_line(a: Point,m: Point,z: Point,width: i64,error: i64 = 20000) -> Option<Vec<Point>> {
     let .Some((c,radius)) = pcbnew.geom.arc_center(plane(a),plane(m),plane(z)) else { return .None }
     let r = far_away(spot(c.x,c.y),a)
     let sweep = arc_sweep(a,m,z,spot(c.x,c.y))
     let whole = r+width.to_f64()/2.0
-    if whole < 10000.0 || sweep == 0.0 || apart_squared(m,a,z).sqrt() < 10000.0 { return .Some([a,z]) }
+    if whole < error.to_f64()/2.0 || sweep == 0.0 || apart_squared(m,a,z).sqrt() < error.to_f64()/2.0 { return .Some([a,z]) }
     let big = std.num.max(1,whole.to_i64())
-    let least = std.f64.min(45.0,DEGREES*(1.0-20000.0/big.to_f64()).acos()*2.0)
+    let least = std.f64.min(45.0,DEGREES*(1.0-error.to_f64()/big.to_f64()).acos()*2.0)
     let n = std.num.max(2,(sweep.abs()/least).round().to_i64())
     let full = std.num.max(3,(n.to_f64()*360.0/sweep.abs()).to_i64())
     let more = (big.to_f64()*(1.0-1.0/(180.0/DEGREES/full.to_f64()).cos())).abs().round()
@@ -544,6 +545,8 @@ priv fn cluster_key(b: pcbnew.board.Board,e: Obstacle) -> [i64; 6] {
 // on where the cursor is. `left` counts the hulls that may still be walked
 // round: KiCad gives up by the clock, which would make results vary.
 priv struct Walks {
+    // The points of the arcs in the line itself.
+    held: Set<Point> = Set.new(),
     shapes: Vec<Vec<Point>> = [],
     boxes: Vec<Bounds> = [],
     /// Where the hull of an entry is, for the walk and for the first contact.
@@ -694,7 +697,7 @@ priv fn group(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,hit: (u64,i
 }
 
 priv fn past_cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,g: u64,t: Trace,clockwise: bool) -> Option<Vec<Point>> {
-    let out = simplify_points(line)
+    let out = simplify_points(line,w.held)
     let own = own_contact(out)
     for n in 0..w.groups[g].len() {
         let j = w.groups[g][n]
@@ -704,7 +707,7 @@ priv fn past_cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line
         if w.left == 0 { return .None }
         w.left -= 1
         let .Some(next) = past_hull(out,w.shapes[k],own,clockwise) else { return .None }
-        out = simplify_points(next)
+        out = simplify_points(next,w.held)
         own = own_contact(out)
     }
     .Some(move out)

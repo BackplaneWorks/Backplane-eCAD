@@ -54,6 +54,15 @@ test "drag onto a rule area goes around it as KiCad does" {
         .Some([pt(7000000,2000000),pt(5000000,4000000),pt(3703000,2703000),pt(3703000,2577222),pt(3629778,2504000),pt(3504000,2504000),pt(3000000,2000000)])
 }
 
+test "drag of a track beside its own rounded corner goes around a via as KiCad does" {
+    assert dragged_past("(start 4.217157 4.282843) (end 1.5 7)",
+        r#"(segment (start 6.5 4) (end 4.9 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "lead"))
+           (arc (start 4.9 4) (mid 4.530448 4.073508) (end 4.217157 4.282843) (width 0.25) (layer "F.Cu") (net "A") (uuid "bend"))
+           (via (at 3.87 6.347) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "") (uuid "o"))"#,pt(4000000,6500000)) ==
+        .Some([pt(4217157,4282843),pt(4217157,5810273),pt(4495000,6088116),pt(4495000,6605884),pt(4128884,6972000),pt(3611116,6972000),
+               pt(3569558,6930442),pt(3500000,7000000),pt(1500000,7000000)])
+}
+
 test "a path that crosses itself is found and one that only bends is not" {
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(2000,4000),pt(2000,-4000)]) == .Some(pt(2000,0))
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(0,4000)]).is_none()

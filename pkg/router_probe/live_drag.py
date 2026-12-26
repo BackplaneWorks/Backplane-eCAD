@@ -7,7 +7,8 @@ live_drag.py curves PROBE KICAD_CLI OUT.json...                 room made by our
 KICAD is the folder with bin/pcbnew of the version to compare with, PROBE a build of router_probe.live_drag.main. CASES is a
 file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at odd angles too), up to 299 with other copper
 in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right onto other copper,
-up to 599 onto arcs, from 600 on onto rule areas. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+up to 599 onto arcs, up to 699 onto rule areas, from 700 on with
+rounded corners of their own (odd ones right onto other copper). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
 home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
@@ -149,6 +150,7 @@ def board(cases):
     for i, c in enumerate(cases):
         for k, (a, b) in enumerate(zip(c['pts'], c['pts'][1:])):
             a, b = place(i, a), place(i, b)
+            if str(k) in c.get('mid', {}): o.append('(arc (start %.6f %.6f) (mid %.6f %.6f) (end %.6f %.6f) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *place(i, c['mid'][str(k)]), *b, c.get('w', 0.25), i + 1, uid(i, k))); continue
             o.append('(segment (start %.6f %.6f) (end %.6f %.6f) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *b, c.get('w', 0.25), i + 1, uid(i, k)))
         for k, t in enumerate(c.get('extra', [])):
             t = re.sub(r'%([-\d.]+),([-\d.]+)%', lambda m: '%.6f %.6f' % place(i, (float(m[1]), float(m[2]))), t)
@@ -187,7 +189,8 @@ def run(kicad, d, cases, router, screen):
         # A message over the canvas, as when nothing was there to drag, moves the board down.
         def bar(): v = s.grab()[122][4 * 1000:4 * 1000 + 3]; return min(v) > 200
         spots = {}
-        for i, c in enumerate(cases):
+        # The first drags after the start can miss: a few that are given up come before the real ones.
+        for go, i, c in [(0, i, c) for i, c in enumerate(cases[:4])] + [(1, i, c) for i, c in enumerate(cases)]:
             a, b = (place(i, q) for q in (c['pts'][c['seg']], c['pts'][c['seg'] + 1]))
             m = c.get('grab') and place(i, c['grab']) or ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
             e = place(i, c['to']) if 'to' in c else (m[0] + c['by'][0], m[1] + c['by'][1])
@@ -199,7 +202,7 @@ def run(kicad, d, cases, router, screen):
                 s.move(*at(m), wait=0.12); s.key('d', wait=0.12)
                 if bar() == now: break
             for t in (0.3, 0.7, 1, 1): s.move(*at((m[0] + (e[0] - m[0]) * t, m[1] + (e[1] - m[1]) * t)), wait=0.05)
-            s.click(); time.sleep(0.1)
+            s.click() if go else s.key('esc'); time.sleep(0.1)
         s.move(900, 700); s.key('esc'); s.png(d + '/end.png')
         s.key('ctrl', 's', wait=1)
         for _ in range(40):
@@ -275,11 +278,11 @@ def blocked(seed):
     return out
 
 
-def walled(seed):
+def walled(seed, n=70):
     """dragged right onto other copper: vias, tracks at 45 and 90 degrees and pads"""
     r = random.Random(seed); out = []
-    for c in make(seed + 4000, 260):
-        if len(out) == 70: break
+    for c in make(seed + 4000, 260 if n == 70 else 1500):
+        if len(out) == n: break
         obs = []; x, y = c['to']
         for t in range(40):
             if len(obs) == 1 + seed % 3: break
@@ -325,6 +328,28 @@ def bent(seed):
     return out
 
 
+def rounded(seed):
+    """tracks with rounded corners; every other seed right onto other copper"""
+    r = random.Random(seed); out = []
+    for c in walled(seed, 280) if seed % 2 else make(seed + 6000, 400):
+        if len(out) == 70: break
+        p, i = c['pts'], c['seg']; new = [p[0]]; mid = {}; seg = 0
+        for k in range(1, len(p) - 1):
+            a, b = ([(q[j] - p[k][j]) / math.dist(p[k], q) for j in (0, 1)] for q in (p[k - 1], p[k + 1])); t = r.choice([0.2, 0.3, 0.4]) * min(math.dist(p[k], p[k - 1]), math.dist(p[k], p[k + 1]))
+            half = math.acos(max(-1, min(1, a[0] * b[0] + a[1] * b[1]))) / 2
+            if r.random() < 0.3 or half > 1.5: new.append(p[k]); seg = len(new) - 1 if k == i else seg; continue
+            to = [(a[j] + b[j]) / math.hypot(a[0] + b[0], a[1] + b[1]) for j in (0, 1)]; d = t / math.cos(half) - t * math.tan(half)
+            mid[str(len(new))] = [round(p[k][j] + d * to[j], 6) for j in (0, 1)]
+            new += [[round(p[k][j] + t * v[j], 6) for j in (0, 1)] for v in (a, b)]
+            if k == i: seg = len(new) - 1
+        new.append(p[-1])
+        # KiCad takes a short track by its end, and along itself only the rounding of the mouse would show.
+        a, b = new[seg:seg + 2]; e = c['to']; l = math.dist(a, b)
+        if l < 1.2 or abs((b[0] - a[0]) * (e[1] - a[1]) - (b[1] - a[1]) * (e[0] - a[0])) < 0.2 * l: continue
+        if mid: c.update(pts=new, mid=mid, seg=seg); out.append(c)
+    return out
+
+
 def holds(ring, p):
     n = 0
     for a, b in zip(ring, ring[1:]): n += (a[1] > p[1]) != (b[1] > p[1]) and p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
@@ -363,6 +388,22 @@ def corners(seed):
         else: pts = [[5, 2], [9, 6]]; to = r.choice([[5, 6], [5.5, 5.5], [6, 5]])
         out.append(dict(name=f'{s} r{R} w{w} d{d}', pts=pts, seg=0, to=to, extra=extra))
     return out
+
+
+def whole(theirs, ours):
+    """An arc that KiCad cut in two where the cursor was nearest is the same copper as the one arc of ours."""
+    v = [(tuple(a), tuple(b), tuple(m), w, u) for a, b, m, w, u in theirs]
+    for a, b, m, w, _ in ours:
+        if not m or any(x[:2] == (a, b) for x in v): continue
+        part = [(x, y) for x in v for y in v if x[2] and y[2] and a in x[:2] and b in y[:2] and set(x[:2]) - {a} == set(y[:2]) - {b}]
+        # Both halves lie on the arc: as far from its centre as its ends.
+        for x, y in part:
+            (x1, y1), (x2, y2), (x3, y3) = a, m, b; q = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+            if not q: continue
+            s = [p[0] ** 2 + p[1] ** 2 for p in (a, m, b)]
+            c = ((s[0] * (y2 - y3) + s[1] * (y3 - y1) + s[2] * (y1 - y2)) / q, (s[0] * (x3 - x2) + s[1] * (x1 - x3) + s[2] * (x2 - x1)) / q)
+            if all(abs(math.dist(c, p) - math.dist(c, a)) < 2000 for p in (x[2], y[2], *(set(x[:2]) - {a}))): v = [z for z in v if z not in (x, y)] + [(a, b, m, w, '')]; break
+    return v
 
 
 def drags(probe, files):
@@ -404,7 +445,7 @@ def drags(probe, files):
                 return mine
             mine = after(out.get(i, []))
             S = lambda v: sorted((tuple(x[0]), tuple(x[1]), x[3]) for x in v)
-            a, b = S(mine), S(d['after'].get(str(i), []))
+            a, b = S(mine), S(whole(d['after'].get(str(i), []), mine))
             if a == b: ok += 1; continue
             # Where the way on is blocked KiCad halves back from the last place that worked, so where it ends depends on how
             # the mouse went there. Ours looks for the farthest place. The same way there must give the same line, but
@@ -467,7 +508,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded)(n)
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])

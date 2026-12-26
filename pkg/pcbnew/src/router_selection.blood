@@ -212,8 +212,9 @@ priv fn as_line(points: Vec<Point>,t: Trace) -> Vec<Segment> {
 
 // SHAPE_LINE_CHAIN::Simplify2. A run is measured from its first point, with
 // a nanometre to spare, and a line that doubles back on itself is one too.
-// Three points are only ever tested for a repeated one.
-priv fn simplify_points(line: Vec<Point>) -> Vec<Point> {
+// Three points are only ever tested for a repeated one. The points of an
+// arc, in `held`, all stay.
+priv fn simplify_points(line: Vec<Point>,held: Set<Point> = Set.new()) -> Vec<Point> {
     if line.len() < 3 { return line.clone() }
     let points: Vec<Point> = []
     for p in line { if points.is_empty() || points[points.len()-1] != p { points.push(p) } }
@@ -224,7 +225,7 @@ priv fn simplify_points(line: Vec<Point>) -> Vec<Point> {
     while first+2 < n {
         let a = points[first]
         let last = first
-        while last+2 < n {
+        while last+2 < n && !held.contains(a) && !held.contains(points[first+1]) {
             let z = points[last+2]
             let p = points[last+1]
             let x = (z.x-a.x).to_f64()
@@ -271,6 +272,9 @@ priv fn initial_trace(a: Point,z: Point,diagonal: bool) -> Vec<Point> {
 // line the width, layer and net are constant, so endpoints identify a leg.
 @derive(Copy,Eq,Hash)
 priv struct Leg { a: Point, b: Point }
+
+// The arcs of the line itself, as the short legs KiCad's router sees.
+priv struct Bends { points: Set<Point> = Set.new(), legs: Set<Leg> = Set.new() }
 
 priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
     for s in legs { if blocked.contains(Leg { a:s.a,b:s.b }) { return true } }
@@ -436,7 +440,7 @@ priv fn merge_obtuse(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Poi
 
 // OPTIMIZER::mergeColinear drops the point between two tracks of one line,
 // then looks at the pair after the next.
-priv fn merge_straight(original: Vec<Point>) -> Vec<Point> {
+priv fn merge_straight(original: Vec<Point>,held: Set<Point> = Set.new()) -> Vec<Point> {
     let line = original.clone()
     let i: u64 = 0
     while i+2 < line.len() {
@@ -444,7 +448,7 @@ priv fn merge_straight(original: Vec<Point>) -> Vec<Point> {
         let p = line[i+1]
         let z = line[i+2]
         let turn = (p.x-a.x).to_f64()*(z.y-a.y).to_f64()-(p.y-a.y).to_f64()*(z.x-a.x).to_f64()
-        if a != p && p != z && turn.abs() <= 1.0 { let _ = try line.remove(i+1) }
+        if a != p && p != z && turn.abs() <= 1.0 && !held.contains(p) { let _ = try line.remove(i+1) }
         i += 1
     }
     move line

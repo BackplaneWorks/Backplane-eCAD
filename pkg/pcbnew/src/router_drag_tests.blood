@@ -147,7 +147,7 @@ test "drag of an outer track keeps both ends of the line and slides the bend" {
     }
 }
 
-test "drag ends the line at an arc and leaves tracks it does not touch alone" {
+test "drag keeps an arc of the line and leaves tracks it does not touch alone" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (arc (start 3 3) (mid 3.585786 4.414214) (end 5 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "arc"))
@@ -160,4 +160,21 @@ test "drag ends the line at an arc and leaves tracks it does not touch alone" {
     let .Some(plan) = drag_segment(mut b,idx,seed,pt(7000000,4000000)) else { assert false; return }
     assert plan.removed.len() == 2 && !plan.removed.contains("arc") && !plan.removed.contains("far")
     assert vertices(plan.changed) == [pt(5000000,5000000),pt(6000000,4000000),pt(8000000,4000000),pt(11000000,7000000)]
+}
+
+test "drag joins straight tracks beyond an arc of the line as KiCad does" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 4.5 5.5) (end 4.5 3.8) (width 0.25) (layer "F.Cu") (net "A") (uuid "seed"))
+        (arc (start 4.5 3.8) (mid 4.587868 3.587868) (end 4.8 3.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "arc"))
+        (segment (start 4.8 3.5) (end 5.5 3.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "one"))
+        (segment (start 5.5 3.5) (end 9.5 3.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "two")))"#)?
+    let idx = board_index(b,clearance())
+    let seed = 0u64
+    for i in 0..b.items.len() { if b.items[i].uuid == "seed" { seed = i } }
+    let .Some(plan) = drag_segment(mut b,idx,seed,pt(6500000,6000000)) else { assert false; return }
+    assert plan.removed == ["seed","one","two"]
+    assert plan.changed.len() == 3
+    assert vertices([plan.changed[0],plan.changed[1]]) == [pt(4500000,5500000),pt(5350000,4650000),pt(4500000,3800000)]
+    assert plan.changed[2].a == pt(4800000,3500000) && plan.changed[2].b == pt(9500000,3500000)
 }
