@@ -5,7 +5,7 @@
 
 No other Capture design is at hand, so its bytes are changed where they lie: words of texts, fonts, names of
 nets, places of wires, turned graphics, how parts lie, their pins, symbols and pin numbers,
-how shapes are filled. SEED and N pick the cases, ONLY one kind of change, KEEP a folder for them.
+how shapes are filled, shapes turned into texts. SEED and N pick the cases, ONLY one kind of change (or several, as `word+place`), KEEP a folder for them.
 Counts as different: exit status, messages, report, library, table and sheets, with ids and their order.
 Counted by themselves: sheets that only differ in which id a wire has that KiCad joined of two. That hangs on the
 shape of its item tree, which any change elsewhere on the sheet can turn around.
@@ -106,7 +106,7 @@ def change(data, rng, only):
             out[box.streams[key][at + i]] = c
 
     b = box.read(page)
-    kinds = [only] if only else rng.sample(["text", "font", "net", "wire", "turn"], rng.choice([1, 1, 2]))
+    kinds = only.split("+") if only else rng.sample(["text", "font", "net", "wire", "turn"], rng.choice([1, 1, 2]))
     for kind in kinds:
         if kind == "text":
             hits = [(at, w) for at, w in lzts(b) if b" " in w or w.isdigit() or w == b"SOURCE"]
@@ -180,6 +180,25 @@ def change(data, rng, only):
                 done.append(f"fill {at} {style}")
             put(library, 40, struct.pack("<I", 1700000000 if late else 1400000000))
             done.append("late" if late else "early")
+        elif kind == "word":
+            # Shapes of symbols become texts with a font of the library, which may be turned or of one width.
+            cache = next(k for k in box.streams if k[1] == "Cache")
+            c, l = box.read(cache), box.read(library)
+            hits = [(m.start(), m.end(), m.group(2)[0] - 39) for m in re.finditer(rb"([(+,])\0?\1([\x28\x2e])\0{7}", c, re.S) if not 1000 < m.start() < 1400]
+            fonts = [m.start() for m in re.finditer(rb"(Arial|Courier New)\0", l)]
+            for start, at, room in rng.sample(hits, min(len(hits), rng.randint(1, 3))):
+                x, y = rng.randint(-10, 40), rng.randint(-10, 40)
+                w, h = rng.choice([(0, 0), (rng.randint(1, 60), rng.randint(1, 20))])
+                word = bytes(rng.choice(b"WiMl1.,V~_^gj\xb5\xe9R" + b"\n" * (room > 1) * 3) for _ in range(room))
+                font = rng.randint(1, len(fonts))
+                put(cache, start, c[start:at].replace(c[start:start + 1], b"."))
+                put(cache, at, struct.pack("<6i2H", x, y, x + w, y + h, x, y, font, 0) + struct.pack("<H", room) + word + b"\0")
+                if rng.random() < .3:
+                    put(library, fonts[font - 1] - 20, struct.pack("<i", rng.choice([900, 1800, 2700])))
+                if rng.random() < .3:
+                    put(library, fonts[font - 1] - 24, struct.pack("<i", rng.choice([5, 8])))
+                    put(library, fonts[font - 1] - 1, b"1")
+                done.append(f"word {at} {word} {(x, y, w, h)} font {font}")
         elif kind == "turn":
             # Graphics on the page: the byte before two zeros and the count of shown names.
             hits = [(at, w) for at, w in lzts(b) if b" " in w or w.isdigit()]

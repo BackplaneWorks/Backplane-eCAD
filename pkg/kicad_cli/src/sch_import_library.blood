@@ -59,13 +59,14 @@ fn pins_and_units(t: kicad_sexpr.Tree) -> str {
 /// `once`: a numbered one is for one symbol only.
 struct Kept { trees: Map<str, kicad_sexpr.Tree>, texts: Map<str, str>, once: bool = false }
 
-/// A look as KiCad compares it with another: what its pins are called does not count.
+/// A look as KiCad compares it with another: what its pins are called and its texts do not count.
 fn compared(look: kicad_sexpr.Tree) -> str { nameless(look).pretty() }
 
 fn nameless(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if !(t.head() is "symbol" | "pin") { return t.clone() }
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.items() {
+        if t.is("symbol") && (x.is("text") || x.is("text_box")) { continue }
         if t.is("pin") && x.is("name") {
             let name = x.items().clone()
             if name.len() > 1 { name[1] = kicad_sexpr.quoted("") }
@@ -299,7 +300,9 @@ fn shelve(mut d: kicad_import.SchDesign, folder: str, source: str, home: eeschem
     // The sheets keep the symbols under the names they are linked by now.
     let kept: Vec<Kept> = []
     for _ in d.sheets { kept.push(Kept { trees: Map.new(), texts: Map.new(), once: d.numbered_once }) }
-    for p in placed {
+    // KiCad takes each off and puts it back for that, in the order it came to them for the library.
+    for i in 0..placed.len() {
+        let p = placed[if linked { turns[i] } else { i }]
         let name = kept[p.sheet].add(p.look, p.text, p.id, p.own)
         let rest = d.sheets[p.sheet].items[p.item].without(["lib_id", "lib_name"]).items()
         let items: Vec<kicad_sexpr.Tree> = [rest[0].clone()]
@@ -321,6 +324,9 @@ test "looks that differ in the names of their pins only are one" {
     let two = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\" (pin input line (at 0 0 0) (length 2.54) (name \"B\") (number \"1\"))))") catch { _ => { assert false; .List([]) } }
     let three = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\" (pin input line (at 0 0 0) (length 2.54) (name \"A\") (number \"2\"))))") catch { _ => { assert false; .List([]) } }
     assert compared(one) == compared(two) && compared(one) != compared(three)
+    // Neither do texts.
+    let four = kicad_sexpr.tree("(symbol \"X\" (symbol \"X_1_1\" (text \"T\" (at 0 0 0)) (pin input line (at 0 0 0) (length 2.54) (name \"A\") (number \"1\"))))") catch { _ => { assert false; .List([]) } }
+    assert compared(one) == compared(four)
 }
 
 test "a sheet keeps symbols that look different under names of their own" {

@@ -270,3 +270,53 @@ test "orcad pins of parts that are not on the board name their net" {
         assert (g.net(wire) ?? "") == "unconnected-(R1-K-Pad1)"
     }
 }
+
+test "orcad texts in symbols lie as the part that shows them" {
+    // Where KiCad has them for two parts of one symbol in its own design, once lying and once standing.
+    let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
+    let words: Vec<OraWord> = [OraWord { text: "1", at: pt(-5080, 60960), w: 11900, h: 17000 }]
+    let cases = [(OraLie { turn: 0 }, "(at -0.508 5.4484 0)"), (OraLie { turn: 3, x: 30 }, "(at -5.4484 -8.128 900)"), (OraLie {}, "(at -0.508 -6.096 0)")]
+    for (lie, at) in cases {
+        let drawn: Vec<Vec<str>> = [["", "(rectangle)"]]
+        pens.set_words(mut drawn, words, [lie.clone()])?
+        assert drawn[0][0].contains(at) && drawn[0][0].contains("(size 1.7 1.19)") && drawn[0][1] == "(rectangle)"
+    }
+    // One with a box has its letters in the middle of it.
+    let mid = OraWord { text: "W", at: pt(0, 0), w: 12700, h: 12700, boxed: true, mid: true }
+    let drawn: Vec<Vec<str>> = [[""]]
+    pens.set_words(mut drawn, [mid.clone()], [OraLie { turn: 0 }])?
+    assert drawn[0][0].contains("(text \"W\"") && !drawn[0][0].contains("justify")
+}
+
+test "orcad circles by a text are its degree sign" {
+    let drawn: Vec<Vec<str>> = [["", "(circle (center 1 0) (radius 0.254) (stroke (width 0)) (fill (type none)))", "(circle (center 9 0) (radius 0.254) (stroke (width 0)) (fill (type none)))"]]
+    let word = OraWord { text: "90", at: pt(0, 0), w: 12700, h: 12700 }
+    let signs = ora_degree_signs(drawn, [word.clone()])?
+    assert signs.len() == 1 && signs[0].0 == 0 && signs[0].1.slot == 1
+    drawn[0].push("(polyline (pts (xy 1 0) (xy 2 0)))")
+    assert ora_degree_signs(drawn, [word.clone()])?.is_empty()
+}
+
+test "orcad underscores below a rectangle go" {
+    let t = OraPrim { kind: 8, x1: 0, y1: 0, x2: 10, y2: 10, text: "A_B" }
+    let r = OraPrim { kind: 1, x1: 0, y1: 0, x2: 10, y2: 11, line_width: 0 }
+    assert ora_underlines_hidden([t.clone(), r.clone()], 0) && !ora_underlines_hidden([r.clone(), t.clone()], 1)
+    r.y2 = 13
+    assert !ora_underlines_hidden([t, r], 0)
+}
+
+test "orcad hatching is lines" {
+    let lib = OraLib { intro: "", ver_major: 3, ver_minor: 0, create_ts: 0, modify_ts: 0, fonts: [], template_fonts: [], pin_name_font: 0, pin_number_font: 0, part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "" }
+    let area = kicad_plot.PolySet.new()
+    area.add([pt(1000, 1000), pt(26400, 1000), pt(26400, 26400), pt(1000, 26400)])
+    let p = OraPrim { kind: 1, fill_style: 2, hatch_style: 0 }
+    let count = (0u64, 0u64)
+    for late in [false, true] {
+        lib.modify_ts = if late { 1700000000 } else { 1400000000 }
+        let out: Vec<str> = []
+        ora_hatch(lib, p, 48, area, mut out)
+        assert out.len() > 0 && out[0].contains(if late { "(width 0.254)" } else { "(width 0.0762)" })
+        if late { count.1 = out.len() } else { count.0 = out.len() }
+    }
+    assert count.0 == 4 && count.1 == 1
+}

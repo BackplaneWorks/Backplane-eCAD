@@ -1085,7 +1085,7 @@ fn SchDesign.ora_leads(d: SchDesign, s: u64, source: str, mut every: Set<(i64, i
 }
 
 /// A sheet whose wires, junctions and labels have their places.
-struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<OraTag>, far: Vec<kicad_plot.P> }
+struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<OraTag>, far: Vec<kicad_plot.P>, first_far: Vec<kicad_plot.P> = [] }
 
 fn ora_big(p: kicad_plot.P) -> eeschema.erc.Point { eeschema.erc.Point { x: p.x * 100, y: p.y * 100 } }
 
@@ -1118,7 +1118,7 @@ fn SchDesign.ora_lay_sheet(d: SchDesign, w: OraWiring, source: str) -> OraLaid f
     }
     let far: Vec<kicad_plot.P> = []
     for f in w.far { far.push(g.place(f.at, f.wires) ?? fail broken(f.trouble)) }
-    OraLaid { w: w.clone(), g, pieces, tags: [], far }
+    OraLaid { w: w.clone(), g, pieces, tags: [], first_far: far.clone(), far }
 }
 
 /// Finds the places of the labels of a page, once its symbols are there; the places of its pins go into `spots`.
@@ -1177,7 +1177,8 @@ fn SchDesign.ora_join(mut d: SchDesign, mut l: OraLaid, spots: [eeschema.erc.Poi
 fn SchSheet.ora_below(h: SchSheet) -> str { let out = "/"; for i in 1..h.way.len() { out.push("${h.way[i]}/") }; out }
 
 /// The labels that KiCad only tries, each with its sheet and the item it comes before, and the items it adds after that.
-struct OraPassing { gone: Vec<(u64, u64, kicad_sexpr.Tree)> = [], late: Set<str> = Set.new() }
+/// `moved` is how far labels were moved since they were first there: items by their place, tried labels as `-` and theirs.
+struct OraPassing { gone: Vec<(u64, u64, kicad_sexpr.Tree)> = [], late: Set<str> = Set.new(), moved: Map<str, kicad_plot.P> = Map.new() }
 
 /// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
 fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) -> OraPassing fails { Broken } {
@@ -1207,12 +1208,15 @@ fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<st
         d.sheets[s].ora_add("($kind (pts (xy ${ora_iu_mm(p.a.x)} ${ora_iu_mm(p.a.y)}) (xy ${ora_iu_mm(p.b.x)} ${ora_iu_mm(p.b.y)})) ${l.w.lines[p.wire].1} (uuid ${quoted(p.id)}))")?
     }
     let plain_look = "0|(effects (font (size 1.27 1.27)))"
-    for t in l.tags {
+    for i in 0..l.tags.len() {
+        let t = l.tags[i]
         let look = if !t.look.is_empty() { t.look.clone() } else { plain_look.clone() }
         let bits = look.split("|")
         let stays = !t.look.is_empty() || kept.contains(t.id)
         let next = d.sheets[s].items.len()
         d.sheets[s].ora_add("(label ${quoted(t.text)} (at ${ora_iu_mm(t.at.x)} ${ora_iu_mm(t.at.y)} ${bits[0]}) ${look[bits[0].len() + 1..look.len()]} (uuid ${quoted(t.id)}))")?
+        let by = pt(t.at.x - l.w.tags[i].at.x, t.at.y - l.w.tags[i].at.y)
+        if by.x != 0 || by.y != 0 { passing.moved.insert(if stays { "$s/$next" } else { "-${passing.gone.len()}" }, by) }
         if !stays { let gone = d.sheets[s].items.remove(next) catch { _ => fail broken("") }; passing.gone.push((s, next, move gone)) }
     }
     for i in 0..repairs.len() {
@@ -1221,6 +1225,8 @@ fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<st
     }
     for i in 0..l.far.len() {
         let f = l.w.far[i]
+        let by = pt(l.far[i].x - l.first_far[i].x, l.far[i].y - l.first_far[i].y)
+        if by.x != 0 || by.y != 0 { passing.moved.insert("$s/${d.sheets[s].items.len()}", by) }
         d.sheets[s].ora_add("(${f.kind} ${quoted(f.text)} (shape ${f.shape}) (at ${ora_iu_mm(l.far[i].x)} ${ora_iu_mm(l.far[i].y)} ${f.turn}) ${f.look})")?
     }
 }

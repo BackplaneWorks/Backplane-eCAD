@@ -294,9 +294,6 @@ fn ora_orient_flips_xy(orient: i64) -> bool {
     m == 1 || m == 3 || m == 5 || m == 7
 }
 
-/// Whether a drawing has what KiCad draws in another way for each placed part.
-fn OraPrim.for_kicad(p: OraPrim) -> bool { p.kind == 8 || p.children.any({ c => c.for_kicad() }) }
-
 fn ora_is_fitting_prop(name: str) -> bool {
     let word = ""
     for i in 0..name.len() { let c = name.byte(i); if digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { word.push(name[i..i + 1]) } }
@@ -351,6 +348,8 @@ struct OraUnitInfo {
     /// Per pin of the drawing: how far it is set aside, and whether a net is given to it.
     pin_steps: Vec<i64>
     pin_netted: Vec<bool>
+    /// How the part lies that a look of the symbol is for.
+    lie: OraLie = OraLie {}
 }
 
 struct OraLibEntry {
@@ -472,11 +471,11 @@ fn ora_hatch(lib: OraLib, prim: OraPrim, color: i64, area: kicad_plot.PolySet, m
     }
 }
 
-fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut out: Vec<str>) {
+fn ora_build_sym_prim_sexprs(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut out: Vec<str>, mut words: Vec<OraWord>) fails { Broken } {
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, color, false)
     if prim.kind == 0 {
         for ch in prim.children {
-            ora_build_sym_prim_sexprs(lib, ch, color, ox + prim.x1, oy + prim.y1, mut out)
+            ora_build_sym_prim_sexprs(mut pens, lib, ch, color, ox + prim.x1, oy + prim.y1, mut out, mut words)?
         }
         return
     }
@@ -593,22 +592,12 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
         }
         return
     }
-    if prim.kind == 8 {
-        let multiline = prim.text.contains("\n")
-        let has_box = prim.x1 != prim.x2 || prim.y1 != prim.y2
-        let tx = if has_box && !multiline { (prim.x1 + prim.x2) / 2 } else { prim.x1 }
-        let ty = if has_box { (prim.y1 + prim.y2) / 2 } else { prim.y1 }
-        let angle: i64 = 0
-        if prim.font_idx > 0 && prim.font_idx <= lib.fonts.len() {
-            let qt = nearest(lib.fonts[prim.font_idx - 1].escapement.to_f64() / 900.0)
-            let aqt = if qt < 0 { -qt } else { qt }
-            if aqt % 2 == 1 { angle = 900 }
-        }
-        let font = ora_font_sexpr(lib, prim.font_idx.to_i64(), false, color)
-        let just = if has_box && !multiline { "" }
-            else if has_box { " (justify left)" }
-            else { " (justify left top)" }
-        out.push("(text ${quoted(prim.text)} (at ${ora_dbu_mm(tx + ox)} ${ora_dbu_mm(-(ty + oy))} $angle) (effects $font$just))")
+    if prim.kind == 8 && !prim.text.is_empty() {
+        // Its place in the drawing; the text comes when all of them are known.
+        let w = pens.word(lib, prim, color, ox, oy)?
+        w.slot = out.len()
+        out.push("")
+        words.push(w)
     }
 }
 
@@ -616,6 +605,7 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
 fn ora_drawn_box(items: [str]) -> OraBBox fails { Broken } {
     let b = OraBBox {}
     for text in items {
+        if text.is_empty() { continue }
         let t = kicad_sexpr.tree(text) catch { _ => fail broken("") }
         let at: Vec<kicad_plot.P> = []
         let marks = t.items()
@@ -655,7 +645,7 @@ fn ora_mm_iu(s: str) -> i64 fails { Broken } { nearest((std.num.parse_f64(s) ?? 
 
 fn ora_iu_point(t: kicad_sexpr.Tree) -> kicad_plot.P fails { Broken } { pt(ora_mm_iu(t.arg(0))?, -ora_mm_iu(t.arg(1))?) }
 
-fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraLibEntry) -> kicad_sexpr.Tree fails { Broken } {
+fn ora_build_lib_symbol_tree(mut pens: OraPens, lib: OraLib, syms: Map<str, OraSymDef>, entry: OraLibEntry) -> kicad_sexpr.Tree fails { Broken } {
     let sym_name = ora_fix_lib_id(entry.name)
     let def_show_names = true
     let def_show_nums = true
@@ -710,18 +700,23 @@ fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraL
     out.push(" (property \"Datasheet\" \"\" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
     out.push(" (property \"Description\" \"\" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))")
 
+    let drawn: Vec<Vec<str>> = []
+    let words: Vec<OraWord> = []
     for ui in 0..entry.units.len() {
         let u = entry.units[ui]
-        let unit_no = ui + 1
         let (ok, sdef) = ora_get_sym_def(syms, u.sym_name, u.sym_variant)
-        if !ok { continue }
         let items: Vec<str> = []
-        for p in sdef.primitives {
-            if p.for_kicad() { fail broken("") }
-            ora_build_sym_prim_sexprs(lib, p, sdef.color, 0, 0, mut items)
+        if !ok { drawn.push(items); continue }
+        let first = words.len()
+        for k in 0..sdef.primitives.len() {
+            let p = sdef.primitives[k].clone()
+            if ora_underlines_hidden(sdef.primitives, k) { p.text = p.text.replace("_", " ") }
+            ora_build_sym_prim_sexprs(mut pens, lib, p, sdef.color, 0, 0, mut items, mut words)?
         }
+        for k in first..words.len() { words[k].unit = ui }
         // Pins
         let ubb = if sdef.pins.any({ q => q.start_x == q.hotpt_x && q.start_y == q.hotpt_y }) { ora_drawn_box(items)? } else { OraBBox {} }
+        if ubb.valid { for k in first..words.len() { let b = pens.room(words[k])?; ubb.take(pt(b.x1, b.y1), 0); ubb.take(pt(b.x2, b.y2), 0) } }
         for pi in 0..sdef.pins.len() {
             let sp = sdef.pins[pi].clone()
             let pos = sp.position
@@ -800,6 +795,15 @@ fn ora_build_lib_symbol_tree(lib: OraLib, syms: Map<str, OraSymDef>, entry: OraL
                 items.push("(polyline (pts (xy ${ora_iu_mm(ax)} ${ora_iu_mm(-ay)}) (xy ${ora_iu_mm(bx + hw_x)} ${ora_iu_mm(-(by + hw_y))}) (xy ${ora_iu_mm(bx - hw_x)} ${ora_iu_mm(-(by - hw_y))}) (xy ${ora_iu_mm(ax)} ${ora_iu_mm(-ay)})) (stroke (width 0) (type solid)) (fill (type outline)))")
             }
         }
+        drawn.push(items)
+    }
+    let lies: Vec<OraLie> = []
+    for u in entry.units { lies.push(u.lie.clone()) }
+    pens.set_words(mut drawn, words, lies)?
+    for ui in 0..entry.units.len() {
+        let unit_no = ui + 1
+        if !ora_get_sym_def(syms, entry.units[ui].sym_name, entry.units[ui].sym_variant).0 { continue }
+        let items = drawn[ui]
         let several = entry.units.len() > 1
         if !items.is_empty() || several {
             out.push(" (symbol ${quoted("${sym_name}_${unit_no}_0")}")

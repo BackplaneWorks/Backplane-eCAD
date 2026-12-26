@@ -111,6 +111,8 @@ struct OraState {
     /// The library symbol of each symbol on a sheet and the units it had then.
     seen_with: Map<str, OraSeen> = Map.new()
     keeps: Map<u64, OraKeep> = Map.new()
+    /// Whether KiCad takes circles in these drawings for degree signs.
+    signed: Map<str, bool> = Map.new()
 }
 
 fn ora_split_dot(s: str) -> (str, str) {
@@ -518,7 +520,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
     }
 }
 
-fn OraState.place_instance(mut st: OraState, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, at: u64, room: str, mut sh: SchSheet) fails { Broken } {
+fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst: OraPlacedInst, scope: OraOccScope, implied: Set<u64>, at: u64, room: str, mut sh: SchSheet) fails { Broken } {
     let (libname, unit_no) = st.lib_for_instance(inst, scope, implied, true)?
     let entry = st.entries.lookup(libname) ?? fail broken("")
     let uinfo = entry.units[unit_no - 1]
@@ -674,12 +676,15 @@ fn OraState.place_instance(mut st: OraState, page: str, inst: OraPlacedInst, sco
         }
     }
     s.push(")")
-    st.see(at, sh.items.len(), libname, entry.units)
+    let lie = st.lie_of(mut pens, entry.units, ori, off)?
+    let shown = entry.units.clone()
+    for i in 0..shown.len() { shown[i].lie = lie.clone() }
+    st.see(at, sh.items.len(), libname, shown)
     if !st.origin.is_empty() {
         let (from, _) = st.prepared.lookup(st.origin) ?? ("", 0)
         let of = st.prepared_units.lookup(from) ?? []
         if of.len() > 1 {
-            st.placed_units.push(OraPlacedUnit { sheet: at, item: sh.items.len(), scope: room.clone(), reference: ref_s.clone(), key: st.origin.clone(), family: st.family.clone(), unit: uinfo.clone() })
+            st.placed_units.push(OraPlacedUnit { sheet: at, item: sh.items.len(), scope: room.clone(), reference: ref_s.clone(), key: st.origin.clone(), family: st.family.clone(), unit: uinfo.clone(), lie: lie.clone() })
             if !implied.is_empty() { st.supplied.insert(st.family.clone()) }
         }
     }
@@ -793,7 +798,7 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
     for i in 0..page.instances.len() {
         let implied: Set<u64> = Set.new()
         for q in wiring.implied { if q.0 == i { implied.insert(q.1) } }
-        st.place_instance(page.name, page.instances[i], scope, implied, at, room, mut sh)?
+        st.place_instance(mut pens, page.name, page.instances[i], scope, implied, at, room, mut sh)?
     }
 
     // Power symbols (globals)
@@ -1129,12 +1134,12 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     // Build symbol library
     for lname in st.entry_order {
         if st.entries.lookup(lname) is .Some(ent) {
-            let tree = ora_build_lib_symbol_tree(st.lib, st.syms, ent)?
+            let tree = ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, ent)?
             design.looks.insert("orcad_import:${ora_fix_lib_id(lname)}", move tree)
         }
     }
 
-    st.keep_looks(mut design)?
+    st.keep_looks(mut pens, mut design)?
 
     for t in design.warnings { told.push(t.clone()) }
     st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
@@ -1142,7 +1147,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
     let passing = design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
     let before: Map<str, kicad_sexpr.Tree> = Map.new()
-    for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
+    for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
     design.ora_name_items(st.source_id, before)
     st.order_symbols(mut design, before, passing)
     move design
