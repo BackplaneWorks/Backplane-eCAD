@@ -2,7 +2,7 @@
 //! `arrange` those that put items in place. One form with ticks, lists and lines to type in does
 //! them all, and says what it is about to change before it does.
 use super::*;
-use crate::engine::{Class, Line, NetSizes, Spot};
+use crate::engine::{Class, DruRule, Line, NetSizes, Spot, parse_dru_rules, resolve_track_width, resolve_via_size};
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::editors::tools::Place;
@@ -169,6 +169,7 @@ pub(super) struct Form {
     lines: Vec<Line>,
     selected: BTreeSet<u64>,
     classes: HashMap<String, NetSizes>,
+    dru_rules: Vec<DruRule>,
     /// The sizes from Board Setup.
     widths: Vec<f64>,
     vias: Vec<(f64, f64)>,
@@ -219,6 +220,7 @@ impl Form {
             lines: vec![],
             selected: BTreeSet::new(),
             classes: HashMap::new(),
+            dru_rules: vec![],
             widths: vec![],
             vias: vec![],
             fields: vec![],
@@ -373,7 +375,16 @@ impl Form {
     }
     fn new_width(&self, l: &Line) -> Option<f64> {
         match self.chosen("Track width")? {
-            CLASS => self.classes.get(&l.net)?.width,
+            CLASS => {
+                let info = self.classes.get(&l.net);
+                let class_name = info.map_or("Default", |c| c.class.as_str());
+                resolve_track_width(
+                    &self.dru_rules,
+                    l,
+                    class_name,
+                    info.and_then(|c| c.width),
+                )
+            }
             text => self.widths.iter().copied().find(|w| mm(*w) == text),
         }
     }
@@ -382,7 +393,16 @@ impl Form {
         match self.chosen("Via size / drill")? {
             // A microvia only ever has the size of its class.
             _ if l.class == Class::Micro => class()?.micro,
-            CLASS => class()?.via,
+            CLASS => {
+                let info = class();
+                let class_name = info.map_or("Default", |c| c.class.as_str());
+                resolve_via_size(
+                    &self.dru_rules,
+                    l,
+                    class_name,
+                    info.and_then(|c| c.via),
+                )
+            }
             text => self.vias.iter().copied().find(|(s, d)| format!("{} / {}", mm(*s), mm(*d)) == text),
         }
     }
@@ -692,6 +712,13 @@ impl KicadBloodPane {
         let drops = if kind == Kind::Drops { drops::Drops::read(&mut sheet.doc)? } else { Default::default() };
         let nets: BTreeSet<String> = drops.nets().chain(lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone())).collect();
         let classes = if matches!(kind, Kind::Tracks | Kind::CleanUp | Kind::Drops) { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
+        let dru_rules = if kind == Kind::Tracks {
+            std::fs::read_to_string(path.with_extension("kicad_dru"))
+                .map(|text| parse_dru_rules(&text))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         // Front to back, as the layers panel has them.
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
@@ -703,6 +730,7 @@ impl KicadBloodPane {
             lines,
             selected: sheet.tools.selection.clone(),
             classes,
+            dru_rules,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
             ground,
@@ -1167,5 +1195,36 @@ mod tests {
         assert_eq!(f.edit().unwrap().1, "2 items on these layers. What is on B.Cu stays there too");
         set(&mut f, "B.Cu", "F.Cu");
         assert_eq!(f.edit().unwrap().1, "4 items on these layers");
+    }
+
+    #[test]
+    fn edit_tracks_and_vias_honors_custom_dru_rules() {
+        let mut f = form(Kind::Tracks);
+        f.dru_rules = crate::engine::parse_dru_rules(
+            r#"(version 1)
+(rule "Power F.Cu width"
+    (layer "F.Cu")
+    (condition "A.NetClass == 'Power'")
+    (constraint track_width (min 0.7mm) (opt 0.8mm))
+)
+(rule "Power via size"
+    (condition "A.hasNetclass('Power')")
+    (constraint via_diameter (opt 1.0mm))
+    (constraint hole_size (min 0.5mm))
+)
+"#,
+        );
+        set(&mut f, "Track width", "as the net class has it");
+        set(&mut f, "Via size / drill", "as the net class has it");
+        // Track 1 (GND/Power on F.Cu) takes DRU 0.8mm; track 2 (GND/Power on B.Cu) keeps netclass 0.5mm;
+        // track 3 (SIG/Default on F.Cu) keeps netclass 0.25mm; via 4 (GND/Power) takes DRU 1.0mm / 0.5mm.
+        assert_eq!(
+            changes(&f),
+            [
+                (1, "Width 0.8 mm".into()),
+                (4, "Size 1 mm".into()),
+                (4, "Drill 0.5 mm".into()),
+            ]
+        );
     }
 }

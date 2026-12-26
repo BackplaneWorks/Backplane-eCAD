@@ -97,6 +97,401 @@ pub struct NetSizes {
     pub micro: Option<(f64, f64)>,
 }
 
+/// Custom `.kicad_dru` rule subset relevant to `Edit Tracks & Vias` ("as the net class has it").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DruConstraintKind {
+    TrackWidth,
+    ViaDiameter,
+    HoleSize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DruConstraint {
+    pub kind: DruConstraintKind,
+    pub min: Option<f64>,
+    pub opt: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DruRule {
+    pub priority: i32,
+    pub order: usize,
+    pub layer: Option<String>,
+    pub condition: Option<String>,
+    pub constraints: Vec<DruConstraint>,
+}
+
+fn parse_dru_len_mm(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_str, scale) = if let Some(v) = s.strip_suffix("mm") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix("mil") {
+        (v, 0.0254)
+    } else if let Some(v) = s.strip_suffix("in") {
+        (v, 25.4)
+    } else if let Some(v) = s.strip_suffix("um").or_else(|| s.strip_suffix("µm")) {
+        (v, 1e-3)
+    } else {
+        (s, 1.0)
+    };
+    let val = num_str.trim().parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val * scale)
+}
+
+/// Parses `.kicad_dru` custom rules for `track_width`, `via_diameter`, and `hole_size`.
+pub fn parse_dru_rules(text: &str) -> Vec<DruRule> {
+    // Wrap in a synthetic root list so sexpr::parse handles multiple top-level forms (`(version 1)` + `(rule ...)`).
+    let wrapped = format!("(dru\n{text}\n)");
+    let Ok(root) = crate::editors::sexpr::parse(&wrapped) else {
+        return vec![];
+    };
+    let mut rules = Vec::new();
+    for (order, node) in root.all("rule").enumerate() {
+        let priority = node
+            .get("priority")
+            .and_then(|p| p.arg(0).parse::<i32>().ok())
+            .unwrap_or(0);
+        let layer = node.get("layer").map(|l| l.arg(0)).filter(|s| !s.is_empty());
+        let condition = node.get("condition").map(|c| c.arg(0)).filter(|s| !s.is_empty());
+        let mut constraints = Vec::new();
+        for c in node.all("constraint") {
+            let kind = match c.arg(0).as_str() {
+                "track_width" => DruConstraintKind::TrackWidth,
+                "via_diameter" => DruConstraintKind::ViaDiameter,
+                "hole_size" => DruConstraintKind::HoleSize,
+                _ => continue,
+            };
+            let min = c.get("min").and_then(|m| parse_dru_len_mm(&m.arg(0)));
+            let opt = c.get("opt").and_then(|m| parse_dru_len_mm(&m.arg(0)));
+            let max = c.get("max").and_then(|m| parse_dru_len_mm(&m.arg(0)));
+            if min.is_some() || opt.is_some() || max.is_some() {
+                constraints.push(DruConstraint { kind, min, opt, max });
+            }
+        }
+        if !constraints.is_empty() {
+            rules.push(DruRule { priority, order, layer, condition, constraints });
+        }
+    }
+    rules.sort_by_key(|r| (r.priority, r.order));
+    rules
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn dru_layer_matches(rule_layer: &str, line: &Line) -> bool {
+    match rule_layer {
+        "*" | "*.Cu" => true,
+        "outer" => line.on("F.Cu") || line.on("B.Cu"),
+        "inner" => {
+            line.class == Class::Through
+                || line.layers.iter().any(|l| l.starts_with("In") && l.ends_with(".Cu"))
+        }
+        other => line.on(other),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DruTok {
+    Or,
+    And,
+    Not,
+    Eq,
+    Ne,
+    LParen,
+    RParen,
+    Str(String),
+    Ident(String),
+}
+
+fn tokenize_dru_expr(expr: &str) -> Option<Vec<DruTok>> {
+    let mut out = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'(' => {
+                out.push(DruTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(DruTok::RParen);
+                i += 1;
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                out.push(DruTok::Or);
+                i += 2;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                out.push(DruTok::And);
+                i += 2;
+            }
+            b'=' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(DruTok::Eq);
+                i += 2;
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(DruTok::Ne);
+                i += 2;
+            }
+            b'!' => {
+                out.push(DruTok::Not);
+                i += 1;
+            }
+            b'\'' | b'"' => {
+                let quote = bytes[i];
+                i += 1;
+                let mut s = String::new();
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+                out.push(DruTok::Str(s));
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+                {
+                    i += 1;
+                }
+                out.push(DruTok::Ident(expr[start..i].to_owned()));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+struct DruEval<'a> {
+    toks: &'a [DruTok],
+    pos: usize,
+    line: &'a Line,
+    net_class: &'a str,
+}
+
+impl<'a> DruEval<'a> {
+    fn peek(&self) -> Option<&DruTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some(&DruTok::Or) {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_unary()?;
+        while self.peek() == Some(&DruTok::And) {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<bool> {
+        if self.peek() == Some(&DruTok::Not) {
+            self.pos += 1;
+            return Some(!self.parse_unary()?);
+        }
+        if self.peek() == Some(&DruTok::LParen) {
+            self.pos += 1;
+            let v = self.parse_or()?;
+            if self.peek() != Some(&DruTok::RParen) {
+                return None;
+            }
+            self.pos += 1;
+            return Some(v);
+        }
+        self.parse_atom()
+    }
+
+    fn parse_atom(&mut self) -> Option<bool> {
+        let ident = match self.peek()? {
+            DruTok::Ident(s) => s.clone(),
+            _ => return None,
+        };
+        self.pos += 1;
+        // Function call: A.hasNetclass('...')
+        if self.peek() == Some(&DruTok::LParen) {
+            self.pos += 1;
+            let arg = match self.peek()? {
+                DruTok::Str(s) => {
+                    let s = s.clone();
+                    self.pos += 1;
+                    s
+                }
+                _ => return None,
+            };
+            if self.peek() != Some(&DruTok::RParen) {
+                return None;
+            }
+            self.pos += 1;
+            return match ident.as_str() {
+                "A.hasNetclass" => Some(glob_match(&arg, self.net_class)),
+                _ => None,
+            };
+        }
+        // Boolean property: A.Locked
+        if !matches!(self.peek(), Some(DruTok::Eq | DruTok::Ne)) {
+            return match ident.as_str() {
+                "A.Locked" => Some(self.line.locked),
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+        let eq = self.peek() == Some(&DruTok::Eq);
+        self.pos += 1;
+        let rhs = match self.peek()? {
+            DruTok::Str(s) => {
+                let s = s.clone();
+                self.pos += 1;
+                s
+            }
+            _ => return None,
+        };
+        let matched = match ident.as_str() {
+            "A.NetName" => glob_match(&rhs, &self.line.net),
+            "A.NetClass" => glob_match(&rhs, self.net_class),
+            "A.Type" => {
+                let kind = if self.line.class == Class::Track { "Track" } else { "Via" };
+                rhs.eq_ignore_ascii_case(kind)
+            }
+            "A.Layer" => dru_layer_matches(&rhs, self.line),
+            _ => return None,
+        };
+        Some(if eq { matched } else { !matched })
+    }
+}
+
+fn eval_dru_condition(expr: &str, line: &Line, net_class: &str) -> bool {
+    let Some(toks) = tokenize_dru_expr(expr) else {
+        return false;
+    };
+    let mut ev = DruEval { toks: &toks, pos: 0, line, net_class };
+    ev.parse_or().filter(|_| ev.pos == ev.toks.len()).unwrap_or(false)
+}
+
+fn eval_dru_constraint(
+    rules: &[DruRule],
+    kind: DruConstraintKind,
+    line: &Line,
+    net_class: &str,
+) -> Option<f64> {
+    let (mut min, mut opt, mut max) = (None, None, None);
+    for rule in rules {
+        if let Some(ref layer) = rule.layer {
+            if !dru_layer_matches(layer, line) {
+                continue;
+            }
+        }
+        if let Some(ref cond) = rule.condition {
+            if !eval_dru_condition(cond, line, net_class) {
+                continue;
+            }
+        }
+        for c in &rule.constraints {
+            if c.kind != kind {
+                continue;
+            }
+            if c.min.is_some() {
+                min = c.min;
+            }
+            if c.opt.is_some() {
+                opt = c.opt;
+            }
+            if c.max.is_some() {
+                max = c.max;
+            }
+        }
+    }
+    if let Some(o) = opt {
+        let mut pinned = o;
+        if let Some(lo) = min {
+            if pinned < lo {
+                pinned = lo;
+            }
+        }
+        if let Some(hi) = max {
+            if pinned > hi {
+                pinned = hi;
+            }
+        }
+        (pinned > 0.0).then_some(pinned)
+    } else {
+        min.filter(|&v| v > 0.0)
+    }
+}
+
+/// Resolves `"as the net class has it"` track width, honoring `.kicad_dru` `track_width` rules
+/// (KiCad `PCB_EDIT_FRAME::SetTrackSegmentWidth`, `edit_track_width.cpp:38-45`) before falling
+/// back to the net class width.
+pub fn resolve_track_width(
+    rules: &[DruRule],
+    line: &Line,
+    net_class: &str,
+    class_width: Option<f64>,
+) -> Option<f64> {
+    eval_dru_constraint(rules, DruConstraintKind::TrackWidth, line, net_class).or(class_width)
+}
+
+/// Resolves `"as the net class has it"` via `(diameter, drill)`, honoring `.kicad_dru`
+/// `via_diameter` and `hole_size` rules before falling back to the net class via size.
+pub fn resolve_via_size(
+    rules: &[DruRule],
+    line: &Line,
+    net_class: &str,
+    class_via: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let dru_dia = eval_dru_constraint(rules, DruConstraintKind::ViaDiameter, line, net_class);
+    let dru_hole = eval_dru_constraint(rules, DruConstraintKind::HoleSize, line, net_class);
+    let dia = dru_dia.or_else(|| class_via.map(|v| v.0))?;
+    let drill = dru_hole.or_else(|| class_via.map(|v| v.1))?;
+    (dia > drill && drill > 0.0).then_some((dia, drill))
+}
+
 /// The names of the layers with others in their place. `F&B.Cu` and `*.Cu` stand for several.
 /// False when nothing changed.
 fn swap(n: &mut Sexpr, to: &BTreeMap<String, String>, copper: &[String]) -> bool {
@@ -270,6 +665,46 @@ mod tests {
         assert_eq!(swapped(r#"(via blind (layers "In1.Cu" "In2.Cu"))"#), r#"(via blind (layers "F.Cu" "In2.Cu"))"#);
         assert_eq!(swapped(r#"(zone (layers "F.Cu" "In1.Cu"))"#), "same");
         assert_eq!(swapped(r#"(zone (layers "F&B.Cu"))"#), r#"(zone (layers "In1.Cu" "B.Cu"))"#);
+    }
+
+    #[test]
+    fn custom_dru_rules_override_netclass_track_and_via_sizes() {
+        let dru = r#"
+(version 1)
+(rule "Low priority power"
+  (priority 1)
+  (condition "A.NetClass == 'Power'")
+  (constraint track_width (min 0.4mm) (opt 0.5mm)))
+(rule "High priority F.Cu GND"
+  (priority 10)
+  (layer "F.Cu")
+  (condition "A.NetName == 'GND' && A.Type == 'Track'")
+  (constraint track_width (min 0.8mm) (opt 1.2mm) (max 1.0mm)))
+(rule "Outer vias"
+  (layer "outer")
+  (condition "A.hasNetclass('Pow*')")
+  (constraint via_diameter (opt 30mil))
+  (constraint hole_size (min 0.35mm)))
+(rule "Unsupported area rule"
+  (priority 99)
+  (condition "A.insideArea('BGA')")
+  (constraint track_width (opt 0.1mm)))
+"#;
+        let rules = parse_dru_rules(dru);
+        assert_eq!(rules.len(), 4);
+        let gnd_f = Line { id: 1, class: Class::Track, net: "GND".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
+        let gnd_b = Line { id: 2, class: Class::Track, net: "GND".into(), layers: vec!["B.Cu".into()], size: 0.25, drill: 0.0, locked: false };
+        let sig_f = Line { id: 3, class: Class::Track, net: "SIG".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
+        let via_p = Line { id: 4, class: Class::Through, net: "GND".into(), layers: vec!["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, locked: false };
+        // High-priority F.Cu GND pins opt=1.2mm to max=1.0mm; unsupported insideArea rule is ignored.
+        assert_eq!(resolve_track_width(&rules, &gnd_f, "Power", Some(0.25)), Some(1.0));
+        // B.Cu GND falls through to priority-1 Power rule (opt=0.5mm).
+        assert_eq!(resolve_track_width(&rules, &gnd_b, "Power", Some(0.25)), Some(0.5));
+        // Default net with no matching rule falls back to netclass width (0.25mm).
+        assert_eq!(resolve_track_width(&rules, &sig_f, "Default", Some(0.25)), Some(0.25));
+        // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
+        let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3))).unwrap();
+        assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);
     }
 
     /// On KICAD_TEST_BOARD: F.Cu and B.Cu change places, tracks are deleted, each undone to the

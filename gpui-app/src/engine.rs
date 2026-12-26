@@ -1559,7 +1559,7 @@ pub use blood::arrange::Spot;
 pub use blood::on_pins::{PinSpot, leads};
 pub use blood::{loose_ends::LooseEnd, pin_swaps::Swappable};
 pub(crate) use blood::renew;
-pub use blood::bulk::{Class, Line, NetSizes};
+pub use blood::bulk::{Class, DruRule, Line, NetSizes, parse_dru_rules, resolve_track_width, resolve_via_size};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};
 pub(crate) use blood::sheet_settings::{color as read_color, color_name};
 pub(crate) use blood::cleanup;
