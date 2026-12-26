@@ -415,10 +415,54 @@ pub(crate) fn engine_text(path: &Path) -> Result<String, String> {
     texts(&reply, 2).pop().ok_or_else(|| format!("The engine gave no text for {}", path.display()))
 }
 
+fn check_unique_schematic_basename<'a>(
+    docs: &[EngineDoc],
+    target_key: &str,
+    basename: &'a str,
+) -> Result<&'a str, String> {
+    let matches: Vec<&EngineDoc> = docs
+        .iter()
+        .filter(|d| {
+            d.kind == "sch"
+                && d.path.file_name().and_then(|s| s.to_str()) == Some(basename)
+        })
+        .collect();
+    if matches.len() == 1 {
+        let only = &matches[0].path;
+        let only_key = exact_doc_key(&canonical_path(only).unwrap_or_else(|_| only.clone()));
+        if only_key == target_key {
+            return Ok(basename);
+        }
+    }
+    Err(format!(
+        "Cannot safely query active variant for {basename}: ambiguous or unopened schematic root"
+    ))
+}
+
+fn query_current_variant(key: &str, doc_type: u8) -> Result<Option<String>, String> {
+    let full_spec = [vec![8, doc_type], field(4, key.as_bytes())].concat();
+    match asked("kiapi.common.commands.GetCurrentVariant", &field(1, &full_spec)) {
+        Ok(reply) => Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty())),
+        Err(err) if doc_type == 1 && err.contains("no handler available for request of type doc") => {
+            let basename = Path::new(key)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| err.clone())?;
+            let snap = snapshot_engine_docs()?;
+            let safe = check_unique_schematic_basename(&snap.docs, key, basename)?;
+            let base_spec = [vec![8, 1], field(4, safe.as_bytes())].concat();
+            let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &base_spec))?;
+            Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Active variant name from the engine (`kiapi.common.commands.GetCurrentVariant`) under the
 /// caller's turn (`doc_type`: `1` = schematic, `3` = board). Uses the exact attached full path in
-/// `DocumentSpecifier` field 4 so two files sharing a basename never collide. Propagates busy or
-/// error replies rather than silently falling back to the base document.
+/// `DocumentSpecifier` field 4; for `DOC_SCH` on older engines that only match by basename, checks
+/// `snapshot_engine_docs()` and refuses unless exactly one open schematic has that basename and it
+/// is the intended root. Propagates busy or error replies rather than silently falling back to base.
 pub(crate) fn current_variant(doc: u64, doc_type: u8) -> Result<Option<String>, String> {
     if lock(&DESK).server == 0 {
         return Ok(None);
@@ -426,17 +470,7 @@ pub(crate) fn current_variant(doc: u64, doc_type: u8) -> Result<Option<String>, 
     let Some(key) = attached_only_doc_key(doc) else {
         return Ok(None);
     };
-    let field4 = if doc_type == 1 {
-        Path::new(&key)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&key)
-    } else {
-        &key
-    };
-    let spec = [vec![8, doc_type], field(4, field4.as_bytes())].concat();
-    let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
-    Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+    query_current_variant(&key, doc_type)
 }
 
 /// Active variant name for a specific document file path (e.g. the owning schematic root when
@@ -447,14 +481,7 @@ pub(crate) fn current_variant_for_path(path: &Path, doc_type: u8) -> Result<Opti
     }
     let c = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
     let key = exact_doc_key(&c);
-    let field4 = if doc_type == 1 {
-        c.file_name().and_then(|s| s.to_str()).unwrap_or(&key)
-    } else {
-        &key
-    };
-    let spec = [vec![8, doc_type], field(4, field4.as_bytes())].concat();
-    let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
-    Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+    query_current_variant(&key, doc_type)
 }
 
 /// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
@@ -2098,4 +2125,36 @@ fn current_variant_on_shared_child_uses_owning_schematic_root() {
     assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_a), None));
     assert!(crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), Some("VarB")));
     assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), None));
+}
+
+#[test]
+fn resolve_schematic_basename_fallback_requires_unique_intended_root() {
+    let doc_a = EngineDoc {
+        path: PathBuf::from("/proj/A/main.kicad_sch"),
+        kind: "sch".into(),
+        seq: 0,
+        modified: false,
+        open_commits: 0,
+        file: None,
+    };
+    let doc_b = EngineDoc {
+        path: PathBuf::from("/proj/B/main.kicad_sch"),
+        kind: "sch".into(),
+        seq: 0,
+        modified: false,
+        open_commits: 0,
+        file: None,
+    };
+    let key_a = exact_doc_key(&doc_a.path);
+    let key_b = exact_doc_key(&doc_b.path);
+
+    // 1. Only A/main open, querying A/main -> allowed.
+    assert_eq!(
+        check_unique_schematic_basename(std::slice::from_ref(&doc_a), &key_a, "main.kicad_sch").unwrap(),
+        "main.kicad_sch"
+    );
+    // 2. Only A/main open, querying B/main -> refused (catches missing B).
+    assert!(check_unique_schematic_basename(std::slice::from_ref(&doc_a), &key_b, "main.kicad_sch").is_err());
+    // 3. Both A/main and B/main open, querying B/main -> refused (ambiguous basename).
+    assert!(check_unique_schematic_basename(&[doc_a, doc_b], &key_b, "main.kicad_sch").is_err());
 }
