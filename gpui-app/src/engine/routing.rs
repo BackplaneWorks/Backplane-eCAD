@@ -429,17 +429,19 @@ impl Doc {
             return Err("Nothing here can be pushed out of the way".into());
         }
         // What was there, with the points it hung on. Those stay where they were.
-        let mut old = vec![];
+        let (mut old, mut nets_of) = (vec![], HashMap::new());
         for uuid in found["replaced"].as_array().ok_or("Invalid shove")? {
             let uuid = uuid.as_str().ok_or("Invalid shove")?;
             let id = uuid_words(uuid).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
             let raw = self.get(*id)?;
+            // An older board numbers its nets in the file. The engine answers with their names.
+            nets_of.insert((raw.uuid_hi, raw.uuid_lo), self.text_at(raw.net_off, raw.net_len)?.to_owned());
             old.push((raw, self.expression(raw)?));
         }
         batch.made = (0..put.len()).collect();
         let spot = |n: &Sexpr, k: &str| n.get(k).and_then(|p| Some([p.num(0)?, p.num(1)?]));
         let near = |a: Option<XY>, b: XY| a.is_some_and(|a| away(a, b) < 2e-6);
-        let name = |n: &Sexpr| n.get("net").map(|c| c.arg(0)).unwrap_or_default();
+        let name = |t: &Raw| nets_of[&(t.uuid_hi, t.uuid_lo)].clone();
         let moved = found["displaced"].as_array().ok_or("Invalid shove")?;
         let mut kept = std::collections::HashSet::new();
         // The engine numbers nets its own way. It says which is which, or an end that stayed put does.
@@ -450,8 +452,8 @@ impl Doc {
             let code = s["trace"]["net"].as_i64().ok_or("Invalid shove net")?;
             for p in [&s["a"], &s["b"]] {
                 let p = point_of(p).ok_or("Invalid shove")?;
-                if let Some((_, n)) = old.iter().find(|(_, n)| near(spot(n, "start"), p) || near(spot(n, "end"), p)) {
-                    nets.entry(code).or_insert_with(|| name(n));
+                if let Some((t, _)) = old.iter().find(|(_, n)| near(spot(n, "start"), p) || near(spot(n, "end"), p)) {
+                    nets.entry(code).or_insert_with(|| name(t));
                 }
             }
         }
@@ -461,7 +463,7 @@ impl Doc {
             let (a, b) = (point_of(&s["a"]).ok_or("Invalid shove")?, point_of(&s["b"]).ok_or("Invalid shove")?);
             let width = mm(s["trace"]["width"].as_i64().ok_or("Invalid shove width")?);
             let bits = s["trace"]["layers"].as_u64().ok_or("Invalid shove layer")?;
-            let mut like: Vec<_> = old.iter().filter(|(_, n)| name(n) == *net).collect();
+            let mut like: Vec<_> = old.iter().filter(|(t, _)| name(t) == *net).collect();
             if a == b {
                 like.retain(|(t, n)| n.key() == "via" && !kept.contains(&(t.uuid_hi, t.uuid_lo)));
                 like.sort_by(|x, y| {

@@ -275,3 +275,31 @@ fn a_round_corner_keeps_its_distance_and_is_written_as_an_arc() {
     }
     std::fs::remove_file(&file).unwrap();
 }
+
+/// Boards from before KiCad 10 number their nets, and the engine answers with names.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_track_pushes_a_via_where_nets_are_numbered() {
+    let board = r#"(kicad_pcb (version 20241229) (generator "pcbnew") (generator_version "9.0") (general (thickness 1.6)) (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "SIG") (net 2 "GND")
+        (gr_rect (start 0 0) (end 60 40) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts") (uuid "33333333-3333-4333-8333-333333333333"))
+        (segment (start 5 10) (end 55 10) (width 0.2) (layer "F.Cu") (net 1) (uuid "22222222-2222-4222-8222-222222222201"))
+        (via (at 30 11) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "22222222-2222-4222-8222-222222222202"))
+        (segment (start 30 11) (end 30 30) (width 0.2) (layer "B.Cu") (net 2) (uuid "22222222-2222-4222-8222-222222222203")))"#;
+    let path = std::env::temp_dir().join(format!("numbered-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, board).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let ids = vec![doc.find("22222222-2222-4222-8222-222222222201").unwrap()];
+    doc.apply(&Edit::DragTrack { ids, from: [30., 10.], to: [30., 10.6], way: Way::Shove, free: false, alone: false }).unwrap();
+    let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let via = tree.get("via").unwrap();
+    let at = via.xy("at").unwrap();
+    assert!(away(at, [30., 11.]) > 0.1, "{at:?}");
+    assert_eq!((via.get("net").unwrap().arg(0), via.get("uuid").unwrap().arg(0)), ("2".into(), "22222222-2222-4222-8222-222222222202".into()));
+    let ground: Vec<_> = tree.all("segment").filter(|n| n.get("net").unwrap().arg(0) == "2").collect();
+    assert!(ground.iter().any(|n| [n.xy("start"), n.xy("end")].contains(&Some(at))), "its track comes along");
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was, "one step takes it back");
+}

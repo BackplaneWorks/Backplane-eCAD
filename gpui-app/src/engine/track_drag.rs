@@ -710,6 +710,14 @@ impl Doc {
                         if *other == id || !((t.x0..=t.x1).contains(&x) && (t.y0..=t.y1).contains(&y)) {
                             continue;
                         }
+                        // A pad is part of its footprint, and cannot be read by itself.
+                        if t.kind == KB_ITEM_PAD {
+                            let lands = self.copper_among(&net, vec![(*other, *t)], &None)?.lands;
+                            if lands.iter().any(|l| l.layers.is_empty() || l.layers.contains(&layer)) {
+                                there.push((*other, None));
+                            }
+                            continue;
+                        }
                         let n = self.expression(*t)?;
                         if t.kind == KB_ITEM_TRACK && exposed::copper(&n).is_none_or(|l| l != layer) {
                             continue;

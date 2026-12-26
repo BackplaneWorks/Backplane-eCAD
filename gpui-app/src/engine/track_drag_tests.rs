@@ -383,6 +383,48 @@ fn a_curve_pushes_a_track() {
     assert!(doc.text().unwrap() == was, "one step takes it back");
 }
 
+/// One end on a pad, which stays there. A pad on the other side of the board holds nothing.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_curve_on_a_pad_is_dragged() {
+    let m = 20. + 5. * std::f64::consts::FRAC_1_SQRT_2;
+    let curve = format!(r#"(segment (start 10 15) (end 20 15) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222201"))
+        (arc (start 20 15) (mid {m:.6} {:.6}) (end 25 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222202"))
+        (segment (start 25 20) (end 25 35) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222203"))"#, 40. - m);
+    let through = r#"thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.3) (layers "*.Cu" "*.Mask")"#.to_owned();
+    let flat = |side: &str| format!(r#"smd rect (at 0 0) (size 0.6 0.6) (layers "{side}.Cu" "{side}.Mask")"#);
+    for (side, pad, joined) in [("F", flat("F"), true), ("B", flat("B"), false), ("B", through, true)] {
+        let pad = format!(r#"(footprint "L:P" (layer "{side}.Cu") (uuid "44444444-4444-4444-8444-444444444401") (at 25 20)
+            (pad "1" {pad} (net "A") (uuid "44444444-4444-4444-8444-444444444402")))"#);
+        let path = std::env::temp_dir().join(format!("curve-pad-{side}-{}.kicad_pcb", std::process::id()));
+        std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {pad} {curve})"#)).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let was = doc.text().unwrap();
+        let ids = vec![doc.find("22222222-2222-4222-8222-222222222202").unwrap()];
+        let from = [m, 40. - m];
+        let held = doc.hold_track(&ids, from, false, false).unwrap().unwrap();
+        let Grip::Arc { on, .. } = &held.grip else { panic!("{:?}", held.grip) };
+        assert_eq!([on[0].is_some(), on[1].is_some()], [true, !joined], "{side}");
+        // Away from the corner it has to grow, and cannot where the pad holds its end. Towards the corner it can.
+        for (by, still) in [(-0.3, joined), (0.3, false)] {
+            let to = [from[0] + by, from[1] - by];
+            doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+            let now = doc.text().unwrap();
+            assert_eq!(now == was, still, "{side} {by}");
+            let tree = sexpr::parse(&now).unwrap();
+            assert_eq!(tree.get("arc").unwrap().xy("end").unwrap() == [25., 20.], still, "{side} {by}");
+            // What is on the pad stays connected to it.
+            let ends = tree.all("segment").chain(tree.all("arc")).filter(|n| [n.xy("start"), n.xy("end")].contains(&Some([25., 20.]))).count();
+            assert!(!joined || ends == 2, "{side} {by}: {ends}");
+            if !still {
+                doc.undo().unwrap();
+                assert!(doc.text().unwrap() == was, "one step takes it back");
+            }
+        }
+    }
+}
+
 /// Rounded corners inside one another: the inner one with a smaller radius pushes the outer two.
 #[test]
 #[ignore = "requires the real Blood library"]
