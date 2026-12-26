@@ -530,6 +530,7 @@ fn tessellate(
 pub struct Prepared {
     frame: Rect,
     bounds: Rect,
+    camera: Option<(XY, f64)>,
     cache: Cache,
 }
 
@@ -537,17 +538,28 @@ pub struct Prepared {
 /// window coordinates [left, top, width, height]. The first paint validates
 /// the actual layout, document, revisions and layer state before reuse.
 pub fn prepare(scene: &Scene, frame: Rect) -> Prepared {
-    let mut view = Viewport::default();
-    let bounds = scene.bounds();
-    view.measure(frame);
-    view.fit(bounds);
-    ensure_mesh(None, &view, &view.cache, scene, frame);
-    let cache = view.cache.take().expect("mesh initialized");
-    debug_assert!(cache.stream.is_none() && !cache.failed);
-    Prepared {
-        frame,
-        bounds,
-        cache,
+    Prepared::at(scene, frame, None)
+}
+
+impl Prepared {
+    /// The same from where a view already looks, for a file that is read again.
+    pub fn at(scene: &Scene, frame: Rect, camera: Option<(XY, f64)>) -> Prepared {
+        let mut view = Viewport::default();
+        let bounds = scene.bounds();
+        view.measure(frame);
+        view.fit(bounds);
+        if let Some((center, scale)) = camera {
+            view.set_camera(center, scale);
+        }
+        ensure_mesh(None, &view, &view.cache, scene, frame);
+        let cache = view.cache.take().expect("mesh initialized");
+        debug_assert!(cache.stream.is_none() && !cache.failed);
+        Prepared {
+            frame,
+            bounds,
+            camera,
+            cache,
+        }
     }
 }
 
@@ -556,6 +568,9 @@ impl Viewport {
     pub fn adopt(&mut self, prepared: Prepared) {
         self.measure(prepared.frame);
         self.fit(prepared.bounds);
+        if let Some((center, scale)) = prepared.camera {
+            self.set_camera(center, scale);
+        }
         self.stats.set(Default::default());
         self.cache.replace(Some(prepared.cache));
     }
@@ -1619,6 +1634,27 @@ fn the_last_picture_stays_while_visibility_changes() {
     // Another document never shows through.
     let cache = prepare(&scene, frame).cache;
     assert!(cache.retire(&Scene::new(scene.items().to_vec())).is_none());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_read_again_is_drawn_where_the_view_looks() {
+    let mut last = Viewport::default();
+    last.measure([44., 32., 1208., 894.]);
+    last.fit(dots().bounds());
+    last.zoom(gpui::point(gpui::px(300.), gpui::px(300.)), 1.5);
+    let (frame, camera) = last.looks().unwrap();
+    // With a layer off, as it was.
+    let mut again = dots();
+    again.hidden.insert(7);
+    let mut view = Viewport::default();
+    view.adopt(Prepared::at(&again, frame, Some(camera)));
+    assert_eq!(view.looks(), last.looks());
+    let first = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
+    ensure_mesh(None, &view, &view.cache, &again, frame);
+    let cache = view.cache.take().unwrap();
+    assert!(cache.stream.is_none() && cache.previous.is_none() && Arc::ptr_eq(&first, &cache.mesh.chunks[0]));
+    assert!(Viewport::default().looks().is_none());
 }
 
 #[test]

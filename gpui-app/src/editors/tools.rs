@@ -751,7 +751,7 @@ impl Default for RouteRules {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Phase {
+pub(super) enum Phase {
     Idle,
     /// Button down, not yet moved past the drag threshold.
     /// `pulls`: what goes along when it is dragged from there.
@@ -1114,6 +1114,10 @@ impl Mode {
 impl Tools {
     pub fn mode(&self) -> &Mode {
         &self.mode
+    }
+    /// What is being done, to tell later whether it went on.
+    pub(super) fn doing(&self) -> (Mode, Phase) {
+        (self.mode.clone(), self.phase.clone())
     }
     pub fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)

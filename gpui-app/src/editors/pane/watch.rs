@@ -176,14 +176,15 @@ impl KicadBloodPane {
 
     /// Reads the file off the UI thread and shows it in place of what is open. `lose`: also when that has
     /// unsaved changes, and in every pane, but not what was done since this was asked for. `asked` is the
-    /// host that wants it, whatever tool is in use.
+    /// host that wants it, whatever tool is in use by then.
     fn read_again(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         // What the person agreed to lose.
         let work = self.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| {
             let _ = s.catch_up();
-            (s.doc.handle(), s.doc.mark(), s.tools.busy())
+            (s.doc.handle(), s.doc.mark(), s.tools.doing())
         });
-        let elsewhere = self.held_elsewhere(cx);
+        // The new picture is there with the new document, so a click never meets what is no longer shown.
+        let looks = self.watched().find(|(_, s)| s.doc.path() == path).and_then(|(_, s)| Some((s.view.looks()?, s.scene.hidden.clone(), s.scene.veiled)));
         let file = path.clone();
         let task = cx.background_executor().spawn(async move {
             // Touched, or written again as it was.
@@ -191,21 +192,27 @@ impl KicadBloodPane {
                 return Ok(None);
             }
             let doc = if lose { Document::open_anew(&file) } else { Document::open_shared(&file) }?;
-            Sheet::read(doc, None).map(Some)
+            let mut read = Sheet::read(doc, None)?;
+            if let Some(((frame, camera), hidden, veiled)) = looks {
+                (read.1.hidden, read.1.veiled) = (hidden, veiled);
+                read.4 = Some(crate::canvas::Prepared::at(&read.1, frame, Some(camera)));
+            }
+            Ok(Some(read))
         });
         cx.spawn(async move |this, cx| {
             let mut read = task.await;
             let _ = this.update(cx, |this, cx| {
                 // Not one that was opened since, nor what another pane has read meanwhile.
-                let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.is_some_and(|w| w.0 == s.doc.handle())) else {
+                let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
                     if let Ok(Some(read)) = &mut read { read.0.withdraw() }
                     this.outside.remove(&path);
                     asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
                     return;
                 };
-                let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.busy()));
-                let lose = lose && this.held_elsewhere(cx).iter().all(|d| elsewhere.contains(d));
-                let result = this.came_back(path.clone(), stamp, lose, asked.is_some(), read, cx);
+                let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.doing()));
+                // A host may end what was being done when it asked, not what was done since.
+                let over = asked.is_some() && work.is_some_and(|w| w.2 == sheet.tools.doing());
+                let result = this.came_back(path.clone(), stamp, lose, over, read, cx);
                 if let Some(asked) = asked { this.answer_reload(asked, &path, result, cx) }
             });
         })
@@ -272,8 +279,8 @@ impl KicadBloodPane {
         Ok(RELOADED)
     }
 
-    /// What came of it, as KiCad's `ReloadResult`, or the status and why not.
-    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
+    /// What came of it, as KiCad's `ReloadResult`, or the status and why not. `over`: whatever tool is in use.
+    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, over: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
         let (held, elsewhere) = (self.held(), self.held_elsewhere(cx));
         let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path) else { return Err((3, NO_FRAME.into())) };
         let mut read = match read {
@@ -287,7 +294,7 @@ impl KicadBloodPane {
         };
         // The person or an agent went on meanwhile. The next look decides anew.
         let dirty = !lose && sheet.doc.dirty();
-        let busy = held || !lose && (sheet.tools.busy() && !asked || elsewhere.contains(&sheet.doc.handle()));
+        let busy = held || elsewhere.contains(&sheet.doc.handle()) || sheet.tools.busy() && !lose && !over;
         if dirty || busy {
             read.0.withdraw();
             self.outside.remove(&path);
