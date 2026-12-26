@@ -555,9 +555,60 @@ pub(crate) fn point_in_polygon(p: XY, poly: &[XY]) -> bool {
     inside
 }
 
+fn orient2d(a: XY, b: XY, c: XY) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn on_segment(a: XY, b: XY, p: XY) -> bool {
+    const EPS: f64 = 1e-9;
+    p[0] >= a[0].min(b[0]) - EPS
+        && p[0] <= a[0].max(b[0]) + EPS
+        && p[1] >= a[1].min(b[1]) - EPS
+        && p[1] <= a[1].max(b[1]) + EPS
+}
+
+fn segments_intersect(a: XY, b: XY, c: XY, d: XY) -> bool {
+    const EPS: f64 = 1e-9;
+    let o1 = orient2d(a, b, c);
+    let o2 = orient2d(a, b, d);
+    let o3 = orient2d(c, d, a);
+    let o4 = orient2d(c, d, b);
+    if ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
+    {
+        return true;
+    }
+    (o1.abs() <= EPS && on_segment(a, b, c))
+        || (o2.abs() <= EPS && on_segment(a, b, d))
+        || (o3.abs() <= EPS && on_segment(c, d, a))
+        || (o4.abs() <= EPS && on_segment(c, d, b))
+}
+
+/// KiCad `pcb_selection_tool.cpp:1597-1604`: clockwise polygon (positive signed area in Y-down
+/// world coordinates) selects enclosed items (`false`), counterclockwise or zero area selects
+/// touching items (`true`), reversing nonzero area when the board view is flipped (`IsMirroredX`).
+pub(crate) fn lasso_touching(poly: &[XY], flipped: bool) -> bool {
+    if poly.len() < 3 {
+        return true;
+    }
+    let mut area2 = 0.0;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let mut is_clockwise = area2 > 0.0;
+    if flipped && area2 != 0.0 {
+        is_clockwise = !is_clockwise;
+    }
+    !is_clockwise
+}
+
 /// Check if an axis-aligned bounding box `[min_x, min_y, max_x, max_y]` is selected by a lasso
-/// polygon (`enclosed`: all 4 corners inside; `crossing`: any corner inside or any polygon vertex
-/// inside the box).
+/// polygon (`!crossing`: wholly enclosed with no polygon vertex inside or edge crossing the box;
+/// `crossing`: any box corner inside the polygon, any polygon vertex inside the box, or any
+/// polygon edge intersecting a box edge).
 pub(crate) fn lasso_hits_box(bbox: [f64; 4], poly: &[XY], crossing: bool) -> bool {
     if poly.len() < 3 {
         return false;
@@ -568,13 +619,30 @@ pub(crate) fn lasso_hits_box(bbox: [f64; 4], poly: &[XY], crossing: bool) -> boo
         [bbox[2], bbox[3]],
         [bbox[0], bbox[3]],
     ];
+    let box_edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[3]),
+        (corners[3], corners[0]),
+    ];
+    let any_edge_hits = (0..poly.len()).any(|i| {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        box_edges.iter().any(|&(c, d)| segments_intersect(a, b, c, d))
+    });
     if !crossing {
+        let any_vertex_strictly_inside = poly
+            .iter()
+            .any(|&v| v[0] > bbox[0] && v[0] < bbox[2] && v[1] > bbox[1] && v[1] < bbox[3]);
         corners.iter().all(|&c| point_in_polygon(c, poly))
+            && !any_vertex_strictly_inside
+            && !any_edge_hits
     } else {
         corners.iter().any(|&c| point_in_polygon(c, poly))
             || poly.iter().any(|&v| {
                 v[0] >= bbox[0] && v[0] <= bbox[2] && v[1] >= bbox[1] && v[1] <= bbox[3]
             })
+            || any_edge_hits
     }
 }
 
@@ -732,5 +800,37 @@ mod tests {
         assert!(lasso_hits_box([4.0, 1.0, 6.0, 3.0], &tri, false));
         assert!(!lasso_hits_box([4.0, 1.0, 12.0, 3.0], &tri, false));
         assert!(lasso_hits_box([4.0, 1.0, 12.0, 3.0], &tri, true));
+
+        // Crossing rectangles with no corner inside either: touching must return true, enclosing false.
+        let v_rect = [[-1.0, -5.0], [1.0, -5.0], [1.0, 5.0], [-1.0, 5.0]];
+        assert!(lasso_hits_box([-5.0, -1.0, 5.0, 1.0], &v_rect, true));
+        assert!(!lasso_hits_box([-5.0, -1.0, 5.0, 1.0], &v_rect, false));
+
+        // 0..10 square with a top notch x=4..6 down to y=4: all 4 corners of [1,1,9,9] are inside,
+        // but the notch cuts into the box so enclosing must return false (touching returns true).
+        let notched = [
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 4.0],
+            [6.0, 4.0],
+            [6.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert!(!lasso_hits_box([1.0, 1.0, 9.0, 9.0], &notched, false));
+        assert!(lasso_hits_box([1.0, 1.0, 9.0, 9.0], &notched, true));
+
+        // Signed-area winding mode (Y-down): CW = inside (false), CCW = touching (true),
+        // closing back at the start preserves distinct modes, and Flip reverses nonzero area only.
+        let cw_closed = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+        let ccw_closed = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0], [0.0, 0.0]];
+        let zero_area = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]];
+        assert!(!lasso_touching(&cw_closed, false));
+        assert!(lasso_touching(&ccw_closed, false));
+        assert!(lasso_touching(&cw_closed, true));
+        assert!(!lasso_touching(&ccw_closed, true));
+        assert!(lasso_touching(&zero_area, false));
+        assert!(lasso_touching(&zero_area, true));
     }
 }

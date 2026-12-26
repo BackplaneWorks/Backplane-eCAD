@@ -2467,10 +2467,7 @@ impl Tools {
             }
             Phase::Lasso { points, mods } => {
                 self.phase = Phase::Idle;
-                let touching = match (points.first(), points.last()) {
-                    (Some(from), Some(to)) => (to[0] < from[0]) ^ self.flipped,
-                    _ => false,
-                };
+                let touching = crate::engine::select_tools::lasso_touching(&points, self.flipped);
                 let found = doc.within_lasso(&points, touching);
                 let found = doc.whole(found);
                 self.select(found, mods);
@@ -2900,10 +2897,7 @@ impl Tools {
                 if points.len() < 2 {
                     return vec![];
                 }
-                let touching = match (points.first(), points.last()) {
-                    (Some(from), Some(to)) => (to[0] < from[0]) ^ self.flipped,
-                    _ => false,
-                };
+                let touching = crate::engine::select_tools::lasso_touching(points, self.flipped);
                 let mut closed = points.clone();
                 if let Some(&first) = points.first() {
                     closed.push(first);
