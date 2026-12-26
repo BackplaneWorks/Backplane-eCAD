@@ -207,6 +207,7 @@ pub enum Command {
     ImperialUnits,
     TogglePolarCoords,
     ZoomCenter,
+    ZoomTool,
     UndoZoom,
     RedoZoom,
     TrackDisplayMode,
@@ -333,6 +334,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
         (false, false, false, "f4") => ZoomCenter,
+        (true, false, false, "f5") => ZoomTool,
         (false, false, false, "n") => GridNext,
         (false, true, false, "n") => GridPrevious,
         (true, true, false, "g") => ToggleGridOverrides,
@@ -421,6 +423,8 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
+        assert_eq!(command(Kind::Pcb, "f5", true, false, false), Some(Command::ZoomTool));
+        assert_eq!(command(Kind::Schematic, "f5", true, false, false), Some(Command::ZoomTool));
         assert_eq!(at(Kind::Schematic, "u"), Some(Command::EditReference));
         assert_eq!(at(Kind::Schematic, "v"), Some(Command::EditValue));
         assert_eq!(at(Kind::Schematic, "f"), Some(Command::EditFootprint));

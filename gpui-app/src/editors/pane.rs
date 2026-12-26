@@ -999,7 +999,7 @@ impl Sheet {
                         u.meta
                             .get(i)
                             .copied()
-                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2] }),
+                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2], pads: [0; 2] }),
                     );
                 }
             }
@@ -3696,7 +3696,7 @@ impl KicadBloodPane {
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
-            Mode::Delete => ToolKind::Select,
+            Mode::Delete | Mode::ZoomArea => ToolKind::Select,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -5706,6 +5706,15 @@ impl KicadBloodPane {
                     self.message = Some("Move pointer over the canvas first".into());
                 }
             }
+            ZoomTool => {
+                let sheet = self.sheet()?;
+                if *sheet.tools.mode() == Mode::ZoomArea {
+                    sheet.tools.set_mode(Mode::Select);
+                } else {
+                    sheet.tools.set_mode(Mode::ZoomArea);
+                    self.message = Some("Zoom to area · Drag a rectangle, Esc to cancel".into());
+                }
+            }
             UndoZoom => {
                 if !self.sheet()?.view.undo_zoom() {
                     self.message = Some("No previous zoom".into());
@@ -5963,12 +5972,9 @@ impl KicadBloodPane {
                         self.message = Some("Select items to toggle local ratsnest".into());
                     }
                 } else {
-                    let targets: Vec<u64> = sheet
-                        .tools
-                        .selection
-                        .iter()
-                        .map(|&id| sheet.doc.owner(id).unwrap_or(id))
-                        .collect();
+                    // Keep exact selected IDs so a pad click (piece ID) toggles only that pad's
+                    // ratsnest while a footprint body click toggles all pads of the footprint.
+                    let targets: Vec<u64> = sheet.tools.selection.iter().copied().collect();
                     let all_toggled = targets.iter().all(|id| sheet.scene.local_ratsnest_ids.contains(id));
                     if all_toggled {
                         for id in &targets {
@@ -6706,8 +6712,13 @@ impl KicadBloodPane {
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.up(at, &mut pick);
-        if pick.error.is_some() {
-            self.message = pick.error;
+        let zoom_rect = tools.take_zoom_rect();
+        let err = pick.error;
+        if let Some(rect) = zoom_rect {
+            sheet.view.zoom_to_rect(rect);
+        }
+        if err.is_some() {
+            self.message = err;
         }
         self.commit(edits);
         self.say_pins();
@@ -7685,6 +7696,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.snap_toggle" => Command::MagneticSnapToggle,
         "view.polar_coords" => Command::TogglePolarCoords,
         "view.zoom_center" => Command::ZoomCenter,
+        "view.zoom_area" => Command::ZoomTool,
         "view.undo_zoom" => Command::UndoZoom,
         "view.redo_zoom" => Command::RedoZoom,
         "view.sketch_tracks" => Command::TrackDisplayMode,
