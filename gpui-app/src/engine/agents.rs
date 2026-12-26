@@ -229,7 +229,7 @@ fn parse_engine_docs(val: &Value) -> Result<EngineDocs, String> {
     };
     let some_commits = raw_docs.iter().any(|d| d.get("open_commits").is_some());
     let all_commits = raw_docs.iter().all(|d| d.get("open_commits").is_some());
-    if some_commits != all_commits {
+    if some_commits && !all_commits {
         return Err("engine returned ListDocuments with mixed open_commits presence".into());
     }
     let has_open_commits = raw_docs.is_empty() || all_commits;
@@ -1802,6 +1802,10 @@ fn exact_doc_key_preserves_symlink_alias_and_normalizes_separators() {
 
 #[test]
 fn parse_engine_docs_requires_core_fields_and_allows_older_optional_fields() {
+    let empty = parse_engine_docs(&json!({"documents": []})).unwrap();
+    assert!(empty.docs.is_empty());
+    assert!(empty.has_open_commits);
+
     let older = json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": true}]});
     let parsed = parse_engine_docs(&older).unwrap();
     assert!(!parsed.has_open_commits);
