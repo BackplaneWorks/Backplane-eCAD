@@ -415,6 +415,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(duplicate_pad_numbers_are_jumpers no)")
     s.drawings(f.drawn, f.groups, me, b.nets, "${f.reference.text} ${mm2(f.at)}${if alone { " $name" } else { "" }}")
     for t in f.texts { s.text(t, me) }
+    for img in f.images { s.image(img) }
     for p in f.pads { s.pad(p, f, b.copper, b.nets, if alone { 32 } else { b.copper }, !alone) }
     // A library knows nothing of the board's number of copper layers.
     let on = if alone { b.enabled.either(layers_of(copper_of(32))) } else { b.enabled }
@@ -436,6 +437,50 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
         if m.opacity != 1.0 { s.put("(opacity ${kicad_plot.fixed_text(m.opacity, 4)})") }
         s.put("(offset ${p3(m.offset)})(scale ${if m.scale is .Some(v) { p3(v) } else { "(xyz 1 1 1)" }})(rotate ${p3(m.turn)}))")
     }
+    s.put(")")
+}
+
+/// Formats a floating-point number with 6 significant digits (`fmt::format("{:g}", v)`).
+fn general_6(v: f64) -> str {
+    if v == 0.0 { return if std.f64.to_bits(v) >> 63 == 1 { "-0" } else { "0" } }
+    let neg = v < 0.0
+    let a = std.f64.abs(v)
+    let exp: i64 = 0
+    let m = a
+    while m >= 10.0 { m /= 10.0; exp += 1 }
+    while m < 1.0 && m > 0.0 { m *= 10.0; exp -= 1 }
+    let scaled = nearest(m * 100000.0)
+    if scaled >= 1000000 { scaled = 100000; exp += 1 }
+    let out = ""
+    if exp >= -4 && exp < 6 {
+        let dec = 5 - exp
+        let scale = std.f64.pow(10.0, dec.to_f64())
+        out = without_zeros(kicad_plot.fixed_text(scaled.to_f64() / 100000.0 * std.f64.pow(10.0, exp.to_f64()), if dec > 0 { dec.to_u64() } else { 0 }))
+    } else {
+        let mant = without_zeros(kicad_plot.fixed_text(scaled.to_f64() / 100000.0, 5))
+        let sign = if exp < 0 { "-" } else { "+" }
+        let ae = if exp < 0 { -exp } else { exp }
+        let pad = if ae < 10 { "0" } else { "" }
+        out = "${mant}e${sign}${pad}${ae}"
+    }
+    if neg { "-$out" } else { out }
+}
+
+fn Sheet.image(mut s: Sheet, img: RefImage) {
+    s.put("(image (at ${mm2(img.at)}) (layer ${quoted(layer_text(img.layer))})")
+    if img.angle != 0.0 { s.put("(rotate ${real_text(img.angle)})") }
+    if img.scale != 1.0 { s.put("(scale ${general_6(img.scale)})") }
+    if img.opacity < 1.0 { s.put("(opacity ${general_6(img.opacity)})") }
+    if img.locked { s.put("(locked yes)") }
+    s.put("(data")
+    let at: u64 = 0
+    while at < img.data.len() {
+        let end = std.num.min(at + 76, img.data.len())
+        s.put(" ${quoted(img.data[at..end])}")
+        at = end
+    }
+    s.put(")")
+    s.put_id("", 0)
     s.put(")")
 }
 
@@ -603,6 +648,7 @@ pub fn Board.text(b: Board, plot: str, kept: [Kept]) -> str {
     for i in 0..b.words.len() { s.text(b.words[i], .None, held.lookup((4, i)) ?? "") }
     for d in b.dimensions { s.dimension(d) }
     for t in b.targets { s.target(t) }
+    for img in b.images { s.image(img) }
     for i in 0..b.tracks.len() { s.track(b.tracks[i], b.nets, if b.tuned(b.tracks[i].union) { track_id(b, i) } else { held.lookup((1, i)) ?? "" }) }
     for i in 0..b.tunings.len() { s.tuning(b, i) }
     for i in 0..b.vias.len() { s.via(b.vias[i], b.nets, held.lookup((2, i)) ?? "", b.copper) }

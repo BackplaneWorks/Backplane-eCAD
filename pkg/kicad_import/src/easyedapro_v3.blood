@@ -139,7 +139,7 @@ fn picture3(v: std.json.Value) -> Picture fails { Broken } {
     Picture { layer: layer3(v), x: real3(v, "startX"), y: real3(v, "startY"), wide: real3(v, "width"), high: real3(v, "height"), angle: real3(v, "angle"), mirror: flag3(v, "mirror"), ways: ways3(v)? }
 }
 
-fn read_part3(paper: Paper, lib: str, name: str) -> Foot fails { Broken } {
+fn read_part3(paper: Paper, lib: str, name: str, blobs: Map<str, str>) -> Foot fails { Broken } {
     let f = part_foot(lib, name)
     let zero = pt(0, 0)
     for r in paper.rows {
@@ -156,7 +156,7 @@ fn read_part3(paper: Paper, lib: str, name: str) -> Foot fails { Broken } {
             "ATTR" => { if word3(v, "key") == "Designator" { f.reference.text = word3(v, "value") } }
             "REGION" => f.region(layer3(v), kinds3(v), ways3(v)?)?,
             "IMAGE" => f.picture(picture3(v)?, true)?,
-            "OBJ" => { if word3(v, "path").starts_with("blob:") { fail broken("") } }
+            "OBJ" => f.raster_obj(layer3(v), real3(v, "startX"), real3(v, "startY"), real3(v, "width"), real3(v, "height"), real3(v, "angle"), flag3(v, "mirror"), word3(v, "path"), blobs)?,
             "STRING" => {
                 let w = free_text(label3(v, word3(v, "text")))
                 // KiCad measures outline fonts or text variables for the part's courtyard; defer those.
@@ -218,7 +218,7 @@ fn Foot.describe(mut f: Foot, all: Map<str, str>, about: str) {
     }
 }
 
-fn Pro.read_item(mut p: Pro, mut all: Foot, r: Item3) fails { Broken } {
+fn Pro.read_item(mut p: Pro, mut all: Foot, r: Item3, blobs: Map<str, str>) fails { Broken } {
     let v = r.body.clone()
     let from = real(real3(v, "startX"), real3(v, "startY"))
     let to = real(real3(v, "endX"), real3(v, "endY"))
@@ -266,7 +266,7 @@ fn Pro.read_item(mut p: Pro, mut all: Foot, r: Item3) fails { Broken } {
         "STRING" => all.texts.push(free_text(label3(v, word3(v, "text")))),
         "PAD" => p.lone(r.id, net, spot3(v)?)?,
         "IMAGE" => all.picture(picture3(v)?, true)?,
-        "OBJ" => { if word3(v, "path").starts_with("blob:") { fail broken("") } }
+        "OBJ" => all.raster_obj(layer3(v), real3(v, "startX"), real3(v, "startY"), real3(v, "width"), real3(v, "height"), real3(v, "angle"), flag3(v, "mirror"), word3(v, "path"), blobs)?,
         _ => {},
     }
 }
@@ -364,7 +364,17 @@ pub fn read_easyeda_pro3_id(name: str, data: [u8], want_id: str) -> Board fails 
     for m in zip_members(data)? {
         if !lower(m.name).ends_with(".epru") { continue }
         let raw = m.open(data)?
-        read_papers(m.name, std.text.from_utf8_slice(raw[0..raw.len()]) ?? fail broken(""), mut papers, ["PCB", "FOOTPRINT", "DEVICE"])?
+        read_papers(m.name, std.text.from_utf8_slice(raw[0..raw.len()]) ?? fail broken(""), mut papers, ["PCB", "FOOTPRINT", "DEVICE", "BLOB"])?
+    }
+    let blobs: Map<str, str> = Map.new()
+    for i in 0..papers.len() {
+        if papers[i].kind != "BLOB" { continue }
+        for r in papers[i].rows {
+            if r.kind == "BLOB" {
+                let url = word3(r.body, "content")
+                if !r.id.is_empty() && !url.is_empty() { blobs.insert(r.id.clone(), url) }
+            }
+        }
     }
     // Of two documents with one name the later counts.
     let places: Map<str, u64> = Map.new()
@@ -405,7 +415,7 @@ pub fn read_easyeda_pro3_id(name: str, data: [u8], want_id: str) -> Board fails 
             "COMPONENT" => { ids.push(r.id.clone()); parts.insert(r.id.clone(), i) }
             "ATTR" => { let home = word3(r.body, "parentId"); let mine = labels.lookup(home) ?? []; mine.push(i); labels.insert(home, mine) }
             "PAD_NET" => { let id = id_parts(r.id); if id.len() > 1 { let mine = links.lookup(id[1]) ?? []; mine.push((if id.len() > 2 { id[2].clone() } else { "" }, word3(r.body, "padNet"))); links.insert(id[1].clone(), mine) } }
-            _ => p.read_item(mut all, r)?,
+            _ => p.read_item(mut all, r, blobs)?,
         }
     }
     p.settle_layers()?
@@ -427,7 +437,7 @@ pub fn read_easyeda_pro3_id(name: str, data: [u8], want_id: str) -> Board fails 
         }
         if print.is_empty() { print = words.lookup("Footprint") ?? "" }
         let at = places.lookup("FOOTPRINT $print") ?? continue
-        if !made.contains(print) { made.insert(print.clone(), read_part3(papers[at], lib, names.lookup(print) ?? "")?) }
+        if !made.contains(print) { made.insert(print.clone(), read_part3(papers[at], lib, names.lookup(print) ?? "", blobs)?) }
         let f = made.lookup(print) ?? continue
         let body = words.lookup("3D Model") ?? ""
         f.body(body, cut_end(words.lookup("3D Model Title") ?? body), words.lookup("3D Model Transform") ?? "")?

@@ -248,7 +248,7 @@ fn Pro.apply_pro_spacing(mut p: Pro, s: Spacing) {
     }
 }
 
-fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fails { Broken } {
+fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles, blobs: Map<str, str>) fails { Broken } {
     match cell_text(r, 0)? {
         "LAYER" => { let name = cell_text(r, 3)?; if cell_int(r, 4)? != 0 { p.use_layer(cell_int(r, 1)?, name) } }
         "NET" => { let _ = p.add_net(cell_text(r, 1)?) }
@@ -304,8 +304,12 @@ fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fai
             let (at, size) = (cell_point(r, 4)?, cell_point(r, 6)?)
             all.picture(Picture { layer: pro_layer(cell_int(r, 3)?), x: at.x, y: at.y, wide: size.x, high: size.y, angle: cell_real(r, 8)?, mirror: cell_int(r, 9)? != 0, ways: cell_ways(r, 10)? }, false)?
         }
-        // Pictures made of dots are left to KiCad.
-        "OBJ" => { if cell(r, 3)?.as_f64().is_some() && cell_text(r, 11)?.starts_with("blob:") { fail broken("") } }
+        "OBJ" => {
+            if cell(r, 3)?.as_f64().is_some() {
+                let (at, size) = (cell_point(r, 5)?, cell_point(r, 7)?)
+                all.raster_obj(pro_layer(cell_int(r, 3)?), at.x, at.y, size.x, size.y, cell_real(r, 9)?, cell_int(r, 10)? != 0, cell_text(r, 11)?, blobs)?
+            }
+        }
         "STRING" => {
             let at = cell_point(r, 4)?
             all.texts.push(free_text(Label { layer: pro_layer(cell_int(r, 3)?), text: cell_text(r, 6)?, x: at.x, y: at.y, face: cell_text(r, 7)?, high: cell_real(r, 8)?, pen: cell_real(r, 9)?, origin: cell_int(r, 12)?, angle: cell_real(r, 13)?, knock: cell_int(r, 14)? != 0, mirror: cell_int(r, 16)? != 0 }))
@@ -430,10 +434,26 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     let target = if want_id.is_empty() { boards[0].clone() } else { want_id.clone() }
     let a = Files { data: data.to_vec(), places: Map.new(), members, project, lib: pro_library(name), made: Map.new() }
     let sheet: Option<u64> = .None
+    let blobs: Map<str, str> = Map.new()
     for i in 0..a.members.len() {
         let id = bare_stem(a.members[i].name)
         if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) { a.places.insert(id.clone(), i) }
         if a.members[i].name.ends_with(".epcb") && id == target && sheet.is_none() { sheet = .Some(i) }
+        if a.members[i].name.ends_with(".eblob") {
+            let bmember = a.members[i].name.clone()
+            let bblocks = json_blocks(a.members[i].open(a.data)?)?
+            for blk in bblocks {
+                for r in blk {
+                    if cells(r) == 0 { continue }
+                    let tag = cell_text(r, 0) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                    if tag == "BLOB" {
+                        let oid = cell_text(r, 1) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                        let url = cell_text(r, 3) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$bmember': $what" }) }
+                        blobs.insert(oid, url)
+                    }
+                }
+            }
+        }
     }
     // Without the board's file KiCad makes an empty board.
     let .Some(at) = sheet else { let none = Pro.new(true); none.board.name_layers(); return none.board.clone() }
@@ -466,7 +486,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
         if cells(blocks[rows][i]) == 0 { continue }
         let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
         if at == 0 {
-            p.read_row(mut all, blocks[rows][i], own) catch { Broken { what } => {
+            p.read_row(mut all, blocks[rows][i], own, blobs) catch { Broken { what } => {
                 fail broken(if what.is_empty() { "" } else { "JSON error reading '$board_member': $what" })
             } }
             continue

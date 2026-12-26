@@ -172,10 +172,13 @@ pub struct Bundle { name: str, foots: Vec<u64> = [], tracks: Vec<u64> = [], vias
 /// `baked` when those are written the way KiCad has them on a board.
 /// `listed` for one that is only on the board, but still in its lists of parts.
 /// `more` are its fields after the value, all of them when there is any. `ties` are the pads that join nets.
+/// A raster reference image (`(image ...)`), on the board or inside a footprint.
+pub struct RefImage { at: kicad_plot.P, layer: i64, angle: f64 = 0.0, scale: f64 = 1.0, opacity: f64 = 1.0, locked: bool = false, data: str }
+
 pub struct Foot {
     lib: str, name: str, back: bool, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
     path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false, listed: bool = false
-    drawn: Vec<Drawn> = [], texts: Vec<Words> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
+    drawn: Vec<Drawn> = [], texts: Vec<Words> = [], images: Vec<RefImage> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
     own_frame: bool = false, baked: bool = false, about: str = "", more: Vec<(str, Words)> = [], groups: Vec<Group> = [], ties: Vec<str> = [], stamp: u64 = 0
     /// Whether KiCad follows the arcs of its outlines in the footprint's own coordinates, and not in the board's.

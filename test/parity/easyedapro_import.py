@@ -126,6 +126,18 @@ g('devices', comp3('c1', 200, -200, 0) + comp3('c2', 1300, -200, 90, 2, 'db', 'U
 g('rules', [('RULE', json.dumps(['RULE', 'SAFE', 'b']), {'ruleState': 'OTHER', 'ruleContext': table(SPACES)}), ('RULE', json.dumps(['RULE', 'SAFE', 'c']), {'ruleState': 'DEFAULT', 'ruleContext': table(FULL)}), ('POUR', 'q1', {'netName': 'GND', 'layerId': 1, 'order': 1, 'path': [sq(100, -100, 300)]})]); g('norules', [('POUR', 'q1', {'netName': 'GND', 'layerId': 1, 'order': 1, 'path': [sq(100, -100, 300)]})])
 g('deleted', [('LINE', 'l1', {'layerId': 1, 'startX': 0, 'endX': 9, 'width': 5}), ('LINE', 'l1', None), ('LINE', 'l2', {'layerId': 1, 'endX': 90, 'width': 5}), ('LINE', 'l2', {'layerId': 2, 'endX': 190, 'width': 5})]); g('twice', [], after=doc3('PCB', 'b1', layers3() + EDGE3)); g('first', [], after=doc3('PCB', 'a0', layers3())); g('zipped', [], ending='zip'); g('nested', [], index='a/project2.json'); g('noindex', [], index='other.json'); g('noedge', [], edge=[]); g('odd', [], inner=1)
 z('v3_noboard.epro2', ('project2.json', '{}'), ('x.epru', lib3())); z('v3_nothing.epro2', ('project2.json', '{}')); z('v3_badjson.epro2', ('project2.json', '{}'), ('x.epru', doc3('PCB', 'b1', layers3()) + '{"type":"LINE"}||{"a|\n')); z('v3_nohead.epro2', ('project2.json', '{}'), ('x.epru', rows3(layers3())))
+_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAF0lEQVR4nGP4z8DAAMb/YeT/hoYGIBMAihcKeMFcq9sAAAAASUVORK5CYII='
+z('v2_raster.epro', ('project.json', json.dumps({'pcbs': {'p1': 'Board1'}, 'footprints': {}, 'devices': {}})),
+  ('BLOB/b1.eblob', lines([['BLOB', 'img1', 'image/png', 'data:image/png;base64,' + _PNG_B64], ['BLOB', 'svg1', 'image/svg+xml', 'data:image/svg+xml;base64,PHN2Zy8+']])),
+  ('PCB/p1.epcb', lines([['DOCTYPE', 'PCB', '1.8'], ['HEAD', {'originX': 0, 'originY': 0, 'version': '1.8'}]] + [['LAYER', n, name, name, 3, '#ff0000', on, '#ff0000', on] for n, name, on in LAYERS]
+    + [['POLY', 'edge', 0, '', 11, 10, BOX, 0], ['OBJ', 'e1', 0, 3, 0, 100, 200, 400, 200, 0, 0, 'blob:img1', 0], ['OBJ', 'e2', 0, 3, 0, 100, 200, 400, 200, 90, 0, 'blob:img1', 0],
+       ['OBJ', 'e3', 0, 3, 0, 100, 200, 400, 200, 0, 1, 'blob:img1', 0], ['OBJ', 'e4', 0, 3, 0, 100, 200, 400, 200, 90, 1, 'blob:img1', 0], ['OBJ', 'e5', 0, 3, 0, 100, 200, 400, 200, 0, 0, 'blob:svg1', 0]])))
+g('raster', [('OBJ', 'e1', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': False, 'path': 'blob:img1'}),
+             ('OBJ', 'e2', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 90, 'mirror': False, 'path': 'blob:img1'}),
+             ('OBJ', 'e3', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': True, 'path': 'blob:img1'}),
+             ('OBJ', 'e4', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 90, 'mirror': True, 'path': 'blob:img1'}),
+             ('OBJ', 'e5', {'layerId': 3, 'startX': 100, 'startY': 200, 'width': 400, 'height': 200, 'angle': 0, 'mirror': False, 'path': 'blob:svg1'})],
+  after=doc3('BLOB', 'b1', [('BLOB', 'img1', {'content': 'data:image/png;base64,' + _PNG_B64}), ('BLOB', 'svg1', {'content': 'data:image/svg+xml;base64,PHN2Zy8+'})]))
 
 
 def load(cli, file, side):
