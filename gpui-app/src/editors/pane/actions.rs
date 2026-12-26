@@ -154,6 +154,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("Align.alignBottom", Id("align.bottom")),
         ("Align.alignCenterX", Id("align.center_h")),
         ("Align.alignCenterY", Id("align.center_v")),
+        ("AlignToGrid", Id("align.grid")),
         ("EditorControl.annotate", Id("tools.annotate")),
         ("EditorControl.assignFootprints", Id("tools.assign_footprints")),
         ("EditorControl.editSymbolFields", Id("tools.bom")),
@@ -775,6 +776,7 @@ mod tests {
         }
         assert_eq!(find("common.Control.gridSetOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(refused("common.Control.gridSetOrigin", 2, BOTH).0, 3);
+        assert_eq!(find("eeschema.AlignToGrid"), Ok(Does::Id("align.grid")));
     }
 
     #[test]

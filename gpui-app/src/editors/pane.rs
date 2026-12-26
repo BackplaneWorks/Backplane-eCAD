@@ -2663,6 +2663,12 @@ impl KicadBloodPane {
             return;
         }
         let planned = match self.sheet() {
+            Ok(sheet) if op == AlignOp::ToGrid => {
+                let ids = sheet.tools.ordered();
+                sheet.doc.spots(&ids, false).and_then(|spots| {
+                    align::plan_align_to_grid(&ids, &spots, sheet.view.grid_mm, sheet.view.grid_at, is_pad)
+                })
+            }
             Ok(sheet) => {
                 let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
                 let boxes = align::item_bounds(&sheet.scene, &ids);

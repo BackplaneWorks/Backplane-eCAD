@@ -318,6 +318,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("align.center_v", "Align to Vertical Center", "Align", ""),
         CommandEntry::new("distribute.h", "Distribute Horizontally", "Align", ""),
         CommandEntry::new("distribute.v", "Distribute Vertically", "Align", ""),
+        CommandEntry::new("align.grid", "Align Items to Grid", "Align", ""),
         CommandEntry::new("view.cross_probe", "Go to the Selected Part on the Board or in the Schematic", "View", ""),
         CommandEntry::new("view.theme", "Next Theme: Dark, Light, KiCad Dark", "View", ""),
         CommandEntry::new("inspect.erc", "Run Electrical Rules Check (ERC)", "Inspect", ""),
@@ -514,7 +515,8 @@ fn command_icon(id: &str) -> Icon {
         | "align.top"
         | "align.bottom"
         | "align.center_h"
-        | "align.center_v" => Icon::Align,
+        | "align.center_v"
+        | "align.grid" => Icon::Align,
         "distribute.h" | "distribute.v" => Icon::Distribute,
         "edit.find" | "edit.find_next" => Icon::Search,
         "view.cross_probe" => Icon::CrossProbe,
