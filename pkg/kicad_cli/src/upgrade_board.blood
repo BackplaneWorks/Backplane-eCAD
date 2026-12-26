@@ -1380,7 +1380,15 @@ pub fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<ki
         if kind == 0 { out.push(taken(mut items, i)); i += 1; continue }
         let keys: Vec<str> = []
         while i < items.len() && run_kind(items[i]) == kind { keys.push("${if in_footprint { place_inside(items[i], stands) } else { place_of(items[i], false) }} ${wide(i, 9)}"); i += 1 }
-        if kind == 3 && !in_footprint { keys = set_order(keys) } else { keys.sort() }
+        // On a board the drawings go into a set of their own, the points (":") into another.
+        let points: Vec<str> = []
+        if kind == 3 && !in_footprint {
+            let drawn: Vec<str> = []
+            for k in keys { if k.starts_with(":") { points.push(k.clone()) } else { drawn.push(k.clone()) } }
+            keys = set_order(drawn)
+        } else { keys.sort() }
+        points.sort()
+        for k in points { keys.push(k.clone()) }
         for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
     }
     out
