@@ -369,3 +369,71 @@ test "sheet paths start at the design's root when a sub-sheet is opened first" {
         assert((kicad_doc.render(s.docs[0].src) catch { _ => "" }).contains("KEPT"))
     }
 }
+
+test "detach drops orphaned lazy child sheets while keeping shared children owned by another root" {
+    provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let root_a = "/proj/a.kicad_sch"
+        let root_b = "/proj/b.kicad_sch"
+        let shared = "/proj/shared.kicad_sch"
+        let a_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "11111111-1111-4111-8111-111111111111")
+  (sheet (at 50 50) (size 20 20) (uuid "22222222-2222-4222-8222-222222222222")
+    (property "Sheetname" "Shared" (at 50 48 0))
+    (property "Sheetfile" "shared.kicad_sch" (at 50 72 0))
+  )
+)"#
+        let b_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "33333333-3333-4333-8333-333333333333")
+  (sheet (at 50 50) (size 20 20) (uuid "44444444-4444-4444-8444-444444444444")
+    (property "Sheetname" "Shared" (at 50 48 0))
+    (property "Sheetfile" "shared.kicad_sch" (at 50 72 0))
+  )
+)"#
+        let shared_src = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "55555555-5555-4555-8555-555555555555")
+)"#
+        let _ = try { std.sys.Fs.make_dir_all("/proj")? } catch { std.sys.IoError { .. } => () }
+        let _ = try { std.sys.write_text(root_a, a_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(root_b, b_src)? } catch { std.sys.IoError { .. } => assert(false) }
+        let _ = try { std.sys.write_text(shared, shared_src)? } catch { std.sys.IoError { .. } => assert(false) }
+
+        let s = embedded("human")
+        let sa = kicad_doc.open_owned(a_src.clone()) catch { _ => { assert(false); return } }
+        let sb = kicad_doc.open_owned(b_src.clone()) catch { _ => { assert(false); return } }
+        let saved_a: u64 = 0
+        let saved_b: u64 = 0
+        let .Ok(id_a) = attach(mut s, root_a, mut sa, mut saved_a) else { assert(false); return }
+        let .Ok(id_b) = attach(mut s, root_b, mut sb, mut saved_b) else { assert(false); return }
+        // Lazily open shared child through both A and B, and dirty it with an agent edit.
+        let idx_a = sheet_document(mut s, 0, shared) catch { _ => 999 }
+        assert(idx_a == 2)
+        let idx_b = sheet_document(mut s, 1, shared) catch { _ => 999 }
+        assert(idx_b == 2)
+        let lid = "66666666-6666-4666-8666-666666666666"
+        let label = "(label \"DISCARDED\" (at 10 10 0) (effects (font (size 1.27 1.27))) (uuid \"$lid\"))"
+        let base = kicad_doc.sequence(s.docs[2].src.doc)
+        assert(commit(mut s.docs[2], "agent-1", "label", [edit(s.docs[2], lid, .Some(label))], base, 1).status == "OK")
+        assert(modified(s.docs[2]))
+
+        // Detaching A keeps shared alive because B still owns it.
+        assert(detach(mut s, id_a))
+        assert(s.docs.len() == 2)
+        assert(s.docs[1].path == shared && modified(s.docs[1]))
+
+        // Detaching B drops the now-orphaned dirty lazy child.
+        assert(detach(mut s, id_b))
+        assert(s.docs.is_empty())
+
+        // Re-attaching shared reads clean disk content and does not resurrect DISCARDED.
+        let sshared = kicad_doc.open_owned(shared_src.clone()) catch { _ => { assert(false); return } }
+        let saved_s: u64 = 0
+        assert(attach(mut s, shared, mut sshared, mut saved_s).is_ok())
+        assert(!(kicad_doc.render(sshared) catch { _ => "" }).contains("DISCARDED"))
+    }
+}

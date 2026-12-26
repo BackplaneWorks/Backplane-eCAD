@@ -35,6 +35,10 @@ priv struct Open {
     markers: Vec<InjectedMarker> = []
     markers_dirty: bool = false
     may_have_drops: bool = false
+    /// True for a server-owned child sheet lazily opened on behalf of host-attached root(s).
+    lazy_owned: bool = false
+    /// Host-attached root document IDs currently owning this lazy child sheet.
+    lazy_owners: Vec<str> = []
     // Ephemeral camera and highlights are independent of undo and document edits.
     review_revision: u64 = 0
     review_actor: str = ""
