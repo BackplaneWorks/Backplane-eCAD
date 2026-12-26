@@ -344,6 +344,18 @@ fn Skin.tip(s: Skin, p: [f64; 3]) -> Option<(bool, f64)> {
     .None
 }
 
+/// A STEP corner can be off the surface while both projected
+/// ends lie at the same collapsed row. On closed splines the two
+/// ends can instead belong to opposite sides of a seam.
+fn Skin.corner_tip(s: Skin, p: [f64; 3], cur: (f64, f64), gu: f64, gv: f64) -> Option<(bool, f64)> {
+    let tip = s.tip(p)
+    if tip.is_some() || s.kind != 9 || s.shut_u || s.shut_v { return tip }
+    if std.f64.abs(gu) <= 1e-6 && std.f64.abs(gv) <= 1e-6 { return .None }
+    let projected = s.at(cur.0, cur.1)
+    if far3(projected, s.at(cur.0 + gu, cur.1 + gv)) > 1e-7 { return .None }
+    s.tip(projected)
+}
+
 fn Skin.text(s: Skin) -> str {
     if s.kind == 1 { return "1 ${axes_text(s.f)}" }
     if s.kind == 2 || s.kind == 4 { return "${s.kind} ${axes_text(s.f)}${spread([s.a])}" }
@@ -940,7 +952,8 @@ fn Drawing.chained(mut d: Drawing, skin: Skin, steps: [(u64, bool)], same: bool)
         if i > 0 {
             if !closing { su = to_turn(start.0, cur.0, turns.0) - start.0; sv = to_turn(start.1, cur.1, turns.1) - start.1 }
             let (gu, gv) = (start.0 + su - cur.0, start.1 + sv - cur.1)
-            if skin.tip(d.spots[corner].0) is .Some((over, _at)) {
+            let tip = skin.corner_tip(d.spots[corner].0, cur, gu, gv)
+            if tip is .Some((over, _at)) {
                 // Material is to the left, so the point is passed one way only.
                 let high = if over { before.1 < cur.1 } else { before.0 < cur.0 }
                 let sign = if (high == over) == same { -1.0f64 } else { 1.0 }
@@ -1339,6 +1352,23 @@ fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Pane
     if lists.is_empty() {
         if !lone { return .None }
         lists.push(d.whole_way(skin)?)
+    }
+    // A two-edge hole touching the outer wire at a single vertex
+    // needs a wire of its own. A seam uses the same edge twice.
+    if skin.kind == 9 && !skin.shut_u && !skin.shut_v && lists.len() == 1 && lists[0].len() >= 5 {
+        let steps = lists[0].clone()
+        for i in 0..steps.len() {
+            let (a, b) = (steps[i], steps[(i + 1) % steps.len()])
+            if a.0 == b.0 || d.ribs[a.0].line.kind != 7 || d.ribs[b.0].line.kind != 7 { continue }
+            let (p, q) = d.ends_of(a)
+            let (r, s) = d.ends_of(b)
+            if p == q || p != s || q != r { continue }
+            let rest = begun_at(steps, (i + 2) % steps.len())
+            rest.truncate(steps.len() - 2)
+            lists[0] = rest
+            lists.push([a, b])
+            break
+        }
     }
     // How much every use of an edge is shifted, and the box of every ring.
     let ways: Vec<Vec<(Trail, f64, f64)>> = []
@@ -1739,4 +1769,16 @@ test "BREP spline boundary turns back over several samples" {
     assert straighten_fold(mut at, true)
     for i in 0..=256u64 { assert at[i].0 == i.to_f64() }
     assert !straighten_fold(mut at, true)
+}
+
+test "BREP projected corners at a collapsed spline boundary stay distinct from seams" {
+    let frame = Frame { at: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }
+    let s = Skin { kind: 9, f: frame, du: 1, dv: 1, nu: 2, nv: 2,
+        ku: [0.0, 0.0, 1.0, 1.0], kv: [0.0, 0.0, 1.0, 1.0],
+        net: [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]] }
+    let corner: [f64; 3] = [0.0, 0.0, 0.0002]
+    assert s.corner_tip(corner, (0.0, 0.0), 0.0, 1.0).is_some()
+    assert s.corner_tip(corner, (0.0, 0.0), 0.1, 1.0).is_none()
+    s.shut_v = true
+    assert s.corner_tip(corner, (0.0, 0.0), 0.0, 1.0).is_none()
 }
