@@ -31,6 +31,8 @@ pub struct Viewer3dView {
     ortho: bool,
     layers: [bool; 4],
     stream: stream::Panel,
+    key_forwarder: Option<crate::nng::events::KeyForwarder>,
+    auto_focus: bool,
 }
 
 impl Viewer3dView {
@@ -54,7 +56,15 @@ impl Viewer3dView {
             ortho: false,
             layers: [true, true, true, false],
             stream: Default::default(),
+            key_forwarder: None,
+            auto_focus: true,
         }
+    }
+    pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
+        self.key_forwarder = Some(forwarder);
+    }
+    pub fn set_auto_focus(&mut self, auto_focus: bool) {
+        self.auto_focus = auto_focus;
     }
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
         if self.board != board || self.studio.is_none() {
@@ -292,7 +302,9 @@ impl Render for Viewer3dView {
         self.prepare(cx);
         if self.focus.is_none() {
             let focus = cx.focus_handle();
-            focus.focus(window);
+            if self.auto_focus {
+                focus.focus(window);
+            }
             self.focus = Some(focus);
         }
         let weak = cx.weak_entity();
@@ -300,6 +312,29 @@ impl Render for Viewer3dView {
             .track_focus(self.focus.as_ref().unwrap())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let k = &event.keystroke;
+                if let Some(forwarder) = &this.key_forwarder {
+                    let frame = this.board.source_path.as_deref().map(|path| {
+                        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                        crate::nng::events::Frame {
+                            kind: 5,
+                            document: path.display().to_string(),
+                            title: format!("{stem} — 3D Viewer"),
+                            modified: false,
+                            shown: true,
+                        }
+                    });
+                    if forwarder.forward(
+                        frame.as_ref(),
+                        &k.key,
+                        k.modifiers.control,
+                        k.modifiers.alt,
+                        k.modifiers.shift,
+                        k.modifiers.platform,
+                    ) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if k.modifiers.control
                     || k.modifiers.alt
                     || k.modifiers.platform

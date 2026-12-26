@@ -2037,8 +2037,23 @@ impl KicadBloodPane {
                 if generation != this.studio_generation { return; }
                 match board {
                     Ok(board) => match &this.viewer {
-                        Some(viewer) => viewer.update(cx, |v, cx| v.sync_board_live(board, cx)),
-                        None => this.viewer = Some(cx.new(|_| viewer3d::Viewer3dView::new(board))),
+                        Some(viewer) => {
+                            let auto_focus = !this.keep_focus;
+                            viewer.update(cx, |v, cx| {
+                                v.set_auto_focus(auto_focus);
+                                v.sync_board_live(board, cx);
+                            });
+                        }
+                        None => {
+                            let forwarder = this.events.key_forwarder();
+                            let auto_focus = !this.keep_focus;
+                            this.viewer = Some(cx.new(|_| {
+                                let mut view = viewer3d::Viewer3dView::new(board);
+                                view.set_key_forwarder(forwarder);
+                                view.set_auto_focus(auto_focus);
+                                view
+                            }));
+                        }
                     },
                     Err(e) => this.message = Some(format!("3D: {e}")),
                 }
@@ -3605,7 +3620,10 @@ impl KicadBloodPane {
         }
         if !self.libraries.contains_key(&self.mode()) {
             let path = self.sheet().ok().map(|s| s.doc.path().to_owned());
-            let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+            let frame = path
+                .as_deref()
+                .and_then(|p| self.frame_at(p, cx))
+                .or_else(|| self.frames(cx).into_iter().find(|f| f.shown));
             if self.events.forward_reserved_key(frame.as_ref(), &k.key, m.control, m.alt, m.shift, m.platform) {
                 return;
             }
