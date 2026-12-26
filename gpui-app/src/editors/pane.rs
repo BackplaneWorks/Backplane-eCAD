@@ -5215,10 +5215,6 @@ fn validate_and_persist_png(
     if !job.keep() {
         return Err(progress::STOPPED.into());
     }
-    #[cfg(windows)]
-    if out.exists() {
-        let _ = std::fs::remove_file(out);
-    }
     std::fs::rename(staged, out)
         .map_err(|e| format!("Cannot move rendered PNG to {}: {e}", out.display()))
 }

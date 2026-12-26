@@ -24,20 +24,32 @@ pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(
     if !job.keep() {
         return Err(crate::nng::progress::STOPPED.into());
     }
+    // Where each goes: a link stays one, and the file it leads to is replaced.
+    let mut places = vec![];
     for name in &names {
-        let to = dir.join(name);
+        let mut to = dir.join(name);
+        let wrong = |e: io::Error| format!("{}: {e}", dir.join(name).display());
         match to.symlink_metadata() {
-            Ok(m) if m.is_dir() => return Err(format!("{} is a folder", to.display())),
-            Ok(_) => fs::copy(&to, old.join(name)).map(drop).map_err(|e| format!("{}: {e}", to.display()))?,
+            Ok(m) => {
+                if m.is_symlink() {
+                    to = to.canonicalize().map_err(wrong)?;
+                }
+                let m = to.metadata().map_err(wrong)?;
+                if !m.is_file() {
+                    return Err(format!("{} is {}", dir.join(name).display(), if m.is_dir() { "a folder" } else { "not a file" }));
+                }
+                fs::copy(&to, old.join(name)).map_err(wrong)?;
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", to.display())),
+            Err(e) => return Err(wrong(e)),
         }
+        places.push(to);
     }
     for (i, name) in names.iter().enumerate() {
-        let Err(why) = fs::rename(new.join(name), dir.join(name)) else { continue };
-        let undo = |name: &PathBuf| if old.join(name).exists() { fs::rename(old.join(name), dir.join(name)) } else { fs::remove_file(dir.join(name)) };
-        let lost: Vec<_> = names[..i].iter().filter(|n| undo(n).is_err()).map(|n| n.display().to_string()).collect();
-        let why = format!("{}: {why}", dir.join(name).display());
+        let Err(why) = fs::rename(new.join(name), &places[i]) else { continue };
+        let undo = |i: usize| if old.join(&names[i]).exists() { fs::rename(old.join(&names[i]), &places[i]) } else { fs::remove_file(&places[i]) };
+        let lost: Vec<_> = (0..i).filter(|i| undo(*i).is_err()).map(|i| names[i].display().to_string()).collect();
+        let why = format!("{}: {why}", places[i].display());
         if lost.is_empty() {
             return Err(why);
         }
@@ -111,5 +123,32 @@ mod tests {
         fs::create_dir(dir.path().join("c.gbr")).unwrap();
         assert!(export(dir.path(), &job(), write(&["b.gbr", "c.gbr"], "new")).unwrap_err().ends_with("is a folder"));
         is(dir.path(), &[("b.gbr", "old"), ("c.gbr", "folder")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_stays_linked() {
+        let (dir, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (link, real) = (dir.path().join("b.emp"), far.path().join("real.emp"));
+        fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let linked = |text: &str| {
+            assert_eq!(fs::read_link(&link).unwrap(), real);
+            assert_eq!(fs::read_to_string(&real).unwrap(), text);
+        };
+        let late = |to: &Path| {
+            write(&["a.emn", "b.emp"], "new")(to)?;
+            fs::create_dir(to.join("c")).map_err(|e| e.to_string())?;
+            fs::write(dir.path().join("c"), "old").map_err(|e| e.to_string())
+        };
+        assert!(export(dir.path(), &job(), late).is_err());
+        linked("old");
+        assert!(!dir.path().join("a.emn").exists());
+        export(dir.path(), &job(), write(&["a.emn", "b.emp"], "new")).unwrap();
+        linked("new");
+        // A link that leads nowhere is refused before anything is placed.
+        fs::remove_file(&real).unwrap();
+        assert!(export(dir.path(), &job(), write(&["a.emn", "b.emp"], "3")).is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("a.emn")).unwrap(), "new");
     }
 }
