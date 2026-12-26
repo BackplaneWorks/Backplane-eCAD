@@ -62,6 +62,14 @@ test "native sch export netlist writes KiCad S-expr vE with components and nets"
         assert bad_said == ["Unknown argument: --bogus-flag"]
         assert run_quietly(["--format"]) == 1
         assert run_quietly(["-o"]) == 1
+        // A schematic outside a repository still resolves both Git variables.
+        let vcs = sch.replace("10k", r#"${VCSSHORTHASH}/${VCSHASH}"#)
+        let titled = vcs.replace("(lib_symbols", r#"(title_block (title "Of ${VCSSHORTHASH}")) (lib_symbols"#)
+        std.sys.Fs.write("/mini.kicad_sch", std.bytes.of_str(titled))?
+        assert run_quietly(["-o", "/vcs.net", "/mini.kicad_sch"]) == 0
+        let net = std.sys.Fs.read_text("/vcs.net")?
+        assert net.contains(r#"(title "Of no hash")"#) && !net.contains("(textvar")
+        assert net.contains(r#"(value "no hash/no hash")"#)
     }
 }
 

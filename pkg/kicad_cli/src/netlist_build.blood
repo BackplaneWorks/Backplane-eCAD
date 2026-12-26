@@ -192,7 +192,7 @@ priv fn unit_pins(copy: LibCopy, unit: u64) -> Vec<str> {
 
 priv fn property_doc(name: str, value: str) -> Doc { doc("property", [("name", name.clone()), ("value", value.clone())]) }
 
-priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str) -> Doc {
+priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str, known: Map<str, str>) -> Doc {
     let d = doc("design", [])
     d.kids.push(text_doc("source", [], path))
     d.kids.push(text_doc("date", [], now))
@@ -200,6 +200,10 @@ priv fn design_doc(model: eeschema.erc.Model, more: Extras, path: str, now: str)
     for v in more.text_vars { d.kids.push(text_doc("textvar", [("name", v.0.clone())], v.1)) }
     let vars: Map<str, str> = Map.new()
     for v in more.text_vars { vars.insert(v.0.clone(), v.1.clone()) }
+    // Built-ins expand in the title block without creating project textvar entries.
+    for key in ["VCSHASH", "VCSSHORTHASH"] {
+        if known.lookup(key) is .Some(value) { vars.insert(key.clone(), value) }
+    }
     vars.insert("PROJECTNAME", if model.root.projectless { "" } else { more.project.clone() })
     vars.insert("CURRENT_DATE", (if now.len() > 10 { now[0..10].clone() } else { now.clone() }))
     for i in 0..model.sheets.len() {
@@ -722,9 +726,9 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     d
 }
 
-priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool) -> Doc {
+priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool, known: Map<str, str>) -> Doc {
     let top = doc("export", [("version", "E")])
-    top.kids.push(design_doc(model, more, path, now))
+    top.kids.push(design_doc(model, more, path, now, known))
     let parts = parts_of(model, if sexpr { off_the_board(model, more) } else { Set.new() })
     let comps = doc("components", [])
     let copies: Map<str, LibCopy> = Map.new()

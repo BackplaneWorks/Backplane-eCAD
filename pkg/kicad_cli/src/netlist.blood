@@ -137,6 +137,9 @@ priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<st
     known.nets = nets.clone()
     for d in defined { known.text_vars.insert(d.0.clone(), d.1.clone()) }
     if !day.is_empty() { known.text_vars.insert("CURRENT_DATE", day.clone()) }
+    if eeschema.erc.mentions(screens, known, "VCS") {
+        kicad_cli.plot.add_world_words(mut known.text_vars, kicad_plot.World {}, path, true)
+    }
     for v in ["VARIANT", "VARIANTNAME", "VARIANT_DESC"] { known.text_vars.insert(v.clone(), if v == "VARIANT_DESC" { variant.1.clone() } else { variant.0.clone() }) }
     let model = eeschema.erc.Model.build(move screens, known.clone(), name)
     // What is not on disk cannot be drawn, so then the first unit in the file answers. KiCad turns to a variant only
@@ -232,7 +235,7 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
     more.gone = gone.clone()
     more.wired = wired.clone()
     if sexpr { more.resolved = resolved_texts(model, more, path, texts, l)? }
-    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr)
+    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr, l.known.text_vars)
     if sexpr { return doc_tree(d).pretty() }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")

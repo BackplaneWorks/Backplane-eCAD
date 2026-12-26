@@ -74,8 +74,7 @@ if __name__ == "__main__":
     jobs = []
     with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as root:
         for path in sys.argv[2:]:
-            # Netlists outside a git repository keep these where KiCad says "no hash", whatever the bytes.
-            data = open(path, "rb").read().replace(b"${VCS", b"${XCS")
+            data = open(path, "rb").read()
             if b"(title_block" in data and b"(company" not in data: data = data.replace(b"(title_block", b"(title_block " + TITLES[TITLES.index(b"(date"):-1], 1)
             if b"(title_block" not in data: data = data.replace(b'(paper "A4")', b'(paper "A4") ' + TITLES, 1)
             jobs += [(os.path.abspath(sys.argv[1]), path, w, s, data, root) for w, s in [((b"", -1), (0, 0)), *places(data).items()]]
