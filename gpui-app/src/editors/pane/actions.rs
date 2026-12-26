@@ -247,6 +247,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.importFPAssignments", Id("tools.assign_footprints")),
         ("EditorControl.ddImportGraphics", Run(ImportGraphics)),
         ("EditorControl.ddAddImage", Run(Picture)),
+        ("EditorControl.importNonKicadSchematic", Id("file.import_foreign")),
         ("InteractiveSelection.SelectNode", Run(SelectConnection)),
         ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
     ]
@@ -423,8 +424,7 @@ const BOARD: &[(&str, Does)] = {
         ("DRETool.drcRuleEditor", Id("file.board_setup")),
         ("InteractiveDrawing.ddImportGraphics", Run(ImportGraphics)),
         ("InteractiveEdit.filletTracks", Id("shape.fillet")),
-        ("InteractiveEdit.packAndMoveFootprints", Run(MoveEach)),
-        ("InteractiveRouter.SelectLayerPair", Run(LayerToggle)),
+        ("EditorControl.openNonKicadBoard", Id("file.import_foreign")),
         ("Control.zoneDisplayToggle", Object("Zones")),
     ]
 };
@@ -720,6 +720,8 @@ mod tests {
         assert_eq!(refused("pcbnew.InteractiveEdit.changeTrackWidth", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.Control.changeTrackLayerNext", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.Control.changeTrackLayerPrev", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.InteractiveRouter.SelectLayerPair", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.InteractiveEdit.packAndMoveFootprints", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));
         for (action, open) in [(undo, none), ("pcbnew.No.such", BOTH), ("", BOTH), (erc, |m| m == EditorMode::Pcb)] {
