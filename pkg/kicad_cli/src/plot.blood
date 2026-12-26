@@ -187,8 +187,41 @@ pub fn give_up(what: str) -> u8 needs { std.sys.Stdio, std.sys.Env } {
         std.sys.Stdio.eprintln("Failed to load board")
         return 3
     }
-    if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
+    if !bridge_enabled() { std.sys.Stdio.eprintln("not drawn natively: $what") }
     BRIDGE
+}
+
+/// The configured KiCad bridge executable, or `None` when `BLOOD_KICAD_NO_BRIDGE=1` or unset.
+pub fn bridge_path() -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var("BLOOD_KICAD_NO_BRIDGE") ?? "") == "1" { return .None }
+    std.sys.Env.var("BLOOD_KICAD_BRIDGE")
+}
+
+/// Whether a KiCad bridge fallback is enabled (`BLOOD_KICAD_BRIDGE` set and `BLOOD_KICAD_NO_BRIDGE != "1"`).
+pub fn bridge_enabled() -> bool needs { std.sys.Env } { bridge_path().is_some() }
+
+priv layer BridgeTestEnv(bridge: Option<str>, no_bridge: Option<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOOD_KICAD_BRIDGE" { return bridge.clone() }
+        if name == "BLOOD_KICAD_NO_BRIDGE" { return no_bridge.clone() }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "bridge_path and bridge_enabled honor BLOOD_KICAD_NO_BRIDGE=1 over BLOOD_KICAD_BRIDGE" {
+    provide { std.sys.Env.Empty } {
+        assert bridge_path().is_none() && !bridge_enabled()
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .None) } {
+            assert bridge_path() == .Some("/opt/kicad-cli") && bridge_enabled()
+        }
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .Some("1")) } {
+            assert bridge_path().is_none() && !bridge_enabled()
+        }
+        provide { BridgeTestEnv(.Some("/opt/kicad-cli"), .Some("0")) } {
+            assert bridge_path() == .Some("/opt/kicad-cli") && bridge_enabled()
+        }
+    }
 }
 
 // The colours a person asked for.

@@ -339,7 +339,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         for line in s.lines { titles.push(if line.layer is .Some(l) { b.title_of(l) } else { "Dielectric ${line.number}" }) }
         out = if w.json { message(s, titles) } else { table(s, titles, w) }
     } catch { kicad_plot.Unsupported { what } => {
-        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not drawn natively: $what") }
+        if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not drawn natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
     let dest = if w.out.is_empty() {

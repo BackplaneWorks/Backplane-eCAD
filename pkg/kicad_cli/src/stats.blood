@@ -627,7 +627,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
         (all, sum)
     } catch { kicad_plot.Unsupported { what } => {
-        if std.sys.Env.var("BLOOD_KICAD_BRIDGE") is .None { std.sys.Stdio.eprintln("not measured natively: $what") }
+        if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not measured natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
     let data = compute(b, areas, thick, opts)

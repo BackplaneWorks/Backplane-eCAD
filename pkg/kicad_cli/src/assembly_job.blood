@@ -80,8 +80,7 @@ pub fn run(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys
         for k in 0..steps.len() {
             let mesh = kicad_cli.multiboard.placed_solid(steps[k], places[k])
             if mesh.tris.is_empty() {
-                let no_bridge = (std.sys.Env.var("BLOOD_KICAD_NO_BRIDGE") ?? "") == "1"
-                if !no_bridge && std.sys.Env.var("BLOOD_KICAD_BRIDGE").is_some() { return .None }
+                if kicad_cli.plot.bridge_enabled() { return .None }
                 std.sys.Stdio.eprintln("error: pcb assembly: cannot check collisions for ${ids[k]}. No mesh from backplane-step2glb. Check that it is installed or set BACKPLANE_STEP2GLB to the executable.")
                 return .Some(FAILED)
             }
