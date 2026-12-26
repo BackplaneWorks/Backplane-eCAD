@@ -1679,6 +1679,9 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             }
             continue;
         }
+        if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
+        }
         if upper.starts_with("METRIC") {
             unit_scale = 1.0;
             if !explicit_format {
@@ -1756,14 +1759,17 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 metas.push(meta);
                 cur = [x2, y2];
             } else {
-                let x = take_axis(&upper, 'X')
+                let x_parsed = take_axis(&upper, 'X')
                     .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
-                    .map(|v| v * unit_scale)
-                    .unwrap_or(cur[0]);
-                let y = take_axis(&upper, 'Y')
+                    .map(|v| v * unit_scale);
+                let y_parsed = take_axis(&upper, 'Y')
                     .and_then(|s| parse_coord(&s, int_digits, dec_digits, trailing_zeros))
-                    .map(|v| v * unit_scale)
-                    .unwrap_or(cur[1]);
+                    .map(|v| v * unit_scale);
+                if x_parsed.is_none() && y_parsed.is_none() {
+                    continue;
+                }
+                let x = x_parsed.unwrap_or(cur[0]);
+                let y = y_parsed.unwrap_or(cur[1]);
                 prims.push(GerbPrimitive::Circle {
                     center: [x, -y],
                     radius: dia * 0.5,
@@ -1834,6 +1840,8 @@ fn looks_like_excellon(text: &str) -> bool {
             if saw_pct {
                 saw_m30_after_pct = true;
             }
+        } else if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
         } else if upper.starts_with("METRIC") || upper.starts_with("INCH") {
             saw_unit = true;
         } else if let Some(after_t) = upper.strip_prefix('T') {
@@ -4742,14 +4750,20 @@ M02*
         assert!(is_drill_layer(&minimal_layers[0]));
         assert!(!minimal_layers[0].primitives.is_empty());
 
-        // Inline `;` comments in Excellon must not create phantom holes or break M30 detection.
+        // Inline `;` comments and M47/M45 operator messages must not create phantom holes.
         let inline_cmt = parse_excellon(
             PathBuf::from("inline.drl"),
-            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM30; X9.0Y9.0\n",
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM47 CHECK X9.0Y9.0\nM45 NOTE X8.0Y8.0\nM30; X9.0Y9.0\n",
         )
         .unwrap();
         assert_eq!(inline_cmt.primitives.len(), 1);
         assert!(parse_excellon(PathBuf::from("empty_cmt.drl"), "M48\n%\nT01\nM30;end\n").is_ok());
+        let m47_empty = parse_excellon(
+            PathBuf::from("m47_empty.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nM47,INDEX\nM30\n",
+        )
+        .unwrap();
+        assert!(m47_empty.primitives.is_empty());
 
         // .gbrjob listing copper.drl (containing SAMPLE_GERBER) succeeds via both direct load and OpenGerbers.
         let gdrl_job = tmp.path().join("gdrl.gbrjob");
