@@ -154,9 +154,10 @@ impl KicadBloodPane {
         self.sheets.iter_mut().map(|(m, s)| (*m, s)).chain(self.parked_schematics.values_mut().map(|s| (EditorMode::Schematic, s)))
     }
 
-    /// A dialog, a transaction or a job holds on to what is open.
+    /// A dialog, a transaction or a job holds on to what is open. Not the catching up with agents' edits
+    /// (`reading`): that is for one document, and dropped when another one has taken its place.
     fn held(&self) -> bool {
-        self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.filling || self.checking
+        self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.filling || self.checking
     }
     /// The documents, by the engine's number, that other panes hold on to, there also with a tool.
     fn held_elsewhere(&self, cx: &App) -> Vec<u64> {
@@ -344,14 +345,14 @@ impl KicadBloodPane {
             Ok(None) => {
                 library.update(cx, |l, _| if l.doc.outside() == Some(stamp) { l.doc.know(stamp) });
                 self.settle(path, stamp);
-                return Ok(UNCHANGED);
+                return Ok(if dirty { CONFLICT } else { UNCHANGED });
             }
             Err(e) => return Err(self.unreadable(path, e, cx)),
         };
         // The person went on meanwhile. The next look decides anew.
         self.settle(path, stamp);
         // A later read has been faster.
-        if !lose && library.read(cx).doc.outside().is_none() {
+        if !lose && !dirty && library.read(cx).doc.outside().is_none() {
             return Ok(UNCHANGED);
         }
         if dirty || busy {
@@ -374,9 +375,11 @@ impl KicadBloodPane {
         let read = match read {
             Ok(Some(read)) => read,
             Ok(None) => {
-                if sheet.doc.outside() == Some(stamp) && !sheet.doc.unsaved_now() { sheet.doc.know(stamp) }
+                // Changed here since it was compared.
+                let dirty = sheet.doc.unsaved_now();
+                if sheet.doc.outside() == Some(stamp) && !dirty { sheet.doc.know(stamp) }
                 self.settle(&path, stamp);
-                return Ok(UNCHANGED);
+                return Ok(if dirty { CONFLICT } else { UNCHANGED });
             }
             Err(e) => return Err(self.unreadable(&path, e, cx)),
         };
@@ -505,15 +508,17 @@ impl KicadBloodPane {
             Ok(if self.keep_yours(&path, cx) { UNCHANGED } else { CONFLICT })
         } else if dirty && how == "clean" {
             Ok(CONFLICT)
-        } else if !dirty && outside.is_none() {
-            Ok(UNCHANGED)
         } else if let Some(stamp) = Stamp::of(&path) {
+            if !dirty && outside.is_none() {
+                return self.answer_reload(request, &path, Ok(UNCHANGED), cx);
+            }
             self.outside.insert(path.clone(), Outside { stamp, since: Instant::now(), state: State::Reading });
             return match library {
                 Some(library) => self.read_library(library, stamp, dirty, Some(request), cx),
                 None => self.read_again(path, stamp, dirty, Some(request), cx),
             };
         } else {
+            // Gone, which `outside` does not tell.
             Err((9, format!("{} cannot be read", path.display())))
         };
         self.answer_reload(request, &path, result, cx);
