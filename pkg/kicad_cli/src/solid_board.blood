@@ -391,9 +391,8 @@ fn refit(ring: [kicad_plot.P], bends: [Bend]) -> Vec<kicad_geom.arcs.Side> {
 }
 
 /// The outline of the board and its cutouts as polygons, y down.
-fn edges_of(plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
-    let own = plot.board_edges()
-    if !own.polys.is_empty() { return own }
+fn edges_of(mut plot: kicad_plot.BoardPlot, board: kicad_cli.model.BoardModel) -> kicad_plot.PolySet {
+    if (try plot.edges_or_box()).ok() is .Some(both) { return both.0.clone() }
     let one: Vec<Vec<kicad_plot.P>> = []
     for ring in kicad_cli.step.inferred_profiles(board, 32, false) {
         let pts: Vec<kicad_plot.P> = []
@@ -453,7 +452,7 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
     let options = kicad_plot.BoardOptions { frame: false, drill: 0 }
     kicad_cli.plot.configure_fonts(mut options)
     let plot = kicad_plot.board_from(src.clone(), path, options)?
-    let w = Work { a: a.clone(), tools: [], stack: plot.stackup()?, edges: edges_of(plot, board) }
+    let w = Work { a: a.clone(), tools: [], stack: plot.stackup()?, edges: edges_of(mut plot, board) }
     let open = w.drill(plot, board)?
     let (front, back) = (level_of(w.stack, kicad_plot.F_CU), level_of(w.stack, kicad_plot.B_CU))
     let copper = Look { rgb: [0.7, 0.61, 0.0], metallic: 1.0, rough: 0.4 }
@@ -562,4 +561,36 @@ pub fn made(board: kicad_cli.model.BoardModel, src: str, path: str, a: Ask) -> V
 fn Ask.wants(a: Ask, net: str) -> bool {
     for p in a.nets { if kicad_plot.name_fits(net, p) { return true } }
     false
+}
+
+test "a cutout of a part stays in the box of an outline that is open" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_line (start 0 0) (end 30 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+          (gr_line (start 30 0) (end 30 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000002"))
+          (gr_line (start 30 20) (end 0 20) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000003"))
+          (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 15 10)
+            (fp_circle (center 0 0) (end 2 0) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000005"))
+            (pad "1" smd rect (at 5 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000006"))))"#
+        let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {})?
+        // As in KiCad: four sides, top, bottom and the wall of the hole.
+        assert all.len() == 1 && all[0].shape.faces.len() == 7
+    }
+}
+
+test "a board without an outline is as large as its texts read" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        let wide: Vec<f64> = []
+        for word in ["U1", "$${00000000-0000-0000-0000-00005e384273:REFERENCE}"] {
+            let src = r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+              (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-0000-0000-00005e384273") (at 10 10) (property "Reference" "U1" (at 0 0 0) (layer "F.Cu") (hide yes)))
+              (gr_text "WORD" (at 10 10) (layer "F.Cu") (uuid "00000000-0000-0000-0000-000000000002") (effects (font (size 1 1) (thickness 0.15)))))"#.replace("WORD", word)
+            let all = made(kicad_cli.model.parse_board(src, "a"), src, "/a.kicad_pcb", Ask {})?
+            assert all.len() == 1
+            let (low, high) = (1e300f64, -1e300f64)
+            for p in all[0].shape.spots { low = std.f64.min(low, p.x); high = std.f64.max(high, p.x) }
+            wide.push(high - low)
+        }
+        assert wide[0] > 0.5 && wide[0] < 4.0 && wide[0] == wide[1]
+    }
 }

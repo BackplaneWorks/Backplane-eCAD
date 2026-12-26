@@ -74,7 +74,7 @@ fn VrmlAreas.well(mut v: VrmlAreas, mut holes: PolySet, hole: [P], wall: [P]) {
     v.wells.add(wall)
 }
 
-/// The edges of the board and whether it has some, or the box KiCad takes where they do not close, without the slots its parts have in them.
+/// The edges of the board and whether they are sound, or the box KiCad takes where they do not close, without the cutouts of its parts.
 pub fn BoardPlot.edges_or_box(mut b: BoardPlot) -> (PolySet, bool) fails { Unsupported } {
     let own = b.edge_polys()?
     if !own.polys.is_empty() { return (own, true) }
@@ -84,7 +84,7 @@ pub fn BoardPlot.edges_or_box(mut b: BoardPlot) -> (PolySet, bool) fails { Unsup
     let out = PolySet.new()
     out.add([P { x: r.x, y: r.y }, P { x: r.x, y: r.bottom() }, P { x: r.right(), y: r.bottom() }, P { x: r.right(), y: r.y }])
     let slots = b.slot_polys()?
-    if slots.polys.is_empty() { (move out, false) } else { (out.with(.Subtract, slots), true) }
+    if slots.polys.is_empty() { (move out, false) } else { (out.with(.Subtract, slots), b.has_only_slots()?) }
 }
 
 /// The areas of a board with these edges. `unit` is how many nanometres the file has in one of its units.

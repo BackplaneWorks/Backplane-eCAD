@@ -391,7 +391,7 @@ pub fn assemble_scene_told(
             return (Scene3d { failed: true }, status)
         }
         for part in parts {
-            let prims: Vec<GlbPrim> = [part.1.clone()]
+            let prims = part.1.clone()
             // The artwork stays where it is on the flat board, as KiCad has it.
             if meshes.is_empty() { for pr in overlays { prims.push(pr.clone()) } }
             nodes.push((part.0.clone(), meshes.len(), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
