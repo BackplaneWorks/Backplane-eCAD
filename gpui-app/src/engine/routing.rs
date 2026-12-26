@@ -138,6 +138,7 @@ impl Doc {
             Some(j) => Some(j),
             None => self.joint(at, grid, None, reach, None)?,
         };
+        let raw = at;
         let (net, at, on) = found.ok_or("Start on a pad, via or track that has a net")?;
         let same = self.joint(at, None, Some(layer), 1e-3, Some(&net))?.is_some();
         let layer = if same {
@@ -153,6 +154,7 @@ impl Doc {
         start.via_drill = size("via_drill_nm");
         let one = std::iter::once(start.net.clone()).collect();
         start.micro = self.net_sizes(path, one)?.remove(&start.net).and_then(|s| s.micro);
+        start.running = self.running_width(&start, raw)?;
         Ok(start)
     }
     /// Read the project's rules afresh. Gives the class of `net`, or null without a project.

@@ -42,6 +42,8 @@ pub enum Command {
     MirrorDown,
     /// About a line that two clicks draw.
     MirrorAbout,
+    /// Tracks take the width of the one they start on, or do not.
+    StartingWidth,
     Properties,
     Place,
     Wire,

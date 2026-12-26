@@ -77,6 +77,7 @@ impl Doc {
 
     pub(super) fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
         let start = self.route_start(path, at, None, layer, reach)?;
+        let running = self.running_pair(&start, at)?;
         let (other, positive) = partner(&start.net).ok_or_else(|| {
             format!("{} is not half of a pair. Pairs are named with + and -, or P and N, at the end", start.net)
         })?;
@@ -98,6 +99,7 @@ impl Doc {
             via_size: start.via_size,
             via_drill: start.via_drill,
             micro: start.micro,
+            running,
             ..PairStart::default()
         };
         if !positive {

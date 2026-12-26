@@ -351,6 +351,7 @@ const BOARD: &[(&str, Does)] = {
         ("Control.layerAlphaInc", Run(LayerAlphaInc)),
         ("Control.layerAlphaDec", Run(LayerAlphaDec)),
         ("Control.ratsnestLineMode", Run(RatsnestLineMode)),
+        ("EditorControl.autoTrackWidth", Run(StartingWidth)),
         ("EditorControl.hideNet", Run(NetLines(super::hidden_nets::Lines::Hide))),
         ("EditorControl.showNet", Run(NetLines(super::hidden_nets::Lines::Show))),
         ("Control.ratsnestModeCycle", Run(RatsnestModeCycle)),

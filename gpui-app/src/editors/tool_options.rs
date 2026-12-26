@@ -45,6 +45,8 @@ pub enum Opt {
     FillPolygon,
     /// Sizes come from the net's class.
     ClassSizes,
+    /// The width comes from the track that a new one starts on.
+    StartingWidth,
     /// As long as the other half of the pair.
     Partner,
     /// Both halves of the pair at once.
@@ -132,6 +134,7 @@ impl Opt {
             Solid => "Solid pads",
             FillPolygon => "Fill",
             ClassSizes => "Net class sizes",
+            StartingWidth => "Starting track width",
             RuleArea(_) => "Rule area",
             NoTracks => "Tracks",
             NoVias => "Vias",
@@ -166,6 +169,9 @@ impl Opt {
     pub fn value(&self, tools: &mut Tools, mils: bool) -> String {
         if *self == Width && tools.layer == NOTES && tools.graphic_width == 0. {
             return "default".into();
+        }
+        if let Some(mm) = tools.running.filter(|_| *self == TrackWidth) {
+            return shown(mm, mils);
         }
         if let Some(mm) = self.size(tools) {
             return shown(*mm, mils);
@@ -211,7 +217,10 @@ impl Opt {
             if let Some(field) = self.size(tools) {
                 *field = mm;
             }
-            tools.own_sizes |= matches!(self, TrackWidth | PairWidth | PairGap | ViaSize | ViaDrill);
+            if *self == TrackWidth {
+                tools.choose_sizes();
+            }
+            tools.own_sizes |= matches!(self, PairWidth | PairGap | ViaSize | ViaDrill);
             return Ok(());
         }
         match self {
@@ -253,6 +262,7 @@ impl Opt {
             PairsStay => flip(&mut tools.alone),
             RemoveLoops => flip(&mut tools.keep_loops),
             ClassSizes => tools.own_sizes = !tools.own_sizes,
+            StartingWidth => flip(&mut tools.starting_width),
             Partner => {
                 flip(&mut tools.tune.partner);
                 tools.tune.pair = false;
@@ -299,6 +309,7 @@ impl Opt {
             PairsStay => !tools.alone,
             RemoveLoops => !tools.keep_loops,
             ClassSizes => !tools.own_sizes,
+            StartingWidth => tools.starting_width,
             Partner => tools.tune.partner,
             Both => tools.tune.pair,
             Also(layer) => tools.layer == *layer || tools.zone.layers.contains(layer),
@@ -467,6 +478,8 @@ pub fn render(
         });
         bar = bar.child(group().gap(px(2.)).children(ways)).child(rule());
         bar = bar.child(check(ClassSizes, ClassSizes.label().into(), "Take widths and vias from the net's class".into(), None));
+        let tip = "A track that starts on another one is as wide as that";
+        bar = bar.child(check(StartingWidth, StartingWidth.label().into(), tip.into(), None));
         let tip = "Dragging a track of a differential pair moves the other half along";
         bar = bar.child(check(PairsStay, PairsStay.label().into(), tip.into(), None));
         let tip = "Remove redundant tracks when a new route connects the same points";

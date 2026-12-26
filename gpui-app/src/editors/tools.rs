@@ -646,6 +646,8 @@ pub struct Start {
     pub via_drill: Option<f64>,
     /// Size and hole of a micro via.
     pub micro: Option<(f64, f64)>,
+    /// The width of the track that it goes on from.
+    pub running: Option<f64>,
 }
 
 /// A track that gives way to the one being drawn.
@@ -892,6 +894,10 @@ pub struct Tools {
     pub rules: RouteRules,
     /// The person chose the sizes, so a net class does not change them.
     pub own_sizes: bool,
+    /// A track is as wide as the one it starts on, whatever the size that is set.
+    pub starting_width: bool,
+    /// The width that the route in hand has from there.
+    pub running: Option<f64>,
     /// Mirrors horizontal marquee selection direction when the board view is flipped.
     pub flipped: bool,
     /// When true, dragging in Select mode draws a freehand lasso polygon instead of a rectangle.
@@ -970,6 +976,8 @@ impl Default for Tools {
             dimensions: Default::default(),
             rules: RouteRules::default(),
             own_sizes: false,
+            starting_width: true,
+            running: None,
             flipped: false,
             lasso: false,
             way: Way::default(),
@@ -1279,6 +1287,7 @@ impl Tools {
             self.leave_steps();
             self.phase = Phase::Idle;
             self.leg = NextLegs::default();
+            self.running = None;
             self.leave_once();
         } else if self.mode != Mode::Select {
             self.mode = Mode::Select;
@@ -1718,11 +1727,19 @@ impl Tools {
                 }
                 match legs.last() {
                     Some(leg) => self.layer = leg.layer.clone(),
-                    None => self.phase = Phase::Idle,
+                    None => (self.phase, self.running) = (Phase::Idle, None),
                 }
             }
             _ => {}
         }
+    }
+    /// The width of the route in hand, or of the next one.
+    pub fn track_width(&self) -> f64 {
+        self.running.unwrap_or(self.rules.width)
+    }
+    /// The person says what sizes to use, also for the route in hand.
+    pub fn choose_sizes(&mut self) {
+        (self.own_sizes, self.running) = (true, None);
     }
     /// Straight first, then the bend.
     pub fn straight(&self) -> bool {
@@ -1844,6 +1861,8 @@ impl Tools {
                 let r = &mut self.rules;
                 r.pair_width = start.width.unwrap_or(r.pair_width);
                 r.pair_gap = start.gap.unwrap_or(r.pair_gap);
+                // Only the width, as in KiCad: the gap is the class's.
+                r.pair_width = start.running.filter(|_| self.starting_width).unwrap_or(r.pair_width);
                 r.via_size = start.via_size.unwrap_or(r.via_size);
                 r.via_drill = start.via_drill.unwrap_or(r.via_drill);
             }
@@ -2315,6 +2334,7 @@ impl Tools {
                         r.via_size = start.via_size.unwrap_or(r.via_size);
                         r.via_drill = start.via_drill.unwrap_or(r.via_drill);
                     }
+                    self.running = start.running.filter(|_| self.starting_width);
                     self.rules.micro = start.micro.unwrap_or(self.rules.micro);
                     self.net = start.net;
                     self.layer = start.layer.clone();
@@ -2758,6 +2778,7 @@ impl Tools {
     /// Double click, Enter or End: commit what is drawn. The tool stays in hand.
     pub fn finish(&mut self) -> Vec<Edit> {
         let done = self.finished();
+        self.running = None;
         self.leave_once();
         done
     }
@@ -2851,7 +2872,7 @@ impl Tools {
                     legs,
                     vias,
                     spans: if spans.iter().any(Option::is_some) { spans } else { vec![] },
-                    width: self.rules.width,
+                    width: self.track_width(),
                     via_size: self.rules.via_size,
                     via_drill: self.rules.via_drill,
                 }]
@@ -3145,13 +3166,13 @@ impl Tools {
                 let last = legs.last().expect("a route has a leg");
                 let mut out = Vec::new();
                 for leg in legs {
-                    out.extend(run(&leg.points, self.rules.width, color(&leg.layer)));
+                    out.extend(run(&leg.points, self.track_width(), color(&leg.layer)));
                 }
                 let mut tail = vec![*last.points.last().expect("a leg has a start")];
                 tail.extend(self.route_tail(legs));
                 let blocked = self.lead.as_ref().is_some_and(|l| !l.clear);
                 let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
-                out.extend(run(&tail, self.rules.width, shade));
+                out.extend(run(&tail, self.track_width(), shade));
                 out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
                 for (&at, span) in vias.iter().zip(spans) {
                     out.extend(barrel(at, span.as_ref()));
@@ -3162,8 +3183,8 @@ impl Tools {
                 let mut out = Vec::new();
                 let mut all = stack.hops.clone();
                 all.push(*next);
-                out.extend(run(&all[..stack.hops.len()], self.rules.width, HINT));
-                out.extend(run(&all[stack.hops.len() - 1..], self.rules.width, if *clear { HINT } else { 0xffe14dff }));
+                out.extend(run(&all[..stack.hops.len()], self.track_width(), HINT));
+                out.extend(run(&all[stack.hops.len() - 1..], self.track_width(), if *clear { HINT } else { 0xffe14dff }));
                 for (i, &at) in all.iter().enumerate().take(*steps) {
                     out.extend(dot(at, stack.size, stack.drill, if i < stack.hops.len() || *clear { 0xe3b72eff } else { 0xffe14dff }));
                 }
@@ -3947,6 +3968,41 @@ mod tests {
             let traces = pair::traces(leg.from, &line, end, t.pair_sizes().pitch()).unwrap_or_default();
             PairLead { corners: line, traces, clear: to[0] < 30., end, ..Default::default() }
         }
+    }
+
+    #[test]
+    fn a_track_is_as_wide_as_the_one_it_starts_on() {
+        struct On(Option<f64>);
+        impl Picker for On {
+            fn hit(&mut self, _: XY) -> Option<u64> { None }
+            fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+            fn connects(&mut self, _: XY) -> bool { false }
+            fn route_start(&mut self, _: XY, at: XY, layer: &str) -> Option<Start> {
+                Some(Start { net: "A".into(), at, layer: layer.into(), width: Some(0.25), running: self.0, ..Start::default() })
+            }
+        }
+        let route = |t: &mut Tools, on: Option<f64>, choose: Option<f64>| {
+            t.set_mode(Mode::Route);
+            t.down([0., 0.], [0., 0.], 1, NONE, &mut On(on));
+            if let Some(w) = choose {
+                t.rules.width = w;
+                t.choose_sizes();
+            }
+            t.moved([5., 0.], 0.1);
+            t.down([5., 0.], [5., 0.], 1, NONE, &mut On(on));
+            let made = t.finish();
+            let [Edit::Route { width, .. }] = made[..] else { panic!("{made:?}") };
+            width
+        };
+        let mut t = Tools::default();
+        assert_eq!((route(&mut t, Some(0.7), None), route(&mut t, None, None)), (0.7, 0.25));
+        // What is chosen on the way counts for this route; the next one starts afresh, and the choice stays for pads.
+        assert_eq!((route(&mut t, Some(0.7), Some(0.4)), route(&mut t, Some(0.7), None), route(&mut t, None, None)), (0.4, 0.7, 0.4));
+        assert_eq!((t.track_width(), t.running), (0.4, None));
+        t.starting_width = false;
+        assert_eq!(route(&mut t, Some(0.7), None), 0.4);
+        t.own_sizes = false;
+        assert_eq!(route(&mut t, Some(0.7), None), 0.25);
     }
 
     #[test]

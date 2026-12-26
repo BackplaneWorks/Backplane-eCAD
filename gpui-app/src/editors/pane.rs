@@ -381,7 +381,7 @@ impl Picker for Pick<'_> {
     fn route_lead(&mut self, tools: &Tools, raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
         // Over copper of its own net it is pulled there; elsewhere it keeps to the grid.
         let r = &tools.rules;
-        let sizes = [r.width, r.via_size, r.via_drill];
+        let sizes = [tools.track_width(), r.via_size, r.via_drill];
         let reach = self.tolerance.min(0.25);
         let layer = tools.leg_layer().to_owned();
         match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, straight_first, tools.way, reach) {
@@ -436,7 +436,7 @@ impl Picker for Pick<'_> {
             return true;
         }
         let r = &tools.rules;
-        let fits = self.doc.via_fits(&tools.net, at, [r.width, r.via_size, r.via_drill], span);
+        let fits = self.doc.via_fits(&tools.net, at, [tools.track_width(), r.via_size, r.via_drill], span);
         self.ok(fits)
     }
     fn stack_footing(&mut self, stack: &super::via_stacks::Stack, raw: XY, at: XY) -> Option<crate::engine::via_stacks::Footing> {
@@ -5874,6 +5874,7 @@ impl KicadBloodPane {
             MoveByPoint => self.take_reference(false)?,
             CopyByPoint => self.take_reference(true)?,
             MirrorAbout => self.take_axis()?,
+            StartingWidth => self.turn_starting_width()?,
             NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
             PackToMove => self.pack_to_move()?,
@@ -6891,12 +6892,13 @@ impl KicadBloodPane {
         let _turn = self.my_turn();
         let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
-        if self.drop_axis(raw) {
+        let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
+        if self.drop_axis(raw, mods) {
             self.sync();
             return cx.notify();
         }
         let Ok((sheet, filter)) = self.picked() else { return };
-        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        let at = sheet.meant(raw, mods);
         let (tools, mut pick) = sheet.picking(filter);
         tools.set_zoom_end(raw);
         let edits = tools.up(at, &mut pick);
@@ -8051,6 +8053,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_across" => Command::MirrorAcross,
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
+        "route.starting_width" => Command::StartingWidth,
         "tool.posture" => Command::Posture,
         "tool.lines_next" => Command::LineMode(None),
         "tool.lines_free" => Command::LineMode(Some(Lines::Free)),

@@ -414,10 +414,29 @@ impl KicadBloodPane {
             [width, gap] => (r.pair_width, r.pair_gap) = (width, gap),
             _ => r.width = next[0],
         }
-        sheet.tools.own_sizes = true;
+        if via { sheet.tools.own_sizes = true } else { sheet.tools.choose_sizes() }
         let shown: Vec<String> = next.iter().map(|mm| tool_options::shown(*mm, mils)).collect();
         self.message = Some(format!("{setting} {}", shown.join(" / ")));
         self.guide_on()
+    }
+    /// KiCad's `autoTrackWidth`: tracks are as wide as the one they start on, or as the size that is set. Sizes that are
+    /// typed and not from Board Setup go, and then it is always on.
+    pub(super) fn turn_starting_width(&mut self) -> Result<(), String> {
+        let sheet = self.board()?.0;
+        let r = &sheet.tools.rules;
+        let has = |setting, now: &[f64]| {
+            let (class, own) = sizes(sheet.doc.path(), setting);
+            class.iter().chain(&own).any(|s| s.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6))
+        };
+        let typed = sheet.tools.own_sizes && !(has("Track width", &[r.width]) && has("Via size", &[r.via_size, r.via_drill]));
+        let tools = &mut sheet.tools;
+        if typed {
+            tools.own_sizes = false;
+        }
+        tools.starting_width = typed || !tools.starting_width;
+        let on = tools.starting_width;
+        self.message = Some(if on { "New tracks are as wide as the one they start on" } else { "New tracks have the width that is set" }.into());
+        Ok(())
     }
     /// What is being drawn, again with the settings as they are now.
     fn guide_on(&mut self) -> Result<(), String> {

@@ -32,6 +32,8 @@ pub struct PairStart {
     pub via_drill: Option<f64>,
     /// Size and hole of the class's micro vias.
     pub micro: Option<(f64, f64)>,
+    /// The width of the pair that it goes on from.
+    pub running: Option<f64>,
 }
 
 /// The traces of a pair on their layers, and the vias, that come before a leg.
