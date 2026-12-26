@@ -973,8 +973,9 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
             // takes that over is not based on the file read here, and must not be saved over it unasked.
             if sheet && lock(&DESK).docs.iter().any(|d| d.doc == doc && !d.clear) {
                 let docs = match snapshot_engine_docs() {
+                    Ok(snap) => snap.docs,
                     Err(e) if e == "engine is busy" => return Ok(false),
-                    other => other.map(|d| d.docs).unwrap_or_default(),
+                    Err(e) => return Err(e),
                 };
                 let key = exact_doc_key(&path);
                 let based = docs.iter().find(|d| (d.modified || d.open_commits > 0) && exact_doc_key(&d.path) == key).and_then(|d| d.file);
