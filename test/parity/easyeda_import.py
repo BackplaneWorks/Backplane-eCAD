@@ -71,6 +71,8 @@ f('schematic', BOX, head={'docType': '1'}); f('footprint', BOX, head={'docType':
 open(D + 'wrapped.json', 'w').write(json.dumps({'success': True, 'result': {'dataStr': doc(BOX)}})); open(D + 'inside.json', 'w').write(json.dumps({'dataStr': doc(BOX)})); open(D + 'astext.json', 'w').write(json.dumps({'dataStr': json.dumps(doc(BOX))}))
 open(D + 'broken.json', 'w').write('{"head":'); open(D + 'other.json', 'w').write('{"a": 1}'); open(D + 'list.json', 'w').write('[1, 2]'); open(D + 'nothing.json', 'w').write('')
 f('badnum', BOX + ['TRACK~wide~1~GND~4010 3010 4050 3010~a~0']); f('badpath', BOX + ['SOLIDREGION~1~~Q 1 2~solid~r']); f('short', BOX + ['PAD~RECT~1', 'VIA', 'LIB~1', 'TEXT~L', 'WHAT~1', '']); f('badshape', {'a': 1}); f('nolayers', BOX, layers=[])
+for i, width in enumerate(['\t1', '\r1', '\n1', '\v1', '\f1', ' 1', '1 ', '1\t', '1x', '1e', '-', '.', '1e+', '+1', '.5', '1.', '1e-1', '1.2.3', '1e999']):
+    f(f'width_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
 def z(name, *members):
     with zipfile.ZipFile(D + name + '.zip', 'w', zipfile.ZIP_DEFLATED) as a:
         for n, d in members: a.writestr(n, d)
