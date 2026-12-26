@@ -258,6 +258,7 @@ fn erc_on_a_shared_project() {
         project_dir: Some(sample.join("project_b")),
         parity: false,
         open_sheets: HashMap::new(),
+        open_revisions: HashMap::new(),
     }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
@@ -349,6 +350,57 @@ fn snapshot_sheet(
     Ok(())
 }
 
+/// Walk referenced child sheets in memory (no scratch staging) to identify which open sheets
+/// belong to `root`'s hierarchy.
+fn collect_sheet_paths(
+    src: &Path,
+    text: &str,
+    open_sheets: &HashMap<PathBuf, String>,
+    seen: &mut HashSet<PathBuf>,
+) {
+    let Ok(tree) = parse(text) else { return };
+    for sheet in tree.all("sheet") {
+        let Some(field) = sheet
+            .all("property")
+            .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
+        else {
+            continue;
+        };
+        let name_str = field.arg(1);
+        let name = Path::new(&name_str);
+        if name
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+            || name.extension().is_none_or(|e| e != "kicad_sch")
+        {
+            continue;
+        }
+        let source = src.join(name);
+        let actual = normalize_sheet_path(&source);
+        if !seen.insert(actual.clone()) {
+            continue;
+        }
+        let child = open_sheets
+            .get(&actual)
+            .cloned()
+            .or_else(|| fs::read_to_string(&source).ok());
+        if let Some(child) = child {
+            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, seen);
+        }
+    }
+}
+
+fn consumed_open_revisions(
+    open_revisions: &HashMap<PathBuf, u64>,
+    seen: &HashSet<PathBuf>,
+) -> Vec<(PathBuf, u64)> {
+    open_revisions
+        .iter()
+        .filter(|(p, _)| seen.contains(*p))
+        .map(|(p, rev)| (p.clone(), *rev))
+        .collect()
+}
+
 /// The document as it was when a check was asked for. `run` needs no document, so it belongs on
 /// a worker; `Document::markers` then ties the report to the live items.
 pub struct Check {
@@ -361,6 +413,8 @@ pub struct Check {
     parity: bool,
     /// Live text of other open `.kicad_sch` sheets captured at check start (keyed by normalized/canonical path).
     open_sheets: HashMap<PathBuf, String>,
+    /// Revisions of other open `.kicad_sch` sheets captured at check start, for outdatedness checks.
+    open_revisions: HashMap<PathBuf, u64>,
 }
 
 pub struct Report {
@@ -374,6 +428,8 @@ pub struct Report {
     pub revision: u64,
     within: Option<(String, String)>,
     project_dir: Option<PathBuf>,
+    /// `(path, revision)` of other open sheets consumed by this check.
+    consumed_revisions: Vec<(PathBuf, u64)>,
 }
 
 /// The project of a copy, by its name and the UUID of its root.
@@ -705,9 +761,12 @@ impl Report {
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
         let mut open_sheets = HashMap::new();
+        let mut open_revisions = HashMap::new();
         for sheet in super::sheets_beside(self.path()) {
+            let key = normalize_sheet_path(&sheet.path);
             if let Ok(text) = super::text_of(&sheet.path) {
-                open_sheets.insert(normalize_sheet_path(&sheet.path), text);
+                open_sheets.insert(key.clone(), text);
+                open_revisions.insert(key, sheet.revision);
             }
         }
         Ok(Check {
@@ -718,11 +777,18 @@ impl Document {
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
             parity: false,
             open_sheets,
+            open_revisions,
         })
     }
-    /// Whether the document has changed since the check began.
+    /// Whether the document or any consumed open schematic sheet has changed since the check began.
     pub fn outdates(&self, report: &Report) -> bool {
-        self.changed_since(report.revision)
+        if self.changed_since(report.revision) {
+            return true;
+        }
+        report.consumed_revisions.iter().any(|(path, rev)| {
+            super::opened_at(path, |o| o.origin.upgrade().and_then(|orig| orig.revision().ok()))
+                .is_some_and(|cur| cur != *rev)
+        })
     }
     pub fn changed_since(&self, revision: u64) -> bool {
         revision != self.engine.revision()
@@ -977,6 +1043,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         project_dir,
         parity,
         open_sheets,
+        open_revisions,
     } = check;
     let within = project_of(shown.clone());
     let live = normalize_sheet_path(&path);
@@ -993,6 +1060,11 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         && root == live
         && let Some(data) = blood_erc(path, &text, &open_sheets)
     {
+        let mut seen = HashSet::from([root.clone()]);
+        if let Some(base) = path.parent() {
+            collect_sheet_paths(base, &text, &open_sheets, &mut seen);
+        }
+        let consumed_revisions = consumed_open_revisions(&open_revisions, &seen);
         return Ok(Report {
             data,
             text,
@@ -1002,6 +1074,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             revision,
             within,
             project_dir,
+            consumed_revisions,
         });
     }
     stop.check()?;
@@ -1045,6 +1118,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             fs::copy(from, input.with_extension(ext)).map_err(|e| e.to_string())?;
         }
     }
+    let mut consumed_seen = HashSet::new();
     if args[0] == "pcb" && parity {
         let sch = path.with_extension("kicad_sch");
         let sch_canon = normalize_sheet_path(&sch);
@@ -1066,6 +1140,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
                     }
                 }
             }
+            consumed_seen = seen;
         }
     }
     for table in ["fp-lib-table", "sym-lib-table"] {
@@ -1097,6 +1172,25 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         }
         if !seen.contains(&live) {
             return Err("Root does not reference the live sheet".into());
+        }
+        consumed_seen = seen;
+        if root != live {
+            let mut child_open = open_sheets.clone();
+            child_open.insert(live.clone(), text.clone());
+            if let Some(data) = blood_erc(path, source, &child_open) {
+                let consumed_revisions = consumed_open_revisions(&open_revisions, &consumed_seen);
+                return Ok(Report {
+                    data,
+                    root: false,
+                    text,
+                    schematic,
+                    exclusions,
+                    revision,
+                    within,
+                    project_dir,
+                    consumed_revisions,
+                });
+            }
         }
     }
     let report = dir.join("report.json");
@@ -1134,6 +1228,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
+    let consumed_revisions = consumed_open_revisions(&open_revisions, &consumed_seen);
     Ok(Report {
         data,
         root: root == live,
@@ -1143,6 +1238,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         revision,
         within,
         project_dir,
+        consumed_revisions,
     })
 }
 
@@ -1485,7 +1581,7 @@ fn secondary_top_opens_its_project() {
     assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
     assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
     let report = Check { text, path, revision: 0, shown: nav.active_instance(),
-        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new() }.run().unwrap();
+        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new(), open_revisions: HashMap::new() }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
     let counts: Vec<_> = sheets.iter().map(|s| (
@@ -1536,6 +1632,7 @@ fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
         revision: 1,
         within: None,
         project_dir: None,
+        consumed_revisions: Vec::new(),
     };
     let pcb_markers = pcb_report.embed_markers();
     assert_eq!(pcb_markers.len(), 3);
@@ -1585,6 +1682,7 @@ fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
         revision: 1,
         within: None,
         project_dir: None,
+        consumed_revisions: Vec::new(),
     };
     let sch_markers = sch_report.embed_markers();
     assert_eq!(sch_markers.len(), 2);
@@ -1638,6 +1736,7 @@ fn blood_erc_keeps_violation_position_and_item_details() {
         revision: 1,
         within: None,
         project_dir: None,
+        consumed_revisions: Vec::new(),
     };
     let markers = report.embed_markers();
     assert_eq!(markers.len(), 2);
@@ -1690,4 +1789,32 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
     let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
     assert_eq!(fs::read_to_string(staged_child).unwrap(), "(kicad_sch (live_child))");
     assert_eq!(fs::read_to_string(staged_new).unwrap(), "(kicad_sch (live_new))");
+}
+
+#[test]
+fn consumed_open_revisions_tracks_hierarchy_only_and_ignores_unrelated_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let proj_a = temp.path().join("a");
+    let proj_b = temp.path().join("b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    let root_a = proj_a.join("top.kicad_sch");
+    let child_a = proj_a.join("child.kicad_sch");
+    let other_b = proj_b.join("other.kicad_sch");
+    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")))"#;
+    fs::write(&root_a, root_text).unwrap();
+    fs::write(&child_a, "(kicad_sch)").unwrap();
+    fs::write(&other_b, "(kicad_sch)").unwrap();
+
+    let child_key = normalize_sheet_path(&child_a);
+    let other_key = normalize_sheet_path(&other_b);
+    let open_sheets = HashMap::from([
+        (child_key.clone(), "(kicad_sch)".into()),
+        (other_key.clone(), "(kicad_sch)".into()),
+    ]);
+    let open_revisions = HashMap::from([(child_key.clone(), 3), (other_key.clone(), 7)]);
+    let mut seen = HashSet::from([normalize_sheet_path(&root_a)]);
+    collect_sheet_paths(&proj_a, root_text, &open_sheets, &mut seen);
+    let consumed = consumed_open_revisions(&open_revisions, &seen);
+    assert_eq!(consumed, vec![(child_key, 3)]);
 }
