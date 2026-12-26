@@ -50,6 +50,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Duplicate { ids, .. }
         | Edit::Rotate { ids, .. }
         | Edit::Flip { ids, .. }
+        | Edit::Mirrored { ids, .. }
         | Edit::RenewFootprints { ids, .. }
         | Edit::Unfill { ids }
         | Edit::MergeZones { ids }

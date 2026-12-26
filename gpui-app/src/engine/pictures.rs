@@ -142,7 +142,7 @@ impl Doc {
 }
 
 /// The bytes of the file inside.
-fn file(n: &Sexpr) -> Option<Vec<u8>> {
+pub(super) fn file(n: &Sexpr) -> Option<Vec<u8>> {
     let data: String = n.get("data")?.items().iter().skip(1).map(Sexpr::text).collect();
     base64::engine::general_purpose::STANDARD.decode(data).ok()
 }

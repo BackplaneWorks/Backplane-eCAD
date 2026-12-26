@@ -30,6 +30,9 @@ pub enum Command {
     RotateFreely,
     Flip,
     FlipVertical,
+    /// On the side they are on, which X and Y do on sheets.
+    MirrorAcross,
+    MirrorDown,
     Properties,
     Place,
     Wire,
@@ -168,6 +171,11 @@ pub enum Command {
     ViaNext,
     ViaPrevious,
     LayerNext,
+    /// The selected tracks go to the copper layer after or before the active one, which goes there too.
+    TracksToNext,
+    TracksToPrevious,
+    /// The selected tracks and vias take the sizes that the next ones would have.
+    TracksSized,
     LayerPrevious,
     HighContrastMode,
     HighContrastModeCycle,
@@ -213,6 +221,12 @@ impl Command {
 pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Option<Command> {
     use Command::*;
     use Kind::*;
+    // Those of the number pad go by names of their own on Linux.
+    let key = match key {
+        "add" => "+",
+        "subtract" => "-",
+        key => key,
+    };
     Some(match (cmd, shift, alt, key) {
         (false, false, false, "escape") => Cancel,
         (false, false, false, "enter" | "end") => Finish,
@@ -284,6 +298,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "home") => FitSelection,
         // As KiCad has it on Macs, which have no Insert key.
         (false, false, false, "f1") if kind == Schematic && cfg!(target_os = "macos") => RepeatLast,
+        // Except on a Mac KiCad has these for tracks, and zooms with F1 and F2.
+        (true, _, false, "+") | (true, true, false, "=") if kind == Pcb && !cfg!(target_os = "macos") => TracksToNext,
+        (true, false, false, "-") if kind == Pcb && !cfg!(target_os = "macos") => TracksToPrevious,
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
         (false, false, false, "f4") => ZoomCenter,
@@ -370,7 +387,16 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "u"), None);
         // One zooms, the other changes the layer.
-        assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));
+        assert_eq!(command(Kind::Schematic, "-", true, false, false), Some(Command::ZoomOut));
+        let tracks = !cfg!(target_os = "macos");
+        assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(if tracks { Command::TracksToPrevious } else { Command::ZoomOut }));
+        assert_eq!(command(Kind::Pcb, "=", true, true, false), Some(if tracks { Command::TracksToNext } else { Command::ZoomIn }));
+        assert_eq!(command(Kind::Pcb, "=", true, false, false), Some(Command::ZoomIn));
+        for (pad, main) in [("add", "+"), ("subtract", "-")] {
+            for cmd in [true, false] {
+                assert_eq!(command(Kind::Pcb, pad, cmd, false, false), command(Kind::Pcb, main, cmd, false, false));
+            }
+        }
         assert_eq!(at(Kind::Pcb, "-"), Some(Command::LayerPrevious));
         assert_eq!(command(Kind::Pcb, "z", false, true, false), Some(Command::Zone));
         assert_eq!(command(Kind::Pcb, "z", true, true, false), Some(Command::Redo));

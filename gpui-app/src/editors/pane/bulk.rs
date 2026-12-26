@@ -227,6 +227,22 @@ pub(super) fn via_sizes(id: u64, old_drill: f64, size: f64, drill: f64) -> [(u64
     if size > old_drill { [size_is, drill_is] } else { [drill_is, size_is] }
 }
 
+/// Tracks and vias at these sizes, as KiCad's Change Track Width has it: a microvia takes that of its net class.
+/// Vias then have the same copper on all layers.
+fn sized(l: &Line, width: f64, via: (f64, f64), micro: impl Fn(&Line) -> Option<(f64, f64)>) -> Vec<(u64, String, String)> {
+    let (size, drill) = match l.class {
+        Class::Track => return vec![(l.id, "Width".into(), format!("{width} mm"))],
+        Class::Micro => match micro(l) {
+            Some(sizes) => sizes,
+            None => return vec![],
+        },
+        c if c.via() => via,
+        _ => return vec![],
+    };
+    let alike = (l.id, "Sizes".to_owned(), "alike on all layers".to_owned());
+    std::iter::once(alike).chain(via_sizes(l.id, l.drill, size, drill)).collect()
+}
+
 impl Form {
     fn new(kind: Kind, path: PathBuf, revision: u64) -> Self {
         Self {
@@ -413,21 +429,26 @@ impl Form {
             text => self.widths.iter().copied().find(|w| mm(*w) == text),
         }
     }
+    /// The size and drill that its net class asks of a via, within what the rules allow.
+    fn class_via(&self, l: &Line) -> Option<(f64, f64)> {
+        let info = self.classes.get(&l.net);
+        let class_name = info.map_or("Default", |c| c.class.as_str());
+        let (base, mins) = if l.class == Class::Micro {
+            (info.and_then(|c| c.micro), (self.board_mins[3], self.board_mins[4]))
+        } else {
+            (info.and_then(|c| c.via), (self.board_mins[1], self.board_mins[2]))
+        };
+        resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers, &self.dru_areas)
+    }
+    /// What makes the selected tracks and vias these sizes.
+    pub(super) fn resized(&self, width: f64, via: (f64, f64)) -> Vec<(u64, String, String)> {
+        self.lines.iter().filter(|l| self.selected.contains(&l.id)).flat_map(|l| sized(l, width, via, |l| self.class_via(l))).collect()
+    }
     fn new_via(&self, l: &Line) -> Option<(f64, f64)> {
-        let class = || self.classes.get(&l.net);
         match self.chosen("Via size / drill")? {
-            CLASS => {
-                let info = class();
-                let class_name = info.map_or("Default", |c| c.class.as_str());
-                let (base, mins) = if l.class == Class::Micro {
-                    (info.and_then(|c| c.micro), (self.board_mins[3], self.board_mins[4]))
-                } else {
-                    (info.and_then(|c| c.via), (self.board_mins[1], self.board_mins[2]))
-                };
-                resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers, &self.dru_areas)
-            }
+            CLASS => self.class_via(l),
             // A microvia only ever has the size of its class when a fixed via preset is chosen.
-            _ if l.class == Class::Micro => class()?.micro,
+            _ if l.class == Class::Micro => self.classes.get(&l.net)?.micro,
             text => self.vias.iter().copied().find(|(s, d)| format!("{} / {}", mm(*s), mm(*d)) == text),
         }
     }
@@ -1150,6 +1171,24 @@ mod tests {
             Value::Text(text) => *text = TextBox::line(to.into()),
             Value::Head => panic!(),
         }
+    }
+    #[test]
+    fn tracks_and_vias_take_the_current_sizes() {
+        let mut f = form(Kind::Tracks);
+        f.lines.push(line(9, Class::Micro, "GND", &["F.Cu", "In1.Cu"], 0.4, false));
+        f.lines.push(line(10, Class::Blind, "GND", &["F.Cu", "In1.Cu"], 1.4, false));
+        f.classes.get_mut("GND").unwrap().micro = Some((0.3, 0.1));
+        f.selected = [1, 3, 4, 5, 8, 9, 10].into();
+        let said: Vec<(u64, String)> = f.resized(0.25, (0.5, 0.3)).into_iter().map(|(id, key, value)| (id, format!("{key} {value}"))).collect();
+        let is = |id, s: &str| (id, s.to_string());
+        assert_eq!(said, [
+            is(1, "Width 0.25 mm"), is(3, "Width 0.25 mm"),
+            is(4, "Sizes alike on all layers"), is(4, "Size 0.5 mm"), is(4, "Drill 0.3 mm"),
+            // That of its class, whatever is set for the others.
+            is(9, "Sizes alike on all layers"), is(9, "Size 0.3 mm"), is(9, "Drill 0.1 mm"),
+            // Never a drill wider than the via on the way.
+            is(10, "Sizes alike on all layers"), is(10, "Drill 0.3 mm"), is(10, "Size 0.5 mm"),
+        ]);
     }
     fn changes(f: &Form) -> Vec<(u64, String)> {
         let Edit::SetProperties { changes } = f.edit().unwrap().0 else { panic!() };

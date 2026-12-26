@@ -69,6 +69,10 @@ fn turn_over(n: &mut Sexpr, copper: usize) {
             *l = sexpr::list(key, [quote(&board_edits::other_side(&l.arg(0), copper))]);
         }
     }
+    reversed(n);
+}
+/// A tuning pattern that is seen from the other side, or in a mirror.
+fn reversed(n: &mut Sexpr) {
     // As in KiCad, which takes it from the line, also where the file said something else.
     let line = n.get("base_line").and_then(|l| l.get("pts")).map(|p| p.items()[1..].to_vec()).unwrap_or_default();
     // A curve in the line stands there with its own ends.
@@ -213,6 +217,12 @@ impl Doc {
     pub(super) fn stacks_flipped(&self, ids: &[u64], over: &dyn Fn(XY) -> XY, copper: usize) -> R<Vec<Sexpr>> {
         let mut all = self.stacks_moved(ids, over)?;
         all.iter_mut().for_each(|n| turn_over(n, copper));
+        Ok(all)
+    }
+    /// The same mirrored on the layers they have.
+    pub(super) fn stacks_mirrored(&self, ids: &[u64], over: &dyn Fn(XY) -> XY) -> R<Vec<Sexpr>> {
+        let mut all = self.stacks_moved(ids, over)?;
+        all.iter_mut().for_each(reversed);
         Ok(all)
     }
     /// Stacks go with the first of their vias, and tuning patterns with the first of their tracks. What is left of one is plain copper.

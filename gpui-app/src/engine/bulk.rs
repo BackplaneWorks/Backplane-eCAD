@@ -1042,7 +1042,11 @@ impl Doc {
     }
     pub(super) fn net_sizes(&mut self, path: &Path, nets: BTreeSet<String>) -> R<HashMap<String, NetSizes>> {
         let project = path.with_extension("kicad_pro");
-        let Ok(text) = std::fs::read(&project) else { return Ok(HashMap::new()) };
+        let Ok(text) = std::fs::read(&project) else {
+            // A board on its own has KiCad's built-in class.
+            let class = NetSizes { class: "Default".into(), width: Some(0.2), via: Some((0.6, 0.3)), micro: Some((0.3, 0.1)) };
+            return Ok(nets.into_iter().map(|net| (net, class.clone())).collect());
+        };
         let text: Value = serde_json::from_slice(&text).map_err(|e| format!("The project file is damaged: {e}"))?;
         let classes = text.pointer("/net_settings/classes").and_then(Value::as_array).cloned().unwrap_or_default();
         let micro = |class: &str| {

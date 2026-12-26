@@ -557,6 +557,7 @@ trait Session {
     fn owner(&self, id: u64) -> Result<u64, String>;
     fn pin_name(&self, id: u64) -> Result<String, String>;
     fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String>;
+    fn mirrorable(&self, ids: &[u64]) -> Result<(Vec<u64>, Skipped), String>;
     fn out_of_sheet(&self, at: XY) -> Result<Option<f64>, String>;
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
@@ -1165,6 +1166,11 @@ impl Document {
     /// The item that a piece belongs to, or the item itself.
     pub fn owner(&self, id: u64) -> Result<u64, String> {
         self.engine.owner(id)
+    }
+    /// What a mirror takes of these, and what it leaves alone.
+    pub fn mirrorable(&mut self, ids: &[u64]) -> Result<(Vec<u64>, Skipped), String> {
+        let _turn = self.turn()?;
+        self.engine.mirrorable(ids)
     }
     /// Which way in x leads out of the sheet that has a pin here on its left or right side.
     pub fn out_of_sheet(&mut self, at: XY) -> Result<Option<f64>, String> {
@@ -2078,7 +2084,7 @@ use blood::open_session;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
 pub use blood::on_pins::{PinSpot, leads};
-pub use blood::{loose_ends::LooseEnd, pin_swaps::Swappable};
+pub use blood::{loose_ends::LooseEnd, mirrored::Skipped, pin_swaps::Swappable};
 pub(crate) use blood::renew;
 pub use blood::bulk::{Class, DruArea, DruRule, Line, NetSizes, dru_areas_from_lines, parse_dru_rules, resolve_track_width, resolve_via_size};
 pub(crate) use blood::look::{dashes, picked, symbol_hatch};

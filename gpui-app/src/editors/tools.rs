@@ -247,6 +247,8 @@ pub enum Edit {
         #[serde(default)]
         mirror: Mirror,
     },
+    /// Mirrored on the layers they have. Boards only.
+    Mirrored { ids: Vec<u64>, center: XY, #[serde(default)] mirror: Mirror },
     Delete { ids: Vec<u64> },
     Duplicate {
         ids: Vec<u64>,
@@ -752,6 +754,10 @@ pub trait Picker {
     /// Which way in x leads out of the sheet that has a pin here on its left or right side.
     fn out_of_sheet(&mut self, _at: XY) -> Option<f64> {
         None
+    }
+    /// Those that a mirror takes, and why it leaves the others.
+    fn mirrorable(&mut self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
+        (ids, None)
     }
     /// Whether a wire or track clicked here has reached something to connect to.
     fn connects(&mut self, at: XY) -> bool;
@@ -1536,6 +1542,19 @@ impl Tools {
             return vec![];
         }
         vec![Edit::Flip { ids: self.ids(), center: center.unwrap_or(self.cursor), mirror }]
+    }
+    /// The same on the layers these have, and why some of them stay as they are.
+    pub fn mirror(&mut self, center: Option<XY>, mirror: Mirror, doc: &mut dyn Picker) -> (Vec<Edit>, Option<String>) {
+        let pointed = self.selection.is_empty();
+        if self.busy() || !self.ensure_selection(doc) {
+            return (vec![], None);
+        }
+        let (ids, why) = doc.mirrorable(self.ids());
+        if pointed {
+            self.selection.clear();
+        }
+        let edits = if ids.is_empty() { vec![] } else { vec![Edit::Mirrored { ids, center: center.unwrap_or(self.cursor), mirror }] };
+        (edits, why)
     }
     pub fn delete(&mut self, doc: &mut dyn Picker) -> Vec<Edit> {
         if self.busy() {

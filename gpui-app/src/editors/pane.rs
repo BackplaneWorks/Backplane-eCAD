@@ -60,6 +60,8 @@ mod clipboard;
 mod new_copies;
 #[path = "pane/routing.rs"]
 mod routing;
+
+mod retrack;
 pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
@@ -437,6 +439,17 @@ impl Picker for Pick<'_> {
     }
     fn refuse(&mut self, why: &str) {
         keep_first_error(&mut self.error, || why.into());
+    }
+    fn mirrorable(&mut self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
+        let found = self.doc.mirrorable(&ids);
+        let (ids, left) = self.ok(found);
+        let why = match left {
+            _ if left.footprints > 0 => "Footprints cannot be mirrored. Flip (F) moves them to the other side of the board",
+            _ if left.groups > 0 => "Groups with footprints or other items that cannot be mirrored were left alone",
+            _ if left.others > 0 && ids.is_empty() => "This cannot be mirrored",
+            _ => return (ids, None),
+        };
+        (ids, Some(why.into()))
     }
     fn out_of_sheet(&mut self, at: XY) -> Option<f64> {
         let way = self.doc.out_of_sheet(at);
@@ -1788,6 +1801,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::DragTrack { .. } => "drag_track",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",
+        Edit::Mirrored { .. } => "mirror",
         Edit::Delete { .. } => "delete",
         Edit::Duplicate { .. } => "duplicate",
         Edit::Paste { .. } => "paste",
@@ -5488,6 +5502,8 @@ impl KicadBloodPane {
             WidthNext | WidthPrevious => self.step_size(false, command == WidthNext)?,
             ViaNext | ViaPrevious => self.step_size(true, command == ViaNext)?,
             LayerNext | LayerPrevious => self.step_layer(command == LayerNext)?,
+            TracksToNext | TracksToPrevious => self.step_tracks(command == TracksToNext)?,
+            TracksSized => self.size_tracks()?,
             // Ctrl+V is the micro via while a track is drawn, as in KiCad.
             Paste | MicroVia if self.sheet()?.tools.routing() => self.via_by(routing::Sort::Micro, None)?,
             MicroVia | BlindVia => self.via_by(if command == BlindVia { routing::Sort::Blind } else { routing::Sort::Micro }, None)?,
@@ -5637,7 +5653,7 @@ impl KicadBloodPane {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | RotateFreely | Flip | FlipVertical) {
+                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | RotateFreely | Flip | FlipVertical | MirrorAcross | MirrorDown) {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
@@ -5656,7 +5672,7 @@ impl KicadBloodPane {
         let (sheet, filter) = self.picked()?;
         let turn = matches!(command, Rotate | RotateBack | RotateFreely);
         let mut stands = None;
-        let center = if (turn || matches!(command, Flip | FlipVertical)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
+        let center = if (turn || matches!(command, Flip | FlipVertical | MirrorAcross | MirrorDown)) && *sheet.tools.mode() == Mode::Select && !sheet.tools.holding() && sheet.tools.turning().is_none() {
             let (tools, mut pick) = sheet.picking(filter);
             let ids = tools.chosen(&mut pick);
             let ordered = tools.in_order();
@@ -5685,7 +5701,7 @@ impl KicadBloodPane {
         let cursor = seen.unwrap_or_default();
         let style = matches!(command, Dimension | Line).then(|| dimensions::Style::of(sheet.doc.path()));
         let (tools, mut pick) = sheet.picking(filter);
-        let mut edits = vec![];
+        let (mut edits, mut left_alone) = (vec![], None);
         match command {
             Cancel if tools.bending() => edits = tools.finish(),
             Cancel => tools.cancel(),
@@ -5707,6 +5723,11 @@ impl KicadBloodPane {
             }
             Flip => edits = tools.flip(center, own.flip, &mut pick),
             FlipVertical => edits = tools.flip(center, Mirror::Vertical, &mut pick),
+            MirrorAcross | MirrorDown if schematic => return Err("X and Y mirror on a sheet".into()),
+            MirrorAcross | MirrorDown => {
+                let how = if command == MirrorAcross { Mirror::Horizontal } else { Mirror::Vertical };
+                (edits, left_alone) = tools.mirror(center, how, &mut pick);
+            }
             Wire => tools.set_mode(Mode::Wire { bus: false }),
             Bus => tools.set_mode(Mode::Wire { bus: true }),
             Junction => tools.set_mode(Mode::Junction),
@@ -5776,6 +5797,9 @@ impl KicadBloodPane {
             }
             ResetOrigin => sheet.view.origin = sheet.view.cursor.map_or([0.; 2], |c| sheet.view.snap(c)),
             _ => {}
+        }
+        if left_alone.is_some() {
+            self.message = left_alone;
         }
         Ok(edits)
     }
@@ -7316,10 +7340,15 @@ fn palette(id: &str) -> Option<Entry> {
         "route.via_next" => Command::ViaNext,
         "route.via_previous" => Command::ViaPrevious,
         "view.layer_next" => Command::LayerNext,
+        "route.to_next_layer" => Command::TracksToNext,
+        "route.to_previous_layer" => Command::TracksToPrevious,
+        "route.apply_size" => Command::TracksSized,
         "view.layer_previous" => Command::LayerPrevious,
         "tool.measure" => Command::Measure,
         "tool.dimension" => Command::Dimension,
         "tool.mirror_vertical" => Command::FlipVertical,
+        "edit.mirror_across" => Command::MirrorAcross,
+        "edit.mirror_down" => Command::MirrorDown,
         "tool.posture" => Command::Posture,
         "tool.lines_next" => Command::LineMode(None),
         "tool.lines_free" => Command::LineMode(Some(Lines::Free)),

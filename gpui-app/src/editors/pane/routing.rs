@@ -7,7 +7,7 @@ use crate::engine::Reach;
 use std::collections::BTreeSet;
 
 /// The sizes in Board Setup for a setting, after those of the default net class.
-fn sizes(board: &Path, setting: &str) -> (Option<Vec<f64>>, Vec<Vec<f64>>) {
+pub(super) fn sizes(board: &Path, setting: &str) -> (Option<Vec<f64>>, Vec<Vec<f64>>) {
     let keys: &[&str] = match setting {
         "Track width" => &["track_width"],
         "Via size" => &["via_diameter", "via_drill"],
@@ -51,7 +51,7 @@ fn beside(copper: &[(String, bool)], now: &str, forward: bool) -> Option<String>
     order.map(|i| &copper[i]).find(|l| l.1).map(|l| l.0.clone())
 }
 
-fn many(n: usize, one: &str) -> String {
+pub(super) fn many(n: usize, one: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
@@ -63,7 +63,7 @@ impl KicadBloodPane {
         self.picked()
     }
     /// The selection, or what is under the cursor.
-    fn at_hand(&mut self) -> Result<Vec<u64>, String> {
+    pub(super) fn at_hand(&mut self) -> Result<Vec<u64>, String> {
         let (sheet, filter) = self.board()?;
         let (tools, mut pick) = sheet.picking(filter);
         if tools.busy() {

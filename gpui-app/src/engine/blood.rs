@@ -23,6 +23,8 @@ use board_edits::Batch;
 mod fill;
 #[path = "drag_shapes.rs"]
 mod drag_shapes;
+#[path = "mirrored.rs"]
+pub mod mirrored;
 #[path = "exposed.rs"]
 mod exposed;
 #[path = "new_ids.rs"]
@@ -1334,6 +1336,7 @@ fn op_label(edit: &Edit) -> &'static str {
     match edit {
         Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
+        Edit::Mirrored { .. } => "Mirror",
         Edit::Duplicate { .. } => "Duplicate",
         Edit::Drag { .. } | Edit::DragTurned { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
@@ -1540,6 +1543,9 @@ impl Session for Doc {
     }
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
+    }
+    fn mirrorable(&self, ids: &[u64]) -> R<(Vec<u64>, super::Skipped)> {
+        Doc::mirrorable(self, ids)
     }
     fn out_of_sheet(&self, at: XY) -> R<Option<f64>> {
         Doc::out_of_sheet(self, at)

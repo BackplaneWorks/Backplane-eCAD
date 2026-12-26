@@ -316,6 +316,9 @@ const BOARD: &[(&str, Does)] = {
         ("Control.layerTop", Run(FrontLayer)),
         ("Control.layerBottom", Run(BackLayer)),
         ("Control.layerNext", Run(LayerNext)),
+        ("Control.changeTrackLayerNext", Run(TracksToNext)),
+        ("Control.changeTrackLayerPrev", Run(TracksToPrevious)),
+        ("InteractiveEdit.changeTrackWidth", Run(TracksSized)),
         ("Control.layerPrev", Run(LayerPrevious)),
         ("Control.layerToggle", Run(LayerToggle)),
         ("Control.flipBoard", Run(FlipBoard)),
@@ -400,6 +403,8 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.intersectPolygons", Id("shape.intersect")),
         ("InteractiveEdit.deleteFull", Run(DeleteFull)),
         ("InteractiveEdit.flip", Run(Flip)),
+        ("InteractiveEdit.mirrorHoriontally", Run(MirrorAcross)),
+        ("InteractiveEdit.mirrorVertically", Run(MirrorDown)),
         ("InteractiveEdit.moveExact", Run(MoveExactly)),
         ("InteractiveEdit.properties", Run(Properties)),
         ("InteractiveEdit.rotateCcw", Run(Rotate)),
@@ -812,9 +817,6 @@ mod tests {
         // A copy of the board and of a sheet go by names of their own.
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.InteractiveEdit.changeTrackWidth", 3, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.Control.changeTrackLayerNext", 3, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.Control.changeTrackLayerPrev", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveRouter.SelectLayerPair", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveEdit.packAndMoveFootprints", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";

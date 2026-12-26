@@ -200,7 +200,7 @@ fn set_angle(at: &mut Sexpr, a: Sexpr) {
     v.truncate(3);
     v.push(a);
 }
-fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
+pub(super) fn map_angle(n: &mut Sexpr, f: impl Fn(f64) -> f64) {
     if let Some(at) = n.get_mut("at") {
         let a = turned(f(at.num(2).unwrap_or(0.)));
         set_angle(at, a);
@@ -356,7 +356,7 @@ pub(super) fn flip_text(n: &mut Sexpr) {
         }
     }
 }
-fn swap_ends(n: &mut Sexpr) {
+pub(super) fn swap_ends(n: &mut Sexpr) {
     if let (Some(a), Some(b)) = (n.xy("start"), n.xy("end")) {
         n.set(list("start", b.map(num)));
         n.set(list("end", a.map(num)));
@@ -818,6 +818,10 @@ impl Doc {
             } else { id }
         };
         match edit {
+            Edit::Mirrored { ids, center, mirror } => {
+                batch.put = self.mirrored(ids, *center, *mirror)?;
+                batch.made = (0..batch.put.len()).collect();
+            }
             Edit::Flip { ids, .. } if self.are_sheet_pins(ids) => batch.put = self.staged_pieces(ids, edit)?,
             Edit::Drag { ids, delta } if self.are_sheet_pins(ids) => batch = self.drag_on_sheet(ids, *delta)?,
             Edit::Flip { ids, center, mirror } => {
@@ -1088,7 +1092,7 @@ impl Doc {
         }
         Ok(batch)
     }
-    fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
+    pub(super) fn owners(&self, ids: &[u64]) -> R<Vec<Raw>> {
         if ids.is_empty() {
             return Err("No items selected".into());
         }
