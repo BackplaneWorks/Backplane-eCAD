@@ -1815,10 +1815,12 @@ test "IPC supports multiple open boards, multiple schematic sheets, and side-by-
         assert preload(mut s, "/second/board_a.kicad_pcb").is_none()
         assert run_v1(mut s, close_call, stale_board.view_of()).code == unhandled(close_call.kind).code
         // A stale project must not reach a newly opened PCB with the same name.
-        for kind in ["kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.ApplyMultiBoardEco", "kiapi.backplane.ReplicateLayout"] {
+        for kind in ["kiapi.backplane.assembly.GetMultiBoard", "kiapi.backplane.assembly.ApplyMultiBoardEco"] {
             let request = Call { kind: kind.clone(), client: "c", actor: "a", arrived: 0, now: 3 }
             assert run_v1(mut s, request, stale_board.view_of()).code == unhandled(kind).code
         }
+        let repl_req = Call { kind: "kiapi.backplane.ReplicateLayout", client: "c", actor: "a", arrived: 0, now: 3 }
+        assert run_v1(mut s, repl_req, stale_board.view_of()).code == BAD
         assert find_doc(s, DOC_PCB, "/second/board_a.kicad_pcb").is_some()
         assert s.docs.len() == 3
     }
