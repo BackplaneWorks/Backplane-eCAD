@@ -1700,6 +1700,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Unfold { .. } => "unfold_bus",
         Edit::ChangeText { .. } => "change_text",
         Edit::SwapPlaces { .. } => "swap",
+        Edit::AlignToGrid { .. } => "align_to_grid",
         Edit::SwapPins { .. } => "swap_pins",
         Edit::PutOn { .. } => "pin_helper",
         Edit::SwapLabels { .. } => "swap_labels",
@@ -2756,6 +2757,18 @@ impl KicadBloodPane {
             return;
         }
         let planned = match self.sheet() {
+            Ok(sheet) if op == AlignOp::ToGrid && mode == EditorMode::Schematic => {
+                let ids = sheet.tools.ordered();
+                if ids.is_empty() {
+                    Err("Align Items to Grid requires at least 1 selected item (have 0)".into())
+                } else {
+                    Ok(vec![Edit::AlignToGrid {
+                        ids,
+                        grid_mm: sheet.view.grid_mm,
+                        grid_origin: sheet.view.grid_at,
+                    }])
+                }
+            }
             Ok(sheet) if op == AlignOp::ToGrid => {
                 let ids = sheet.tools.ordered();
                 sheet.doc.spots(&ids, false).and_then(|spots| {

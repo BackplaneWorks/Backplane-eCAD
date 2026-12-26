@@ -63,6 +63,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::Autoplace { ids }
         | Edit::ChangeText { ids, .. }
         | Edit::SwapPlaces { ids }
+        | Edit::AlignToGrid { ids, .. }
         | Edit::PutTogether { ids, .. }
         | Edit::Delete { ids } => (ids.clone(), vec![]),
         Edit::CleanUp { gone, grown } => (gone.iter().copied().chain(grown.iter().map(|g| g.0)).collect(), vec![]),

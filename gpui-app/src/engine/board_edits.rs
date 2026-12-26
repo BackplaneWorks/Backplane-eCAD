@@ -957,6 +957,9 @@ impl Doc {
             Edit::SwapLabels { rows } if !board => batch.put = self.swap_labels(rows)?,
             Edit::PutOn { spots, what } if !board => batch = self.put_on(spots, *what)?,
             Edit::SwapPlaces { ids } if !board => batch = self.swap_places(ids)?,
+            Edit::AlignToGrid { ids, grid_mm, grid_origin } if !board => {
+                batch = self.align_to_grid(ids, *grid_mm, *grid_origin)?;
+            }
             Edit::Unfold { at, size, net, label, turn, points } if !board => {
                 batch.put = vec![self.entry(*at, *size), self.new_label(crate::editors::tools::LabelKind::Local, net, *label, *turn, "")];
                 batch.put.extend(super::placement::wire(points, false)?);

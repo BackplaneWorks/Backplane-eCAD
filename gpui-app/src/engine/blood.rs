@@ -43,6 +43,8 @@ mod via_spans;
 mod pair;
 #[path = "nets.rs"]
 mod nets;
+#[path = "align_grid.rs"]
+mod align_grid;
 #[path = "sections.rs"]
 mod sections;
 #[path = "change_symbol.rs"]
@@ -1335,6 +1337,7 @@ fn op_label(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "Autoplace fields",
         Edit::ChangeText { .. } => "Change to",
         Edit::SwapPlaces { .. } => "Swap",
+        Edit::AlignToGrid { .. } => "Align to grid",
         Edit::SwapLabels { .. } => "Swap labels",
         Edit::Unfold { .. } => "Unfold from bus",
         Edit::PutOn { what, .. } => match what {

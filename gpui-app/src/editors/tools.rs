@@ -319,6 +319,9 @@ pub enum Edit {
     ChangeText { ids: Vec<u64>, to: Becomes, grid: f64 },
     /// Items in each other's places, in this order.
     SwapPlaces { ids: Vec<u64> },
+    /// Align selected schematic items to the active grid (snapping wire ends, symbol pins,
+    /// sheet corners/pins, and dragging attached wires/labels in one undo step).
+    AlignToGrid { ids: Vec<u64>, grid_mm: f64, grid_origin: XY },
     /// Pins of a symbol, by their numbers, each in the place of the next and the last in that of the first.
     SwapPins { id: u64, pins: Vec<String> },
     /// The same on each of these ends.
