@@ -99,6 +99,22 @@ impl Stamp {
     pub(crate) fn of(path: &Path) -> Option<Self> {
         Self::from(&fs::metadata(path).ok()?)
     }
+    /// Whether the engine means this one: it counts the time in ns. Systems round that differently.
+    fn is(&self, len: u64, ns: i64) -> bool {
+        let at = self.1.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+        self.0 == len && at.abs_diff(ns) < 1_000_000
+    }
+    /// One that the engine knew, and that no file has now.
+    fn past(len: u64, ns: i64) -> Self {
+        Self(
+            len,
+            std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns.max(0) as u64),
+            #[cfg(unix)]
+            0,
+            #[cfg(unix)]
+            0,
+        )
+    }
 }
 
 /// An edit that came through the agent server, or the undo of one.
@@ -1045,7 +1061,8 @@ impl Document {
     }
     /// Whether it can change other than here: agents may be editing it through the KiCad API, or it has more views.
     pub fn served(&self) -> bool {
-        self.place.shared.load(Ordering::Relaxed) || agents::attached(self.engine.handle())
+        let doc = self.engine.handle();
+        self.place.shared.load(Ordering::Relaxed) || agents::attached(doc) || agents::handed(doc)
     }
     /// Whether the file is no longer the one read or written here.
     pub fn written_elsewhere(&self) -> bool {

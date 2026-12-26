@@ -151,6 +151,8 @@ pub(crate) struct EngineDoc {
     pub seq: u64,
     pub modified: bool,
     pub open_commits: u64,
+    /// Length and time of the file as the engine read or wrote it. Older ones do not tell.
+    pub file: Option<(u64, i64)>,
 }
 
 /// Snapshot of engine documents under the caller's turn.
@@ -232,6 +234,7 @@ pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
                 seq: d["seq"].as_u64().unwrap_or(0),
                 modified: d["modified"].as_bool().unwrap_or(false),
                 open_commits: d["open_commits"].as_u64().unwrap_or(0),
+                file: d["file_len"].as_u64().zip(d["file_ns"].as_i64()),
             })
         })
         .collect();
@@ -955,6 +958,23 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
                 let mut info = kicad_ffi_Info::default();
                 status("info", unsafe { a.kb_doc_info(doc, &mut info) }).map(|()| info.revision)
             };
+            // Agents may have changed this sheet as the file was before somebody else wrote it. The document that
+            // takes that over is not based on the file read here, and must not be saved over it unasked.
+            if sheet && lock(&DESK).docs.iter().any(|d| d.doc == doc && !d.clear) {
+                let docs = match snapshot_engine_docs() {
+                    Err(e) if e == "engine is busy" => return Ok(false),
+                    other => other.map(|d| d.docs).unwrap_or_default(),
+                };
+                let key = exact_doc_key(&path);
+                let based = docs.iter().find(|d| (d.modified || d.open_commits > 0) && exact_doc_key(&d.path) == key).and_then(|d| d.file);
+                let mut desk = lock(&DESK);
+                if let Some((len, ns)) = based
+                    && let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc)
+                    && !d.stamp.is_some_and(|s| s.is(len, ns))
+                {
+                    d.stamp = Some(Stamp::past(len, ns));
+                }
+            }
             let was = revision();
             let code = unsafe { a.kb_ipc_attach(server, doc, name.as_ptr(), name.len()) };
             if code == KB_E_BUSY {
@@ -1569,6 +1589,8 @@ mod takeover_tests {
                 claims: vec![],
                 merges: vec![],
                 pending_review: None,
+                clear: false,
+                handed: false,
             });
             desk.docs.push(Entry {
                 doc: h_b,
@@ -1579,6 +1601,8 @@ mod takeover_tests {
                 claims: vec![],
                 merges: vec![],
                 pending_review: None,
+                clear: false,
+                handed: false,
             });
         }
         let sch_spec = [
