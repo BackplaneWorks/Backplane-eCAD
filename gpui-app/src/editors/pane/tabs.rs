@@ -449,10 +449,15 @@ impl KicadBloodPane {
                 let now = look(this, cx);
                 match choice {
                     0 => {
-                        let saved = this.save_these(&now, cx).and_then(|()| all_saved(&look(this, cx)));
+                        // Not another project's sheet that has changed only since: they are asked about that one.
+                        let (ours, others): (Vec<_>, Vec<_>) = now.into_iter().partition(|f| unsaved.contains(f) || !this.foreign(f));
+                        let saved = this.save_these(&ours, cx).and_then(|()| if others.is_empty() { all_saved(&look(this, cx)) } else { Ok(()) });
                         if saved.is_err() {
                             this.say(saved);
                             return cx.notify();
+                        }
+                        if !others.is_empty() {
+                            return this.before_closing(look, window, cx, then);
                         }
                     }
                     1 if now.iter().any(|f| !unsaved.contains(f)) => return this.before_closing(look, window, cx, then),
@@ -540,10 +545,14 @@ impl KicadBloodPane {
             real(to).parent().is_some_and(|dir| real(sheet).starts_with(dir))
         }
     }
+    /// A sheet that is not open here, and that no hierarchy open here names.
+    fn foreign(&self, file: &Path) -> bool {
+        file.extension().is_some_and(|e| e == "kicad_sch") && !self.schematic_files().iter().any(|f| f == file) && !self.open_trees().any(|t| names(t, file))
+    }
     /// Whether the root of a hierarchy that has this sheet stays open here. Being in the same folder is no
     /// proof of that.
     fn keeps(&self, sheet: &Path, closing: &[PathBuf]) -> bool {
-        self.hierarchy.trees().any(|t| in_tree(t, sheet) && self.schematic_files().iter().any(|f| !closing.contains(f) && is_file(f, &t.root_file)))
+        self.hierarchy.trees().any(|t| names(t, sheet) && self.schematic_files().iter().any(|f| !closing.contains(f) && is_file(f, &t.root_file)))
     }
     /// Sheets that agents changed and nobody has open, of the schematics open here. When the engine cannot say
     /// now, an entry of its own says so: nothing that asks this takes it for saved, and a Discard is only
