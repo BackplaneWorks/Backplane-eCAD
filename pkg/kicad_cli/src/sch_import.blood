@@ -448,7 +448,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     }
 
     kicad_cli.import_job.say(start)
-    if kind == "LTspice" { lt_models(kicad_cli.paths.parent(path),folder) }
+    if kind == "LTspice" && d.errors.is_empty() { lt_models(kicad_cli.paths.parent(path),folder) }
     for t in d.said { std.sys.Stdio.eprintln(t) }
     for (name, text) in shelves.files { kicad_cli.paths.save_bytes(kicad_cli.paths.join(folder, name), std.bytes.of_str(text)) catch { _ => {
         std.sys.Stdio.eprintln("Error saving imported schematic: Cannot create file '${kicad_cli.paths.join(folder, name)}'.")

@@ -229,3 +229,30 @@ test "LTspice V PWL FILE= warns when converted sidecar cannot be written" {
         assert d.warnings.any({ w => w == "Failed to convert PWL data file to ngspice format: /bad.txt" })
     }
 }
+
+test "LTspice multiline text, invisible windows, dummy Sim.Name/background fill, and IO_ERROR recovery" {
+    provide { std.sys.MemFs() } {
+        let src = "Version 4\nSHEET 1 880 680\nTEXT 0 0 Left 2 ;two\\\\nlines\nSYMBOL ghost 0 0 R0\nWINDOW 0 10 10 Invisible 2\nSYMATTR InstName U1\nSYMATTR Prefix X\nSYMATTR ModelFile a.lib\n"
+        let d = read_ltspice(std.bytes.of_str(src), "/lt", "demo")?
+        assert d.errors.is_empty() && d.sheets.len() == 1
+        let (has_multi, has_hidden_ref, has_sim_name) = (false, false, false)
+        for it in d.sheets[0].items {
+            if it.is("text") && it.pretty().contains("\"two\\nlines\"") && it.pretty().contains("(justify left top)") { has_multi = true }
+            if it.is("symbol") {
+                for p in it.parts() {
+                    if p.is("property") && p.arg(0) == "Reference" && p.find("hide").is_some() { has_hidden_ref = true }
+                }
+                if lt_prop(it, "Sim.Name") == "GHOST" { has_sim_name = true }
+            }
+        }
+        assert has_multi
+        assert has_hidden_ref
+        assert has_sim_name
+        assert (d.looks.lookup("ltspice:") ?? kicad_sexpr.Tree.Atom("")).pretty().contains("(type background)")
+
+        let bad = "Version 4\nSHEET 1 1200\n"
+        let db = read_ltspice(std.bytes.of_str(bad), "/lt", "bad")?
+        assert db.errors == ["Expected data missing on line 2 in file /lt/bad.asc"]
+        assert db.sheets.len() == 1 && db.sheets[0].page.is_empty() && db.looks.is_empty()
+    }
+}
