@@ -71,7 +71,7 @@ fn text(number: u64, value: &str) -> Vec<u8> {
 }
 
 impl Frame {
-    fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> Vec<u8> {
         [count(1, self.kind.into()), text(2, &self.document), text(3, &self.title), count(4, self.modified.into()), count(8, self.shown.into())].concat()
     }
 }

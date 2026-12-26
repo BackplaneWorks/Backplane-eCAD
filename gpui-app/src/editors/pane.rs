@@ -4243,6 +4243,9 @@ impl KicadBloodPane {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "comment.capture") {
             return self.route_comment(request, window, cx);
         }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "document.reload") {
+            return self.route_reload(request, window, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {

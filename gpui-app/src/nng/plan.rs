@@ -52,6 +52,8 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (6, comment::COMMENT, true),
             (6, events::FRAMES, true),
             (6, events::NEXT, true),
+            (6, reload::RELOAD, true),
+            (6, reload::RESOLVE, true),
         ] {
             if wanted && !has(n, name) {
                 data.extend(field(n, name.as_bytes()));
@@ -253,7 +255,9 @@ mod tests {
                 field(6, action::RUN.as_bytes()),
                 field(6, comment::COMMENT.as_bytes()),
                 field(6, events::FRAMES.as_bytes()),
-                field(6, events::NEXT.as_bytes())
+                field(6, events::NEXT.as_bytes()),
+                field(6, reload::RELOAD.as_bytes()),
+                field(6, reload::RESOLVE.as_bytes())
             ]
             .concat()
         );

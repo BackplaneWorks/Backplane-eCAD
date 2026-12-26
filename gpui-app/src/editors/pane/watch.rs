@@ -7,6 +7,12 @@ use crate::engine::Stamp;
 const EVERY: Duration = Duration::from_secs(1);
 /// A file that is still being written is left alone until it has been quiet for this long.
 const QUIET: Duration = Duration::from_millis(300);
+const NO_FRAME: &str = "no frame has that document";
+
+/// KiCad's `ReloadResult`.
+const RELOADED: u8 = 1;
+const UNCHANGED: u8 = 2;
+const CONFLICT: u8 = 3;
 
 /// A file as someone else left it.
 pub(super) struct Outside {
@@ -128,7 +134,7 @@ impl KicadBloodPane {
             }
         }
         for (path, stamp) in read {
-            self.read_again(path, stamp, false, cx);
+            self.read_again(path, stamp, false, None, cx);
         }
         // Saving, or another pane, may have settled one.
         if !ask.is_empty() || asked != self.outside.values().filter(|o| o.state == State::Conflict).count() {
@@ -138,8 +144,8 @@ impl KicadBloodPane {
     }
 
     /// Reads the file off the UI thread and shows it in place of what is open. `lose`: also when that has
-    /// unsaved changes, and in every pane.
-    fn read_again(&mut self, path: PathBuf, stamp: Stamp, lose: bool, cx: &mut Context<Self>) {
+    /// unsaved changes, and in every pane. `asked` is the host that wants it, whatever tool is in use.
+    fn read_again(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         let file = path.clone();
         let task = cx.background_executor().spawn(async move {
             // Touched, or written again as it was.
@@ -151,31 +157,41 @@ impl KicadBloodPane {
         });
         cx.spawn(async move |this, cx| {
             let read = task.await;
-            let _ = this.update(cx, |this, cx| this.came_back(path, stamp, lose, read, cx));
+            let _ = this.update(cx, |this, cx| {
+                let Some(mode) = this.watched().find(|(_, s)| s.doc.path() == path).map(|(m, _)| m) else {
+                    asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
+                    return;
+                };
+                let result = this.came_back(path, stamp, lose, asked.is_some(), read, cx);
+                if let Some(asked) = asked { this.answer_reload(asked, mode, result, cx) }
+            });
         })
         .detach();
     }
 
-    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) {
+    /// What came of it, as KiCad's `ReloadResult`, or the status and why not.
+    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
         let held = self.overlaid() || !self.transactions.is_empty();
-        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path) else { return };
+        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path) else { return Err((3, NO_FRAME.into())) };
         let read = match read {
             Ok(Some(read)) => read,
             Ok(None) => {
                 if sheet.doc.outside() == Some(stamp) && !sheet.doc.dirty() { sheet.doc.know(stamp) }
                 self.outside.remove(&path);
-                return;
+                return Ok(UNCHANGED);
             }
             Err(e) => {
                 if let Some(file) = self.outside.get_mut(&path) { file.state = State::Broken }
                 self.message = Some(format!("{} was changed by another program and cannot be read: {e}", path.display()));
-                return cx.notify();
+                cx.notify();
+                return Err((9, e));
             }
         };
         // The person or an agent went on meanwhile. The next look decides anew.
-        if !lose && (held || sheet.tools.busy() || sheet.doc.dirty()) {
+        let dirty = !lose && sheet.doc.dirty();
+        if !lose && (held || dirty || sheet.tools.busy() && !asked) {
             self.outside.remove(&path);
-            return;
+            return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
         }
         let was = sheet.doc.handle();
         let mut old = sheet.take_over(read);
@@ -190,6 +206,94 @@ impl KicadBloodPane {
         }
         let peers = self.other_panes();
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.follow_reread(&path, was, cx))));
+        Ok(RELOADED)
+    }
+
+    /// `ReloadDocument` and `ResolveConflict`, for the pane that has the file or an editor of the kind.
+    /// `Ok({"status": …})` is a refusal by KiCad's `ApiStatusCode`.
+    pub(super) fn route_reload(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let refuse = |status: u8, why: &str| json!({"status": status, "error": why});
+        let path = params["path"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
+        let shows = |pane: &Self| match &path {
+            Some(path) => pane.sheets.values().chain(pane.parked_schematics.values()).any(|s| is_file(s.doc.path(), path)),
+            None => false,
+        };
+        let mode = match params["kind"].as_u64() {
+            Some(1) => Some(EditorMode::Pcb),
+            Some(2) => Some(EditorMode::Schematic),
+            _ => None,
+        };
+        let found = if path.is_some() {
+            if shows(self) { Some(None) } else { self.other_panes().into_iter().find(|p| shows(p.read(cx))).map(Some) }
+        } else {
+            mode.and_then(|mode| self.pane_with(mode, cx))
+        };
+        match found {
+            Some(None) => self.reload_for(request, path, mode, cx),
+            Some(Some(peer)) => window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.reload_for(request, path, mode, cx))),
+            None => {
+                // The library editors and the 3D view are there, but cannot do it.
+                let other = |pane: &mut Self, cx: &App| pane.frames(cx).iter().any(|f| match &path {
+                    Some(path) => is_file(Path::new(&f.document), path),
+                    None => Some(u64::from(f.kind)) == params["kind"].as_u64(),
+                });
+                let there = other(self, cx) || self.other_panes().into_iter().any(|p| p.update(cx, |p, cx| other(p, cx)));
+                let answer = if there { refuse(8, "this frame has no document to reload") } else { refuse(3, NO_FRAME) };
+                request.reply_ok(answer);
+            }
+        }
+    }
+
+    fn answer_reload(&mut self, request: IpcEnvelope, mode: EditorMode, result: Result<u8, (u8, String)>, cx: &App) {
+        request.reply_ok(match result {
+            Ok(result) => json!({"status": 0, "result": result, "frame": self.frame_of(mode, cx)}),
+            Err((status, why)) => json!({"status": status, "error": why}),
+        });
+    }
+
+    fn reload_for(&mut self, request: IpcEnvelope, path: Option<PathBuf>, mode: Option<EditorMode>, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let how = params["how"].as_str().unwrap_or_default().to_owned();
+        let held = self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.filling;
+        let shown = path.is_none().then(|| mode.and_then(|m| self.sheets.get(&m)).map(|s| s.doc.path().to_owned())).flatten();
+        let found = self.watched().find(|(_, s)| match (&path, &shown) {
+            (Some(path), _) => is_file(s.doc.path(), path),
+            (None, shown) => shown.as_deref() == Some(s.doc.path()),
+        });
+        let Some((mode, sheet)) = found else {
+            return request.reply_ok(json!({"status": 3, "error": NO_FRAME}));
+        };
+        if held {
+            return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
+        }
+        let path = sheet.doc.path().to_owned();
+        let (dirty, outside) = (sheet.doc.dirty(), sheet.doc.outside());
+        let result = if how == "keep" {
+            // Changed again since it was asked about: that is still to be answered.
+            Ok(if self.keep_yours(&path, cx) { UNCHANGED } else { CONFLICT })
+        } else if dirty && how == "clean" {
+            Ok(CONFLICT)
+        } else if !dirty && outside.is_none() {
+            Ok(UNCHANGED)
+        } else if let Some(stamp) = Stamp::of(&path) {
+            self.outside.insert(path.clone(), Outside { stamp, since: Instant::now(), state: State::Reading });
+            return self.read_again(path, stamp, dirty, Some(request), cx);
+        } else {
+            Err((9, format!("{} cannot be read", path.display())))
+        };
+        self.answer_reload(request, mode, result, cx);
+    }
+
+    /// Lets the next save replace the file that the person or the host was asked about. False when
+    /// that has been changed again meanwhile, which is asked about next.
+    fn keep_yours(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(stamp) = self.outside.get(path).filter(|o| o.state == State::Conflict).map(|o| o.stamp) else { return true };
+        let kept = self.watched().find(|(_, s)| s.doc.path() == path).is_some_and(|(_, s)| s.doc.keep_over(stamp));
+        self.outside.remove(path);
+        self.title(cx);
+        cx.notify();
+        kept
     }
 
     /// Another pane has read the file again: this one shows that too, and gives up `was`.
@@ -221,6 +325,10 @@ impl KicadBloodPane {
             let read = self.reread_tree();
             self.say(read);
         }
+        // The same is chosen as before, as far as it is still there, which is no news for a host.
+        if let Some(sheet) = self.sheets.get(&mode) {
+            self.chosen.insert(mode, sheet.tools.ordered());
+        }
         self.title(cx);
         self.sync();
         self.update_3d(cx);
@@ -242,17 +350,11 @@ impl KicadBloodPane {
                 .child(div().flex_1().min_w(px(180.)).child("This file changed on disk."))
                 .child(button("file-reload", "Reload (lose your edits)", theme.danger()).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(file) = this.outside.get_mut(&reload) { file.state = State::Reading }
-                    this.read_again(reload.clone(), stamp, true, cx);
+                    this.read_again(reload.clone(), stamp, true, None, cx);
                     cx.notify();
                 })))
                 .child(button("file-keep", "Keep yours", theme.text()).on_click(cx.listener(move |this, _, _, cx| {
-                    // When it was changed again meanwhile, that is asked about next.
-                    if let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == keep) {
-                        sheet.doc.keep_over(stamp);
-                    }
-                    this.outside.remove(&keep);
-                    this.title(cx);
-                    cx.notify();
+                    this.keep_yours(&keep, cx);
                 })))
                 .into_any_element(),
         )

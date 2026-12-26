@@ -10,6 +10,7 @@ mod action;
 pub(crate) mod comment;
 pub mod events;
 mod plan;
+mod reload;
 
 const MAX_FRAME: u64 = 1 << 30;
 
@@ -101,9 +102,10 @@ pub fn converse(
         let select = kind(&request) == Some(plan::SELECT);
         let run = kind(&request) == Some(action::RUN);
         let comment = kind(&request) == Some(comment::COMMENT);
+        let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES));
         let probe =
-            (review_cmd.is_some() || select || run || comment || event || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || event || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -147,6 +149,8 @@ pub fn converse(
                 action::run(&request, reply, &client)
             } else if comment {
                 comment::select(&request, reply, &client)
+            } else if reload {
+                reload::reload(&request, reply, &client)
             } else if event && plan::documents(&reply).is_some() {
                 if kind(&request) == Some(events::NEXT) {
                     events::next(&request, &reply, client.events(), false)

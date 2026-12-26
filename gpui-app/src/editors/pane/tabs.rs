@@ -690,7 +690,9 @@ impl KicadBloodPane {
                         sheet.take_over(read).doc.withdraw();
                         anew = true;
                     }
-                    Err(e) => errors.push(e),
+                    // `watch_files` tells of a file that cannot be read.
+                    Err(e) if sheet.doc.superseded() => errors.push(e),
+                    Err(_) => {}
                 }
             }
         }
