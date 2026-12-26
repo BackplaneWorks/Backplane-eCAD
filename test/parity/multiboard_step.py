@@ -18,6 +18,8 @@ from multiboard_diff import DEMO, ENV, ORACLE, ROOT
 from step_assembly import measure
 
 BRIDGE = 127
+# With this one set a command never asks KiCad, and what is left to it could not be told from an error.
+LEFT_SHOWS = {k: v for k, v in ENV.items() if k != "BLOOD_KICAD_NO_BRIDGE"}
 
 
 def mate(standoff=10, offset="0 0", flip="no", rotate=0):
@@ -32,6 +34,9 @@ GONE = ("mate", "MATE_MEZZ_J1", None)
 ASSEMBLIES = {
     "demo": [], "high": [mate(20)], "higher": [mate(40)], "close": [mate(9)], "pins": [mate(12)], "shifted": [mate(10, "1.27 0")], "turned": [mate(10, rotate=90)],
     "flipped": [mate(10, flip="yes")], "overlap": [board("power_io_board", "40 -8 0")], "abut": [board("power_io_board", "85 -8 0")], "gap": [board("power_io_board", "85.2 -8 0")],
+    # A micron apart or in each other, and side by side after a turn.
+    "hair": [board("power_io_board", "85.001 -8 0")], "hair-in": [board("power_io_board", "84.999 -8 0")], "gap-near": [board("power_io_board", "85.05 -8 0")],
+    "abut-turned": [board("power_io_board", "85 -50 0", "0 0 90")], "abut-below": [board("power_io_board", "10 -55 0")], "hair-turned": [board("power_io_board", "85.001 -50 0", "0 0 90")],
     "above": [board("power_io_board", "20 -8 30")], "tilted": [board("power_io_board", "96 -8 0", "10 20 30")], "tilted-in": [board("power_io_board", "60 -8 -5", "10 20 30")],
     "loose": [GONE], "loose-in": [GONE, board("sensor_mezzanine", "36 -5 1", fixed="no")], "loose-far": [GONE, board("sensor_mezzanine", "36 -5 60", fixed="no")],
     "all-apart": [mate(40), board("power_io_board", "120 -8 0", "0 0 90")], "base-turned": [mate(20), board("motherboard", "5 6 7", "0 0 45"), board("power_io_board", "300 0 0")],
@@ -53,7 +58,7 @@ def make(project, root):
 
 
 def run(cli, folder, args, out=None):
-    r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=ENV, timeout=100)
+    r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=LEFT_SHOWS, timeout=100)
     return settled(r.stdout), r.stderr, r.returncode
 
 

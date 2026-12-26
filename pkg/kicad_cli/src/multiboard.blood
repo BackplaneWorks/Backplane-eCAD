@@ -173,7 +173,9 @@ priv fn mesh_solid(step: str, at: pcbnew.assembly.Pose) -> Option<kicad_cli.step
     }
     std.sys.Fs.remove_tree(dir) ?? ()
     if xyz.is_empty() { return .None }
-    .Some(kicad_cli.step.solid(xyz))
+    let out = kicad_cli.step.solid(xyz)
+    for f in kicad_cli.step.flats(step) { out.flats.push(f.placed(at)) }
+    .Some(out)
 }
 
 fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { pcbnew.mb.Bad } {
@@ -228,7 +230,7 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
             if steps.len() > 1 {
                 for i in 0..steps.len() {
                     let .Some(mesh) = mesh_solid(steps[i], places[i]) else {
-                        if std.sys.Env.var("BLOOD_KICAD_BRIDGE").is_some() { return .None }
+                        if kicad_cli.plot.bridge_enabled() { return .None }
                         std.sys.Stdio.eprintln("error: multiboard export-step: cannot check collisions for ${a.instances[i].id}. No mesh from backplane-step2glb. Check that it is installed or set BACKPLANE_STEP2GLB to the executable.")
                         return .Some(FAILED)
                     }
@@ -240,7 +242,10 @@ fn export_step(asked: Asked) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, st
                     match kicad_cli.step.touching(solids[i], solids[j]) {
                         .No => {}
                         .Yes => { trouble.push("Assembly collision: ${a.instances[i].id} / ${a.instances[j].id} (0.000000 mm)\n") }
-                        .Unsure => return .None
+                        .Unsure => {
+                            if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not checked natively: whether ${a.instances[i].id} and ${a.instances[j].id} touch, which are nearer than their meshes are exact") }
+                            return .None
+                        }
                     }
                 }
             }

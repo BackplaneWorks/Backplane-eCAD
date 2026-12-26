@@ -1,5 +1,6 @@
 /// Whether two placed solids touch, from their meshes (`ASSEMBLY_EXPORTER::CheckCollisions` asks OpenCASCADE for the exact
-/// surfaces). A mesh is only near the surface it stands for, so an answer is given only where that cannot matter.
+/// surfaces). A mesh is only near a round surface, so an answer is given only where that cannot matter. On the planes of
+/// the STEP file its triangles are exact, and so is the distance of two faces that are parallel.
 namespace kicad_cli.step
 
 /// `Unsure`: the meshes are not exact enough to say.
@@ -10,6 +11,11 @@ pub enum Touch { No, Yes, Unsure }
 /// the reader heals and for the arcs a board's outline writes as lines.
 pub const MESH_OFF: f64 = 0.05
 pub const MESH_LINEAR: str = "0.02"
+/// The same for a corner on a plane, whose numbers are only rounded.
+priv const FLAT_OFF: f64 = 1.0e-4
+/// Up to which distance OpenCASCADE's result counts as contact, and what of it is still sure after rounding.
+priv const CONTACT_SURE: f64 = 5.0e-7
+priv const APART_SURE: f64 = 2.0e-6
 
 @derive(Copy)
 priv struct P3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
@@ -25,9 +31,9 @@ priv fn high(a: P3, b: P3) -> P3 { P3 { x: std.f64.max(a.x, b.x), y: std.f64.max
 priv struct Tri { p: [P3; 3], lo: P3, hi: P3 }
 
 /// A solid as triangles that face outward.
-pub struct Solid { tris: Vec<Tri>, lo: P3, hi: P3 }
+pub struct Solid { tris: Vec<Tri>, lo: P3, hi: P3, flats: Vec<Flat> = [] }
 
-/// `xyz` has nine numbers for each triangle.
+/// `xyz` has nine numbers for each triangle. `flats` stays empty where the planes of its faces are not known.
 pub fn solid(xyz: [f64]) -> Solid {
     let out = Solid { tris: [], lo: P3 { x: 1.0e300, y: 1.0e300, z: 1.0e300 }, hi: P3 { x: -1.0e300, y: -1.0e300, z: -1.0e300 } }
     let i: u64 = 0
@@ -59,6 +65,150 @@ priv fn around(s: Solid, p: P3) -> Option<i64> {
     let whole = std.f64.round(turns)
     if std.f64.abs(turns - whole) > 0.01 { return .None }
     .Some(whole.to_i64())
+}
+
+/// What of a triangle is exactly on the face it stands for. On a plane that is all but what is near `rims`, its edges that
+/// a round surface shares: two planes always meet in a straight line.
+priv struct Known { flat: Option<Flat>, rims: [bool; 3] }
+
+/// The plane of the face a triangle is on. None where it stands for a round surface, or could be on either of two planes.
+priv fn flat_under(t: Tri, s: Solid) -> Option<Flat> {
+    let found: Option<Flat> = .None
+    for f in s.flats {
+        let n = P3 { x: f.n[0], y: f.n[1], z: f.n[2] }
+        if std.f64.abs(dot(n, t.p[0]) - f.d) > FLAT_OFF || std.f64.abs(dot(n, t.p[1]) - f.d) > FLAT_OFF || std.f64.abs(dot(n, t.p[2]) - f.d) > FLAT_OFF { continue }
+        // A piece of a round surface can lie in the plane of a face that is elsewhere.
+        if !f.covers([(t.p[0].x + t.p[1].x + t.p[2].x) / 3.0, (t.p[0].y + t.p[1].y + t.p[2].y) / 3.0, (t.p[0].z + t.p[1].z + t.p[2].z) / 3.0]) { continue }
+        if found is .Some(g) {
+            let m = P3 { x: g.n[0], y: g.n[1], z: g.n[2] }
+            let way = cross(n, m)
+            let d = if dot(n, m) < 0.0 { -g.d } else { g.d }
+            if dot(way, way) > 1.0e-20 || std.f64.abs(d - f.d) > 1.0e-7 { return .None }
+        } else { found = .Some(f.clone()) }
+    }
+    found
+}
+
+priv fn corner(p: P3) -> str { "${std.f64.round(p.x * 10000.0).to_i64()},${std.f64.round(p.y * 10000.0).to_i64()},${std.f64.round(p.z * 10000.0).to_i64()}" }
+
+priv fn edge_name(a: P3, b: P3) -> str {
+    let (x, y) = (corner(a), corner(b))
+    if x < y { "$x $y" } else { "$y $x" }
+}
+
+/// What is known of the triangles of a solid, found when it is asked for.
+priv struct Sure { flat: Map<u64, Option<Flat>> = Map.new(), all: Map<u64, Known> = Map.new(), beside: Map<str, Vec<u64>> = Map.new() }
+
+priv fn Sure.plane(mut k: Sure, s: Solid, i: u64) -> Option<Flat> {
+    if k.flat.lookup(i) is .Some(f) { return f }
+    let f = flat_under(s.tris[i], s)
+    k.flat.insert(i, f.clone())
+    f
+}
+
+priv fn Sure.of(mut k: Sure, s: Solid, i: u64) -> Known {
+    if k.all.lookup(i) is .Some(x) { return x }
+    let out = Known { flat: k.plane(s, i), rims: [false, false, false] }
+    if out.flat.is_some() {
+        if k.beside.is_empty() { for j in 0..s.tris.len() { for e in 0..3u64 { k.beside.push_entry(edge_name(s.tris[j].p[e], s.tris[j].p[(e + 1) % 3]), j) } } }
+        for e in 0..3u64 {
+            let near = k.beside.lookup(edge_name(s.tris[i].p[e], s.tris[i].p[(e + 1) % 3])) ?? []
+            if near.len() < 2 { out.rims[e] = true }
+            for j in near { if k.plane(s, j).is_none() { out.rims[e] = true } }
+        }
+    }
+    k.all.insert(i, out.clone())
+    out
+}
+
+priv fn segment_to_triangle(a: P3, b: P3, t: Tri) -> f64 {
+    if pierces(a, b, t) { return 0.0 }
+    let best = std.f64.min(to_triangle(a, t), to_triangle(b, t))
+    for k in 0..3u64 { best = std.f64.min(best, between_segments(a, b, t.p[k], t.p[(k + 1) % 3])) }
+    best
+}
+
+/// The least that the faces of two triangles `d` apart can be apart.
+priv fn at_least(a: Tri, b: Tri, d: f64, x: Known, y: Known, off: f64) -> f64 {
+    let (u, v) = (if x.flat.is_some() { 0.0 } else { off }, if y.flat.is_some() { 0.0 } else { off })
+    let low = d - u - v
+    for i in 0..3u64 {
+        if x.rims[i] { low = std.f64.min(low, segment_to_triangle(a.p[i], a.p[(i + 1) % 3], b) - off - v) }
+        if y.rims[i] { low = std.f64.min(low, segment_to_triangle(b.p[i], b.p[(i + 1) % 3], a) - off - u) }
+        if !x.rims[i] { continue }
+        for j in 0..3u64 { if y.rims[j] { low = std.f64.min(low, between_segments(a.p[i], a.p[(i + 1) % 3], b.p[j], b.p[(j + 1) % 3]) - 2.0 * off) } }
+    }
+    low - 2.0 * FLAT_OFF
+}
+
+/// How far two parallel planes are apart.
+priv fn plane_gap(a: Flat, b: Flat) -> Option<f64> {
+    let (n, m) = (P3 { x: a.n[0], y: a.n[1], z: a.n[2] }, P3 { x: b.n[0], y: b.n[1], z: b.n[2] })
+    let way = cross(n, m)
+    if dot(way, way) > 1.0e-20 { return .None }
+    .Some(std.f64.abs(a.d - (if dot(n, m) < 0.0 { -b.d } else { b.d })))
+}
+
+/// Whether `p`, on the plane of the triangle, is on its face too.
+priv fn on_face(p: P3, t: Tri, k: Known, off: f64) -> bool {
+    let n = cross(less(t.p[1], t.p[0]), less(t.p[2], t.p[0]))
+    let size = std.f64.sqrt(dot(n, n))
+    if size <= 0.0 { return false }
+    for i in 0..3u64 {
+        let e = less(t.p[(i + 1) % 3], t.p[i])
+        if dot(cross(e, less(p, t.p[i])), n) <= FLAT_OFF * size * std.f64.sqrt(dot(e, e)) { return false }
+        if k.rims[i] && to_segment(p, t.p[i], t.p[(i + 1) % 3]) <= off { return false }
+    }
+    true
+}
+
+/// Whether a straight edge of a face goes through another flat face, from clearly before it to clearly behind it.
+priv fn runs_through(a: Tri, b: Tri, x: Known, y: Known, off: f64) -> bool {
+    let .Some(g) = y.flat else { return false }
+    if x.flat.is_none() { return false }
+    let n = P3 { x: g.n[0], y: g.n[1], z: g.n[2] }
+    for i in 0..3u64 {
+        if x.rims[i] { continue }
+        let (p, q) = (a.p[i], a.p[(i + 1) % 3])
+        let (u, v) = (dot(n, p) - g.d, dot(n, q) - g.d)
+        if std.f64.min(std.f64.abs(u), std.f64.abs(v)) <= 2.0 * FLAT_OFF || (u > 0.0) == (v > 0.0) { continue }
+        if on_face(along(p, less(q, p), u / (u - v)), b, y, off) { return true }
+    }
+    false
+}
+
+/// The middle of what parallel triangles have in common, seen along their planes; on the plane of `a`.
+priv fn common(a: Tri, b: Tri) -> Option<P3> {
+    let n = cross(less(b.p[1], b.p[0]), less(b.p[2], b.p[0]))
+    // What the edges of `b` leave of `a`.
+    let left: Vec<P3> = [a.p[0], a.p[1], a.p[2]]
+    for k in 0..3u64 {
+        let e = less(b.p[(k + 1) % 3], b.p[k])
+        let next: Vec<P3> = []
+        for i in 0..left.len() {
+            let (p, q) = (left[i], left[(i + 1) % left.len()])
+            let (x, y) = (dot(cross(e, less(p, b.p[k])), n), dot(cross(e, less(q, b.p[k])), n))
+            if x >= 0.0 { next.push(p) }
+            if (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0) { next.push(along(p, less(q, p), x / (x - y))) }
+        }
+        left = move next
+    }
+    if left.len() < 3 { return .None }
+    let mid = P3 {}
+    for p in left { mid = along(mid, p, 1.0 / left.len().to_f64()) }
+    .Some(mid)
+}
+
+/// Whether `p` is inside, however near a flat face.
+priv fn surely_inside(s: Solid, mut k: Sure, p: P3, off: f64) -> bool {
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if !boxes_near(p, p, t.lo, t.hi, off) { continue }
+        let known = k.of(s, i)
+        if to_triangle(p, t) <= (if known.flat.is_some() { FLAT_OFF } else { off }) { return false }
+        for e in 0..3u64 { if known.rims[e] && to_segment(p, t.p[e], t.p[(e + 1) % 3]) <= off { return false } }
+    }
+    (around(s, p) ?? 0) > 0
 }
 
 priv fn to_segment(p: P3, a: P3, b: P3) -> f64 {
@@ -156,7 +306,7 @@ priv fn pieces(s: Solid) -> Vec<P3> {
 }
 
 /// Whether two solids are in each other or no farther apart than `least` mm, when neither mesh is farther than `off` from its
-/// surfaces.
+/// round surfaces.
 pub fn touching(a: Solid, b: Solid, least: f64 = 0.0, off: f64 = MESH_OFF) -> Touch {
     let gap = least + 2.0 * off
     if a.tris.is_empty() || b.tris.is_empty() { return .Unsure }
@@ -172,6 +322,8 @@ pub fn touching(a: Solid, b: Solid, least: f64 = 0.0, off: f64 = MESH_OFF) -> To
     // `open` holds the triangles of `b` that a later one of `a` can still meet.
     let open: Vec<u64> = []
     let next: u64 = 0
+    let (sure_a, sure_b) = (Sure {}, Sure {})
+    let open_question = false
     for i in left {
         while next < right.len() && b.tris[right[next]].lo.x <= a.tris[i].hi.x + gap {
             open.push(right[next])
@@ -187,10 +339,26 @@ pub fn touching(a: Solid, b: Solid, least: f64 = 0.0, off: f64 = MESH_OFF) -> To
             if d + 2.0 * off <= least { return .Yes }
             let _ = mine.insert(i)
             let _ = other.insert(j)
+            let (one, two) = (sure_a.of(a, i), sure_b.of(b, j))
+            if at_least(a.tris[i], b.tris[j], d, one, two, off) > least { continue }
+            if runs_through(a.tris[i], b.tris[j], one, two, off) || runs_through(b.tris[j], a.tris[i], two, one, off) { return .Yes }
+            if one.flat is .Some(f) && two.flat is .Some(g) && plane_gap(f, g) is .Some(apart) {
+                if apart > least + APART_SURE { continue }
+                if common(a.tris[i], b.tris[j]) is .Some(p) {
+                    // The same point on the other plane, and one between the two.
+                    let n = P3 { x: g.n[0], y: g.n[1], z: g.n[2] }
+                    let q = along(p, n, g.d - dot(n, p))
+                    if apart <= least + CONTACT_SURE && on_face(p, a.tris[i], one, off) && on_face(q, b.tris[j], two, off) { return .Yes }
+                    let mid = along(p, less(q, p), 0.5)
+                    if apart > 2.0 * FLAT_OFF && surely_inside(a, mut sure_a, mid, off) && surely_inside(b, mut sure_b, mid, off) { return .Yes }
+                }
+            }
+            open_question = true
         }
         open = move kept
     }
-    if !mine.is_empty() { return if reaches(a, mine, b, off) || reaches(b, other, a, off) { .Yes } else { .Unsure } }
+    if reaches(a, mine, b, off) || reaches(b, other, a, off) { return .Yes }
+    if open_question { return .Unsure }
     // The surfaces are apart: each piece is all inside the other solid or all outside.
     for p in pieces(a) {
         let .Some(n) = around(b, p) else { return .Unsure }
@@ -245,6 +413,53 @@ test "solids touch, are apart, or are too near to say" {
     assert touching(a, solid(block(1.0, 1.0, 2.2, 1.0, 1.0, 1.0)), 0.5) == .Yes
     assert touching(a, solid(block(1.0, 1.0, 2.2, 1.0, 1.0, 1.0)), 0.25) == .Unsure
     assert touching(a, solid([])) == .Unsure
+}
+
+priv fn brick(x: f64, y: f64, z: f64, w: f64, d: f64, h: f64, planes: bool = true) -> Solid {
+    let out = solid(block(x, y, z, w, d, h))
+    if planes { for k in 0..6u64 { out.flats.push(side_of(out, k)) } }
+    out
+}
+
+priv fn spot3(v: P3) -> [f64; 3] { [v.x, v.y, v.z] }
+
+/// A side of a block: below, above, front, back, left, right.
+priv fn side_of(s: Solid, k: u64) -> Flat {
+    let (p, q) = (s.tris[2 * k].p, s.tris[2 * k + 1].p)
+    let n = cross(less(p[1], p[0]), less(p[2], p[0]))
+    let size = std.f64.sqrt(dot(n, n))
+    Flat { n: [n.x / size, n.y / size, n.z / size], d: dot(n, p[0]) / size, rim: [(spot3(p[0]), spot3(p[1])), (spot3(p[1]), spot3(p[2])), (spot3(p[2]), spot3(q[2])), (spot3(q[2]), spot3(p[0]))] }
+}
+
+test "flat faces touch, or are apart by less than a mesh is off" {
+    let a = brick(0.0, 0.0, 0.0, 10.0, 10.0, 2.0)
+    assert touching(a, brick(1.0, 1.0, 2.0, 1.0, 1.0, 1.0)) == .Yes
+    assert touching(a, brick(1.0, 1.0, 2.001, 1.0, 1.0, 1.0)) == .No
+    assert touching(a, brick(10.0, 0.0, 0.0, 5.0, 10.0, 2.0)) == .Yes
+    assert touching(a, brick(10.01, 0.0, 0.0, 5.0, 10.0, 2.0)) == .No
+    // In each other by a micron.
+    assert touching(a, brick(9.999, 0.0, 0.0, 5.0, 10.0, 2.0)) == .Yes
+    // A corner that sticks 0.05 mm into a side.
+    assert touching(a, brick(9.95, 9.95, 1.0, 5.0, 5.0, 5.0)) == .Yes
+    assert touching(a, brick(9.95, 9.95, 1.0, 5.0, 5.0, 5.0, false)) == .Unsure
+    // Between contact and not, as far as numbers go.
+    assert touching(a, brick(1.0, 1.0, 2.000001, 1.0, 1.0, 1.0)) == .Unsure
+    // Only an edge meets an edge.
+    assert touching(a, brick(10.0, 0.0, 2.0, 5.0, 10.0, 2.0)) == .Unsure
+    // Without planes nothing is known to be flat, and a face on a plane is not known near its edges with such a surface.
+    assert touching(a, brick(1.0, 1.0, 2.0, 1.0, 1.0, 1.0, false)) == .Unsure
+    let odd = brick(1.0, 1.0, 2.0, 1.0, 1.0, 1.0)
+    odd.flats = [side_of(odd, 0)]
+    assert touching(a, odd) == .Yes
+    // A face elsewhere in the same plane says nothing about this one.
+    odd.flats = [side_of(brick(3.0, 1.0, 2.0, 1.0, 1.0, 1.0), 0)]
+    assert touching(a, odd) == .Unsure
+    let thin = brick(1.0, 1.0, 2.0, 0.09, 0.09, 1.0)
+    thin.flats = [side_of(thin, 0)]
+    assert touching(a, thin) == .Unsure
+    // With a distance to keep.
+    assert touching(a, brick(1.0, 1.0, 2.2, 1.0, 1.0, 1.0), 0.2) == .Yes
+    assert touching(a, brick(1.0, 1.0, 2.2, 1.0, 1.0, 1.0), 0.19) == .No
 }
 
 test "a solid in the hole of another does not touch it" {
