@@ -4,19 +4,18 @@ use super::*;
 use std::time::Duration;
 
 pub(super) const COMMENT: &str = "kiapi.backplane.embed.CommentSelection";
-/// `AS_UNIMPLEMENTED`
-const UNIMPLEMENTED: u8 = 8;
 
-/// The frame kind (1 the board, 2 the schematic) and whether only a capture is wanted.
-fn parse(request: &[u8]) -> Option<(u64, bool)> {
+/// The frame kind (1 the board, 2 the schematic), the note, and whether only a capture is wanted.
+fn parse(request: &[u8]) -> Option<(u64, String, bool)> {
     let raw = part(part(request, 2)?, 2).unwrap_or_default();
-    let (mut kind, mut only) = (0, false);
-    plan::fields(raw, |key, value, _| match key {
+    let (mut kind, mut note, mut only) = (0, Some(String::new()), false);
+    plan::fields(raw, |key, value, data| match key {
         8 => kind = value,
+        18 => note = String::from_utf8(data.to_vec()).ok(),
         24 => only = value != 0,
         _ => {}
     })?;
-    Some((kind, only))
+    Some((kind, note?, only))
 }
 
 fn double(number: u64, value: f64) -> Vec<u8> {
@@ -48,11 +47,17 @@ fn boxed(number: u64, area: &Value) -> Vec<u8> {
     field(number, &sides)
 }
 
-fn encode(comment: &Value, picture: &Value) -> Vec<u8> {
-    let list = |key: &str| comment[key].as_array().into_iter().flatten();
-    let names: Vec<u8> = [("references", 1), ("nets", 2), ("pins", 3)].iter().flat_map(|(key, n)| list(key).flat_map(|v| text(*n, v))).collect();
-    let mut out = field(2, &names);
-    for item in list("items") {
+fn list<'a>(comment: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    comment[key].as_array().into_iter().flatten()
+}
+/// `ItemNames`
+fn names(comment: &Value) -> Vec<u8> {
+    [("references", 1), ("nets", 2), ("pins", 3)].iter().flat_map(|(key, n)| list(comment, key).flat_map(|v| text(*n, v))).collect()
+}
+
+fn encode(note: &str, comment: &Value, picture: &Value) -> Vec<u8> {
+    let mut out = [text(1, &json!(note)), field(2, &names(comment))].concat();
+    for item in list(comment, "items") {
         let at = |i: usize| item["at"][i].as_f64().unwrap_or(0.);
         out.extend(field(3, &[
             text(1, &item["kind"]), text(2, &item["id"]), text(3, &item["reference"]), text(4, &item["pin"]),
@@ -76,22 +81,25 @@ pub(super) fn select(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<
     if plan::documents(&probe).is_none() {
         return probe;
     }
-    let Some((kind, only)) = parse(request) else {
+    let Some((kind, note, only)) = parse(request) else {
         return action::refusal(&probe, 3, "Malformed CommentSelection");
     };
     if !matches!(kind, 1 | 2) {
         return action::refusal(&probe, 5, "");
     }
-    if !only {
-        // The other form pushes an ET_COMMENT, and there is no events socket here.
-        return action::refusal(&probe, UNIMPLEMENTED, "CommentSelection: only capture_only is served here");
-    }
+    // As in KiCad a mere capture has no note.
+    let note = if only { String::new() } else { note };
     let raw = IpcCommand::Raw { cmd: "comment.capture".into(), params: json!({"kind": kind}) };
     match client.call_with(raw, IpcContext::default(), Duration::from_secs(10)) {
         Ok(answer) => match answer["status"].as_u64() {
             Some(0) => {
-                // `seq` is 0: no event was made.
-                let data = field(2, &encode(&answer["comment"], &answer["picture"]));
+                let comment = encode(&note, &answer["comment"], &answer["picture"]);
+                // No number for a capture, which makes no event.
+                let seq = if only { 0 } else {
+                    let frame = serde_json::from_value(answer["frame"].clone()).unwrap_or_default();
+                    client.events().comment(&frame, &note, &names(&answer["comment"]), &comment)
+                };
+                let data = [count(1, seq), field(2, &comment)].concat();
                 plan::response(&probe, "kiapi.backplane.embed.CommentSelectionResponse", &data)
             }
             Some(status) => action::refusal(&probe, status as u8, answer["error"].as_str().unwrap_or_default()),
@@ -114,9 +122,9 @@ mod tests {
         let probe = plan::response(&field(2, &[8, 1]), "kiapi.backplane.v2.ListDocumentsResponse", &field(1, b"{}"));
         let ask = |data: &[u8]| field(2, &[field(1, COMMENT.as_bytes()), field(2, data)].concat());
         let status = |reply: &[u8]| part(reply, 2).unwrap()[1];
-        // Another editor, no capture, not a message, and a client the engine turns away.
+        // Another editor, a note that is no text, not a message, and a client the engine turns away.
         assert_eq!(status(&select(&ask(&[8, 5, 24, 1]), probe.clone(), &client)), 5);
-        assert_eq!(status(&select(&ask(&[8, 1]), probe.clone(), &client)), 8);
+        assert_eq!(status(&select(&ask(&[8, 1, 18, 1, 0xff]), probe.clone(), &client)), 3);
         assert_eq!(status(&select(&ask(&[8]), probe.clone(), &client)), 3);
         let denied = field(2, &[8, 6]);
         assert_eq!(select(&ask(&[8, 1, 24, 1]), denied.clone(), &client), denied);
@@ -138,13 +146,25 @@ mod tests {
             plan::fields(comment, |key, value, _| whole.push((key, value))).unwrap();
             assert!(whole.contains(&(10 << 3, 800)) && whole.contains(&(11 << 3, 467)) && whole.contains(&(12 << 3, 1)));
             assert!(!whole.iter().any(|(k, _)| matches!(k >> 3, 4 | 6)));
-            assert_eq!(status(&select(&request, probe, &client)), 7);
+            assert_eq!(status(&select(&request, probe.clone(), &client)), 7);
+            // Without `capture_only` it is an event too, which has the same comment.
+            let made = select(&ask(&[8, 2, 18, 2, b'h', b'i']), probe.clone(), &client);
+            let body = part(part(&made, 3).unwrap(), 2).unwrap();
+            assert_eq!(&body[..2], [8, 1]);
+            let comment = part(body, 2).unwrap();
+            assert_eq!(part(comment, 1).unwrap(), b"hi");
+            let told = events::next(&field(2, &field(1, events::NEXT.as_bytes())), &probe, client.events(), false);
+            let event = part(part(part(&told, 3).unwrap(), 2).unwrap(), 1).unwrap();
+            assert_eq!(&event[..4], [8, 1, 16, 19]);
+            assert_eq!((part(event, 4).unwrap(), part(event, 5), part(event, 6).unwrap()), (&b"hi"[..], part(comment, 2), comment));
+            assert_eq!(part(part(event, 3).unwrap(), 3).unwrap(), b"main");
         });
         let comment = json!({"references": ["R1"], "nets": ["GND"], "pins": ["R1.2"], "sheet_path": "main/Power/", "bounds": [0., 1., 2., 3.],
             "items": [{"kind": "SCH_PIN", "id": "u", "reference": "R1", "pin": "R1.2", "net": "GND", "at": [1.5, 0.], "bounds": [1., 1., 2., 2.]}]});
         for reply in [
             json!({"status": 0, "comment": comment, "picture": {"path": "/x/comment-1.png", "area": [0., 0., 4., 4.], "width": 800, "height": 467}}),
             json!({"status": 7, "error": "busy"}),
+            json!({"status": 0, "comment": comment, "picture": null, "frame": {"kind": 2, "document": "/x/main.kicad_sch", "title": "main", "modified": false, "shown": true}}),
         ] {
             rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let env = bridge.drain_requests().pop().unwrap();

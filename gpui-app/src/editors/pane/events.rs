@@ -14,7 +14,7 @@ fn names(sheet: &mut Sheet) -> Names {
 }
 
 impl KicadBloodPane {
-    fn frames(&mut self, cx: &App) -> Vec<Frame> {
+    pub(super) fn frames(&mut self, cx: &App) -> Vec<Frame> {
         let on = self.mode();
         let file = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut out = vec![];

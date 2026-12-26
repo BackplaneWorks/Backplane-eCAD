@@ -16,7 +16,7 @@ const MOST: usize = 500;
 const SIDE: f64 = 800.;
 const KEPT: usize = 32;
 
-/// What a comment is about, as in KiCad's `CommentSelection{capture_only}`, which `nng::comment`
+/// What a comment is about, as in KiCad's `CommentSelection`, which `nng::comment`
 /// answers with this and a picture.
 /// Lengths are millimetres in the document, y down.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -268,7 +268,7 @@ impl KicadBloodPane {
         Ok(CommentKey { sheet_path: path, ..collect(sheet) })
     }
 
-    /// `CommentSelection{capture_only}`. `Ok({"status": …})` is a refusal by KiCad's `ApiStatusCode`.
+    /// `CommentSelection`. `Ok({"status": …})` is a refusal by KiCad's `ApiStatusCode`.
     pub(super) fn route_comment(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let mode = if params["kind"] == 2 { EditorMode::Schematic } else { EditorMode::Pcb };
@@ -290,6 +290,8 @@ impl KicadBloodPane {
             Ok(key) => key,
             Err(e) => return request.reply_err(e),
         };
+        let kind = if mode == EditorMode::Schematic { 2 } else { 1 };
+        let frame = self.frames(cx).into_iter().find(|f| f.kind == kind);
         let scene = self.sheets[&mode].scene.clone();
         cx.background_executor().spawn(async move {
             // As in KiCad a comment without a picture is still one.
@@ -298,7 +300,7 @@ impl KicadBloodPane {
                 std::fs::write(&path, &drawn.png).ok()?;
                 Some(json!({"path": path, "area": drawn.area, "width": drawn.width, "height": drawn.height}))
             });
-            request.reply_ok(json!({"status": 0, "comment": key, "picture": picture}));
+            request.reply_ok(json!({"status": 0, "comment": key, "picture": picture, "frame": frame}));
         }).detach();
     }
 

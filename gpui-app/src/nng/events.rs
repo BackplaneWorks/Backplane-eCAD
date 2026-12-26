@@ -30,11 +30,12 @@ pub enum Kind {
     Modified = 6,
     Document = 13,
     Selection = 14,
+    Comment = 19,
     Notice = 29,
 }
 
 /// An editor, KiCad's `FrameInfo`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     /// KiCad's `FrameKind`
     pub kind: u8,
@@ -90,12 +91,13 @@ struct State {
 }
 
 impl State {
-    fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, chosen: Option<&Names>) {
+    /// `more` holds the fields that only this kind of event has.
+    fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
         self.last += 1;
         let mut event = [count(1, self.last), count(2, kind as u64)].concat();
         event.extend(frame.map(|f| field(3, &f.encode())).unwrap_or_default());
         event.extend(text(4, detail));
-        event.extend(chosen.map(|c| field(5, &c.encode())).unwrap_or_default());
+        event.extend(more);
         self.events.push_back((self.last, event));
         if self.events.len() > KEPT {
             self.events.pop_front();
@@ -148,6 +150,13 @@ impl Queue {
         }
         state.after(since, most)
     }
+    /// Tells of a comment, KiCad's `Comment` with its `ItemNames`, and gives the event's number.
+    pub(super) fn comment(&self, frame: &Frame, note: &str, names: &[u8], comment: &[u8]) -> u64 {
+        let mut state = self.state();
+        state.push(Kind::Comment, Some(frame), note, &[field(5, names), field(6, comment)].concat());
+        self.rang.notify_all();
+        state.last
+    }
     /// The body of a `GetFramesResponse`.
     pub(super) fn frames(&self) -> Vec<u8> {
         let state = self.state();
@@ -184,12 +193,12 @@ impl Teller {
             return;
         }
         for old in had.iter().filter(|old| !now.iter().any(|f| f.kind == old.kind)) {
-            state.push(Kind::Closed, Some(old), "", None);
+            state.push(Kind::Closed, Some(old), "", &[]);
         }
         for frame in &now {
             let new = Frame { kind: frame.kind, document: frame.document.clone(), title: frame.title.clone(), modified: frame.modified, shown: false };
             let old = had.iter().find(|f| f.kind == frame.kind).unwrap_or_else(|| {
-                state.push(Kind::Opened, Some(&new), "", None);
+                state.push(Kind::Opened, Some(&new), "", &[]);
                 &new
             });
             for (changed, kind) in [
@@ -198,7 +207,7 @@ impl Teller {
                 (old.document != frame.document, Kind::Document),
                 (old.modified != frame.modified, Kind::Modified),
             ] {
-                if changed { state.push(kind, Some(frame), "", None) }
+                if changed { state.push(kind, Some(frame), "", &[]) }
             }
         }
         state.frames.retain(|(pane, _)| *pane != self.pane);
@@ -206,12 +215,12 @@ impl Teller {
         if state.last != first { self.queue.rang.notify_all() }
     }
     pub fn chosen(&self, frame: &Frame, names: &Names) {
-        self.queue.state().push(Kind::Selection, Some(frame), "", Some(names));
+        self.queue.state().push(Kind::Selection, Some(frame), "", &field(5, &names.encode()));
         self.queue.rang.notify_all();
     }
     /// `detail` is KiCad's JSON: kind, title, detail and error.
     pub fn notice(&self, detail: &str) {
-        self.queue.state().push(Kind::Notice, None, detail, None);
+        self.queue.state().push(Kind::Notice, None, detail, &[]);
         self.queue.rang.notify_all();
     }
 }
