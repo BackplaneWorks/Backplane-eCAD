@@ -58,6 +58,18 @@ fn turned_flat(v: kicad_plot.P, angle: i64) -> kicad_plot.P {
     match angle { 90 => pt(v.y, -v.x), 180 => pt(-v.x, -v.y), 270 => pt(-v.y, v.x), _ => v }
 }
 
+/// KiCad's RotatePoint, by any angle in degrees.
+fn turned_any(v: kicad_plot.P, angle: f64) -> kicad_plot.P {
+    let a = angle
+    while a < 0.0 { a += 360.0 }
+    while a >= 360.0 { a -= 360.0 }
+    if a == 0.0 || a == 90.0 || a == 180.0 || a == 270.0 { return turned_flat(v, a.to_i64()) }
+    let r = a * 3.14159265358979323846 / 180.0
+    let (s, c) = (std.f64.sin(r), std.f64.cos(r))
+    let (x, y) = (v.x.to_f64(), v.y.to_f64())
+    pt(kicad_plot.near(y * s + x * c), kicad_plot.near(y * c - x * s))
+}
+
 /// What a `(property ...)`, a text or a label says about its letters.
 fn letters_of(t: kicad_sexpr.Tree) -> eeschema.text_ruler.Look {
     let out = eeschema.text_ruler.Look {}
@@ -92,6 +104,8 @@ pub struct SchMeasure {
     pub words: Map<str, str>
     /// The outline fonts that are open; texts in others are measured in the stroke font.
     pub font: kicad_plot.Font = kicad_plot.Font.new()
+    /// The symbols were made by an importer just now: the angles of their texts are in degrees, not yet in the tenths KiCad writes.
+    pub fresh: bool = false
 }
 
 /// The box of a text around (0, 0), before it is turned. `t` names its font.
@@ -298,8 +312,14 @@ pub fn SchMeasure.body(mut m: SchMeasure, look: kicad_sexpr.Tree, key: str, unit
                 }
                 "text" => {
                     if hidden_one(t) || t.arg(0) == "private" && t.parts().len() > 2 && !t.arg(1).is_empty() { continue }
-                    // The angles of these are in tenths of a degree.
                     let at = pt(sch_units(t.value("at", 0)), -sch_units(t.value("at", 1)))
+                    if m.fresh {
+                        let b = m.room(m.shown(t.arg(0), look), letters_of(t), t)
+                        let angle = (kicad_sexpr.fixed(t.value("at", 2), 6) ?? 0).to_f64() / 1000000.0
+                        for c in [pt(b.x, b.y), pt(b.x + b.w, b.y + b.h)] { let q = plus(at, turned_any(c, angle)); e.add(q.x, q.y) }
+                        continue
+                    }
+                    // The angles of these are in tenths of a degree.
                     e.merge(m.text_box(m.shown(t.arg(0), look), letters_of(t), at, whole_angle(t.value("at", 2)) % 360, true))
                 }
                 "" | "unit_name" => {}

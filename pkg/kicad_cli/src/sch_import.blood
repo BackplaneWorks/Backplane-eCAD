@@ -12,13 +12,13 @@ const KINDS: [(str, str); 14] = [
 struct Source { path: str, data: Vec<u8>, stem: str, fonts: kicad_plot.FontPlaces, others: Vec<str> = [] }
 
 /// The design in a file of format `kind`. A failure without words leaves the file to KiCad; `told` has what was said before one.
-fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { kicad_import.Broken } {
+fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
     match kind {
         "Altium" => kicad_import.read_altium_roots(s.data, s.path, s.stem, s.others.view_of())?,
         "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem)?,
         "DipTrace" => kicad_import.read_diptrace_sch(s.data, s.path, s.stem)?,
         "LTspice" => kicad_import.read_ltspice(s.data, kicad_cli.paths.parent(s.path), kicad_cli.import_job.stem_of(s.path), s.stem)?,
-        "EasyEDA (JLCEDA) Std" => kicad_import.read_sch_easyeda(s.path, s.data, s.stem)?,
+        "EasyEDA (JLCEDA) Std" => easyeda_sheets(s, mut told)?,
         "EasyEDA (JLCEDA) Pro" => kicad_import.read_sch_easyeda_pro(s.path, s.data)?,
         "EasyEDA (JLCEDA) Pro v3" => kicad_import.read_sch_easyeda_pro_v3(s.path, s.data)?,
         "P-CAD" => kicad_import.read_pcad_sch(s.data, s.path, kicad_cli.import_job.stem_of(s.path), s.stem)?,
@@ -30,6 +30,29 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
         "TARGET 3001!" => kicad_import.read_sch_target3001_with_fonts(s.path, s.data, s.stem, kicad_cli.plot.places_here())?,
         "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path)?,
         _ => fail kicad_import.Broken { what: "" },
+    }
+}
+
+/// KiCad names a missing font as it comes to it, on stderr with the time, also when it cannot read the file.
+fn easyeda_sheets(move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
+    let heard = kicad_import.EsHeard {}
+    let read = try kicad_import.read_sch_easyeda(s.path, s.data, s.stem, mut heard)
+    let asked: Vec<(str, bool, bool)> = []
+    for f in heard.fonts { asked.push((f.clone(), false, false)) }
+    let fonts: Vec<str> = []
+    for words in kicad_plot.fonts_missed(asked, s.fonts, []) { fonts.push("${kicad_cli.drill.creation_date()[11..19]}: $words") }
+    match read {
+        .Ok(d) => {
+            d.said = fonts
+            d.warnings = heard.warned
+            d
+        }
+        .Err(e) => {
+            if e.what.is_empty() { fail e }
+            for t in heard.warned { told.push(t.clone()) }
+            for t in fonts { std.sys.Stdio.eprintln(t) }
+            fail e
+        }
     }
 }
 

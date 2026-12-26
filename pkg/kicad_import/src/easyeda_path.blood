@@ -168,13 +168,17 @@ test "EasyEDA numbers accept leading whitespace and report malformed fields inta
 
 /// The place all of a record's coordinates are counted from.
 @derive(Copy)
-struct Zero { x: f64, y: f64 }
+/// A schematic's are in KiCad's units there, cut to whole mils; a board's are in nm.
+struct Zero { x: f64, y: f64, mils: bool = false }
 
 /// EasyEDA's unit is ten mils. KiCad keeps no more than 100 nm of it.
 fn easy_size(v: f64) -> f64 { (nearest(v * 254000.0 / 100.0) * 100).to_f64() }
 fn easy_length(s: str) -> f64 fails { Broken } { easy_size(easy_number(s)?) }
 
-fn Zero.at(z: Zero, x: f64, y: f64) -> kicad_plot.P { pt(easy_size(x - z.x).to_i64(), easy_size(y - z.y).to_i64()) }
+/// A length as KiCad has it in a schematic, in units of 100 nm. It drops what is less than a mil.
+fn mils_of(v: f64) -> i64 { (v * 10.0).to_i64() * 254 }
+
+fn Zero.at(z: Zero, x: f64, y: f64) -> kicad_plot.P { if z.mils { return pt(mils_of(x - z.x), mils_of(y - z.y)) }; pt(easy_size(x - z.x).to_i64(), easy_size(y - z.y).to_i64()) }
 fn Zero.place(z: Zero, x: str, y: str) -> kicad_plot.P fails { Broken } { z.at(easy_number(x)?, easy_number(y)?) }
 
 /// The letters of a path's text, read one after the other.
@@ -245,7 +249,7 @@ fn Ring.count(r: Ring) -> u64 {
     n
 }
 
-/// The outlines a path draws. `closed` ones are joined up, which others are only by a `Z`.
+/// The outlines a path draws. `closed` ones are joined up, which others are only by a `Z`. In a schematic such a one ends where it starts.
 fn Zero.outlines(z: Zero, text: str, closed: bool, error: i64 = 5000) -> Vec<Ring> fails { Broken } {
     let out: Vec<Ring> = []
     let p = Path { text: text.clone(), at: 0 }
@@ -261,7 +265,7 @@ fn Zero.outlines(z: Zero, text: str, closed: bool, error: i64 = 5000) -> Vec<Rin
             ring.point(z.at(to.x, to.y))
             last = to
         } else if c == 'Z' {
-            if ring.count() > 2 { ring.close(); out.push(ring) }
+            if ring.count() > 2 { if z.mils { ring.point(ring.nodes[0].p) } else { ring.close() }; out.push(ring) }
             ring = Ring { nodes: [], error: error.to_f64() }
         } else if c == 'L' || digit(c) || c == '-' {
             if c != 'L' { p.at -= 1 }

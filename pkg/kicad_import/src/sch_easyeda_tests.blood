@@ -4,7 +4,8 @@ test "EasyEDA Standard pins use relative mils and keep instance references" {
     let json = r##"{"head":{"docType":"1"},"shape":[
       "LIB~25~30~spiceSymbolName`R`spicePre`R#@$T~P~20.93~21~0~~Arial~5.5pt~~~~comment~R12~1~start#@$P~show~4~1~15~30~180^^15~30^^M 15 30 h 10^^0~0~0~0~A^^1~0~0~0~2",
       "W~15 30 10 30 10 45","O~10~45"]}"##
-    let d = read_sch_easyeda("in.json",std.bytes.of_str(json))?
+    let heard = EsHeard {}
+    let d = read_sch_easyeda("in.json", std.bytes.of_str(json), "in", mut heard)?
     assert d.sheets.len()==1
     let item = d.sheets[0].items[1]
     assert item.value("lib_id",0)=="R" && item.value("pin",0)=="2"
@@ -19,10 +20,11 @@ test "EasyEDA Standard pins use relative mils and keep instance references" {
 
 test "EasyEDA Standard sheet lists isolate reused names and attach flags at the stub" {
     let json = r##"{"docType":5,"schematics":[
-        {"title":"Left","dataStr":{"shape":["LIB~0~0~spiceSymbolName`R#@$R~0~0~~~10~5~black~1~0~none"]}},
-        {"title":"Right","dataStr":{"shape":["LIB~0~0~spiceSymbolName`R#@$R~0~0~~~5~10~black~1~0~none",
-        "F~part_netLabel_Bar~50~50~0^^40~50^^VCC~black~40~40~0~middle~0~~7pt"]}}]}"##
-    let d = read_sch_easyeda("in.json",std.bytes.of_str(json))?
+        {"docType":1,"title":"Left","dataStr":{"shape":["LIB~0~0~spiceSymbolName`R#@$R~0~0~~~10~5~black~1~0~none"]}},
+        {"docType":1,"title":"Right","dataStr":{"shape":["LIB~0~0~spiceSymbolName`R#@$R~0~0~~~5~10~black~1~0~none",
+        "F~part_netLabel_Bar~50~50~0~g~0^^40~50^^VCC~black~40~40~0~middle~1~~7pt^^PL~1"]}}]}"##
+    let heard = EsHeard {}
+    let d = read_sch_easyeda("in.json", std.bytes.of_str(json), "in", mut heard)?
     assert d.sheets.len()==3 && d.sheets[1].file=="Left.kicad_sch" && d.sheets[2].file=="Right.kicad_sch"
     assert d.looks.len()==3
     let right = d.sheets[2].items
@@ -36,7 +38,38 @@ test "EasyEDA Standard sheet lists isolate reused names and attach flags at the 
 test "EasyEDA Standard ignores boards and declines incomplete pin data" {
     assert !is_sch_easyeda("pcb.json",std.bytes.of_str(r#"{"head":{"docType":"3"}}"#))
     let json = r##"{"docType":1,"shape":["LIB~0~0~spicePre`U#@$P~show"]}"##
-    let refused = false
-    let _ = read_sch_easyeda("bad.json",std.bytes.of_str(json)) catch { _ => { refused = true; SchDesign.new() } }
-    assert refused
+    let reason = "-"
+    let heard = EsHeard {}
+    let _ = read_sch_easyeda("bad.json", std.bytes.of_str(json), "bad", mut heard) catch { Broken { what } => { reason = what; SchDesign.new() } }
+    assert reason.is_empty()
+}
+
+/// A sheet of `shapes`, with a symbol first that puts its corner at zero.
+fn es_try(shapes: str, mut heard: EsHeard) -> SchDesign fails { Broken } {
+    read_sch_easyeda("in.json", std.bytes.of_str("{\"head\":{\"docType\":\"1\"},\"shape\":[$shapes]}"), "in", mut heard)?
+}
+
+test "EasyEDA Standard says what KiCad says" {
+    let heard = EsHeard {}
+    let d = es_try(r#""T~L~1~2~0~#0~Arial~9pt~~~~comment~A&#66;&amp;C","T~L~1~2~0~#0~Arial~9pt~~~~comment~D","T~L~1","Q~1""#, mut heard)?
+    assert heard.fonts == ["Arial"] && heard.warned == ["Skipped a text with 3 of 13 fields."]
+    assert d.sheets[0].items[1].arg(0) == "AB&C"
+    let reason = ""
+    let _ = es_try(r#""J~1x~2""#, mut heard) catch { Broken { what } => { reason = what; SchDesign.new() } }
+    assert reason == "Error loading schematic 'in.json': Failed to parse number from '1x'"
+}
+
+test "EasyEDA Standard labels turn as KiCad's" {
+    let heard = EsHeard {}
+    let d = es_try(r#""N~0~0~90~#0~A~g~end~1~1","N~0~0~180~#0~B~g~start~1~1","N~0~0~270~#0~C~g~middle~1~1""#, mut heard)?
+    let xs = d.sheets[0].items
+    assert xs[1].value("at", 2) == "270" && xs[2].value("at", 2) == "180" && xs[3].value("at", 2) == "90"
+}
+
+test "EasyEDA Standard pictures are drawn and changed from the last step on" {
+    let steps = es_steps("scale(1,-1) translate(-20,30) rotate(270,40,50)")?
+    assert alike(es_stepped(pt(25400, 25400), steps), pt(152400, -127000))
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" viewBox=\"0 0 100 50\"><path d=\"M50 10 L80 40\" stroke=\"#00f\" fill=\"none\"/><path d=\"M0 0 C 10 20 30 20 40 0\" stroke=\"#00f\" fill=\"none\"/></svg>"
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg, 0.0, 0.0, 25.4, 12.7, false)
+    assert shapes.len() == 2 && shapes[0].is("polyline") && shapes[1].is("bezier")
 }
