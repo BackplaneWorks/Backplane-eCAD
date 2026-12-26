@@ -93,6 +93,13 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
         assert_eq!(with(&format!(r#"{{{meta} "schematic": {{"bus_aliases": {{}}}}}}"#)), all, "{meta}");
         assert_eq!(with(&format!(r#"{{{meta} "schematic": {{"bus_aliases": null}}}}"#)), sheets, "{meta}");
     }
+    // A comment changes nothing about it.
+    assert_eq!(with(r#"{"meta": {"version": 4}, /* note */ "schematic": {"bus_aliases": {}}}"#), "");
+    // A top sheet with the separators of Windows counts, with its aliases and as a file to watch.
+    write("sub/top.kicad_sch", sheet(&[], &alias("DOWN", "X")));
+    write("root.kicad_pro", r#"{"schematic": {"top_level_sheets": [{"filename": "root.kicad_sch"}, {"filename": "sub\\top.kicad_sch"}]}}"#.into());
+    let (all, sources) = known("root.kicad_sch", sheet(&[], ""), &[]);
+    assert_eq!((all.as_str(), sources), ("DOWN=X", ["root.kicad_pro", "sub/top.kicad_sch"].map(at).to_vec()));
 }
 
 #[test]

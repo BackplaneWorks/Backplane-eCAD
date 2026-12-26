@@ -283,6 +283,13 @@ impl Walk<'_> {
     }
 }
 
+/// The file that an entry of a project's `top_level_sheets` names, from the folder of the project.
+/// KiCad on Windows writes backslashes, which are the same file on every system.
+pub(crate) fn top_sheet_file(entry: &serde_json::Value) -> Option<String> {
+    let file = entry["filename"].as_str()?.trim().replace('\\', "/");
+    (!file.is_empty()).then_some(file)
+}
+
 impl HierarchyTree {
     /// Parse a root `.kicad_sch` file and build its complete multi-sheet hierarchy tree.
     pub fn from_root(root_sch: &Path) -> Result<Self, String> {
@@ -293,7 +300,7 @@ impl HierarchyTree {
     pub(crate) fn read(root_sch: &Path, read: &mut dyn FnMut(&Path) -> Result<Sexpr, String>) -> Result<Self, String> {
         let root = Rc::new(read(root_sch)?);
         let bytes = std::fs::read(root_sch.with_extension("kicad_pro")).ok();
-        let settings = bytes.map(|bytes| serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null));
+        let settings = bytes.map(|bytes| crate::engine::jsonc::parse(&bytes).unwrap_or(serde_json::Value::Null));
         Self::read_tops(root_sch, root, settings.as_ref(), read)
     }
 
@@ -303,14 +310,14 @@ impl HierarchyTree {
         let settings = project.unwrap_or(&serde_json::Value::Null);
         let tops = settings["schematic"]["top_level_sheets"].as_array().map(Vec::as_slice).unwrap_or_default();
         let fallback = (settings.is_null() || settings.get("meta").is_some()) && project.is_some()
-            && (tops.is_empty() || tops.iter().any(|t| t["filename"].as_str().is_some_and(|f| !dir.join(f).exists())));
+            && (tops.is_empty() || tops.iter().any(|t| top_sheet_file(t).is_some_and(|f| !dir.join(f).exists())));
         // Keep the open file's spelling (and its unsaved contents) when a top
         // sheet entry reaches it through a symlink or a relative directory alias.
         let primary = root_sch.canonicalize().ok();
         let mut main = &serde_json::Value::Null;
         let mut extra = Vec::new();
         for entry in tops {
-            let Some(name) = entry["filename"].as_str().filter(|s| !s.is_empty()) else { continue };
+            let Some(name) = top_sheet_file(entry) else { continue };
             let file = dir.join(name);
             if file == root_sch {
                 main = entry;
@@ -1246,7 +1253,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let tops = [
             serde_json::json!({"filename":"sub/../first", "uuid":"a", "name":"One"}),
-            serde_json::json!({"filename":"second", "uuid":"b", "name":"Two"}),
+            serde_json::json!({"filename":"sub\\..\\second", "uuid":"b", "name":"Two"}),
         ];
         let screen = sexpr::parse("(kicad_sch (uuid screen) (sheet_instances (path \"/\" (page 1))))").unwrap();
         for (project, expected) in [
@@ -1265,7 +1272,7 @@ mod tests {
         assert_eq!(one.nodes[0].variable_file, "first");
         let project = serde_json::json!({"schematic":{"top_level_sheets":tops}});
         let tree = HierarchyTree::read_tops(&first, Rc::new(screen.clone()), Some(&project), &mut |f| {
-            assert_eq!(f, second);
+            assert_eq!(f.canonicalize().unwrap(), second.canonicalize().unwrap());
             Ok(screen.clone())
         }).unwrap();
         assert_eq!(tree.count(), 2);

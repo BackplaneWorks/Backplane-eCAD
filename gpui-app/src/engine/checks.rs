@@ -1,5 +1,6 @@
 //! Rule checks on the live document. Blood runs the ERC; KiCad 10's CLI runs the DRC, and the ERC
 //! whenever Blood could not apply every rule, on a snapshot.
+use crate::editors::schematic_hierarchy::top_sheet_file;
 use super::*;
 use crate::editors::symbol_browser::{HostPlatform, managed_cli, managed_runtimes};
 use crate::editors::{library::uuid, sexpr::parse};
@@ -74,7 +75,7 @@ pub(super) fn root_from_tree(path: &Path, tree: &crate::editors::sexpr::Sexpr, s
             if roots[&root].as_ref().is_some_and(|r| r.0 != root_id || inside.is_empty()) {
                 let hierarchy = registered.entry(root.clone()).or_insert_with(|| {
                     let settings = fs::read(root.with_extension("kicad_pro")).ok()?;
-                    let settings: serde_json::Value = serde_json::from_slice(&settings).ok()?;
+                    let settings: serde_json::Value = super::jsonc::parse(&settings).ok()?;
                     settings["schematic"]["top_level_sheets"].as_array()?.first()?;
                     crate::editors::schematic_hierarchy::HierarchyTree::from_root(&root).ok()
                 });
@@ -118,7 +119,7 @@ fn adjacent_top_project(sheet: &Path) -> Option<PathBuf> {
         if !root.is_file() {
             return None;
         }
-        let settings = serde_json::from_slice(&fs::read(project).ok()?).ok()?;
+        let settings = super::jsonc::parse(&fs::read(project).ok()?).ok()?;
         Some((root, settings))
     });
     unique_top_project(sheet, candidates)
@@ -132,7 +133,7 @@ fn unique_top_project(
     let mut matches = candidates.into_iter().filter_map(|(root, settings)| {
         let tops = settings["schematic"]["top_level_sheets"].as_array()?;
         let dir = root.parent()?;
-        tops.iter().any(|top| top["filename"].as_str()
+        tops.iter().any(|top| top_sheet_file(top)
             .is_some_and(|file| {
                 let listed = dir.join(file);
                 listed == sheet || canonical.as_ref().is_some_and(|target| {
@@ -160,7 +161,7 @@ fn drawing_only_sheet_requires_unambiguous_registration() {
     let project = dir.join("first.kicad_sch");
     let alias = (project.clone(), candidate("first", "sub/../cover").1);
     assert_eq!(unique_top_project(&cover, [alias]), Some(project));
-    let second = candidate("second", "cover.kicad_sch");
+    let second = candidate("second", ".\\\\cover.kicad_sch");
     let unrelated = candidate("other", "elsewhere/cover.kicad_sch");
     assert_eq!(unique_top_project(sheet, [unrelated.clone()]), None);
     assert_eq!(unique_top_project(sheet, [unrelated, first.clone()]), Some(first.0.clone()));
@@ -408,11 +409,11 @@ fn collect_hierarchy_paths(
     let Some(base) = root_path.parent() else { return Ok(()) };
     collect_sheet_paths(base, root_text, open_sheets, state)?;
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
-        && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Ok(settings) = super::jsonc::parse(&bytes)
         && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
     {
         for top in tops {
-            if let Some(name) = top["filename"].as_str().map(normalize_sheet_ref).filter(|s| !s.is_empty()) {
+            if let Some(name) = top_sheet_file(top) {
                 let p = Path::new(&name);
                 if p.components()
                     .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
@@ -749,7 +750,7 @@ impl ProjectExclusions {
         let Ok(bytes) = fs::read(&pro) else {
             return Self::default();
         };
-        let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(json) = super::jsonc::parse(&bytes) else {
             return Self::default();
         };
         Self::from_project_json(&json)
@@ -1323,12 +1324,12 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             state.stack.push(sch_canon.clone());
             sheets((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &sch_text)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
-                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Ok(settings) = super::jsonc::parse(&bytes)
                 && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
             {
                 for top in tops {
-                    if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, name)?;
+                    if let Some(name) = top_sheet_file(top) {
+                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &name)?;
                     }
                 }
             }
@@ -1358,12 +1359,12 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         // Only the primary project's settings supply additional top sheets.
         // Reuse the child walker so shared descendants and live edits survive.
         if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
-            && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Ok(settings) = super::jsonc::parse(&bytes)
             && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
         {
             for top in tops {
-                if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                    snapshot_sheet((&live, &text), &open_sheets, &mut state, base, &scratch, name)?;
+                if let Some(name) = top_sheet_file(top) {
+                    snapshot_sheet((&live, &text), &open_sheets, &mut state, base, &scratch, &name)?;
                 }
             }
         }

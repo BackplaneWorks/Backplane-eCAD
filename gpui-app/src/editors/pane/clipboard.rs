@@ -210,7 +210,7 @@ impl KicadBloodPane {
     }
     pub(super) fn numbering_rules(&self) -> Rules {
         let file = self.hierarchy.tree.as_ref().map(|t| t.root_file.with_extension("kicad_pro"));
-        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let project: serde_json::Value = file.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::engine::jsonc::parse(&b).ok()).unwrap_or_default();
         let how = &project["schematic"];
         Rules {
             start: how["annotate_start_num"].as_u64().unwrap_or(0),

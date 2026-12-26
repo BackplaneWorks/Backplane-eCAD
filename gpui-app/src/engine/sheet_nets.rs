@@ -121,9 +121,10 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
     let folder = root.parent().unwrap_or(Path::new(""));
     let project = root.with_extension("kicad_pro");
     let mut sources = vec![(project.clone(), Stamp::of(&project))];
-    let settings: Value = fs::read(&project).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let tops = settings["schematic"]["top_level_sheets"].as_array().into_iter().flatten().filter_map(|t| t["filename"].as_str());
-    let mut next: Vec<PathBuf> = std::iter::once(root.to_owned()).chain(tops.filter(|f| !f.is_empty()).map(|f| folder.join(f))).collect();
+    let settings: Value = fs::read(&project).ok().and_then(|b| super::jsonc::parse(&b).ok()).unwrap_or_default();
+    use crate::editors::schematic_hierarchy::top_sheet_file;
+    let tops = settings["schematic"]["top_level_sheets"].as_array().into_iter().flatten().filter_map(top_sheet_file);
+    let mut next: Vec<PathBuf> = std::iter::once(root.to_owned()).chain(tops.map(|f| folder.join(f))).collect();
     next.reverse();
     let (mut seen, mut found) = (HashSet::new(), vec![]);
     while let Some(at) = next.pop() {
