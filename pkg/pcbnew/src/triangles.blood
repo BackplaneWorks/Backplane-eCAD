@@ -191,7 +191,7 @@ fn Cutter.take(mut s: Cutter, pts: [pcbnew.geom.P], base: u64, hole: bool = fals
         let p = pts[i]
         let dx = p.x - last.x
         let dy = p.y - last.y
-        if tail == NONE || dx * dx + dy * dy > 2500 {
+        if tail == NONE || dx.abs() > 50 || dy.abs() > 50 || dx * dx + dy * dy > 2500 {
             tail = s.insert(base + i, p, tail)
             last = p
         }
@@ -625,7 +625,12 @@ fn Cutter.clip(mut s: Cutter, from: u64, pass: u64) -> bool {
 
 /// The exact sign of the side `c` is on of the line from `a` to `b`.
 priv fn side(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> i64 {
-    let v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let (ux, uy, vx, vy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y)
+    // On boards over a metre and a half across it may not fit in 64 bits. Then rounding leaves the sign alone.
+    let rough = ux.to_f64() * vy.to_f64() - uy.to_f64() * vx.to_f64()
+    if rough > 4.0e18 { return 1 }
+    if rough < -4.0e18 { return -1 }
+    let v = ux.wrapping_mul(vy).wrapping_sub(uy.wrapping_mul(vx))
     if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
 }
 
@@ -634,6 +639,18 @@ priv fn legal(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, p: pcbnew.ge
     let u = pcbnew.geom.sub(a, p)
     let v = pcbnew.geom.sub(b, p)
     let w = pcbnew.geom.sub(c, p)
+    let far = false
+    for q in [u, v, w] { if q.x.abs() > FITS || q.y.abs() > FITS { far = true } }
+    if far {
+        let sum = 0.0
+        let all = 0.0
+        for (one, p, q) in [(u, v, w), (v, w, u), (w, u, v)] {
+            let long = far_len(one)
+            sum += long * (p.x.to_f64() * q.y.to_f64() - p.y.to_f64() * q.x.to_f64())
+            all += long
+        }
+        return sum <= 1.0e-13 * all * all
+    }
     let parts = [(sq_len(u), v.x * w.y - v.y * w.x), (sq_len(v), w.x * u.y - w.y * u.x), (sq_len(w), u.x * v.y - u.y * v.x)]
     let most = 536870912i64
     for q in [u, v, w] {
@@ -667,9 +684,20 @@ priv fn legal(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P, p: pcbnew.ge
     hi < 0 || (hi == 0 && mid == 0 && lo == 0)
 }
 
+/// Two squares of this many nanometres fit in 64 bits.
+priv const FITS: i64 = 1500000000
+
 priv fn sq_len(a: pcbnew.geom.P) -> i64 { a.x * a.x + a.y * a.y }
 
+priv fn far_len(a: pcbnew.geom.P) -> f64 { a.x.to_f64() * a.x.to_f64() + a.y.to_f64() * a.y.to_f64() }
+
 priv fn sliver(a: pcbnew.geom.P, b: pcbnew.geom.P, c: pcbnew.geom.P) -> i64 {
+    for d in [pcbnew.geom.sub(b, a), pcbnew.geom.sub(c, b), pcbnew.geom.sub(a, c)] {
+        if d.x.abs() <= FITS && d.y.abs() <= FITS { continue }
+        let (p, q, r) = (far_len(pcbnew.geom.sub(b, a)), far_len(pcbnew.geom.sub(c, b)), far_len(pcbnew.geom.sub(a, c)))
+        let least = std.f64.min(p, std.f64.min(q, r))
+        return if least > 0.0 && std.f64.max(p, std.f64.max(q, r)) > 100.0 * least { 1 } else { 0 }
+    }
     let p = sq_len(pcbnew.geom.sub(b, a))
     let q = sq_len(pcbnew.geom.sub(c, b))
     let r = sq_len(pcbnew.geom.sub(a, c))
@@ -1177,4 +1205,17 @@ pub fn cut_fill(g: pcbnew.geom.Geo, x: pcbnew.geom.Span) -> Vec<Mesh> {
         polys.push([move ring])
     }
     cut_set(polys).meshes
+}
+
+test "a board over four metres across is cut into triangles" {
+    let far = 2147000000i64
+    let ring: Vec<pcbnew.geom.P> = [pcbnew.geom.P { x: -far, y: -far }, pcbnew.geom.P { x: far, y: -far }, pcbnew.geom.P { x: far, y: far }, pcbnew.geom.P { x: -far, y: far }]
+    let hole: Vec<pcbnew.geom.P> = [pcbnew.geom.P { x: 0, y: 0 }, pcbnew.geom.P { x: 0, y: 1000 }, pcbnew.geom.P { x: 1000, y: 0 }]
+    let rings: Vec<Vec<pcbnew.geom.P>> = [ring.clone(), hole.clone()]
+    let cut = cut_set([move rings])
+    assert cut.whole
+    let count = 0u64
+    for m in cut.meshes { count += m.corners.len() / 3 }
+    assert count == 7
+    assert side(ring[0], ring[1], ring[2]) == 1 && side(ring[2], ring[1], ring[0]) == -1 && side(ring[0], ring[2], hole[0]) == 0
 }
