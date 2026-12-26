@@ -237,6 +237,26 @@ emit("no_outline_spline.t3001", build_t3001(board_items=[
     make_spline(4*MM, 20*MM, 18*MM, 24*MM, 10*MM, 28*MM, int(0.2*MM), 21),
 ]))
 
+# Case 7: No Edge.Cuts with semicircular copper arc track (apex above endpoints) and offset pad left of anchor
+arc_apex_sig = make_signal(1, "ARC_APEX", [
+    make_arc(20*MM, 10*MM, 10*MM, 10*MM, 15*MM, 10*MM, 5*MM, int(0.4*MM), 0.0, 180.0, 16, sig=1),
+])
+off_pad_fp = make_component(1, "U", 1, "OFFPAD", [
+    make_package(15*MM, 10*MM, "OFFPAD", layer=21, bottom=0, direction=0.0, comp=1),
+    make_pad(5*MM, 10*MM, int(2.0*MM), int(1.0*MM), 0, 2, 16, number=1, sig=1, comp=1),
+])
+emit("no_outline_arc_pad.t3001", build_t3001(signals=[arc_apex_sig], components=[off_pad_fp]))
+
+# Case 8: Edge.Cuts inside a footprint (tests footprint Edge.Cuts in GetBoardEdgesBoundingBox pass)
+edge_fp = make_component(1, "M", 1, "MECH", [
+    make_package(10*MM, 10*MM, "MECH", layer=21, bottom=0, direction=0.0, comp=1),
+    make_line(2*MM, 4*MM, 22*MM, 4*MM, int(0.2*MM), 23, comp=1),
+    make_line(22*MM, 4*MM, 22*MM, 14*MM, int(0.2*MM), 23, comp=1),
+    make_line(22*MM, 14*MM, 2*MM, 14*MM, int(0.2*MM), 23, comp=1),
+    make_line(2*MM, 14*MM, 2*MM, 4*MM, int(0.2*MM), 23, comp=1),
+])
+emit("fp_edge_cuts.t3001", build_t3001(components=[edge_fp]))
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:
     shutil.rmtree(T)
