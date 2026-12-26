@@ -469,7 +469,8 @@ impl KicadBloodPane {
     pub fn may_close(&mut self, asked: &[PathBuf], save: bool, cx: &mut Context<Self>) -> bool {
         let turn = crate::engine::person_turn();
         if save {
-            let saved = self.save_all(cx).and_then(|()| all_saved(&self.unsaved(cx)));
+            // Also a sheet that no hierarchy here names: the person was asked about it and said Save.
+            let saved = self.save_all(cx).and_then(|()| crate::engine::save_apart(asked)).and_then(|()| all_saved(&self.unsaved(cx)));
             if saved.is_err() {
                 self.say(saved);
                 cx.notify();
@@ -507,9 +508,7 @@ impl KicadBloodPane {
         };
         // Only sheets that the hierarchy of an open tab names. One that is merely in the folder, or in a tree
         // that was closed here before, may be another project's.
-        let tabs = self.tabs.schematic_tabs();
-        let ours: Vec<_> = self.hierarchy.trees()
-            .filter(|t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
+        let ours: Vec<_> = self.open_trees()
             .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && names(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
             .collect();
         let refused = ours.iter().find_map(|(root, sheet)| crate::engine::agents::discard_lazy_sheet(root, sheet).err());
@@ -568,13 +567,38 @@ impl KicadBloodPane {
         apart.retain(|f| !self.keeps(f, closing) && !self.other_panes().iter().any(|p| p.read(cx).keeps(f, &[])));
         apart
     }
+    /// The hierarchies that a tab shows a sheet of. Others were closed here before.
+    fn open_trees(&self) -> impl Iterator<Item = &HierarchyTree> {
+        let tabs = self.tabs.schematic_tabs();
+        self.hierarchy.trees().filter(move |t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
+    }
+    /// Saves what agents changed on sheets of the hierarchies open here. Another project's in a folder below is
+    /// left alone: nobody asked for that one, and closing still tells of it.
     pub(super) fn save_apart(&self) -> Result<(), String> {
         let open = self.schematic_files();
         if open.is_empty() {
             return Ok(());
         }
-        let files: Vec<_> = crate::engine::unsaved_apart()?.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect();
-        crate::engine::save_apart(&files)
+        let _turn = crate::engine::person_turn();
+        let apart = crate::engine::unsaved_apart()?;
+        crate::engine::save_apart(&apart.iter().filter(|f| self.open_trees().any(|t| names(t, f))).cloned().collect::<Vec<_>>())?;
+        // An agent may have put a new sheet below one that nobody has open. The files tell of it only now.
+        let mut roots: Vec<_> = self.open_trees().map(|t| t.root_file.clone()).collect();
+        roots.extend(open.iter().filter(|f| !self.open_trees().any(|t| in_tree(t, f))).cloned());
+        // Each round reaches one level deeper at least.
+        for _ in 0..32 {
+            let left: Vec<_> = crate::engine::unsaved_apart()?.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect();
+            if left.is_empty() {
+                return Ok(());
+            }
+            let trees: Vec<_> = roots.iter().filter_map(|r| HierarchyTree::from_root(r).ok()).collect();
+            let files: Vec<_> = left.into_iter().filter(|f| trees.iter().any(|t| names(t, f))).collect();
+            if files.is_empty() {
+                return Ok(());
+            }
+            crate::engine::save_apart(&files)?;
+        }
+        Ok(())
     }
     /// Those among these files, or all. A file that somebody else changed is never written over: only its own
     /// Save asks for that.
