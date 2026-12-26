@@ -26,6 +26,7 @@ pub struct ProNetClass {
 pub struct ProSettings {
     has_rules: bool = false
     omit_meta_filename: bool = false
+    keep_default_priority: bool = false
     has_min_via_annular_width: bool = false
     min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
     min_hole_to_hole: i64 = -1, min_microvia_diameter: i64 = -1, min_microvia_drill: i64 = -1
@@ -267,21 +268,45 @@ fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broke
     if b.rule(Kind.Paste) is .Some(x) { b.paste = x.paste }
     b.pro.has_rules = true
     let def_nc = ProNetClass { name: "Default", full: true }
-    if b.rule(Kind.Clearance) is .Some(x) { b.pro.min_clearance = x.gap; def_nc.clearance = x.gap }
-    if b.rule(Kind.Width) is .Some(x) { b.pro.min_track_width = x.least; def_nc.track_width = x.preferred }
+    let def_touched = false
+    if b.rule(Kind.Clearance) is .Some(x) { b.pro.min_clearance = x.gap; def_nc.clearance = x.gap; def_touched = true }
+    if b.rule(Kind.Width) is .Some(x) { b.pro.min_track_width = x.least; def_nc.track_width = x.preferred; def_touched = true }
     if b.rule(Kind.Vias) is .Some(x) {
         b.pro.min_via_diameter = x.least_width
         b.pro.min_through_hole_diameter = x.least_hole
         def_nc.via_diameter = x.width
         def_nc.via_drill = x.hole
+        def_touched = true
     }
     if b.rule(Kind.HoleToHole) is .Some(x) { b.pro.min_hole_to_hole = x.gap }
     if b.rule(Kind.Outline) is .Some(x) { b.pro.min_copper_edge_clearance = x.gap }
-    b.pro.classes.push(def_nc)
+    if def_touched { b.pro.classes.push(def_nc) }
+    b.apply_altium_classes(classes)
+    if b.pro.classes.is_empty() && b.pro.patterns.is_empty() { b.pro.keep_default_priority = true }
+    // KiCad goes through the kinds in the order Altium numbers them.
+    for kind in [Kind.Clearance, Kind.Width, Kind.Vias] {
+        for x in b.rules.clone() {
+            if x.kind != kind || !x.enabled || !all_scope(x.two) || !x.one.starts_with("InNetClass('") || !x.one.ends_with("')") || x.one.len() < 15 { continue }
+            let name = x.one[12..x.one.len() - 2].clone()
+            let there = false
+            for c in classes { if c.kind == 0 && c.name == name { there = true } }
+            if !there { b.tell(0, "Altium rule '${x.name}' applies to netclass '$name', which this board does not define. Its constraint is not imported.") }
+        }
+    }
+}
+
+fn Board.apply_altium_classes(mut b: Board, classes: [Class]) {
     let seen_nc: Set<str> = Set.new()
     seen_nc.insert("Default")
+    let pat_seen: Set<str> = Set.new()
+    let extra: Vec<ProNetClass> = []
     for c in classes {
-        if c.kind != 0 || c.name.is_empty() || seen_nc.contains(c.name) { continue }
+        if c.kind != 0 || c.name.is_empty() { continue }
+        for m in c.members {
+            let pk = "$m\x00${c.name}"
+            if pat_seen.insert(pk) { b.pro.patterns.push((m.clone(), c.name.clone())) }
+        }
+        if seen_nc.contains(c.name) { continue }
         seen_nc.insert(c.name.clone())
         let nc = ProNetClass { name: c.name.clone(), full: false }
         for x in b.rules.clone() {
@@ -293,17 +318,12 @@ fn Board.read_rules(mut b: Board, mut r: Reader, classes: [Class]) fails { Broke
                 _ => {}
             }
         }
-        b.pro.classes.push(nc)
+        extra.push(nc)
     }
-    // KiCad goes through the kinds in the order Altium numbers them.
-    for kind in [Kind.Clearance, Kind.Width, Kind.Vias] {
-        for x in b.rules.clone() {
-            if x.kind != kind || !x.enabled || !all_scope(x.two) || !x.one.starts_with("InNetClass('") || !x.one.ends_with("')") || x.one.len() < 15 { continue }
-            let name = x.one[12..x.one.len() - 2].clone()
-            let there = false
-            for c in classes { if c.kind == 0 && c.name == name { there = true } }
-            if !there { b.tell(0, "Altium rule '${x.name}' applies to netclass '$name', which this board does not define. Its constraint is not imported.") }
-        }
+    if !extra.is_empty() {
+        if b.pro.classes.is_empty() { b.pro.classes.push(ProNetClass { name: "Default", full: true }) }
+        extra.sort_by() { a, b => a.name.cmp(b.name) }
+        for nc in extra { b.pro.classes.push(nc.clone()) }
     }
 }
 

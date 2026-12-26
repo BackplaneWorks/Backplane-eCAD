@@ -84,6 +84,7 @@ pub fn read_altium(file: Compound, maker: u64, mut pens: Pens, map: Vec<(str, st
         r.whole("Classes6")?
     }
     if b.open(file, maker, 13, true) is .Some(r) { b.read_rules(mut r, classes)?; r.whole("Rules6")? }
+    else { b.apply_altium_classes(classes); if b.pro.classes.is_empty() && b.pro.patterns.is_empty() { b.pro.keep_default_priority = true } }
     if b.open(file, maker, 6, true) is .Some(r) { while r.left() >= 4 { b.add_dimension(read_dimension(mut r)?)? }; r.whole("Dimensions6")? }
     if b.open(file, maker, 11, true) is .Some(r) { while r.left() >= 4 { b.add_polygon(read_polygon(mut r)?)? }; r.whole("Polygons6")? }
     if b.open(file, maker, 0, true) is .Some(r) { let i: u64 = 0; while r.left() >= 4 { b.add_arc(read_arc(mut r)?, i)?; i += 1 }; r.whole("Arcs6")? }

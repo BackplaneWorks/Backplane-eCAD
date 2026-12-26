@@ -202,18 +202,19 @@ const FOOT_WORDS: [(str, str); 7] = [
     ("PRINT_TIME", "CURRENT_TIME_LOCALE"), ("PCB_FILE_NAME_NO_PATH", "FILENAME"),
 ]
 
-fn variable(name: str, words: [(str, str)]) -> str {
+fn variable_collect(name: str, words: [(str, str)], mut vars: Vec<(str, str)>) -> str {
     let up = upper(name)
     for w in words { if w.0 == up { return "$${${w.1}}" } }
+    if !vars.any({ p => p.0 == up }) { vars.push((up.clone(), "")) }
     "$${$up}"
 }
 
-/// A text with Altium's special strings as KiCad's variables.
-fn special(text: str, words: [(str, str)]) -> str {
+/// A text with Altium's special strings as KiCad's variables, recording unknown names into `vars`.
+fn special_collect(text: str, words: [(str, str)], mut vars: Vec<(str, str)>) -> str {
     if text.starts_with(".") {
         let rest = text[1..text.len()].clone()
         if rest.contains("=") { return text.clone() }
-        return variable(rest, words)
+        return variable_collect(rest, words, mut vars)
     }
     if !text.contains("'.") { return text.clone() }
     let out = text.clone()
@@ -224,10 +225,13 @@ fn special(text: str, words: [(str, str)]) -> str {
         let end = i + 1
         while end < out.len() && out.byte(end) != '\'' { end += 1 }
         if end >= out.len() { continue }
-        out = "${out[0..i - 1]}${variable(out[i + 1..end], words)}${out[end + 1..out.len()]}"
+        out = "${out[0..i - 1]}${variable_collect(out[i + 1..end], words, mut vars)}${out[end + 1..out.len()]}"
     }
     out
 }
+
+/// A text with Altium's special strings as KiCad's variables.
+fn special(text: str, words: [(str, str)]) -> str { let ignored: Vec<(str, str)> = []; special_collect(text, words, mut ignored) }
 
 /// A text as it is shown, or nothing when it has a variable that is not known here.
 fn filled(text: str, known: [(str, str)]) -> Option<str> {
@@ -241,8 +245,8 @@ fn Board.layer_name(b: Board, layer: i64) -> str { b.names.lookup(layer) ?? usua
 /// What is needed to know the size of a text.
 pub struct Pens { font: kicad_plot.Font, places: kicad_plot.FontPlaces }
 
-fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known: [(str, str)], boxed: bool) -> Words needs { std.sys.Fs } fails { Broken } {
-    let w = plain_words(special(t.text, names), layer, t.at, t.height, t.pen)
+fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known: [(str, str)], boxed: bool, mut vars: Vec<(str, str)>) -> Words needs { std.sys.Fs } fails { Broken } {
+    let w = plain_words(special_collect(t.text, names, mut vars), layer, t.at, t.height, t.pen)
     let face: u64 = 0
     let outline = t.font == 1 && !t.face.is_empty() && t.face != "KiCad Font"
     if outline {
@@ -301,10 +305,10 @@ fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs }
     // Barcodes stay with KiCad.
     if t.font == 2 && !layers.is_empty() { fail broken("") }
     for k in layers {
-        let .Some(i) = foot else { b.words.push(f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted)?); continue }
+        let .Some(i) = foot else { b.words.push(f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted, mut b.pro.text_variables)?); continue }
         let field = t.designator || t.comment
         let known: [(str, str); 3] = [("REFERENCE", b.foots[i].reference.text.clone()), ("VALUE", b.foots[i].value.text.clone()), ("LAYER", b.layer_name(k))]
-        let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field)?
+        let w = f.words(t, k, FOOT_WORDS, known, t.frame && !t.inverted && !field, mut b.pro.text_variables)?
         w.free = true
         if t.designator { w.hidden = b.foots[i].reference.hidden; b.foots[i].reference = w }
         else if t.comment { w.hidden = b.foots[i].value.hidden; b.foots[i].value = w }

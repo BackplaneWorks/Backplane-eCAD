@@ -280,7 +280,7 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
     let has_ds = ps.has_rules || !ps.via_dimensions.is_empty() || !ps.track_widths.is_empty() || !ps.defaults_nm.is_empty() || ps.zone_min_clearance >= 0
-    if !has_ds && !ps.omit_meta_filename && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
+    if !has_ds && !ps.omit_meta_filename && !ps.keep_default_priority && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
     let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
     if has_ds {
         if root.get_view("board") is .Some(brd) {
@@ -376,7 +376,7 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
             root = obj_set(root, "net_settings", ns2)
         }
     }
-    if ps.omit_meta_filename {
+    if ps.omit_meta_filename || ps.keep_default_priority {
         // A new project whose reader leaves the net settings untouched
         // retains KiCad's initial Default priority until a class is assigned.
         if pro_leaf.is_empty() && ps.classes.is_empty() && ps.patterns.is_empty() {
@@ -387,6 +387,8 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                 }
             }
         }
+    }
+    if ps.omit_meta_filename {
         if root.get_view("board") is .Some(brd) {
             if brd.get_view("design_settings") is .Some(ds) {
                 if ds.get_view("meta") is .Some(meta) {
@@ -402,6 +404,7 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
         let vars: std.json.Value = jobj([])
         if root.get_view("text_variables") is .Some(v) { vars = v.to_owned() }
         for (k, v) in ps.text_variables {
+            if v.is_empty() && vars.get_view(k).is_some() { continue }
             vars = obj_set_sorted(vars, k, std.json.Value.Str { value: v.clone() })
         }
         root = obj_set_sorted(root, "text_variables", vars)
