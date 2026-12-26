@@ -544,7 +544,9 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
                 if upper(ak) == "FILE" && !av.is_empty() {
                     let dst = lt_pwl_out_path(av)
                     if (try std.sys.Fs.stat(av)).ok().is_some() {
-                        let _ = lt_convert_pwl_file(av, dst)
+                        if !lt_convert_pwl_file(av, dst) {
+                            d.warnings.push("Failed to convert PWL data file to ngspice format: $av")
+                        }
                     }
                     file_ref = dst.replace("\\", "/")
                 }

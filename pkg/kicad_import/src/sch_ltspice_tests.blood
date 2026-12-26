@@ -217,3 +217,15 @@ test "LTspice V PWL FILE= converts data file to ngspice and rewrites symbol fiel
         assert conv == "# comment\n0\t0\n100e-9\t0\n200e-9\t1\n1.2e-6\t5\n\n"
     }
 }
+
+test "LTspice V PWL FILE= warns when converted sidecar cannot be written" {
+    provide { std.sys.MemFs() } {
+        let vsym = "Version 4\nSymbolType CELL\nPIN 0 16 NONE 0\nPINATTR PinName +\nPINATTR SpiceOrder 1\nPIN 0 96 NONE 0\nPINATTR PinName -\nPINATTR SpiceOrder 2\nSYMATTR Prefix V\n"
+        std.sys.Fs.write("/voltage.asy", std.bytes.of_str(vsym))?
+        std.sys.Fs.write("/bad.txt", std.bytes.of_str("0 0\n"))?
+        std.sys.Fs.make_dir_all("/bad_ngspice.txt")?
+        let root = "Version 4\nSYMBOL voltage 0 0 R0\nSYMATTR InstName V1\nSYMATTR Value PWL FILE=\"/bad.txt\"\n"
+        let d = read_ltspice(std.bytes.of_str(root), "", "root")?
+        assert d.warnings.any({ w => w == "Failed to convert PWL data file to ngspice format: /bad.txt" })
+    }
+}
