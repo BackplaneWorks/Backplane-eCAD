@@ -323,8 +323,11 @@ fn a_sheet_only_an_agent_has_changed_is_named() {
     assert_eq!(board.plan_update(&root, UpdateOptions::default()).err().as_deref(), Some(named));
     let text = board.text().unwrap();
     assert_eq!(plan_back_annotation(&root, &text, BackOptions::default()).err().as_deref(), Some(named));
+    let mut check = |parity| board.start_check().and_then(|c| c.with_parity(parity)).err();
+    assert_eq!((check(false), check(true).as_deref()), (None, Some(named)));
 
     save_apart(&unsaved_apart().unwrap()).unwrap();
     assert!(gone());
+    assert!(board.start_check().and_then(|c| c.with_parity(true)).is_ok());
     assert_ne!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, before.sheets);
 }

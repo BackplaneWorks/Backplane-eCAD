@@ -13,7 +13,7 @@ struct Port {
     shape: String,
     uuids: Vec<String>,
 }
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Row {
     /// Where the sheet symbol is, and which it is.
     file: PathBuf,
@@ -161,6 +161,19 @@ impl KicadBloodPane {
         }
         Ok(rows)
     }
+    /// Whether the sheet shown has the pins and labels it has on screen. If not, shows what there is now.
+    fn still_as_shown(&mut self) -> Result<(), String> {
+        let rows = self.sync_rows()?;
+        let s = self.sync_pins.as_mut().ok_or("The window was closed")?;
+        let old = &s.rows[s.at];
+        if rows.contains(old) {
+            return Ok(());
+        }
+        let at = rows.iter().position(|r| r.uuid == old.uuid && r.file == old.file).unwrap_or(s.at);
+        s.rows = rows;
+        s.go(at);
+        Err("The sheets were changed meanwhile. Nothing was done yet: this is what there is now".into())
+    }
     pub(super) fn open_sync(&mut self) -> Result<(), String> {
         self.schematic_only()?;
         let rows = self.sync_rows()?;
@@ -206,6 +219,14 @@ impl KicadBloodPane {
             }
             _ if !s.can(action) => return,
             _ => {}
+        }
+        // What was chosen is from when the row was shown. No agent changes the sheets between this look and the writing.
+        let _turn = crate::engine::person_turn();
+        if !matches!(action, Action::Undo(_)) && let Err(why) = self.still_as_shown() {
+            if let Some(s) = self.sync_pins.as_mut() {
+                (s.note, s.bad) = (why, true);
+            }
+            return self.sync();
         }
         if action == Action::PlaceLabels {
             let gone = self.labels_for_pins();

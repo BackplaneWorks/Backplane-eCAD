@@ -616,6 +616,25 @@ pub(super) struct Schematic {
     pub(super) mark: u64,
 }
 
+/// Refuses, by name, when an agent has changed one of these sheets while nobody has it open.
+fn none_apart(files: &[PathBuf]) -> R<()> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let apart = unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+    let apart: Vec<_> = apart.iter().map(|f| real(f)).collect();
+    let mut missed: Vec<_> = files.iter().filter(|f| apart.contains(&real(f))).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    missed.sort();
+    missed.dedup();
+    if missed.is_empty() { Ok(()) } else { Err(format!("Save the schematic first. An agent changed {}", missed.join(", "))) }
+}
+/// The same for all sheets of the schematic beside this board.
+pub(crate) fn sheets_ready(board: &Path) -> R<()> {
+    let _turn = agents::person();
+    let root = board.with_extension("kicad_sch");
+    // One that cannot be read is for the check itself to tell.
+    let tree = HierarchyTree::read(&root, &mut |file| sexpr::parse(&text_of(file)?).map_err(|e| e.to_string()));
+    none_apart(&tree.map_or(vec![root], |t| t.unique_files()))
+}
+
 pub(super) fn schematic(root: &Path) -> R<Schematic> {
     use std::hash::{Hash, Hasher};
     // No agent changes a sheet between the tree, the sheets and the netlist.
@@ -633,13 +652,7 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
         Ok(sheet)
     })?;
     // Of the sheets as they are now: an open one can have another that its file does not have yet.
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    let apart = unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
-    let apart: Vec<_> = apart.iter().map(|f| real(f)).collect();
-    let missed: Vec<_> = tree.unique_files().iter().filter(|f| apart.contains(&real(f))).map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-    if !missed.is_empty() {
-        return Err(format!("Save the schematic first. An agent changed {}", missed.join(", ")));
-    }
+    none_apart(&tree.unique_files())?;
     fs::read(root.with_extension("kicad_pro")).ok().hash(&mut mark);
     let mark = mark.finish();
     let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();

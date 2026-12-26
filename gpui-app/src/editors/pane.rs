@@ -2976,7 +2976,7 @@ impl KicadBloodPane {
                 None => self.message = Some(e.into()),
             };
         }
-        let taken = self.take_in_sheets();
+        let taken = if mode == EditorMode::Schematic { self.take_in_sheets() } else { Ok(()) };
         let started = self
             .sheets
             .get_mut(&mode)
@@ -3612,7 +3612,8 @@ impl KicadBloodPane {
             };
             return request.reply_ok(json!({"status": 7, "error": why}));
         }
-        if let Err(why) = self.take_in_sheets() {
+        // The check of a board alone reads no sheets.
+        if (mode == EditorMode::Schematic || parity) && let Err(why) = self.take_in_sheets() {
             return request.reply_ok(json!({"status": 7, "error": why}));
         }
         let Some(sheet) = self.sheets.get_mut(&mode) else {
@@ -3624,7 +3625,7 @@ impl KicadBloodPane {
         let initial = if mode == EditorMode::Pcb && refill_zones {
             sheet.doc.start_fill().map(Err)
         } else {
-            sheet.doc.start_check().map(|c| Ok(c.with_parity(parity)))
+            sheet.doc.start_check().and_then(|c| c.with_parity(parity)).map(Ok)
         };
         let initial = match initial {
             Ok(work) => work,
@@ -3723,7 +3724,7 @@ impl KicadBloodPane {
                                 .ok_or("The board was closed during the check")?
                                 .doc
                                 .start_check()
-                                .map(|c| c.with_parity(parity))
+                                .and_then(|c| c.with_parity(parity))
                         });
                         cx.notify();
                     });

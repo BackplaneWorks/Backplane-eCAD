@@ -172,6 +172,7 @@ pub(crate) mod loose_ends;
 pub(crate) mod back_nets;
 pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation};
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
+pub(crate) use update_pcb::sheets_ready;
 pub use board_edits::length;
 pub use routing::Sizes;
 pub use fill::{Fill, Filled, STALE as FILL_STALE};

@@ -958,9 +958,14 @@ impl Document {
 }
 
 impl Check {
-    pub fn with_parity(mut self, parity: bool) -> Self {
+    /// Compared with the schematic too. That is read as it is open or on disk, so it is refused while an agent has
+    /// changed a sheet that nobody has open.
+    pub fn with_parity(mut self, parity: bool) -> Result<Self, String> {
+        if parity {
+            super::blood::sheets_ready(&self.path)?;
+        }
         self.parity = parity;
-        self
+        Ok(self)
     }
     pub fn run(self) -> Result<Report, String> {
         self.run_until(&Stop::default())
