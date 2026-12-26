@@ -1693,7 +1693,7 @@ impl KicadBloodPane {
                 for one in loaded {
                     match one {
                         Ok((mode, Loaded::Library(doc))) => {
-                            if this.open_libraries().map(|l| l.read(cx)).any(|l| l.dirty() && is_file(&l.doc.path, &doc.path)) {
+                            if this.open_libraries().map(|l| l.read(cx)).any(|l| (l.dirty() || l.busy()) && is_file(&l.doc.path, &doc.path)) {
                                 errors.push(format!("{} was changed here meanwhile, so it was not read again", doc.path.display()));
                                 continue;
                             }
@@ -5450,7 +5450,11 @@ impl KicadBloodPane {
         } else if mode == EditorMode::Project {
             middle = middle.child(self.project.clone());
         } else if let Some(library) = self.libraries.get(&mode) {
-            middle = middle.child(library.clone());
+            // The library's own bar is at the top, so the question goes above it.
+            middle = match self.conflict_bar(cx) {
+                Some(bar) => middle.child(div().size_full().flex().flex_col().child(div().flex_none().w_full().child(bar)).child(div().flex_1().min_h_0().w_full().child(library.clone()))),
+                None => middle.child(library.clone()),
+            };
         } else if let Some(sheet) = self.sheets.get(&mode) {
             middle = middle
                 .cursor(CursorStyle::Crosshair)
@@ -5505,7 +5509,7 @@ impl KicadBloodPane {
             tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
         });
         middle = middle.children(self.angle_field(cx));
-        let mut top = div().absolute().top_0().left_0().right_0().children(self.conflict_bar(cx)).children(options);
+        let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options);
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
             top = top.child(div().occlude().child(ui::render_review_banner(&self.ui.review_banner, mils, theme, &cb)));
         }

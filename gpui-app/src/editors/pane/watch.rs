@@ -68,6 +68,10 @@ impl Outside {
     }
 }
 
+fn library_mode(editor: &LibraryEditor) -> EditorMode {
+    if editor.doc.symbols { EditorMode::Symbol } else { EditorMode::Footprint }
+}
+
 impl Sheet {
     /// Shows `read`, the same file read again, where this was. Gives what was here before.
     pub(super) fn take_over(&mut self, read: Read) -> Sheet {
@@ -127,6 +131,20 @@ impl KicadBloodPane {
             }
             kept.insert(path, file);
         }
+        let mut libraries = vec![];
+        for library in self.open_libraries() {
+            let editor = library.read(cx);
+            let Some(stamp) = editor.doc.outside() else { continue };
+            let path = editor.doc.path.clone();
+            let mut file = had.remove(&path).unwrap_or_else(|| Outside::new(stamp));
+            match file.next(stamp, now, || editor.dirty(), || held || editor.busy()) {
+                Next::Nothing => {}
+                Next::Wait => soon = true,
+                Next::Read => libraries.push((library.clone(), stamp)),
+                Next::Ask => ask.push((library_mode(editor), path.clone())),
+            }
+            kept.insert(path, file);
+        }
         self.outside = kept;
         for (mode, path) in &ask {
             if let Some(frame) = self.frame_of(*mode, cx) {
@@ -135,6 +153,9 @@ impl KicadBloodPane {
         }
         for (path, stamp) in read {
             self.read_again(path, stamp, false, None, cx);
+        }
+        for (library, stamp) in libraries {
+            self.read_library(library, stamp, false, None, cx);
         }
         // Saving, or another pane, may have settled one.
         if !ask.is_empty() || asked != self.outside.values().filter(|o| o.state == State::Conflict).count() {
@@ -169,6 +190,65 @@ impl KicadBloodPane {
         .detach();
     }
 
+    fn unreadable(&mut self, path: &Path, why: String, cx: &mut Context<Self>) -> (u8, String) {
+        if let Some(file) = self.outside.get_mut(path) { file.state = State::Broken }
+        self.message = Some(format!("{} was changed by another program and cannot be read: {why}", path.display()));
+        cx.notify();
+        (9, why)
+    }
+
+    /// The same for a symbol library or a footprint, of which every pane has its own copy.
+    fn read_library(&mut self, library: Entity<LibraryEditor>, stamp: Stamp, lose: bool, asked: Option<IpcEnvelope>, cx: &mut Context<Self>) {
+        let doc = &library.read(cx).doc;
+        // With changes here the file is wanted also when it is as it was.
+        let (path, held) = (doc.path.clone(), (!lose).then(|| doc.held()));
+        let file = path.clone();
+        let task = cx.background_executor().spawn(async move { LibDoc::reread(&file, held) });
+        cx.spawn(async move |this, cx| {
+            let read = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Closed, or saved under another name.
+                if !this.open_libraries().any(|l| *l == library && l.read(cx).doc.path == path) {
+                    this.outside.remove(&path);
+                    asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
+                    return;
+                }
+                let mode = library_mode(library.read(cx));
+                let result = this.library_back(&library, &path, stamp, lose, read, cx);
+                if let Some(asked) = asked { this.answer_reload(asked, mode, result, cx) }
+            });
+        })
+        .detach();
+    }
+
+    fn library_back(&mut self, library: &Entity<LibraryEditor>, path: &Path, stamp: Stamp, lose: bool, read: Result<Option<LibDoc>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
+        let editor = library.read(cx);
+        let (mode, dirty) = (library_mode(editor), !lose && editor.dirty());
+        let busy = !lose && (self.overlaid() || editor.busy());
+        let fresh = match read {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => {
+                library.update(cx, |l, _| if l.doc.outside() == Some(stamp) { l.doc.know(stamp) });
+                self.outside.remove(path);
+                return Ok(UNCHANGED);
+            }
+            Err(e) => return Err(self.unreadable(path, e, cx)),
+        };
+        // The person went on meanwhile. The next look decides anew.
+        self.outside.remove(path);
+        if dirty || busy {
+            return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
+        }
+        library.update(cx, |l, cx| l.take(fresh, cx));
+        self.message = None;
+        self.title(cx);
+        cx.notify();
+        if let Some(frame) = self.frame_of(mode, cx) {
+            self.events.file(&frame, false, &path.display().to_string());
+        }
+        Ok(RELOADED)
+    }
+
     /// What came of it, as KiCad's `ReloadResult`, or the status and why not.
     fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
         let held = self.overlaid() || !self.transactions.is_empty();
@@ -180,12 +260,7 @@ impl KicadBloodPane {
                 self.outside.remove(&path);
                 return Ok(UNCHANGED);
             }
-            Err(e) => {
-                if let Some(file) = self.outside.get_mut(&path) { file.state = State::Broken }
-                self.message = Some(format!("{} was changed by another program and cannot be read: {e}", path.display()));
-                cx.notify();
-                return Err((9, e));
-            }
+            Err(e) => return Err(self.unreadable(&path, e, cx)),
         };
         // The person or an agent went on meanwhile. The next look decides anew.
         let dirty = !lose && sheet.doc.dirty();
@@ -215,25 +290,31 @@ impl KicadBloodPane {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let refuse = |status: u8, why: &str| json!({"status": status, "error": why});
         let path = params["path"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
-        let shows = |pane: &Self| match &path {
-            Some(path) => pane.sheets.values().chain(pane.parked_schematics.values()).any(|s| is_file(s.doc.path(), path)),
-            None => false,
-        };
         let mode = match params["kind"].as_u64() {
             Some(1) => Some(EditorMode::Pcb),
             Some(2) => Some(EditorMode::Schematic),
+            Some(3) => Some(EditorMode::Symbol),
+            Some(4) => Some(EditorMode::Footprint),
             _ => None,
         };
-        let found = if path.is_some() {
-            if shows(self) { Some(None) } else { self.other_panes().into_iter().find(|p| shows(p.read(cx))).map(Some) }
-        } else {
-            mode.and_then(|mode| self.pane_with(mode, cx))
+        let shows = |pane: &Self| match (&path, mode) {
+            (Some(path), _) => {
+                pane.sheets.values().chain(pane.parked_schematics.values()).any(|s| is_file(s.doc.path(), path))
+                    || pane.open_libraries().any(|l| is_file(&l.read(cx).doc.path, path))
+            }
+            (None, Some(mode)) => pane.libraries.contains_key(&mode),
+            _ => false,
+        };
+        let found = match mode {
+            Some(mode @ (EditorMode::Pcb | EditorMode::Schematic)) if path.is_none() => self.pane_with(mode, cx),
+            _ if shows(self) => Some(None),
+            _ => self.other_panes().into_iter().find(|p| shows(p.read(cx))).map(Some),
         };
         match found {
             Some(None) => self.reload_for(request, path, mode, cx),
             Some(Some(peer)) => window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.reload_for(request, path, mode, cx))),
             None => {
-                // The library editors and the 3D view are there, but cannot do it.
+                // The 3D view is there, but cannot do it.
                 let other = |pane: &mut Self, cx: &App| pane.frames(cx).iter().any(|f| match &path {
                     Some(path) => is_file(Path::new(&f.document), path),
                     None => Some(u64::from(f.kind)) == params["kind"].as_u64(),
@@ -261,14 +342,22 @@ impl KicadBloodPane {
             (Some(path), _) => is_file(s.doc.path(), path),
             (None, shown) => shown.as_deref() == Some(s.doc.path()),
         });
-        let Some((mode, sheet)) = found else {
-            return request.reply_ok(json!({"status": 3, "error": NO_FRAME}));
+        let (mode, path, dirty, outside, library) = if let Some((mode, sheet)) = found {
+            (mode, sheet.doc.path().to_owned(), sheet.doc.dirty(), sheet.doc.outside(), None)
+        } else {
+            let library = match &path {
+                Some(path) => self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, path)),
+                None => mode.and_then(|m| self.libraries.get(&m)),
+            };
+            let Some(library) = library.cloned() else {
+                return request.reply_ok(json!({"status": 3, "error": NO_FRAME}));
+            };
+            let editor = library.read(cx);
+            (library_mode(editor), editor.doc.path.clone(), editor.dirty(), editor.doc.outside(), Some(library))
         };
         if held {
             return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
         }
-        let path = sheet.doc.path().to_owned();
-        let (dirty, outside) = (sheet.doc.dirty(), sheet.doc.outside());
         let result = if how == "keep" {
             // Changed again since it was asked about: that is still to be answered.
             Ok(if self.keep_yours(&path, cx) { UNCHANGED } else { CONFLICT })
@@ -278,18 +367,28 @@ impl KicadBloodPane {
             Ok(UNCHANGED)
         } else if let Some(stamp) = Stamp::of(&path) {
             self.outside.insert(path.clone(), Outside { stamp, since: Instant::now(), state: State::Reading });
-            return self.read_again(path, stamp, dirty, Some(request), cx);
+            return match library {
+                Some(library) => self.read_library(library, stamp, dirty, Some(request), cx),
+                None => self.read_again(path, stamp, dirty, Some(request), cx),
+            };
         } else {
             Err((9, format!("{} cannot be read", path.display())))
         };
         self.answer_reload(request, mode, result, cx);
     }
 
+    fn library_at(&self, path: &Path, cx: &App) -> Option<Entity<LibraryEditor>> {
+        self.open_libraries().find(|l| l.read(cx).doc.path == path).cloned()
+    }
+
     /// Lets the next save replace the file that the person or the host was asked about. False when
     /// that has been changed again meanwhile, which is asked about next.
     fn keep_yours(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let Some(stamp) = self.outside.get(path).filter(|o| o.state == State::Conflict).map(|o| o.stamp) else { return true };
-        let kept = self.watched().find(|(_, s)| s.doc.path() == path).is_some_and(|(_, s)| s.doc.keep_over(stamp));
+        let kept = match self.library_at(path, cx) {
+            Some(library) => library.update(cx, |l, _| l.doc.keep_over(stamp)),
+            None => self.watched().find(|(_, s)| s.doc.path() == path).is_some_and(|(_, s)| s.doc.keep_over(stamp)),
+        };
         self.outside.remove(path);
         self.title(cx);
         cx.notify();
@@ -338,7 +437,10 @@ impl KicadBloodPane {
     /// The question about the file on screen, if there is one.
     pub(super) fn conflict_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
-        let path = self.sheets.get(&self.mode())?.doc.path().to_owned();
+        let path = match self.sheets.get(&self.mode()) {
+            Some(sheet) => sheet.doc.path().to_owned(),
+            None => self.libraries.get(&self.mode())?.read(cx).doc.path.clone(),
+        };
         let stamp = self.outside.get(&path).filter(|o| o.state == State::Conflict)?.stamp;
         let button = |id: &'static str, label: &'static str, color| {
             div().id(id).flex_none().px_2().py(px(2.)).border_1().border_color(theme.line()).text_color(color).cursor_pointer().hover(move |d| d.bg(theme.hover())).child(label)
@@ -350,7 +452,10 @@ impl KicadBloodPane {
                 .child(div().flex_1().min_w(px(180.)).child("This file changed on disk."))
                 .child(button("file-reload", "Reload (lose your edits)", theme.danger()).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(file) = this.outside.get_mut(&reload) { file.state = State::Reading }
-                    this.read_again(reload.clone(), stamp, true, None, cx);
+                    match this.library_at(&reload, cx) {
+                        Some(library) => this.read_library(library, stamp, true, None, cx),
+                        None => this.read_again(reload.clone(), stamp, true, None, cx),
+                    }
                     cx.notify();
                 })))
                 .child(button("file-keep", "Keep yours", theme.text()).on_click(cx.listener(move |this, _, _, cx| {

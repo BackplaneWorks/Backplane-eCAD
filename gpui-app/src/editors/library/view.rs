@@ -222,50 +222,30 @@ impl LibraryEditor {
         self.show_part(cell, unit, cx);
     }
 
-    /// True when this library view has no unsaved edits, pending field text, active drag,
-    /// in-progress drawing, or open modal form, so it can safely reload from disk after a peer save.
-    fn can_reload_silently(&self) -> bool {
-        !self.dirty()
-            && self.pad.is_none()
-            && self.drag.is_none()
-            && self.points.is_empty()
-            && self.editing.is_none()
-            && self.array.is_none()
-            && self.outset.is_none()
-            && self.import.is_none()
+    /// Pending field text, an active drag, a drawing in progress or an open form holds on to what is in the file.
+    pub(crate) fn busy(&self) -> bool {
+        self.pad.is_some()
+            || self.drag.is_some()
+            || !self.points.is_empty()
+            || self.editing.is_some()
+            || self.array.is_some()
+            || self.outset.is_some()
+            || self.import.is_some()
     }
 
     /// Syncs this library view after another split pane saved the same file.
     /// Clean idle views reload from disk while preserving the active part, unit, and camera;
-    /// views with unsaved or in-progress edits keep their state untouched and show a notice.
+    /// others keep their state untouched, and `KicadBloodPane::watch_files` asks or waits.
     pub(crate) fn reload_from_peer_save(&mut self, cx: &mut Context<Self>) {
         if !self.doc.written_elsewhere() {
             return;
         }
-        if !self.can_reload_silently() {
-            self.message = Some("Saved in another pane; save or discard your edits here first".into());
-            cx.notify();
+        if self.dirty() || self.busy() {
             return;
         }
-        let prev_part = self.split_part();
         match LibDoc::open(&self.doc.path) {
             Ok(fresh) => {
-                self.doc = fresh;
-                self.conflict = None;
-                self.menu = None;
-                // LibDoc::open starts at state 0, so reset the pin/pad table cache and Shift-click
-                // anchor unconditionally so stale row indices, counts, and duplicates are never reused.
-                self.table = Default::default();
-                let (cell, unit, kept) = resolve_reloaded_part(&self.doc, prev_part);
-                self.current = cell;
-                self.unit = unit;
-                // Child indices shift when the peer adds or deletes drawings, so clear selection
-                // unconditionally to avoid silently retargeting a different item.
-                self.selected.clear();
-                self.refresh(cx);
-                if !kept {
-                    self.view.fit(self.scene.bounds());
-                }
+                self.take(fresh, cx);
                 self.message = Some("Updated from another pane".into());
                 cx.notify();
             }
@@ -273,6 +253,30 @@ impl LibraryEditor {
                 self.message = Some(format!("Reload failed: {e}"));
                 cx.notify();
             }
+        }
+    }
+
+    /// Shows `fresh`, the same file read again, with the part, unit and camera of before. What was unsaved
+    /// or in progress is lost.
+    pub(crate) fn take(&mut self, fresh: LibDoc, cx: &mut Context<Self>) {
+        let prev_part = self.split_part();
+        // Child indices shift when drawings were added or deleted, so only UUIDs find an item again.
+        let chosen = self.cell().map(|c| uuids(c, &self.selected)).unwrap_or_default();
+        self.cancel();
+        self.pad = None;
+        self.doc = fresh;
+        self.conflict = None;
+        self.message = None;
+        // LibDoc::open starts at state 0, so reset the pin/pad table cache and Shift-click
+        // anchor unconditionally so stale row indices, counts, and duplicates are never reused.
+        self.table = Default::default();
+        let (cell, unit, kept) = resolve_reloaded_part(&self.doc, prev_part);
+        self.current = cell;
+        self.unit = unit;
+        self.selected = self.cell().filter(|_| kept).map(|c| with_uuids(c, &chosen)).unwrap_or_default();
+        self.refresh(cx);
+        if !kept {
+            self.view.fit(self.scene.bounds());
         }
     }
 
@@ -2233,6 +2237,15 @@ impl Render for LibraryEditor {
     }
 }
 
+/// Of the items with one, as footprints have.
+fn uuids(cell: &Sexpr, ids: &BTreeSet<u64>) -> Vec<String> {
+    ids.iter().filter_map(|id| Some(node(cell, *id)?.get("uuid")?.arg(0))).collect()
+}
+fn with_uuids(cell: &Sexpr, uuids: &[String]) -> BTreeSet<u64> {
+    let ids = 0..cell.items().len() as u64;
+    ids.filter(|id| node(cell, *id).and_then(|n| n.get("uuid")).is_some_and(|u| uuids.contains(&u.arg(0)))).collect()
+}
+
 fn resolve_reloaded_part(doc: &LibDoc, prev: Option<(String, Unit)>) -> (usize, Unit, bool) {
     if let Some((name, mut unit)) = prev
         && let Some((cell, _)) = doc.parts().into_iter().find(|(_, n)| *n == name)
@@ -2338,5 +2351,51 @@ mod peer_sync_tests {
         let mut conflict_b = None;
         assert!(pane_b.save(&mut conflict_b).is_err());
         assert!(conflict_b.is_some());
+    }
+
+    #[test]
+    fn keeping_yours_leaves_a_library_unsaved_until_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.kicad_mod");
+        let text = |pads: &str| format!("(footprint \"a\" (layer \"F.Cu\") {pads})");
+        let write = |pads: &str| std::fs::write(&path, text(pads)).unwrap();
+        write("");
+        let mut doc = LibDoc::open(&path).unwrap();
+        assert!(doc.outside().is_none());
+        // Nothing changed here, only a draft perhaps, and somebody else writes the file.
+        write("(descr \"b\")");
+        let seen = doc.outside().unwrap();
+        write("(descr \"longer\")");
+        assert!(!doc.keep_over(seen) && !doc.dirty());
+        let seen = doc.outside().unwrap();
+        assert!(doc.keep_over(seen) && doc.outside().is_none() && doc.dirty());
+        // The next change on disk needs its own answer.
+        write("");
+        let mut warned = None;
+        assert!(doc.save(&mut warned).is_err() && warned.is_some());
+        write("(descr \"third\")");
+        assert!(doc.save(&mut warned).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text("(descr \"third\")"));
+        let seen = doc.outside().unwrap();
+        assert!(doc.keep_over(seen));
+        doc.save(&mut None).unwrap();
+        assert!(!doc.dirty() && doc.outside().is_none());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("third"));
+        // Written again as it was.
+        let same = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, same).unwrap();
+        assert!(LibDoc::reread(&path, Some(doc.held())).unwrap().is_none());
+        assert!(LibDoc::reread(&path, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_pad_is_found_again_by_its_uuid() {
+        let pad = |n: u8| format!("(pad \"{n}\" smd rect (at {n} 0) (size 1 1) (layers \"F.Cu\") (uuid \"u{n}\"))");
+        let cell = |pads: &[u8]| sexpr::parse(&format!("(footprint \"a\" (layer \"F.Cu\") {})", pads.iter().map(|n| pad(*n)).collect::<String>())).unwrap();
+        let (old, new) = (cell(&[1, 2, 3]), cell(&[4, 3, 1]));
+        let id = |c: &Sexpr, n: &str| c.items().iter().position(|i| i.key() == "pad" && i.arg(0) == n).unwrap() as u64;
+        let chosen = uuids(&old, &[id(&old, "2"), id(&old, "3")].into());
+        assert_eq!(with_uuids(&new, &chosen), [id(&new, "3")].into());
     }
 }

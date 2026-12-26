@@ -158,7 +158,7 @@ impl KicadBloodPane {
         let Ok(mode @ (EditorMode::Symbol | EditorMode::Footprint)) = editor_for(path) else { return false };
         let Some(found) = self.open_libraries().find(|l| is_file(&l.read(cx).doc.path, path)).cloned() else { return false };
         let l = found.read(cx);
-        if !l.dirty() && l.doc.written_elsewhere() {
+        if !l.dirty() && !l.busy() && l.doc.written_elsewhere() {
             return false;
         }
         self.put_library(mode, found);

@@ -37,7 +37,7 @@ impl KicadBloodPane {
 
     /// The editor of that kind as the hosts know it.
     pub(super) fn frame_of(&mut self, mode: EditorMode, cx: &App) -> Option<Frame> {
-        let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return None };
+        let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, EditorMode::Symbol => 3, EditorMode::Footprint => 4, _ => return None };
         self.frames(cx).into_iter().find(|f| f.kind == kind)
     }
 

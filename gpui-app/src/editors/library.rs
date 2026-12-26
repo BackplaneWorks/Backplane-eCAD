@@ -5,7 +5,7 @@ use super::{corners::{Figure, Oval}, tools::Mirror};
 use super::sexpr::{self, Sexpr, atom, list, num, quote};
 use crate::{
     canvas::{self, Item, Rect, Shape, XY},
-    engine::dimensions,
+    engine::{Stamp, dimensions},
     ui::icons::Icon,
 };
 use std::{
@@ -405,7 +405,12 @@ pub struct LibDoc {
     saved: u64,
     next: u64,
     on_disk: u64,
+    /// The file when it held that. `None` when it has not been looked at.
+    stamp: Option<Stamp>,
 }
+
+/// Never a `state`: what is here was never saved.
+const NEVER: u64 = u64::MAX;
 
 fn digest(bytes: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
@@ -442,12 +447,15 @@ impl LibDoc {
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.persist_noclobber(&path).map_err(|e| format!("Cannot create {}: {}", path.display(), e.error))?;
-        Ok(doc)
+        let stamp = Stamp::of(&path);
+        Ok(Self { stamp, ..doc })
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
+        // From before it was read, so that a change meanwhile is noticed.
+        let stamp = Stamp::of(path);
         let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-        Self::from_text(path, &text)
+        Ok(Self { stamp, ..Self::from_text(path, &text)? })
     }
 
     pub fn from_text(path: &Path, text: &str) -> Result<Self, String> {
@@ -474,6 +482,7 @@ impl LibDoc {
             saved: 0,
             next: 0,
             on_disk: digest(text.as_bytes()),
+            stamp: None,
         })
     }
 
@@ -647,6 +656,37 @@ impl LibDoc {
         std::fs::read(&self.path).is_ok_and(|now| digest(&now) != self.on_disk)
     }
 
+    /// The file as someone else left it since it was read or written here, by its size and time.
+    pub(crate) fn outside(&self) -> Option<Stamp> {
+        Stamp::of(&self.path).filter(|&now| Some(now) != self.stamp)
+    }
+    /// What the file held when it was read or written here, to compare on another thread.
+    pub(crate) fn held(&self) -> u64 {
+        self.on_disk
+    }
+    /// The file read again, or `None` when it still holds `held`.
+    pub(crate) fn reread(path: &Path, held: Option<u64>) -> Result<Option<Self>, String> {
+        let doc = Self::open(path)?;
+        Ok((Some(doc.on_disk) != held).then_some(doc))
+    }
+    /// `seen` was written by someone else, but holds the same as before.
+    pub(crate) fn know(&mut self, seen: Stamp) {
+        self.stamp = Some(seen);
+    }
+    /// The next save may replace `seen`, which someone else wrote, and until then this is unsaved, also
+    /// when every change here is undone. False when the file has been changed again.
+    pub(crate) fn keep_over(&mut self, seen: Stamp) -> bool {
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        let Ok(now) = std::fs::read(&self.path) else { return false };
+        if self.outside() != Some(seen) {
+            return false;
+        }
+        (self.on_disk, self.stamp, self.saved) = (digest(&now), Some(seen), NEVER);
+        true
+    }
+
     /// Refuses when someone else changed the file since it was opened, and leaves in `seen` what the file
     /// then held. Given that again it overwrites the file, but only while it still holds the same.
     /// With nothing changed the file is left as it is, so its layout is not rewritten for no reason.
@@ -668,6 +708,7 @@ impl LibDoc {
         let text = self.text();
         crate::engine::persist(path, text.as_bytes()).map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
         self.path = path.into();
+        self.stamp = Stamp::of(path);
         self.on_disk = digest(text.as_bytes());
         self.saved = self.state;
         Ok(())
