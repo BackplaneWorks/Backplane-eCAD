@@ -418,9 +418,19 @@ fn cutouts(board: pcbnew.board.Board, k: u64, own: [u64]) -> Option<PolySet> {
     if whole.polys.len() > 1 { return .Some(whole) }
     for i in board.fps[k].first..board.fps[k].first + board.fps[k].count {
         if board.items[i].kind != .Pad { continue }
-        let (at, bb) = (board.items[i].at, board.items[i].bb)
-        let spots: [P; 5] = [spot_of(at), P { x: bb.x0, y: bb.y0 }, P { x: bb.x1, y: bb.y0 }, P { x: bb.x0, y: bb.y1 }, P { x: bb.x1, y: bb.y1 }]
-        if !spots.any({ p => whole.inside(p) }) { return .Some(whole) }
+        // One layer stands for all that share a shape.
+        for q in board.items[i].shapes {
+            for l in 0..64u64 {
+                if (q.mask & pcbnew.board.bit(l)) == 0 { continue }
+                let rings = pcbnew.teardrops.pad_outline(board, i, l)
+                if rings.is_empty() {
+                    let bb = board.items[i].bb
+                    rings.push([pcbnew.geom.pt(bb.x0, bb.y0), pcbnew.geom.pt(bb.x1, bb.y0), pcbnew.geom.pt(bb.x1, bb.y1), pcbnew.geom.pt(bb.x0, bb.y1)])
+                }
+                if whole.with(.Intersect, nested(rings)).polys.is_empty() { return .Some(whole) }
+                break
+            }
+        }
     }
     .None
 }
