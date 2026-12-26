@@ -151,12 +151,226 @@ pub fn solve_track_width(
     })
 }
 
-// ---- 2. Transmission Line (Microstrip & Stripline)
+// ---- 2. Transmission Line (Microstrip, Stripline, CPW, CPWG, Coax & Twisted Pair)
+
+const ZF0_OHM: f64 = 376.730_313_412; // free-space wave impedance mu_0 * c_0
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TranslineKind {
     Microstrip,
     Stripline,
+    Cpw,
+    Cpwg,
+    Coax,
+    TwistedPair,
+}
+
+impl TranslineKind {
+    const ALL: [Self; 6] = [
+        Self::Microstrip,
+        Self::Stripline,
+        Self::Cpw,
+        Self::Cpwg,
+        Self::Coax,
+        Self::TwistedPair,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Microstrip => "Microstrip",
+            Self::Stripline => "Stripline",
+            Self::Cpw => "CPW",
+            Self::Cpwg => "CPWG",
+            Self::Coax => "Coax",
+            Self::TwistedPair => "Twisted Pair",
+        }
+    }
+}
+
+/// Complete elliptic integral of the first kind K(k) via arithmetic-geometric mean.
+fn elliptic_k(k: f64) -> f64 {
+    let mut a = 1.0_f64;
+    let mut b = (1.0 - k * k).max(0.0).sqrt();
+    if b == 0.0 {
+        return f64::INFINITY;
+    }
+    for _ in 0..32 {
+        let next_a = 0.5 * (a + b);
+        let next_b = (a * b).sqrt();
+        if (next_a - next_b).abs() <= 1e-15 * next_a {
+            a = next_a;
+            break;
+        }
+        a = next_a;
+        b = next_b;
+    }
+    PI / (2.0 * a)
+}
+
+/// Coplanar waveguide (air-backed `CPW` or ground-backed `CPWG`) characteristic impedance and
+/// effective permittivity, matching KiCad's `common/transline_calculations/coplanar.cpp`
+/// (Ghione & Naldi 1983/1984 conformal mapping + Gupta finite-thickness correction).
+pub fn coplanar_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    back_metal: bool,
+) -> Option<(f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || height_mm <= 0.0 || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let k1 = width_mm / (width_mm + 2.0 * gap_mm);
+    let q1 = elliptic_k(k1) / elliptic_k((1.0 - k1 * k1).sqrt());
+
+    let mut q3 = 0.0;
+    let mut er0;
+    let mut zl_factor;
+    if back_metal {
+        let k3 = (0.25 * PI * width_mm / height_mm).tanh()
+            / (0.25 * PI * (width_mm + 2.0 * gap_mm) / height_mm).tanh();
+        q3 = elliptic_k(k3) / elliptic_k((1.0 - k3 * k3).sqrt());
+        let qz = 1.0 / (q1 + q3);
+        er0 = 1.0 + q3 * qz * (er - 1.0);
+        zl_factor = (ZF0_OHM / 2.0) * qz;
+    } else {
+        let arg_den = 0.25 * PI * (width_mm + 2.0 * gap_mm) / height_mm;
+        let k2 = if arg_den > 300.0 {
+            (-0.5 * PI * gap_mm / height_mm).exp()
+        } else {
+            (0.25 * PI * width_mm / height_mm).sinh() / arg_den.sinh()
+        };
+        let q2 = elliptic_k(k2) / elliptic_k((1.0 - k2 * k2).sqrt());
+        er0 = 1.0 + 0.5 * (er - 1.0) * q2 / q1;
+        zl_factor = ZF0_OHM / 4.0 / q1;
+    }
+
+    if thickness_mm > 0.0 {
+        let d = (thickness_mm * 1.25 / PI) * (1.0 + (4.0 * PI * width_mm / thickness_mm).ln());
+        let se = gap_mm - d;
+        let we = width_mm + d;
+        if se <= 0.0 || we <= 0.0 {
+            return None;
+        }
+        let ke = we / (we + 2.0 * se);
+        let qe = elliptic_k(ke) / elliptic_k((1.0 - ke * ke).sqrt());
+        if back_metal {
+            let qz = 1.0 / (qe + q3);
+            er0 = 1.0 + q3 * qz * (er - 1.0);
+            zl_factor = (ZF0_OHM / 2.0) * qz;
+        } else {
+            zl_factor = ZF0_OHM / 4.0 / qe;
+        }
+        er0 -= (0.7 * (er0 - 1.0) * thickness_mm / gap_mm) / (q1 + 0.7 * thickness_mm / gap_mm);
+    }
+
+    if er0 <= 0.0 {
+        return None;
+    }
+    let z0 = zl_factor / er0.sqrt();
+    (z0.is_finite() && er0.is_finite()).then_some((z0, er0))
+}
+
+pub fn solve_coplanar_width(
+    target_z0: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    back_metal: bool,
+) -> Option<f64> {
+    if target_z0 <= 1.0 || gap_mm <= 0.0 || height_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let eval = |w: f64| coplanar_z0(w, gap_mm, height_mm, thickness_mm, er, back_metal).map(|(z, _)| z);
+    let mut lo = 0.005;
+    let mut hi = (height_mm + gap_mm) * 50.0;
+    let z_lo = eval(lo)?;
+    let z_hi = eval(hi).unwrap_or(0.0);
+    if target_z0 > z_lo || target_z0 < z_hi {
+        return None;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        match eval(mid) {
+            Some(z) if z > target_z0 => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoaxResult {
+    pub z0_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+    pub te11_cutoff_ghz: f64,
+    pub dout_for_target_z0_mm: Option<f64>,
+}
+
+/// Coaxial cable transmission line solver, matching KiCad's `common/transline_calculations/coax.cpp`
+/// (Pozar eq. 2.32 TEM Z0 and TE11 dominant higher-order mode cutoff).
+pub fn solve_coax(din_mm: f64, dout_mm: f64, er: f64, target_z0: f64) -> Option<CoaxResult> {
+    if din_mm <= 0.0 || dout_mm <= din_mm || er < 1.0 {
+        return None;
+    }
+    let sqrt_er = er.sqrt();
+    let z0_ohm = (ZF0_OHM / (2.0 * PI * sqrt_er)) * (dout_mm / din_mm).ln();
+    let delay_ps_per_mm = sqrt_er / SPEED_OF_LIGHT_MM_PER_PS;
+    let te11_cutoff_ghz = (2.0 * SPEED_OF_LIGHT_MM_PER_PS * 1e3) / (PI * sqrt_er * (din_mm + dout_mm));
+    let dout_for_target_z0_mm = (target_z0 > 0.0)
+        .then(|| din_mm * (2.0 * PI * target_z0 * sqrt_er / ZF0_OHM).exp())
+        .filter(|v| v.is_finite() && *v > din_mm);
+    (z0_ohm.is_finite() && te11_cutoff_ghz.is_finite()).then_some(CoaxResult {
+        z0_ohm,
+        er_eff: er,
+        delay_ps_per_mm,
+        te11_cutoff_ghz,
+        dout_for_target_z0_mm,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TwistedPairResult {
+    pub z0_ohm: f64,
+    pub er_eff: f64,
+    pub delay_ps_per_mm: f64,
+    pub din_for_target_z0_mm: Option<f64>,
+}
+
+/// Twisted pair transmission line solver, matching KiCad's `common/transline_calculations/twistedpair.cpp`
+/// (P. Lefferson, IEEE PHP-7(4), Dec. 1971).
+pub fn solve_twisted_pair(
+    din_mm: f64,
+    dout_mm: f64,
+    twists_per_mm: f64,
+    er_insul: f64,
+    er_env: f64,
+    target_z0: f64,
+) -> Option<TwistedPairResult> {
+    if din_mm <= 0.0 || dout_mm <= din_mm || twists_per_mm < 0.0 || er_insul < 1.0 || er_env < 1.0 {
+        return None;
+    }
+    let theta_deg = (twists_per_mm * PI * dout_mm).atan().to_degrees();
+    let beta = 0.25 + 0.0007 * theta_deg * theta_deg;
+    let er_eff = er_env + beta * (er_insul - er_env);
+    if er_eff <= 0.0 {
+        return None;
+    }
+    let sqrt_eff = er_eff.sqrt();
+    let z0_ohm = (ZF0_OHM / (PI * sqrt_eff)) * (dout_mm / din_mm).acosh();
+    let delay_ps_per_mm = sqrt_eff / SPEED_OF_LIGHT_MM_PER_PS;
+    let din_for_target_z0_mm = (target_z0 > 0.0)
+        .then(|| dout_mm / (PI * target_z0 * sqrt_eff / ZF0_OHM).cosh())
+        .filter(|&v| v.is_finite() && v > 0.0 && v < dout_mm);
+    (z0_ohm.is_finite() && er_eff.is_finite()).then_some(TwistedPairResult {
+        z0_ohm,
+        er_eff,
+        delay_ps_per_mm,
+        din_for_target_z0_mm,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +458,7 @@ pub fn solve_transline_width(
     let eval = |w: f64| match kind {
         TranslineKind::Microstrip => microstrip_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
         TranslineKind::Stripline => stripline_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
+        TranslineKind::Cpw | TranslineKind::Cpwg | TranslineKind::Coax | TranslineKind::TwistedPair => None,
     };
     let mut lo = 0.005;
     let mut hi = height_mm * 50.0;
@@ -274,6 +489,7 @@ pub fn solve_transline(
     let (z0, er_eff) = match kind {
         TranslineKind::Microstrip => microstrip_z0(width_mm, height_mm, thickness_mm, er)?,
         TranslineKind::Stripline => stripline_z0(width_mm, height_mm, thickness_mm, er)?,
+        TranslineKind::Cpw | TranslineKind::Cpwg | TranslineKind::Coax | TranslineKind::TwistedPair => return None,
     };
     let delay_ps_per_mm = er_eff.sqrt() / SPEED_OF_LIGHT_MM_PER_PS;
     let width_for_target_z0_mm = solve_transline_width(kind, target_z0, height_mm, thickness_mm, er);
@@ -1814,9 +2030,14 @@ enum FieldId {
     TwIntTh,
     // Transline
     TlWidth,
+    TlGap,
     TlHeight,
     TlThickness,
     TlEr,
+    TlErEnv,
+    TlDin,
+    TlDout,
+    TlTwists,
     TlTargetZ0,
     // Via size
     ViaHole,
@@ -1888,9 +2109,14 @@ pub struct PcbCalculatorView {
     // Transline inputs
     tl_kind: TranslineKind,
     tl_width: String,
+    tl_gap: String,
     tl_height: String,
     tl_thickness: String,
     tl_er: String,
+    tl_er_env: String,
+    tl_din: String,
+    tl_dout: String,
+    tl_twists: String,
     tl_target_z0: String,
 
     // Via size inputs
@@ -1993,9 +2219,14 @@ impl PcbCalculatorView {
 
             tl_kind: TranslineKind::Microstrip,
             tl_width: "0.35".into(),
+            tl_gap: "0.20".into(),
             tl_height: "0.20".into(),
             tl_thickness: "0.035".into(),
             tl_er: "4.5".into(),
+            tl_er_env: "1.0".into(),
+            tl_din: "0.90".into(),
+            tl_dout: "2.95".into(),
+            tl_twists: "0.05".into(),
             tl_target_z0: "50.0".into(),
 
             via_hole: "0.4".into(),
@@ -2078,9 +2309,14 @@ impl PcbCalculatorView {
             FieldId::TwExtTh => &mut self.tw_ext_th,
             FieldId::TwIntTh => &mut self.tw_int_th,
             FieldId::TlWidth => &mut self.tl_width,
+            FieldId::TlGap => &mut self.tl_gap,
             FieldId::TlHeight => &mut self.tl_height,
             FieldId::TlThickness => &mut self.tl_thickness,
             FieldId::TlEr => &mut self.tl_er,
+            FieldId::TlErEnv => &mut self.tl_er_env,
+            FieldId::TlDin => &mut self.tl_din,
+            FieldId::TlDout => &mut self.tl_dout,
+            FieldId::TlTwists => &mut self.tl_twists,
             FieldId::TlTargetZ0 => &mut self.tl_target_z0,
             FieldId::ViaHole => &mut self.via_hole,
             FieldId::ViaPlate => &mut self.via_plate,
@@ -2493,78 +2729,181 @@ impl Render for PcbCalculatorView {
                     })
             }
             CalcTab::Transline => {
-                let res = (|| {
-                    solve_transline(
-                        self.tl_kind,
-                        parse_f64_opt(&self.tl_width)?,
-                        parse_f64_opt(&self.tl_height)?,
-                        parse_f64_opt(&self.tl_thickness)?,
-                        parse_f64_opt(&self.tl_er)?,
-                        parse_f64_opt(&self.tl_target_z0)?,
-                    )
-                })();
-                let is_ms = self.tl_kind == TranslineKind::Microstrip;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
+                let kind = self.tl_kind;
+                let selector = div().flex().flex_wrap().gap_1().children(TranslineKind::ALL.iter().copied().map(|k| {
+                    let sel = kind == k;
+                    div()
+                        .id(("tl-kind", k as usize))
+                        .px_2()
+                        .py(px(3.))
+                        .cursor_pointer()
+                        .bg(if sel { t.active() } else { t.raise() })
+                        .border_1()
+                        .border_color(if sel { t.accent() } else { t.line() })
+                        .text_size(px(10.))
+                        .child(k.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tl_kind = k;
+                            cx.notify();
+                        }))
+                }));
+                match kind {
+                    TranslineKind::Microstrip | TranslineKind::Stripline => {
+                        let is_ms = kind == TranslineKind::Microstrip;
+                        let res = (|| {
+                            solve_transline(
+                                kind,
+                                parse_f64_opt(&self.tl_width)?,
+                                parse_f64_opt(&self.tl_height)?,
+                                parse_f64_opt(&self.tl_thickness)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
                         div()
                             .flex()
+                            .flex_col()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("tl-ms")
-                                    .px_2()
-                                    .py(px(3.))
-                                    .cursor_pointer()
-                                    .bg(if is_ms { t.active() } else { t.raise() })
-                                    .border_1()
-                                    .border_color(if is_ms { t.accent() } else { t.line() })
-                                    .text_size(px(11.))
-                                    .child("Microstrip")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tl_kind = TranslineKind::Microstrip;
-                                        cx.notify();
-                                    })),
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-h", FieldId::TlHeight, if is_ms { "Dielectric height (H)" } else { "Plane spacing (B)" }, &self.tl_height, "mm", cx))
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Width for target Z0",
+                                        r.width_for_target_z0_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid transmission line geometry or εr < 1"))
+                            })
+                    }
+                    TranslineKind::Cpw | TranslineKind::Cpwg => {
+                        let back_metal = kind == TranslineKind::Cpwg;
+                        let res = (|| {
+                            let w = parse_f64_opt(&self.tl_width)?;
+                            let gap = parse_f64_opt(&self.tl_gap)?;
+                            let h = parse_f64_opt(&self.tl_height)?;
+                            let th = parse_f64_opt(&self.tl_thickness)?;
+                            let er = parse_f64_opt(&self.tl_er)?;
+                            let tz = parse_f64_opt(&self.tl_target_z0)?;
+                            let (z0, er_eff) = coplanar_z0(w, gap, h, th, er, back_metal)?;
+                            Some(TranslineResult {
+                                z0_ohm: z0,
+                                er_eff,
+                                delay_ps_per_mm: er_eff.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+                                width_for_target_z0_mm: solve_coplanar_width(tz, gap, h, th, er, back_metal),
+                            })
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Center strip width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-gap", FieldId::TlGap, "Ground gap (S)", &self.tl_gap, "mm", cx))
+                            .child(input_row("tl-h", FieldId::TlHeight, "Substrate height (H)", &self.tl_height, "mm", cx))
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Width for target Z0",
+                                        r.width_for_target_z0_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid CPW geometry (check gap vs thickness and εr >= 1)"))
+                            })
+                    }
+                    TranslineKind::Coax => {
+                        let res = (|| {
+                            solve_coax(
+                                parse_f64_opt(&self.tl_din)?,
+                                parse_f64_opt(&self.tl_dout)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
                             )
-                            .child(
-                                div()
-                                    .id("tl-sl")
-                                    .px_2()
-                                    .py(px(3.))
-                                    .cursor_pointer()
-                                    .bg(if !is_ms { t.active() } else { t.raise() })
-                                    .border_1()
-                                    .border_color(if !is_ms { t.accent() } else { t.line() })
-                                    .text_size(px(11.))
-                                    .child("Stripline")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tl_kind = TranslineKind::Stripline;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
-                    .child(input_row("tl-h", FieldId::TlHeight, if is_ms { "Dielectric height (H)" } else { "Plane spacing (B)" }, &self.tl_height, "mm", cx))
-                    .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
-                    .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
-                    .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
-                    .child(div().h(px(6.)))
-                    .when_some(res, |d, r| {
-                        d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
-                            .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
-                            .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
-                            .child(result_row(
-                                "Width for target Z0",
-                                r.width_for_target_z0_mm
-                                    .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
-                                    .unwrap_or_else(|| "Out of range".into()),
-                            ))
-                    })
-                    .when(res.is_none(), |d| {
-                        d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid transmission line geometry or εr < 1"))
-                    })
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-din", FieldId::TlDin, "Inner diameter (Din)", &self.tl_din, "mm", cx))
+                            .child(input_row("tl-dout", FieldId::TlDout, "Outer shield ID (Dout)", &self.tl_dout, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Characteristic Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row("TE11 cutoff freq", format!("{:.2} GHz", r.te11_cutoff_ghz)))
+                                    .child(result_row(
+                                        "Dout for target Z0",
+                                        r.dout_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require Dout > Din > 0 and εr >= 1"))
+                            })
+                    }
+                    TranslineKind::TwistedPair => {
+                        let res = (|| {
+                            solve_twisted_pair(
+                                parse_f64_opt(&self.tl_din)?,
+                                parse_f64_opt(&self.tl_dout)?,
+                                parse_f64_opt(&self.tl_twists)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_er_env)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-din", FieldId::TlDin, "Wire diameter (Din)", &self.tl_din, "mm", cx))
+                            .child(input_row("tl-dout", FieldId::TlDout, "Insulated OD (Dout)", &self.tl_dout, "mm", cx))
+                            .child(input_row("tl-tw", FieldId::TlTwists, "Twist density (T)", &self.tl_twists, "/mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Insulation εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-er-env", FieldId::TlErEnv, "Environment εr", &self.tl_er_env, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Differential Z0", format!("{:.2} Ω", r.z0_ohm)))
+                                    .child(result_row("Effective εr", format!("{:.3}", r.er_eff)))
+                                    .child(result_row("Propagation delay", format!("{:.2} ps/mm", r.delay_ps_per_mm)))
+                                    .child(result_row(
+                                        "Din for target Z0",
+                                        r.din_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require Dout > Din > 0, T >= 0, and εr >= 1"))
+                            })
+                    }
+                }
             }
             CalcTab::ViaSize => {
                 let res = (|| {
@@ -4031,5 +4370,43 @@ mod tests {
         assert!(solve_resistor_substitution(0.002, None, None, RCalcSeries::E6).is_none());
         assert!(solve_resistor_substitution(4001.0, None, None, RCalcSeries::E6).is_none());
         assert!(solve_resistor_substitution(f64::NAN, None, None, RCalcSeries::E6).is_none());
+    }
+
+    #[test]
+    fn cpw_coax_and_twisted_pair_match_kicad_formulas() {
+        // Coax RG-58-like PTFE (Din = 0.90 mm, Dout = 2.95 mm, er = 2.1): Z0 ≈ 49.11 Ω
+        let coax = solve_coax(0.90, 2.95, 2.1, 50.0).unwrap();
+        let expected_z0 = (ZF0_OHM / (2.0 * PI * 2.1_f64.sqrt())) * (2.95_f64 / 0.90).ln();
+        assert!((coax.z0_ohm - expected_z0).abs() < 1e-9);
+        assert!((coax.z0_ohm - 49.11).abs() < 0.05);
+        // Round-trip synthesis of Dout for 50 Ω
+        let dout50 = coax.dout_for_target_z0_mm.unwrap();
+        let coax50 = solve_coax(0.90, dout50, 2.1, 50.0).unwrap();
+        assert!((coax50.z0_ohm - 50.0).abs() < 1e-6);
+        // Invalid coax geometry (Dout <= Din)
+        assert!(solve_coax(2.0, 2.0, 2.1, 50.0).is_none());
+
+        // Twisted pair (Lefferson 1971): Din = 0.5 mm, Dout = 1.0 mm, T = 0.05/mm, er = 3.0, env = 1.0
+        let tp = solve_twisted_pair(0.5, 1.0, 0.05, 3.0, 1.0, 100.0).unwrap();
+        assert!(tp.er_eff > 1.5 && tp.er_eff < 3.0);
+        assert!(tp.z0_ohm > 100.0 && tp.z0_ohm < 150.0);
+        let din100 = tp.din_for_target_z0_mm.unwrap();
+        let tp100 = solve_twisted_pair(din100, 1.0, 0.05, 3.0, 1.0, 100.0).unwrap();
+        assert!((tp100.z0_ohm - 100.0).abs() < 1e-6);
+        assert!(solve_twisted_pair(1.0, 0.9, 0.05, 3.0, 1.0, 100.0).is_none());
+
+        // CPW and CPWG (Ghione & Naldi): grounded CPW has lower Z0 and higher er_eff than air-backed CPW
+        let (z_cpw, er_cpw) = coplanar_z0(0.35, 0.20, 0.20, 0.035, 4.5, false).unwrap();
+        let (z_cpwg, er_cpwg) = coplanar_z0(0.35, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        assert!(z_cpwg < z_cpw);
+        assert!(er_cpwg > er_cpw);
+        assert!(z_cpwg > 30.0 && z_cpwg < 65.0);
+        // Width synthesis round-trip for 50 Ω CPWG
+        let w50 = solve_coplanar_width(50.0, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        let (z_check, _) = coplanar_z0(w50, 0.20, 0.20, 0.035, 4.5, true).unwrap();
+        assert!((z_check - 50.0).abs() < 1e-3);
+        // Very thin substrate / large ratio does not NaN in CPW sinh branch
+        let (z_wide, er_wide) = coplanar_z0(10.0, 2.0, 0.01, 0.0, 4.5, false).unwrap();
+        assert!(z_wide.is_finite() && er_wide.is_finite());
     }
 }
