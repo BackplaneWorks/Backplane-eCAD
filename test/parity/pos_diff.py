@@ -118,6 +118,15 @@ def main():
                 else:
                     opt_bad += 1
                     print(f"OPT DIFF {b.stem} {label}: {e}", flush=True)
+        err_board = opt_boards[0]
+        for flag, val in [("--units", "inch"), ("--side", "bottom")]:
+            rk = subprocess.run([ORACLE, "pcb", "export", "pos", flag, val, str(err_board)], capture_output=True, text=True)
+            rb = subprocess.run([cli, "pcb", "export", "pos", flag, val, str(err_board)], capture_output=True, text=True, env=ENV)
+            if rk.returncode == 1 and rb.returncode == 1 and rk.stderr == rb.stderr:
+                opt_ok += 1
+            else:
+                opt_bad += 1
+                print(f"OPT DIFF invalid {flag} {val}: rc k={rk.returncode} b={rb.returncode}", flush=True)
     print(f"options: {opt_ok}/{opt_ok + opt_bad} ok, {opt_bad} diff")
     return 1 if (bad or opt_bad) else 0
 
