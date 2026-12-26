@@ -563,8 +563,62 @@ pub(crate) fn plan_schematic_align(
         }
     }
 
-    // Stage 1d: Verify every wire/bus (moved or stationary) retains all attached pins,
-    // locked labels, and selected labels/junctions/no-connects on its final segment.
+    // Stage 2: Follow unselected labels, junctions, and no-connects (endpoint or interior of
+    // any moved wire/bus; KiCad sch_move_tool.cpp:3122-3148).
+    let mut final_points: HashMap<u64, XY> = HashMap::new();
+    if !moved_points.is_empty() || !moved_wires.is_empty() {
+        for (other_id, orig) in all_items {
+            if selected_set.contains(other_id) {
+                continue;
+            }
+            match orig.key() {
+                "label" | "global_label" | "hierarchical_label" => {
+                    if orig.get("locked").is_some_and(|l| l.arg(0) != "no") {
+                        continue;
+                    }
+                    let Some(at) = orig.xy("at") else { continue };
+                    let target = if let Some(&to) = moved_points.get(&nm_key(at)) {
+                        Some(to)
+                    } else {
+                        moved_wires.iter().find_map(|&(old_seg, new_seg)| {
+                            if !on_segment(at, old_seg, 1.3e-4) {
+                                return None;
+                            }
+                            let da = [new_seg[0][0] - old_seg[0][0], new_seg[0][1] - old_seg[0][1]];
+                            let db = [new_seg[1][0] - old_seg[1][0], new_seg[1][1] - old_seg[1][1]];
+                            if !moved_by(da, db) {
+                                Some([at[0] + da[0], at[1] + da[1]])
+                            } else {
+                                Some(project_onto_segment(at, new_seg))
+                            }
+                        })
+                    };
+                    if let Some(to) = target
+                        && moved_by(at, to)
+                    {
+                        let mut n = orig.clone();
+                        shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
+                        put.push(n);
+                    }
+                }
+                "junction" | "no_connect" => {
+                    let Some(at) = orig.xy("at") else { continue };
+                    if let Some(to) = point_or_wire_target(at, &point_targets, &moved_wires)?
+                        && moved_by(at, to)
+                    {
+                        final_points.insert(*other_id, to);
+                        let mut n = orig.clone();
+                        shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
+                        put.push(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Stage 3: Verify every wire/bus (moved or stationary) retains all attached pins,
+    // locked labels, junctions, no-connects, and selected labels on its final segment.
     for (wire_id, orig_wire) in all_items {
         if !matches!(orig_wire.key(), "wire" | "bus") {
             continue;
@@ -614,12 +668,9 @@ pub(crate) fn plan_schematic_align(
                         }
                     }
                 }
-                "label" | "global_label" | "hierarchical_label" | "junction" | "no_connect" => {
+                "label" | "global_label" | "hierarchical_label" => {
                     let is_selected = selected_set.contains(other_id);
-                    let is_locked = matches!(
-                        other.key(),
-                        "label" | "global_label" | "hierarchical_label"
-                    ) && other.get("locked").is_some_and(|l| l.arg(0) != "no");
+                    let is_locked = other.get("locked").is_some_and(|l| l.arg(0) != "no");
                     if (is_selected || is_locked)
                         && let Some(at) = other.xy("at")
                         && point_on_seg(at, old_seg)
@@ -631,62 +682,27 @@ pub(crate) fn plan_schematic_align(
                         };
                         if !point_on_seg(new_at, new_seg) {
                             return Err(
-                                "Align Items to Grid: move would disconnect an attached item from its wire"
+                                "Align Items to Grid: move would disconnect a label from its wire"
                                     .into(),
                             );
                         }
                     }
                 }
-                _ => {}
-            }
-        }
-    }
-
-    // Stage 2: Follow unselected labels (endpoint or interior of any moved wire/bus),
-    // junctions, and no-connects (KiCad sch_move_tool.cpp:3122-3148).
-    if !moved_points.is_empty() || !moved_wires.is_empty() {
-        for (other_id, orig) in all_items {
-            if selected_set.contains(other_id) {
-                continue;
-            }
-            match orig.key() {
-                "label" | "global_label" | "hierarchical_label" => {
-                    if orig.get("locked").is_some_and(|l| l.arg(0) != "no") {
-                        continue;
-                    }
-                    let Some(at) = orig.xy("at") else { continue };
-                    let target = if let Some(&to) = moved_points.get(&nm_key(at)) {
-                        Some(to)
-                    } else {
-                        moved_wires.iter().find_map(|&(old_seg, new_seg)| {
-                            if !on_segment(at, old_seg, 1.3e-4) {
-                                return None;
-                            }
-                            let da = [new_seg[0][0] - old_seg[0][0], new_seg[0][1] - old_seg[0][1]];
-                            let db = [new_seg[1][0] - old_seg[1][0], new_seg[1][1] - old_seg[1][1]];
-                            if !moved_by(da, db) {
-                                Some([at[0] + da[0], at[1] + da[1]])
-                            } else {
-                                Some(project_onto_segment(at, new_seg))
-                            }
-                        })
-                    };
-                    if let Some(to) = target
-                        && moved_by(at, to)
-                    {
-                        let mut n = orig.clone();
-                        shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
-                        put.push(n);
-                    }
-                }
                 "junction" | "no_connect" => {
-                    if let Some(at) = orig.xy("at")
-                        && let Some(&to) = moved_points.get(&nm_key(at))
-                        && moved_by(at, to)
+                    if let Some(at) = other.xy("at")
+                        && point_on_seg(at, old_seg)
                     {
-                        let mut n = orig.clone();
-                        shift(&mut n, [to[0] - at[0], to[1] - at[1]]);
-                        put.push(n);
+                        let new_at = if selected_set.contains(other_id) {
+                            point_targets.get(&nm_key(at)).copied().unwrap_or(at)
+                        } else {
+                            final_points.get(other_id).copied().unwrap_or(at)
+                        };
+                        if !point_on_seg(new_at, new_seg) {
+                            return Err(
+                                "Align Items to Grid: move would disconnect a junction from its wire"
+                                    .into(),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -1019,5 +1035,21 @@ mod tests {
         let put = plan_schematic_align(&along_lbl, &HashMap::new(), &[2], 1.0, [0.0, 0.0]).unwrap();
         assert_eq!(put.len(), 1);
         assert_eq!(put[0].xy("at"), Some([2.0, 0.0]));
+
+        // 5. Unselected interior junction on a moved wire follows onto the wire; with a stationary T-branch wire it refuses.
+        let lone_junc = vec![
+            (1, parse(r#"(wire (pts (xy 0 0.2) (xy 5 0.2)) (uuid "w4"))"#).unwrap()),
+            (2, parse(r#"(junction (at 2 0.2) (uuid "j1"))"#).unwrap()),
+        ];
+        let put = plan_schematic_align(&lone_junc, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).unwrap();
+        assert_eq!(put.len(), 2);
+        assert_eq!(put.iter().find(|n| n.key() == "junction").unwrap().xy("at"), Some([2.0, 0.0]));
+
+        let tee_junc = vec![
+            (1, parse(r#"(wire (pts (xy 0 0.2) (xy 5 0.2)) (uuid "w4"))"#).unwrap()),
+            (2, parse(r#"(junction (at 2 0.2) (uuid "j1"))"#).unwrap()),
+            (3, parse(r#"(wire (pts (xy 2 0.2) (xy 2 5)) (uuid "w5"))"#).unwrap()),
+        ];
+        assert!(plan_schematic_align(&tee_junc, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
     }
 }
