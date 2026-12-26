@@ -426,7 +426,33 @@ pub(crate) fn current_variant(doc: u64, doc_type: u8) -> Result<Option<String>, 
     let Some(key) = attached_only_doc_key(doc) else {
         return Ok(None);
     };
-    let spec = [vec![8, doc_type], field(4, key.as_bytes())].concat();
+    let field4 = if doc_type == 1 {
+        Path::new(&key)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&key)
+    } else {
+        &key
+    };
+    let spec = [vec![8, doc_type], field(4, field4.as_bytes())].concat();
+    let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
+    Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+}
+
+/// Active variant name for a specific document file path (e.g. the owning schematic root when
+/// editing a shared child sheet, since `GetCurrentVariant` stores the variant per root document).
+pub(crate) fn current_variant_for_path(path: &Path, doc_type: u8) -> Result<Option<String>, String> {
+    if lock(&DESK).server == 0 {
+        return Ok(None);
+    }
+    let c = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = exact_doc_key(&c);
+    let field4 = if doc_type == 1 {
+        c.file_name().and_then(|s| s.to_str()).unwrap_or(&key)
+    } else {
+        &key
+    };
+    let spec = [vec![8, doc_type], field(4, field4.as_bytes())].concat();
     let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
     Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
 }
@@ -1981,4 +2007,95 @@ fn current_variant_distinguishes_same_basename_boards_and_toggles_override() {
     assert!(crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, Some("VarB")));
     assert!(!crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, None));
     assert_eq!(fp_b.get("variant").unwrap().get("name").unwrap().arg(0), "VarB");
+}
+
+#[test]
+#[ignore = "needs libkicad_blood"]
+fn current_variant_on_shared_child_uses_owning_schematic_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("RootA.kicad_sch");
+    let root_b = tmp.path().join("RootB.kicad_sch");
+    let child = tmp.path().join("Child.kicad_sch");
+    let make_root = |uuid: &str, vname: &str| {
+        format!(
+            r#"(kicad_sch
+	(version 20260206)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "{uuid}")
+	(paper "A4")
+	(variants (variant (name "{vname}") (description "")))
+	(lib_symbols)
+	(sheet (at 10 10) (size 20 20) (uuid "cccccccc-0000-0000-0000-000000000001")
+		(property "Sheetname" "Child" (at 10 9 0))
+		(property "Sheetfile" "Child.kicad_sch" (at 10 31 0))
+	)
+)
+"#
+        )
+    };
+    let child_text = r#"(kicad_sch
+	(version 20260206)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "dddddddd-0000-0000-0000-000000000001")
+	(paper "A4")
+	(lib_symbols
+		(symbol "Device:R" (symbol "R_1_1"))
+	)
+	(symbol
+		(lib_id "Device:R")
+		(at 20 20 0)
+		(unit 1)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(uuid "eeeeeeee-0000-0000-0000-000000000001")
+		(property "Reference" "R1" (at 20 18 0))
+		(property "Value" "10k" (at 20 22 0))
+		(instances
+			(project "RootA" (path "/aaaaaaaa-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001" (reference "R1") (unit 1)))
+			(project "RootB" (path "/bbbbbbbb-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001" (reference "R1") (unit 1)))
+		)
+	)
+)
+"#;
+    std::fs::write(&root_a, make_root("aaaaaaaa-0000-0000-0000-000000000001", "VarA")).unwrap();
+    std::fs::write(&root_b, make_root("bbbbbbbb-0000-0000-0000-000000000001", "VarB")).unwrap();
+    std::fs::write(&child, child_text).unwrap();
+
+    let _doc_a = crate::engine::Document::open(&root_a).unwrap();
+    let _doc_b = crate::engine::Document::open(&root_b).unwrap();
+    let mut doc_c = crate::engine::Document::open(&child).unwrap();
+    let set_var = |fname: &str, vname: &str| {
+        let spec = [vec![8, 1], field(4, fname.as_bytes())].concat();
+        let body = [field(1, &spec), field(2, vname.as_bytes())].concat();
+        let req = call("agent:sch_var", "kiapi.common.commands.SetCurrentVariant", &body);
+        let Answer::Reply(reply) = answer(&req, Duration::ZERO).unwrap() else {
+            panic!("busy");
+        };
+        assert!(
+            part(&reply, 2).unwrap().starts_with(&[8, 1]),
+            "SetCurrentVariant({fname}, {vname}) failed: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+    };
+    set_var("RootA.kicad_sch", "VarA");
+    set_var("RootB.kicad_sch", "VarB");
+
+    let id_r1 = doc_c.find("eeeeeeee-0000-0000-0000-000000000001").unwrap();
+    let path_a = "/aaaaaaaa-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001";
+    let path_b = "/bbbbbbbb-0000-0000-0000-000000000001/cccccccc-0000-0000-0000-000000000001";
+
+    // Toggling DNP on Child under RootA queries RootA's active variant ("VarA") and writes only path_a.
+    assert!(doc_c.toggle_symbol_attr(&[id_r1], crate::engine::SymbolAttr::Dnp, Some(path_a), Some(&root_a), None).unwrap());
+    // Toggling DNP on Child under RootB queries RootB's active variant ("VarB") and writes only path_b.
+    assert!(doc_c.toggle_symbol_attr(&[id_r1], crate::engine::SymbolAttr::Dnp, Some(path_b), Some(&root_b), None).unwrap());
+
+    let parsed = crate::editors::sexpr::parse(&doc_c.text().unwrap()).unwrap();
+    let sym = parsed.all("symbol").next().unwrap();
+    assert!(crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_a), Some("VarA")));
+    assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_a), None));
+    assert!(crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), Some("VarB")));
+    assert!(!crate::engine::blood::quick_edits::effective_symbol_attr(sym, crate::engine::SymbolAttr::Dnp, Some(path_b), None));
 }

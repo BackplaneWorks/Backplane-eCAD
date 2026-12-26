@@ -3284,6 +3284,7 @@ impl KicadBloodPane {
                 }
                 let active_sheet = self.active_kicad_sheet_path().0;
                 let sheet_path = (!active_sheet.is_empty()).then_some(active_sheet.as_str());
+                let variant_root = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone());
                 let (sheet, filter) = self.picked()?;
                 if sheet.tools.busy() {
                     return Err("Finish or cancel the active tool first".into());
@@ -3305,7 +3306,13 @@ impl KicadBloodPane {
                         target_ids.push(resolved);
                     }
                 }
-                let new_state = sheet.doc.toggle_symbol_attr(&target_ids, attr, sheet_path, None)?;
+                let new_state = sheet.doc.toggle_symbol_attr(
+                    &target_ids,
+                    attr,
+                    sheet_path,
+                    variant_root.as_deref(),
+                    None,
+                )?;
                 sheet.refresh()?;
                 self.sync();
                 self.message = Some(format!(

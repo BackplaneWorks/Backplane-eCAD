@@ -2108,11 +2108,15 @@ impl Document {
         ids: &[u64],
         attr: SymbolAttr,
         sheet_path: Option<&str>,
+        variant_root: Option<&Path>,
         active_variant: Option<&str>,
     ) -> Result<bool, String> {
         let _turn = self.turn()?;
         let engine_variant = if active_variant.is_none() {
-            agents::current_variant(self.engine.handle(), 1)?
+            match variant_root {
+                Some(root) => agents::current_variant_for_path(root, 1)?,
+                None => agents::current_variant(self.engine.handle(), 1)?,
+            }
         } else {
             None
         };
