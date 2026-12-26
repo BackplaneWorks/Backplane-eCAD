@@ -51,7 +51,16 @@ impl NetTable {
         let Some(net) = item.get("net") else {
             return NetId::default();
         };
+        let is_quoted = matches!(net.items().get(1), Some(Sexpr::Atom(raw)) if raw.starts_with('"'));
         let a0 = net.arg(0);
+        if is_quoted {
+            // Quoted `(net "0")` or `(net "SIG")` is always a named net, never unconnected code 0.
+            if a0.is_empty() {
+                return NetId::default();
+            }
+            let code = self.by_name.get(&a0).copied().unwrap_or(0);
+            return NetId { code, name: a0 };
+        }
         if let Ok(code) = a0.parse::<i32>() {
             let name = {
                 let a1 = net.arg(1);
@@ -76,7 +85,10 @@ impl NetTable {
 fn set_item_net(item: &mut Sexpr, net: &NetId, is_pad: bool) -> bool {
     let uses_name_only = item
         .get("net")
-        .is_some_and(|n| n.items().len() == 2 && n.arg(0).parse::<i32>().is_err());
+        .is_some_and(|n| {
+            n.items().len() == 2
+                && matches!(n.items().get(1), Some(Sexpr::Atom(raw)) if raw.starts_with('"'))
+        });
 
     if net.is_unconnected() {
         let had = item.get("net").is_some();
@@ -384,6 +396,258 @@ pub(crate) fn plan_swap_pad_nets(
     Ok((fp_out, copper_out, changed_count))
 }
 
+fn fp_origin_and_rot(fp: &Sexpr) -> ([f64; 2], f64) {
+    let origin = fp
+        .at(&["transform", "translate"])
+        .and_then(|t| Some([t.num(0)?, t.num(1)?]))
+        .or_else(|| fp.xy("at"))
+        .unwrap_or([0.0, 0.0]);
+    let rot = fp
+        .at(&["transform", "rotate"])
+        .and_then(|r| r.num(0))
+        .or_else(|| fp.get("at")?.num(2))
+        .unwrap_or(0.0);
+    (origin, rot)
+}
+
+fn pad_board_xy(fp: &Sexpr, pad: &Sexpr) -> Option<[f64; 2]> {
+    let (origin, angle_deg) = fp_origin_and_rot(fp);
+    let pad_at = pad.xy("at")?;
+    let rad = -angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    Some([
+        origin[0] + pad_at[0] * c - pad_at[1] * s,
+        origin[1] + pad_at[0] * s + pad_at[1] * c,
+    ])
+}
+
+fn expand_copper_layers(node: &Sexpr) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |tok: &str| match tok {
+        "*.Cu" => {
+            out.insert("F.Cu".into());
+            out.insert("B.Cu".into());
+            for i in 1..=30 {
+                out.insert(format!("In{i}.Cu"));
+            }
+        }
+        "F&B.Cu" => {
+            out.insert("F.Cu".into());
+            out.insert("B.Cu".into());
+        }
+        "*In.Cu" => {
+            for i in 1..=30 {
+                out.insert(format!("In{i}.Cu"));
+            }
+        }
+        other if other.ends_with(".Cu") => {
+            out.insert(other.into());
+        }
+        _ => {}
+    };
+    if let Some(l) = node.get("layer") {
+        add(&l.arg(0));
+    }
+    if let Some(ls) = node.get("layers") {
+        for c in ls.items().iter().skip(1) {
+            add(&c.text());
+        }
+    }
+    out
+}
+
+struct CopperGeom {
+    target: SwapTarget,
+    net: NetId,
+    layers: BTreeSet<String>,
+    pts: Vec<[f64; 2]>,
+    segs: Vec<([f64; 2], [f64; 2])>,
+    radius: f64,
+}
+
+fn pt_seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let vx = b[0] - a[0];
+    let vy = b[1] - a[1];
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / len2).clamp(0.0, 1.0);
+    (p[0] - (a[0] + t * vx)).hypot(p[1] - (a[1] + t * vy))
+}
+
+fn geoms_touch(a: &CopperGeom, b: &CopperGeom) -> bool {
+    if a.layers.is_disjoint(&b.layers) {
+        return false;
+    }
+    let tol = a.radius.max(b.radius) + 0.02;
+    for &pa in &a.pts {
+        for &pb in &b.pts {
+            if (pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= tol {
+                return true;
+            }
+        }
+        for &(sb0, sb1) in &b.segs {
+            if pt_seg_dist(pa, sb0, sb1) <= tol {
+                return true;
+            }
+        }
+    }
+    for &pb in &b.pts {
+        for &(sa0, sa1) in &a.segs {
+            if pt_seg_dist(pb, sa0, sa1) <= tol {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build connected `SwapTarget` lists for each selected pad via layer-aware geometric BFS over
+/// pads, tracks (`segment`/`arc`), vias, and copper `gr_*` shapes (never traversing zones).
+fn connected_copper_islands(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+) -> Vec<Vec<SwapTarget>> {
+    let mut nodes: Vec<CopperGeom> = Vec::new();
+    let mut target_to_node: HashMap<SwapTarget, usize> = HashMap::new();
+
+    for (fp_i, fp) in footprints.iter().enumerate() {
+        for (pad_i, pad) in fp.all("pad").enumerate() {
+            let net = nets.read_item_net(pad);
+            if net.is_unconnected() {
+                continue;
+            }
+            let layers = expand_copper_layers(pad);
+            if layers.is_empty() {
+                continue;
+            }
+            let Some(xy) = pad_board_xy(fp, pad) else { continue };
+            let radius = pad
+                .get("size")
+                .and_then(|s| Some(0.5 * s.num(0)?.max(s.num(1)?)))
+                .unwrap_or(0.25);
+            let target = SwapTarget::Pad { fp: fp_i, pad: pad_i };
+            target_to_node.insert(target, nodes.len());
+            nodes.push(CopperGeom {
+                target,
+                net,
+                layers,
+                pts: vec![xy],
+                segs: vec![],
+                radius,
+            });
+        }
+    }
+
+    for (ci, item) in copper.iter().enumerate() {
+        if !is_swappable_copper_key(item.key()) {
+            continue;
+        }
+        let net = nets.read_item_net(item);
+        if net.is_unconnected() {
+            continue;
+        }
+        let layers = expand_copper_layers(item);
+        if layers.is_empty() {
+            continue;
+        }
+        let mut pts = Vec::new();
+        let mut segs = Vec::new();
+        let mut radius = 0.05;
+        match item.key() {
+            "segment" | "gr_line" => {
+                if let (Some(a), Some(b)) = (item.xy("start"), item.xy("end")) {
+                    pts.push(a);
+                    pts.push(b);
+                    segs.push((a, b));
+                }
+                radius = item
+                    .get("width")
+                    .and_then(|w| w.num(0))
+                    .or_else(|| item.at(&["stroke", "width"]).and_then(|w| w.num(0)))
+                    .map(|w| 0.5 * w)
+                    .unwrap_or(0.1);
+            }
+            "arc" | "gr_arc" => {
+                if let Some(a) = item.xy("start") {
+                    pts.push(a);
+                }
+                if let Some(m) = item.xy("mid") {
+                    pts.push(m);
+                }
+                if let Some(b) = item.xy("end") {
+                    pts.push(b);
+                }
+                if pts.len() >= 2 {
+                    segs.push((pts[0], *pts.last().unwrap()));
+                }
+            }
+            "via" => {
+                if let Some(at) = item.xy("at") {
+                    pts.push(at);
+                }
+                radius = item.get("size").and_then(|s| s.num(0)).map(|s| 0.5 * s).unwrap_or(0.3);
+            }
+            "gr_rect" | "gr_circle" => {
+                if let Some(a) = item.xy("start").or_else(|| item.xy("center")) {
+                    pts.push(a);
+                }
+                if let Some(b) = item.xy("end") {
+                    pts.push(b);
+                }
+            }
+            "gr_poly" | "gr_curve" => {
+                if let Some(ps) = item.get("pts") {
+                    for p in ps.all("xy") {
+                        if let (Some(x), Some(y)) = (p.num(0), p.num(1)) {
+                            pts.push([x, y]);
+                        }
+                    }
+                    for w in pts.windows(2) {
+                        segs.push((w[0], w[1]));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if pts.is_empty() {
+            continue;
+        }
+        let target = SwapTarget::Copper(ci);
+        target_to_node.insert(target, nodes.len());
+        nodes.push(CopperGeom { target, net, layers, pts, segs, radius });
+    }
+
+    let mut result = Vec::with_capacity(selected_pads.len());
+    for &(fp_i, pad_i) in selected_pads {
+        let start_target = SwapTarget::Pad { fp: fp_i, pad: pad_i };
+        let Some(&start_idx) = target_to_node.get(&start_target) else {
+            result.push(Vec::new());
+            continue;
+        };
+        let want_net = nodes[start_idx].net.clone();
+        let mut visited = vec![false; nodes.len()];
+        visited[start_idx] = true;
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(start_idx);
+        let mut island = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            for v in 0..nodes.len() {
+                if !visited[v] && nodes[v].net == want_net && geoms_touch(&nodes[u], &nodes[v]) {
+                    visited[v] = true;
+                    island.push(nodes[v].target);
+                    queue.push_back(v);
+                }
+            }
+        }
+        result.push(island);
+    }
+    result
+}
+
 impl Doc {
     #[allow(clippy::type_complexity)]
     fn gather_swap_context(
@@ -401,7 +665,6 @@ impl Doc {
         let mut footprints = Vec::new();
         let mut fp_id_to_idx: HashMap<u64, usize> = HashMap::new();
         let mut copper = Vec::new();
-        let mut copper_id_to_idx: HashMap<u64, usize> = HashMap::new();
 
         for (i, &t) in self.items.iter().enumerate() {
             if t.parent != KB_NONE {
@@ -415,42 +678,22 @@ impl Doc {
             } else {
                 let Ok(expr) = self.expression(t) else { continue };
                 if is_swappable_copper_key(expr.key()) {
-                    copper_id_to_idx.insert(id, copper.len());
                     copper.push(expr);
                 }
             }
         }
 
         let mut selected_pads = Vec::with_capacity(pad_ids.len());
-        let mut connected_per_selected = Vec::with_capacity(pad_ids.len());
         for &pid in pad_ids {
             let (fp_id, place, _) = self.pad_in_file(self.piece_at(pid)?)?;
             let &fp_idx = fp_id_to_idx
                 .get(&fp_id)
                 .ok_or("Swap Pad Nets: footprint not found")?;
             selected_pads.push((fp_idx, place));
-
-            // Query the full connected copper island for this pad (`Reach::Everything` traverses
-            // tracks, vias, and pads without traversing zones, so zone-only islands stay untouched).
-            let mut connected = Vec::new();
-            if let Ok(reach_ids) = self.connection(&[pid], Some(super::Reach::Everything)) {
-                for rid in reach_ids {
-                    if rid == pid {
-                        continue;
-                    }
-                    if let Some(&ci) = copper_id_to_idx.get(&rid) {
-                        connected.push(SwapTarget::Copper(ci));
-                    } else if super::pieces::is_pad(rid)
-                        && let Ok((rfp_id, rplace, _)) =
-                            self.piece_at(rid).and_then(|i| self.pad_in_file(i))
-                        && let Some(&rfp_idx) = fp_id_to_idx.get(&rfp_id)
-                    {
-                        connected.push(SwapTarget::Pad { fp: rfp_idx, pad: rplace });
-                    }
-                }
-            }
-            connected_per_selected.push(connected);
         }
+
+        let connected_per_selected =
+            connected_copper_islands(&nets, &footprints, &copper, &selected_pads);
         Ok((nets, footprints, copper, selected_pads, connected_per_selected))
     }
 
@@ -695,5 +938,89 @@ mod tests {
             )
             .is_err()
         );
+
+        // Quoted `(net "0")` is a named net, NOT unconnected!
+        let root_zero = parse(r#"(kicad_pcb (net 0 "") (net 5 "0") (net 6 "SIG"))"#).unwrap();
+        let nets_zero = NetTable::from_board_root(&root_zero);
+        let pad_named_zero = parse(r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "0"))"#).unwrap();
+        let pad_unconn = parse(r#"(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 0))"#).unwrap();
+        assert!(!nets_zero.read_item_net(&pad_named_zero).is_unconnected());
+        assert_eq!(nets_zero.read_item_net(&pad_named_zero).name, "0");
+        assert!(nets_zero.read_item_net(&pad_unconn).is_unconnected());
+    }
+
+    #[test]
+    #[ignore = "needs libkicad_blood"]
+    fn real_engine_swap_pad_nets_reaches_unselected_pad_and_gr_line_not_zone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swap_test.kicad_pcb");
+        let board = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+	(setup)
+	(net 0 "")
+	(net 1 "SIG_A")
+	(net 2 "SIG_B")
+	(footprint "U1"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(property "Reference" "U1" (at 0 0 0) (layer "F.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG_A") (uuid "aaaaaaaa-0000-0000-0000-000000000001"))
+		(pad "2" smd rect (at 0 5) (size 1 1) (layers "F.Cu") (net 2 "SIG_B") (uuid "bbbbbbbb-0000-0000-0000-000000000002"))
+	)
+	(footprint "U2"
+		(layer "F.Cu")
+		(uuid "22222222-2222-2222-2222-222222222222")
+		(at 20 10)
+		(property "Reference" "U2" (at 0 0 0) (layer "F.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG_A") (uuid "aaaaaaaa-0000-0000-0000-000000000003"))
+	)
+	(footprint "U3"
+		(layer "F.Cu")
+		(uuid "33333333-3333-3333-3333-333333333333")
+		(at 50 50)
+		(property "Reference" "U3" (at 0 0 0) (layer "F.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG_A") (uuid "aaaaaaaa-0000-0000-0000-000000000004"))
+	)
+	(segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 1) (uuid "cccccccc-0000-0000-0000-000000000001"))
+	(gr_line (start 10 10) (end 10 12) (stroke (width 0.2) (type solid)) (layer "F.Cu") (net 1) (uuid "dddddddd-0000-0000-0000-000000000001"))
+)
+"#;
+        std::fs::write(&path, board).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let scene = doc.scene().unwrap();
+        let fp_u1 = doc.find("11111111-1111-1111-1111-111111111111").unwrap();
+        let mut u1_pads = Vec::new();
+        for &(_, pid) in scene.pieces.iter() {
+            if crate::engine::is_pad(pid)
+                && doc.owner(pid).ok() == Some(fp_u1)
+                && !u1_pads.contains(&pid)
+            {
+                u1_pads.push(pid);
+            }
+        }
+        assert_eq!(u1_pads.len(), 2);
+
+        // 1. Pre-prompt inspection reaches unselected U2:1 (via trace) and does NOT reach isolated U3:1!
+        let labels = doc.inspect_swap_pad_nets(&u1_pads).unwrap();
+        assert_eq!(labels, vec!["U2:1"]);
+
+        // 2. Swap with `include_connected_pads = false` (Ignore): swaps U1:1, U1:2, trace, and gr_line,
+        // leaving U2:1 and U3:1 on SIG_A.
+        let n = doc.swap_pad_nets(&u1_pads, false).unwrap();
+        assert_eq!(n, 4);
+        let root = parse(&doc.text().unwrap()).unwrap();
+        let trk = root.all("segment").next().unwrap();
+        let gr = root.all("gr_line").next().unwrap();
+        let nets = NetTable::from_board_root(&root);
+        assert_eq!(nets.read_item_net(trk).name, "SIG_B");
+        assert_eq!(nets.read_item_net(gr).name, "SIG_B");
+        let fp_u2 = root.all("footprint").find(|f| f.arg(0) == "U2").unwrap();
+        assert_eq!(nets.read_item_net(fp_u2.all("pad").next().unwrap()).name, "SIG_A");
     }
 }
