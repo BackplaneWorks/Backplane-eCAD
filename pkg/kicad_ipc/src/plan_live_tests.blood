@@ -1,0 +1,26 @@
+namespace kicad_ipc
+
+test "plan and ReplicateLayout refuse unopened PCB documents with BAD when a board is open" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let s = meta_test_server("/open.kicad_pcb")
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "missing.kicad_pcb")
+        let req = std.bytes.Bytes.new()
+        put_message(mut req, 1, spec)
+        for kind in [
+            "kiapi.backplane.plan.GetPlan",
+            "kiapi.backplane.plan.ProposePlan",
+            "kiapi.backplane.plan.UpdatePlan",
+            "kiapi.backplane.plan.ApprovePlan",
+            "kiapi.backplane.plan.VerifyPlan",
+            "kiapi.backplane.plan.RoutePlan",
+            "kiapi.backplane.plan.StopPlanRouting",
+            "kiapi.backplane.plan.SelectPlanItems",
+            "kiapi.backplane.ReplicateLayout",
+        ] {
+            let r = run_v1(mut s, meta_call(kind, "agent:test"), req.view_of())
+            assert r.code == BAD && r.words.contains("missing.kicad_pcb")
+        }
+    }
+}
