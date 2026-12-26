@@ -68,15 +68,15 @@ pub(crate) fn resolve_theme(
     let icon_theme = if mode == 2 || (mode == 0 && gtk_dark) { "dark" } else { "light" };
 
     if normalized.is_empty() {
-        let color_theme = match mode {
-            1 => "_builtin_default".to_owned(),
-            2 => "_builtin_backplane_dark".to_owned(),
-            _ => "(the person's own)".to_owned(),
+        let (canvas_preset, color_theme) = match mode {
+            1 => (ThemePreset::KicadDefaultDark, "_builtin_default".to_owned()),
+            2 => (ThemePreset::BackplaneDark, "_builtin_backplane_dark".to_owned()),
+            _ => (saved_preset, "(the person's own)".to_owned()),
         };
         return Ok(AppliedTheme {
             mode,
             chrome_preset,
-            canvas_preset: chrome_preset,
+            canvas_preset,
             gtk_dark,
             color_theme,
             icon_theme,
@@ -162,11 +162,13 @@ mod tests {
     fn resolve_theme_matches_kicad_modes_and_refusals() {
         let light = resolve_theme(1, "", ThemePreset::BackplaneDark).unwrap();
         assert_eq!(light.chrome_preset, ThemePreset::BackplaneLight);
-        assert_eq!(light.canvas_preset, ThemePreset::BackplaneLight);
+        assert_eq!(light.canvas_preset, ThemePreset::KicadDefaultDark);
         assert!(!light.gtk_dark);
         assert_eq!(light.color_theme, "_builtin_default");
         assert_eq!(light.icon_theme, "light");
         assert_eq!(light.detail, "light");
+        // Replaying the returned color_theme for TM_LIGHT round-trips identically.
+        assert_eq!(resolve_theme(1, &light.color_theme, ThemePreset::BackplaneDark).unwrap(), light);
 
         let dark = resolve_theme(2, "", ThemePreset::BackplaneLight).unwrap();
         assert_eq!(dark.chrome_preset, ThemePreset::BackplaneDark);
