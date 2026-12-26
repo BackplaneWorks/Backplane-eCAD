@@ -3388,8 +3388,8 @@ impl KicadBloodPane {
                 let result = self.ask_with(value, lines);
                 return self.say(result);
             }
-            Ask::With { old, .. } => {
-                let result = self.replace(&old, &value);
+            Ask::With { old, lines } => {
+                let result = self.replace(&old, &value, &lines);
                 return self.say(result);
             }
             Ask::Find => {

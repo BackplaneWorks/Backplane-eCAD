@@ -13,11 +13,15 @@ pub(super) struct Line {
     pub net: bool,
     /// The nets in it, if it is a bus.
     members: Vec<String>,
+    /// The item it is on, by file and UUID, and which of its texts it is.
+    of: (PathBuf, String, usize),
+    /// A bus with another name that it would leave.
+    leaves: Option<String>,
 }
 impl Line {
     fn new(text: String, rest: String, net: bool, aliases: &HashMap<String, Vec<String>>) -> Self {
         let members = if net { crate::engine::members(&text, aliases) } else { Vec::new() };
-        Self { text, rest, net, members }
+        Self { text, rest, net, members, of: Default::default(), leaves: None }
     }
     fn row(&self) -> String {
         [plain(&self.text), self.rest.clone()].join(GAP)
@@ -64,14 +68,19 @@ fn texts(item: &mut Sexpr, each: &mut dyn FnMut(&str, bool, &mut Sexpr)) {
     }
 }
 
-/// A bus that has a net with `old` in its name, but not `old` in its own: the net would leave it.
-fn left_behind<'a>(lines: &'a [Line], old: &str) -> Option<(String, &'a str)> {
-    let changed: HashSet<&str> = lines.iter().filter(|l| l.net && l.text.contains(old)).map(|l| l.text.as_str()).collect();
-    let buses = lines.iter().filter(|l| l.net && !l.text.contains(old));
-    buses.into_iter().find_map(|bus| {
-        let net = bus.members.iter().find(|n| changed.contains(n.as_str()))?;
-        Some((net.clone(), bus.text.as_str()))
-    })
+/// The lines with `old`. A net leaves a bus that has it, but not `old` in its own name.
+fn matching(mut lines: Vec<Line>, old: &str) -> Vec<Line> {
+    let mut bus_of: HashMap<String, String> = HashMap::new();
+    for bus in lines.iter().filter(|l| l.net && !l.text.contains(old)) {
+        for net in bus.members.iter().filter(|n| n.contains(old)) {
+            bus_of.entry(net.clone()).or_insert_with(|| bus.text.clone());
+        }
+    }
+    lines.retain(|l| l.text.contains(old));
+    for line in lines.iter_mut().filter(|l| l.net) {
+        line.leaves = bus_of.get(&line.text).cloned();
+    }
+    lines
 }
 
 fn bus_aliases(sheet: &Sexpr) -> HashMap<String, Vec<String>> {
@@ -175,43 +184,46 @@ impl KicadBloodPane {
         })?;
         self.refresh(EditorMode::Schematic)
     }
-    fn lines(&mut self) -> Result<Vec<Line>, String> {
+    fn lines(&self, sheets: &[(PathBuf, Sexpr)]) -> Vec<Line> {
         let mut out = vec![];
-        let sheets = self.sheets_now()?;
         let settings = self.hierarchy.tree.as_ref().and_then(|t| std::fs::read(t.root_file.with_extension("kicad_pro")).ok());
         let project = settings.and_then(|b| crate::engine::project_aliases(&serde_json::from_slice(&b).ok()?));
-        for (file, sheet) in &sheets {
+        for (file, sheet) in sheets {
             let mut sheet = sheet.clone();
             let nodes = self.hierarchy.tree.as_ref().map(|t| t.find_by_file(file)).unwrap_or_default();
             let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
             let on = names.join(", ");
-            let aliases = aliases_on(&sheet, &sheets, &project);
+            let aliases = aliases_on(&sheet, sheets, &project);
             for item in sheet.items_mut() {
+                let (id, mut nth) = (item.get("uuid").map(|u| u.arg(0)).unwrap_or_default(), 0);
                 texts(item, &mut |what, net, atom| {
                     let text = shown(&atom.text(), net);
+                    nth += 1;
                     if !text.trim().is_empty() && text != "~" {
-                        out.push(Line::new(text, format!("{what}{GAP}{on}"), net, &aliases));
+                        let line = Line::new(text, format!("{what}{GAP}{on}"), net, &aliases);
+                        out.push(Line { of: (file.clone(), id.clone(), nth), ..line });
                     }
                 });
             }
         }
-        out.sort_by_cached_key(|l| (crate::editors::library::natural(&l.text), l.rest.clone()));
-        Ok(out)
+        out.sort_by_cached_key(|l| (crate::editors::library::natural(&l.text), l.rest.clone(), l.of.clone()));
+        out
     }
     pub(super) fn open_replace(&mut self) -> Result<(), String> {
         if self.mode() != EditorMode::Schematic {
             return Err("Replace works on schematics. The board gets its names from there".into());
         }
-        let lines = self.lines()?;
+        let sheets = self.sheets_now()?;
+        let lines = self.lines(&sheets);
         let choices = lines.iter().map(Line::row).collect();
         self.prompt = Some(Prompt { ask: Ask::Replace(lines), value: String::new(), choices, typed: false, at: None });
         Ok(())
     }
     /// What to put for `old`, with every place it is in shown.
-    pub(super) fn ask_with(&mut self, old: String, mut lines: Vec<Line>) -> Result<(), String> {
-        let warning = left_behind(&lines, &old)
+    pub(super) fn ask_with(&mut self, old: String, lines: Vec<Line>) -> Result<(), String> {
+        let lines = matching(lines, &old);
+        let warning = lines.iter().find_map(|l| Some((&l.text, l.leaves.as_ref()?)))
             .map(|(net, bus)| format!("{net} is part of the bus {bus}, which keeps its name. Under another name {net} is no longer connected to it"));
-        lines.retain(|l| l.text.contains(&old));
         if lines.is_empty() {
             return Err(format!("Not found: {old} (capitals count)"));
         }
@@ -220,13 +232,26 @@ impl KicadBloodPane {
         self.message = warning;
         Ok(())
     }
-    /// On all sheets or none. One undo step, and Save writes them all.
-    pub(super) fn replace(&mut self, old: &str, new: &str) -> Result<(), String> {
+    /// On all sheets or none. One undo step, and Save writes them all. When it would no longer change what was
+    /// `seen`, as sheets can be edited elsewhere meanwhile, it shows that and asks again.
+    pub(super) fn replace(&mut self, old: &str, new: &str, seen: &[Line]) -> Result<(), String> {
         if new.is_empty() {
             return Err(format!("Nothing was replaced. Type what to put for {old}"));
         }
+        let sheets = self.sheets_now()?;
+        let now = self.lines(&sheets);
+        if matching(now.clone(), old) != seen {
+            self.ask_with(old.to_owned(), now)?;
+            if let Some(prompt) = &mut self.prompt {
+                (prompt.value, prompt.typed) = (new.to_owned(), true);
+                prompt.preview();
+            }
+            let news = "The sheets were changed meanwhile. Nothing was replaced yet: this is what there is now";
+            self.message = Some(self.message.take().map_or(news.to_owned(), |warning| format!("{news}. {warning}")));
+            return Ok(());
+        }
         let (mut plan, mut count) = (vec![], 0);
-        for (file, sheet) in self.sheets_now()? {
+        for (file, sheet) in sheets {
             let (items, n) = replaced(&sheet, old, new)?;
             if n > 0 {
                 plan.push((file, items));
@@ -247,7 +272,25 @@ impl KicadBloodPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Line, aliases_on, bus_aliases, left_behind, replaced, sexpr};
+    use super::{HashMap, Line, aliases_on, bus_aliases, matching, replaced, sexpr};
+
+    fn left_behind(lines: &[Line], old: &str) -> Option<(String, String)> {
+        matching(lines.to_vec(), old).into_iter().find_map(|l| Some((l.text, l.leaves?)))
+    }
+    #[test]
+    fn what_was_seen_is_told_from_what_is_there_now() {
+        let line = |text: &str, id: &str, nth| Line { of: ("a".into(), id.into(), nth), ..Line::new(text.into(), "label".into(), true, &HashMap::new()) };
+        let seen = matching(vec![line("OLD", "x", 1), line("OTHER", "y", 1)], "OLD");
+        let same = |now: Vec<Line>| matching(now, "OLD") == seen;
+        assert!(same(vec![line("OLD", "x", 1), line("ELSE", "y", 1), line("NEW", "z", 1)]));
+        // Another one, the same text on another item or in another place of it, and a bus that it would leave.
+        assert!(!same(vec![line("OLD", "x", 1), line("OLD", "y", 1)]));
+        assert!(!same(vec![line("KEEP", "x", 1), line("OLD", "y", 1)]));
+        assert!(!same(vec![line("OLD", "x", 2)]));
+        let bus = Line { members: vec!["OLD".into()], ..line("{DATA}", "z", 1) };
+        assert!(!same(vec![line("OLD", "x", 1), bus]));
+    }
+
 
     #[test]
     fn labels_pins_and_fields_change_and_references_do_not() {
@@ -273,7 +316,7 @@ mod tests {
     #[test]
     fn a_net_that_would_leave_its_bus_is_told() {
         let lines = ["VTH2", "VTH[1..4]", "CK", "{CK D}"].map(|t| Line::new(t.into(), String::new(), true, &HashMap::new()));
-        assert_eq!(left_behind(&lines, "VTH2"), Some(("VTH2".into(), "VTH[1..4]")));
+        assert_eq!(left_behind(&lines, "VTH2"), Some(("VTH2".into(), "VTH[1..4]".into())));
         assert_eq!(left_behind(&lines, "VTH"), None);
         assert_eq!(left_behind(&lines, "CK"), None);
     }
