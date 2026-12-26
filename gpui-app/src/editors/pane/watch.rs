@@ -264,6 +264,8 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let read = task.await;
             let _ = this.update(cx, |this, cx| {
+                // What an agent does from here on is done in the new document, not lost with this one.
+                let _turn = crate::engine::person_turn();
                 // Not one that was opened since, nor what another pane has read meanwhile.
                 let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
                     if let Ok(Some(read)) = read { give_up(read) }
@@ -432,7 +434,10 @@ impl KicadBloodPane {
         }
         let mut ready: Vec<_> = peers.into_iter().zip(others).collect();
         let peers = self.other_panes();
+        // Not before the other panes have it too.
+        let turn = crate::engine::person_turn();
         cx.defer(move |cx| {
+            let _turn = turn;
             for peer in peers {
                 let read = ready.iter().position(|(p, _)| *p == peer).and_then(|i| ready.swap_remove(i).1);
                 peer.update(cx, |p, cx| p.follow_reread(&path, was, read, cx));

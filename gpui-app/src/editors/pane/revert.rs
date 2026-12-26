@@ -252,6 +252,27 @@ mod tests {
                 assert!(text("top").contains(&u(11)) && text("far").contains(&u(40)) && text("far").contains(&u(41)));
                 let sub = text("sub");
                 assert!(sub.contains(&u(30)) && sub.contains(&u(31)) && !sub.contains(&u(71)));
+                // An agent that edits it while it goes back does so before, and it stays as it is, or after.
+                let gone = [field(1, &field(1, &document("sub"))), field(2, &field(1, u(30).as_bytes()))].concat();
+                let back = |p: &mut KicadBloodPane, cx: &mut Context<KicadBloodPane>| p.read_back(at("sub"), cx);
+                for i in 0..40 {
+                    let gone = gone.clone();
+                    pane.update(cx, back).unwrap();
+                    let agent = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_micros(i * 400));
+                        ask("DeleteItems", gone);
+                    });
+                    until(cx, &|p| agent.is_finished() && !p.outside.contains_key(&at("sub"))).await;
+                    agent.join().unwrap();
+                    assert!(!text("sub").contains(&u(30)), "an edit is lost, {i}");
+                    pane.update(cx, |p, cx| {
+                        // Seen first, as when the person is asked.
+                        assert!(changed(p, "sub"));
+                        back(p, cx);
+                    }).unwrap();
+                    until(cx, &|p| !p.outside.contains_key(&at("sub")) && !changed(p, "sub")).await;
+                    pane.update(cx, |p, _| p.message = None).unwrap();
+                }
                 pane.update(cx, |p, cx| {
                     assert_eq!(p.unsaved(cx), [at("else")]);
                     assert!(tabs::on_screen(&p.hierarchy, &at("sub")) && p.message.is_none(), "{:?}", p.message);
