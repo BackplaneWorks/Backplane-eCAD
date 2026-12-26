@@ -243,6 +243,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.importGraphics", Run(ImportGraphics)),
         ("EditorControl.nextUnit", Run(NextUnit)),
         ("EditorControl.highlightNet", Run(Highlight)),
+        ("EditorControl.incrementAnnotations", Id("tools.increment_annotations")),
         ("EditorControl.clearHighlight", Dim),
         ("EditorControl.showPcbNew", Run(Page(EditorMode::Pcb))),
         ("EditorTool.showHierarchy", Id("sch.hierarchy")),
@@ -1080,6 +1081,7 @@ mod tests {
         assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
         assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
         assert_eq!(find("eeschema.InteractiveEdit.createBusAlias"), Ok(Does::Id("edit.create_bus_alias")));
+        assert_eq!(find("eeschema.EditorControl.incrementAnnotations"), Ok(Does::Id("tools.increment_annotations")));
         assert_eq!(find("common.TableEditor.addRowAbove"), Ok(Does::Id("table.add_row_above")));
         assert_eq!(find("common.TableEditor.addRowBelow"), Ok(Does::Id("table.add_row_below")));
         assert_eq!(find("common.TableEditor.addColBefore"), Ok(Does::Id("table.add_col_before")));

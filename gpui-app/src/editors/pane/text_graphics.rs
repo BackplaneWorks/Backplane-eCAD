@@ -193,6 +193,7 @@ impl Form {
             Kind::SwapPadNets | Kind::SwapGateNets => self.ink.outcome = Some(Ok(self.swap_pad_nets_said())),
             Kind::GroupProperties => self.ink.outcome = Some(self.group_props_said()),
             Kind::BusAlias => self.ink.outcome = Some(self.bus_alias_said()),
+            Kind::IncrementAnnotations => self.ink.outcome = Some(self.increment_annotations_said()),
             _ => {}
         }
     }

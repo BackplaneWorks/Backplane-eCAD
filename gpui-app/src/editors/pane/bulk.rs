@@ -25,6 +25,7 @@ mod options;
 mod grids;
 mod layer_pairs;
 mod bus_alias;
+mod increment_annotations;
 pub(in crate::editors::pane) use grids::GridOverrides;
 mod paste_special;
 mod push_pad;
@@ -89,6 +90,8 @@ pub(super) enum Kind {
     GroupProperties,
     /// Create Bus Alias (`eeschema.InteractiveEdit.createBusAlias`).
     BusAlias,
+    /// Increment Annotations (`eeschema.EditorControl.incrementAnnotations`).
+    IncrementAnnotations,
     Layers,
     Move,
     Relative,
@@ -131,6 +134,7 @@ impl Kind {
             Self::SwapGateNets => ("Swap Gate Nets", Icon::Pad, "Apply"),
             Self::GroupProperties => ("Group Properties", Icon::Properties, "Apply"),
             Self::BusAlias => ("Create Bus Alias", Icon::Bus, "Create"),
+            Self::IncrementAnnotations => ("Increment Annotations From", Icon::Annotate, "Increment"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -423,7 +427,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -597,7 +601,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -750,6 +754,7 @@ impl KicadBloodPane {
             Kind::SwapGateNets => return self.run_swap_gate_nets(),
             Kind::GroupProperties => return self.open_group_props(),
             Kind::BusAlias => return self.open_bus_alias(),
+            Kind::IncrementAnnotations => return self.open_increment_annotations(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -979,6 +984,9 @@ impl KicadBloodPane {
         if form.kind == Kind::BusAlias {
             return self.apply_bus_alias();
         }
+        if form.kind == Kind::IncrementAnnotations {
+            return self.apply_increment_annotations();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
@@ -1012,7 +1020,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias => what,
+            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

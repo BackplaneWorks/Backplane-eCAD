@@ -8395,6 +8395,7 @@ fn palette(id: &str) -> Option<Entry> {
         "group.leave" => Command::LeaveGroup,
         "group.properties" => return Some(Entry::Bulk(bulk::Kind::GroupProperties)),
         "edit.create_bus_alias" => return Some(Entry::Bulk(bulk::Kind::BusAlias)),
+        "tools.increment_annotations" => return Some(Entry::Bulk(bulk::Kind::IncrementAnnotations)),
         "table.add_row_above" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowAbove))),
         "table.add_row_below" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowBelow))),
         "table.add_col_before" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddColBefore))),
