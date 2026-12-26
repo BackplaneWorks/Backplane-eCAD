@@ -29,7 +29,6 @@ pub fn live_board_plot(move src: str, path: str, name: str, layers: Vec<str>, pd
     let runs: Vec<Vec<u64>> = []
     if pdf { runs.push(move ids) } else { for id in ids { runs.push([id]) } }
     let c = b.page(runs, title, 1, 1) catch { kicad_plot.Unsupported { what } => return ("", what) }
-    let font = kicad_plot.Font.new()
     let date = timestamp()
     let data = if pdf {
         let head = b.heading() catch { kicad_plot.Unsupported { what } => return ("", what) }
@@ -43,12 +42,12 @@ pub fn live_board_plot(move src: str, path: str, name: str, layers: Vec<str>, pd
     } else {
         let view = kicad_plot.Box { x: 0, y: 0, w: b.w.to_i64() * 25400, h: b.h.to_i64() * 25400 }
         let page = kicad_plot.SvgPage { name: name.clone(), creator: "PCBNEW", date, view }
-        kicad_plot.write_svg(c, page, mut font)
+        b.svg(c, page)
     }
-    if !font.trouble.is_empty() { return ("", font.trouble.clone()) }
+    if !b.trouble().is_empty() { return ("", b.trouble()) }
     warnings = b.missed.clone()
     for note in b.notes { warnings.push(note.clone()) }
-    for note in font.notes { warnings.push(note.clone()) }
+    for note in b.remarks() { warnings.push(note.clone()) }
     let contents = data.to_str() catch { _ => return ("", "plot is not UTF-8") }
     (move contents, "")
 }

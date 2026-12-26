@@ -88,6 +88,8 @@ python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg-variant pcb-pdf-variant 
 if [ -d "$ref" ]; then
     python3 "$ROOT/test/parity/plot_diff.py" "$bin" pcb-svg pcb-pdf pcb-pdf-menus "$ref"/qa/data/pcbnew/{issue24442,issue4257,odbpp/variant_field_textvar}.kicad_pcb
 fi
+# Outline fonts in footprints, symbols and the drawing sheet of a board.
+python3 "$ROOT/test/parity/outline_fonts.py" "$bin"
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

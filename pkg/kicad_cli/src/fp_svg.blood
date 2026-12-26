@@ -469,6 +469,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
         cross_dnp,
         defined: move vars,
     }
+    kicad_cli.plot.configure_fonts(mut opts)
     let font = kicad_plot.Font.new()
     let date = timestamp()
 

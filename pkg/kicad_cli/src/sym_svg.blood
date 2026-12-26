@@ -243,7 +243,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let tmp_sch = kicad_cli.paths.join(tmp_base, "blood-symsvg-${seed.0}-${seed.1}.kicad_sch")
 
     let font = kicad_plot.Font.new()
-    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true, library_hidden_fields: hidden_fields }
+    let options = kicad_plot.SchematicOptions { background: false, frame: false, theme, library_unit: true, library_hidden_fields: hidden_fields, places: .Some(kicad_cli.plot.places_here()) }
     let now_date = timestamp()
     let written: u64 = 0
     for idx in selected {

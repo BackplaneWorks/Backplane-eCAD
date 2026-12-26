@@ -414,6 +414,10 @@ fn BoardPlot.plain(mut b: BoardPlot, from: Canvas, mut c: Canvas, words: bool = 
             .Text(t) => {
                 let t = t.clone()
                 if from.raw { t.text = b.o.world.work(t.text)? }
+                if t.face != 0 {
+                    for q in b.font.face_pieces(t) { if q.bar { c.line(q.pts[0], q.pts[1]) } else { c.chain(q.pts.clone(), false, 0) } }
+                    continue
+                }
                 for s in b.font.strokes(t, op.pen.width) { c.line(s.a, s.b) }
             }
             .Bezier(p, q, r, s) => {

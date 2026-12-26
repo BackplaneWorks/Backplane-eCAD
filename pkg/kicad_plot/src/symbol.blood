@@ -50,7 +50,9 @@ struct Figure {
 struct BodyText {
     text: str
     at: P
+    /// Drawn upwards for any angle but none; its box is turned by the angle.
     upright: bool
+    angle: f64
     fx: Effects
     unit: u64
     style: u64
@@ -391,7 +393,7 @@ fn read_body_item(mut b: Body, x: kicad_sexpr.Tree, unit: u64, style: u64, versi
         if fx.hide { return }
         // KiCad draws no link of a text in a symbol.
         b.texts.push(BodyText {
-            text: x.arg(0), at: flip(point(x, "at")), upright: angle == 900.0 || angle == 2700.0, fx, unit, style
+            text: x.arg(0), at: flip(point(x, "at")), upright: angle != 0.0, angle: angle / 10.0, fx, unit, style
         })
     } else if kind == "text_box" {
         let f = box_figure(x, true)?
@@ -899,7 +901,7 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
     }
     for t in b.texts {
         if !applies(t.unit, t.style, unit, style) { continue }
-        let angle = if t.upright { 90.0 } else { 0.0 }
+        let angle = t.angle
         let box = font.text_box(t.fx.label(t.text.clone(), t.at, angle), t.fx.pen(0), true)
         let p = spin_about(P { x: box.x, y: box.y }, t.at, angle)
         let q = spin_about(P { x: box.right(), y: box.bottom() }, t.at, angle)

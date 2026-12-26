@@ -85,18 +85,16 @@ def run(item):
         out.append((p.returncode, [re.sub(r"^\d\d:\d\d:\d\d( [AP]M)?: ", "", l) for l in p.stderr.splitlines() if "font" in l.lower()], sum("not found; sub" in l for l in p.stdout.splitlines())))
     return n, out
 # Outline fonts are not drawn natively in these yet, so they stop where KiCad goes on.
-LEFT = {"pcbwks", "fpsvg", "symsvg"}
-good = left = 0
-only = set(sys.argv[3:])
+good = 0
+only = set(sys.argv[2:])
 todo = [i for i in C.items() if not only or i[0] in only]
 with ThreadPoolExecutor(4) as ex:
     for n, (k, o) in ex.map(run, todo):
         same = k == o; good += same
-        known = not same and n in LEFT; left += known
         short = lambda r: f"rc={r[0]} out={r[2]} " + "; ".join(l.replace("not found; substituting", "->").replace("Noto Sans", "NS") for l in r[1])
-        print(("same " if same else "LEFT " if known else "DIFF ") + n + (f" ({len(k[1])} lines)" if same else ""))
+        print(("same " if same else "DIFF ") + n + (f" ({len(k[1])} lines)" if same else ""))
         if not same: print("   K", short(k)[:900]); print("   O", short(o)[:900])
-print(good, "of", len(todo), "say the same,", left, "left")
+print(good, "of", len(todo), "say the same")
 def drawn(c, n):
     """What the plots of `n` hold, without times and new ids."""
     out = []
@@ -110,4 +108,4 @@ if not only:
         a, b = drawn(c, "kf"), drawn(c, "none")
         same = len(a) > 4 and a == b; alike &= same
         print(("same " if same else "DIFF ") + f"{c}: a text in KiCad Font and one in no font, {len(a)} files" + ("" if same else f", {sum(x != y for x, y in zip(a, b))} differ"))
-sys.exit(good + left != len(todo) or not alike)
+sys.exit(good != len(todo) or not alike)

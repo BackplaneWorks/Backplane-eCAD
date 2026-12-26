@@ -481,6 +481,23 @@ fn GerberPen.op(mut g: GerberPen, o: Op, t: Tag, mut font: Font) fails { Unsuppo
         },
         .Text(label) => {
             g.hold(t)
+            // A sheet's text takes up a pen only for its strokes, and filled letters have none.
+            if label.face != 0 {
+                for q in font.face_pieces(label) {
+                    if q.bar {
+                        g.width(w, t.role)
+                        g.point(q.pts[0], "D02")
+                        g.point(q.pts[1], "D01")
+                        continue
+                    }
+                    let part = o.clone()
+                    part.shape = .Chain(q.pts.clone())
+                    part.fill = true
+                    part.pen.width = 0
+                    g.op(part, t, mut font)?
+                }
+                return
+            }
             g.width(w, t.role)
             for s in font.strokes(label, w) {
                 g.point(s.a, "D02")

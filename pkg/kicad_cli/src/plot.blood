@@ -1054,7 +1054,6 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         let c = b.page(runs, b.title_of(runs[0][0]), 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         pages.push((if r.out.is_empty() { "$stem.svg" } else { r.out.clone() }, c))
     }
-    let font = kicad_plot.Font.new()
     let date = timestamp()
     for p in pages {
         let dir = std.path.parent(p.0) catch { _ => "" }
@@ -1063,7 +1062,7 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view, boxed: r.fit, digits: r.digits
             across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
-        if !save(p.0, kicad_plot.write_svg(p.1, page, mut font)) { return 1 }
+        if !save(p.0, b.svg(p.1, page)) { return 1 }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1100,17 +1099,16 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         let area = b.area() catch { kicad_plot.Unsupported { what } => return give_up(what) }
         if area.w <= 0 || area.h <= 0 { line = 0 }
     }
-    let font = kicad_plot.Font.new()
     let files: Vec<(str, std.bytes.Bytes)> = []
     for i in 0..(if many { runs.len() } else { 1 }) {
         let name = b.title_of(runs[i][0])
         let c = b.page(if many { [runs[i].clone()] } else { runs.clone() }, name, i + 1, runs.len()) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         let page = kicad_plot.PsPage { creator: "PCBNEW", date: date.clone(), number: name.clone(), paper: b.paper_name(), w, h, line, stretch: r.stretch, head }
-        let data = kicad_plot.write_ps(c, page, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let data = b.ps(c, page) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         let path = if many { kicad_cli.paths.join(r.out, "$stem-${file_part(name)}.ps") } else if r.out.is_empty() { "$stem.ps" } else { r.out.clone() }
         files.push((path, data))
     }
-    if !font.trouble.is_empty() { return give_up(font.trouble) }
+    if !b.trouble().is_empty() { return give_up(b.trouble()) }
     for (path, data) in move files {
         let dir = std.path.parent(path) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
@@ -1149,15 +1147,14 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
         w: kicad_plot.near(kicad_plot.near(b.w * 25400.0).to_f64() * r.dpi.to_f64() / 25400000.0), h: kicad_plot.near(kicad_plot.near(b.h * 25400.0).to_f64() * r.dpi.to_f64() / 25400000.0)
         dpi: r.dpi, smooth: r.smooth, head: .Some(head)
     }
-    let font = kicad_plot.Font.new()
     let files: Vec<(str, std.bytes.Bytes)> = []
     for i in 0..pages.len() {
         let name = b.title_of(pages[i][0][0])
         let c = b.page(pages[i], name, i + 1, count) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-        let drawn = kicad_plot.draw_png(c, page, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
+        let drawn = b.png(c, page) catch { kicad_plot.Unsupported { what } => return give_up(what) }
         files.push((if !r.single { kicad_cli.paths.join(r.out, "$stem-${file_part(name)}.png") } else if r.out.is_empty() { "$stem.png" } else { r.out.clone() }, kicad_plot.png_of(drawn)))
     }
-    if !font.trouble.is_empty() { return give_up(font.trouble) }
+    if !b.trouble().is_empty() { return give_up(b.trouble()) }
     let dir = if r.single { std.path.parent(files[0].0) catch { _ => "" } } else { r.out.clone() }
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
     for (path, data) in move files { if !save(path, move data) { return 1 } }
