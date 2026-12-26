@@ -97,7 +97,18 @@ def run_one(cli: str, sch: Path):
         return ("diff", sch, diff[:600])
 
 
+def strip_wx_timestamps(text: str) -> str:
+    lines = []
+    for line in text.splitlines():
+        if re.match(r"^\d{1,2}:\d\d:\d\d(\s+[AP]M)?:\s+", line):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def run_options(cli: str, sch: Path):
+    cli_abs = str(Path(cli).resolve())
+    sch_abs = str(sch.resolve())
     passed = 0
     failed = []
     with tempfile.TemporaryDirectory(prefix="pybom-opts-", dir=os.environ.get("TMPDIR")) as tmp:
@@ -107,6 +118,8 @@ def run_options(cli: str, sch: Path):
             ("dir_out", ["-o", "sub"], f"sub/{sch.stem}-bom.xml"),
             ("rel_out", ["-o", "custom.xml"], "custom.xml"),
             ("eq_out", ["--output=eq.xml"], "eq.xml"),
+            ("project_var", ["-o", "${PROJECTNAME}.xml"], f"{sch.stem}.xml"),
+            ("blocked_dir", ["-o", "blocked/name.xml"], None),
             ("short_eq", ["-o=short.xml"], None),
             ("unknown_flag", ["--bogus-flag"], None),
             ("missing_input", [], None),
@@ -120,18 +133,21 @@ def run_options(cli: str, sch: Path):
             if name == "dir_out":
                 (rdir / "sub").mkdir()
                 (gdir / "sub").mkdir()
+            if name == "blocked_dir":
+                (rdir / "blocked").write_text("x")
+                (gdir / "blocked").write_text("x")
             if name == "missing_input":
                 cmd_tail = []
             elif name == "missing_file":
                 cmd_tail = [str(tmp_p / "does_not_exist.kicad_sch")]
             else:
-                cmd_tail = [*extra, str(sch)]
+                cmd_tail = [*extra, sch_abs]
             ref = subprocess.run(
                 [ORACLE, "sch", "export", "python-bom", *cmd_tail],
                 cwd=rdir, capture_output=True, text=True, env=ENV, timeout=60,
             )
             got = subprocess.run(
-                [cli, "sch", "export", "python-bom", *cmd_tail],
+                [cli_abs, "sch", "export", "python-bom", *cmd_tail],
                 cwd=gdir, capture_output=True, text=True, env=ENV, timeout=60,
             )
             ok = ref.returncode == got.returncode
@@ -148,6 +164,14 @@ def run_options(cli: str, sch: Path):
                 elif ref.stdout.strip() != got.stdout.strip():
                     ok = False
                     detail = f"stdout mismatch: ref={ref.stdout!r} got={got.stdout!r}"
+            elif ok:
+                ref_out = strip_wx_timestamps(ref.stdout)
+                got_out = strip_wx_timestamps(got.stdout)
+                ref_err = strip_wx_timestamps(ref.stderr)
+                got_err = strip_wx_timestamps(got.stderr)
+                if ref_out != got_out or ref_err != got_err:
+                    ok = False
+                    detail = f"msg mismatch: out ref={ref_out!r} got={got_out!r}; err ref={ref_err!r} got={got_err!r}"
             if ok:
                 passed += 1
             else:

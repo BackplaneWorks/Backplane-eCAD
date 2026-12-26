@@ -619,10 +619,24 @@ priv fn export_python_bom(args: [str], mut said: Vec<str>, mut told: Vec<str>) -
         return 3
     }
     let name = "${file_stem(input)}-bom.xml"
-    if output.is_empty() { output = name }
-    else if output.ends_with("/") { output = std.path.join(output, name) }
-    else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
-        output = std.path.join(output, name)
+    if output.is_empty() {
+        output = name
+    } else {
+        if output.contains("$${") {
+            let src = std.sys.Fs.read_text(input) ?? ""
+            let pro_stem = if input.ends_with(".kicad_sch") { "${input[0..input.len() - 10]}.kicad_pcb" } else { input.clone() }
+            output = kicad_cli.board_vars.output_path(output, src, pro_stem)
+        }
+        if output.ends_with("/") { output = std.path.join(output, name) }
+        else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
+            output = std.path.join(output, name)
+        }
+    }
+    if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { _ => {
+            said.push("Failed to create output directory")
+            return 4
+        } }
     }
     let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
     input = whole_path(input)

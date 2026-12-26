@@ -281,6 +281,19 @@ test "sch export python-bom uses GNL_OPT_BOM exclusions, default -bom.xml name, 
         // R1 (in_bom yes, on_board no) IS kept; R2 (in_bom no, on_board yes) is excluded from both components and nets.
         assert xml.contains("<comp ref=\"R1\">") && !xml.contains("<comp ref=\"R2\">")
         assert xml.contains("<node ref=\"R1\" pin=\"1\"") && !xml.contains("<node ref=\"R2\"")
+        // Output path expands ${PROJECTNAME}
+        let p_said: Vec<str> = []
+        let p_told: Vec<str> = []
+        assert export_python_bom(["-o", r"/out/${PROJECTNAME}.xml", "/pb.kicad_sch"], mut p_said, mut p_told) == 0
+        assert p_said.is_empty()
+        assert p_told.contains("Wrote bill of materials to '/out/pb.xml'.")
+        assert (std.sys.Fs.read_text("/out/pb.xml") ?? "").contains("<comp ref=\"R1\">")
+        // Blocked output directory exits 4 with KiCad's message
+        std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
+        let blk_said: Vec<str> = []
+        let blk_told: Vec<str> = []
+        assert export_python_bom(["-o", "/blocked/name.xml", "/pb.kicad_sch"], mut blk_said, mut blk_told) == 4
+        assert blk_said == ["Failed to create output directory"]
         // Missing schematic exits 3 with KiCad's message
         let bad_said: Vec<str> = []
         let bad_told: Vec<str> = []
