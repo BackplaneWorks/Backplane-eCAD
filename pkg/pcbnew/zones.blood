@@ -1063,6 +1063,12 @@ priv fn thermal_spokes(t: Thermal, reach: i64) -> Vec<Vec<Point>> {
                 ey = dy * dist_y
             }
         }
+        // KiCad builds the spoke from integer side and intersection vectors
+        // in pad coordinates before rotating the five corners.
+        sx = std.f64.round(sx)
+        sy = std.f64.round(sy)
+        ex = std.f64.round(ex)
+        ey = std.f64.round(ey)
         let ring: Vec<Point> = []
         for q in [(sx, sy), (-sx, -sy), (ex - sx, ey - sy), (ex, ey), (ex + sx, ey + sy)] {
             ring.push(point(
@@ -2072,4 +2078,14 @@ test "higher copper clearance keeps Clipper joins at a short inward step" {
     // along the bisector first puts the crossing at x = 2040071.
     let pours = late_pours(z)
     assert pours.len() == 1 && pours[0].contains(point(2040072, 2205500))
+}
+
+test "thermal spoke sides round in the pad frame before rotation" {
+    // A 45 degree spoke on a pad turned 41 degrees. The side vector is
+    // (176777, 0) nm. Carrying its fraction into the rotation moves two corners.
+    let t = Thermal { center: point(0, 0), radius: 0, gap: 300000, width: 250000,
+        half: point(975000, 912500), angle_rad: 0.06981317007977318, turn_rad: -0.7155849933176751 }
+    let spokes = thermal_spokes(t, 435000)
+    assert spokes[0][2] == point(1767595, 248908)
+    assert spokes[0][4] == point(2034426, 16955)
 }
