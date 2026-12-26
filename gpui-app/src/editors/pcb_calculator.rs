@@ -304,6 +304,29 @@ pub fn coupled_microstrip_z0(
         .then_some((z0_e, z0_o, er_eff_e, er_eff_o))
 }
 
+/// Centered finite-thickness symmetric stripline impedance, matching KiCad's
+/// `common/transline_calculations/stripline.cpp` (`STRIPLINE::lineImpedance`, Cohn 1954).
+fn symmetric_stripline_z0(width_mm: f64, total_height_mm: f64, thickness_mm: f64, er: f64) -> Option<f64> {
+    if width_mm <= 0.0 || total_height_mm <= thickness_mm || thickness_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let hmt = total_height_mm - thickness_mm;
+    let z0 = if width_mm / hmt >= 0.35 {
+        let zl = width_mm
+            + (2.0 * total_height_mm * ((2.0 * total_height_mm - thickness_mm) / hmt).ln()
+                - thickness_mm * (total_height_mm * total_height_mm / (hmt * hmt) - 1.0).ln())
+                / PI;
+        ZF0_OHM * hmt / er.sqrt() / 4.0 / zl
+    } else {
+        let ratio = thickness_mm / width_mm;
+        let tdw = if ratio > 1.0 { width_mm / thickness_mm } else { ratio };
+        let mut de = 1.0 + (tdw / PI) * (1.0 + (4.0 * PI / tdw).ln()) + 0.236 * tdw.powf(1.65);
+        de *= if ratio > 1.0 { 0.5 * thickness_mm } else { 0.5 * width_mm };
+        (ZF0_OHM / (2.0 * PI * er.sqrt())) * (4.0 * total_height_mm / PI / de).ln()
+    };
+    (z0.is_finite() && z0 > 0.0).then_some(z0)
+}
+
 /// Centered coupled stripline (differential pair) even/odd impedance, matching KiCad's
 /// `common/transline_calculations/coupled_stripline.cpp` (Cohn 1954/1955).
 pub fn coupled_stripline_z0(
@@ -333,7 +356,7 @@ pub fn coupled_stripline_z0(
     let (z0_e, z0_o) = if thickness_mm == 0.0 {
         (z0_e_0, z0_o_0)
     } else {
-        let z0_single_t = stripline_z0(width_mm, total_height_mm, thickness_mm, er)?.0;
+        let z0_single_t = symmetric_stripline_z0(width_mm, total_height_mm, thickness_mm, er)?;
         let k_s = 1.0 / (PI * width_mm / (2.0 * total_height_mm)).cosh();
         let k_sp = th_w;
         if !(k_s > 0.0 && k_s < 1.0 && k_sp > 0.0 && k_sp < 1.0) {
@@ -344,14 +367,14 @@ pub fn coupled_stripline_z0(
         let cf_t_over_e0 = (er / PI) * (2.0 * m * (m + 1.0).ln() - (m - 1.0) * (m * m - 1.0).ln());
         let cf_0_over_e0 = (er / PI) * 2.0 * std::f64::consts::LN_2;
         let ratio = cf_t_over_e0 / cf_0_over_e0;
+        let eta = ZF0_OHM / er.sqrt();
         let inv_ze = (1.0 / z0_single_t) - ratio * ((1.0 / z0_single_0) - (1.0 / z0_e_0));
         let inv_zo = if gap_mm / thickness_mm >= 5.0 {
             (1.0 / z0_single_t) + ratio * ((1.0 / z0_o_0) - (1.0 / z0_single_0))
         } else {
             (1.0 / z0_o_0)
                 + ((1.0 / z0_single_t) - (1.0 / z0_single_0))
-                - (2.0 / ZF0_OHM) * (cf_t_over_e0 - cf_0_over_e0)
-                + (2.0 * thickness_mm) / (ZF0_OHM * gap_mm)
+                + (2.0 / eta) * (thickness_mm / gap_mm - (cf_t_over_e0 - cf_0_over_e0) / er)
         };
         if inv_ze <= 0.0 || inv_zo <= 0.0 {
             return None;
@@ -4730,11 +4753,16 @@ mod tests {
         let cms90 = solve_coupled_line(false, w90, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
         assert!((cms90.z_diff_ohm - 90.0).abs() < 0.1);
 
-        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm, S = 0.15 mm)
+        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm)
+        // Forward KiCad oracle at S = 0.15 mm (S/T < 5) and S = 0.20 mm (S/T >= 5)
         let csl = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
-        assert!(csl.z0_even_ohm > csl.z0_odd_ohm);
+        assert!((csl.z0_even_ohm - 59.265_639_716).abs() < 1e-6);
+        assert!((csl.z0_odd_ohm - 41.134_429_306).abs() < 1e-6);
         assert!((csl.z_diff_ohm - 2.0 * csl.z0_odd_ohm).abs() < 1e-9);
         assert!((csl.er_eff_even - 4.5).abs() < 1e-9);
+        let csl_wide = solve_coupled_line(true, 0.15, 0.20, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!((csl_wide.z0_even_ohm - 57.075_832_026).abs() < 1e-6);
+        assert!((csl_wide.z0_odd_ohm - 44.839_081_267).abs() < 1e-6);
         let w100 = csl.width_for_target_zdiff_mm.unwrap();
         let csl100 = solve_coupled_line(true, w100, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
         assert!((csl100.z_diff_ohm - 100.0).abs() < 0.1);
