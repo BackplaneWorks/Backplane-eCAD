@@ -391,7 +391,13 @@ fn epro3_parse_symbol(
             let pname = ""
             let pname_sz: i64 = 1270000
             if sym_type == 18 {
-                pname = ""
+                if unit1_attrs.lookup("Global Net Name") is .Some(gp) && !gp.0.value.is_empty() {
+                    pname = gp.0.value.clone()
+                } else if unit1_attrs.lookup("Name") is .Some(np) && !np.0.value.is_empty() {
+                    pname = np.0.value.clone()
+                } else {
+                    pname = sym_name.clone()
+                }
             } else if pattrs.lookup("Pin Name") is .Some(a) {
                 pname = a.value.clone()
                 if !a.val_vis { pname_sz = EPRO_MIL_NM }
@@ -527,7 +533,12 @@ fn epro3_parse_symbol(
         lib_props: Set.new(),
         sym_type,
         footprint: fp_text.clone(),
+        ref_default: ref_text,
         value_default: val_text,
+        val_x,
+        val_y,
+        val_font,
+        val_hide,
         desc_default: desc_text,
         part_units,
         pins: pin_list,
@@ -744,6 +755,17 @@ fn epro3_parse_sheet(
             if dev_lib_names.lookup(dev_id) is .Some(dn) { if !dn.is_empty() { lib_item = dn.clone() } }
         }
         let lib_id = "$lib_name:${epro_lib_id_escape(lib_item)}"
+        // KiCad constructs each placed SCH_SYMBOL from the component's own Symbol geometry (`sinfo`),
+        // even when its Device links a different default Symbol UUID. Keep `looks[lib_id]` aligned
+        // with the placed symbol's actual geometry (pins/shapes) so junction fixup & lib_symbols match.
+        if !dev_id.is_empty() {
+            let dev_sym = comp_attrs.lookup("Symbol") ?? ""
+            if !dev_sym.is_empty() && dev_sym != sym_id {
+                let parts = sinfo.tree.items()
+                if parts.len() >= 2 { parts[1] = kicad_sexpr.quoted(epro_lib_id_escape(lib_item)) }
+                looks.insert(lib_id.clone(), .List(move parts))
+            }
+        }
 
         let comp_x = epro_scale(real3(cb, "x"))
         let comp_y = epro_scale(real3(cb, "y"))
@@ -816,12 +838,23 @@ fn epro3_parse_sheet(
             epro_grow(mut has_bb, mut sbx0, mut sby0, mut sbx1, mut sby1, comp_x, comp_y)
         }
 
+        let (emit_rot, emit_mirror) = if comp_mirror {
+            match rot {
+                0 => (0i64, "y"),
+                90 => (270i64, "x"),
+                180 => (0i64, "x"),
+                270 => (90i64, "x"),
+                _ => (rot, "y"),
+            }
+        } else {
+            (rot, "")
+        }
         let sym_items: Vec<kicad_sexpr.Tree> = [
             kicad_sexpr.atom("symbol"),
             kicad_sexpr.strings("lib_id", [lib_id.clone()]),
-            epro_at(comp_x, comp_y, rot),
+            epro_at(comp_x, comp_y, emit_rot),
         ]
-        if comp_mirror { sym_items.push(kicad_sexpr.atoms("mirror", ["y"])) }
+        if !emit_mirror.is_empty() { sym_items.push(kicad_sexpr.atoms("mirror", [emit_mirror])) }
         sym_items.push(kicad_sexpr.atoms("unit", ["$unit_id"]))
         sym_items.push(kicad_sexpr.atoms("body_style", ["0"]))
         sym_items.push(kicad_sexpr.atoms("exclude_from_sim", ["no"]))
@@ -850,7 +883,15 @@ fn epro3_parse_sheet(
             else { g_net = sinfo.value_default.clone() }
             g_net = epro_resolve_vars(g_net, comp_attrs)
 
-            let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x, comp_y, 0i64, EproFont {}, g_net.is_empty(), false)
+            let (lx, ly) = (sinfo.val_x, -sinfo.val_y)
+            let (rx_off, ry_off) = match rot {
+                90 => (ly, -lx),
+                180 => (-lx, -ly),
+                270 => (-ly, lx),
+                _ => (lx, ly),
+            }
+            if comp_mirror { rx_off = -rx_off }
+            let (vx, vy, vdeg, vf, vhide, vshow) = (comp_x + rx_off, comp_y + ry_off, 0i64, sinfo.val_font.clone(), g_net.is_empty(), false)
             let src_pair: Option<(EproAttr, std.json.Value, bool)> = match g_pair {
                 .Some(gp) => .Some((gp.0.clone(), gp.1.clone(), false)),
                 .None => match n_pair {
@@ -871,21 +912,13 @@ fn epro3_parse_sheet(
                 }
                 vhide = g_net.is_empty()
             }
-            if !g_net.is_empty() {
-                let own_id = "${lib_id}##$g_net"
-                if !looks.contains(own_id) {
-                    let base_tree = looks.lookup(lib_id) ?? sinfo.tree.clone()
-                    looks.insert(own_id.clone(), epro_power_pin_rename(base_tree, g_net))
-                }
-                sym_items.push(kicad_sexpr.strings("lib_name", [own_id]))
-            }
             sym_items.push(epro_prop_tree("Value", g_net, vx, vy, vdeg, vshow, vf, vhide))
             sym_items.push(epro_prop_tree("Footprint", fp_val, comp_x, comp_y, 0, false, EproFont {}, true))
             sym_items.push(epro_prop_tree("Datasheet", "", comp_x, comp_y, 0, false, EproFont {}, true))
             sym_items.push(epro_prop_tree("Description", sinfo.desc_default.clone(), comp_x, comp_y, 0, false, EproFont {}, true))
         } else {
             // Regular component
-            let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("U?", comp_x, comp_y, 0i64, EproFont {}, true, false)
+            let (ref_val, rx, ry, rdeg, rf, rhide, rshow) = ("${sinfo.ref_default}?", comp_x, comp_y, 0i64, EproFont {}, true, false)
             if attrs.lookup("Designator") is .Some(dp) {
                 let (da, dv) = (dp.0.clone(), dp.1.clone())
                 ref_val = epro_resolve_vars(da.value, comp_attrs)
@@ -893,6 +926,7 @@ fn epro3_parse_sheet(
                 rshow = da.key_vis
                 if da.has_pos { rx = epro_scale(da.x); ry = epro_scale(da.y) }
                 let fo = epro_field_orient(rot, comp_mirror, da.rot, epro3_font_style(dv, ref_val))
+                if comp_mirror && rot == 180 { fo.1.valign = -fo.1.valign }
                 rdeg = fo.0; rf = fo.1
             }
             sym_items.push(epro_prop_tree("Reference", ref_val, rx, ry, rdeg, rshow, rf, rhide))
@@ -921,6 +955,7 @@ fn epro3_parse_sheet(
                     vshow = sa.key_vis
                     if sa.has_pos { vx = epro_scale(sa.x); vy = epro_scale(sa.y) }
                     let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, v_out))
+                    if comp_mirror && rot == 180 { fo.1.valign = -fo.1.valign }
                     vdeg = fo.0; vf = fo.1
                 } else {
                     vhide = false
@@ -948,14 +983,24 @@ fn epro3_parse_sheet(
             if comp_attrs.lookup("Description") is .Some(dv) { if !dv.is_empty() { desc_val = tidy(epro_resolve_vars(dv, comp_attrs)) } }
             sym_items.push(epro_prop_tree("Description", desc_val, comp_x, comp_y, 0, false, EproFont {}, true))
 
-            // Device BOM fields (hidden)
+            // Device BOM fields (hidden): KiCad adds them via SCH_FIELD(schSym, USER, key) at sheet (0,0),
+            // which transforms around (comp_x, comp_y) under (rot, comp_mirror).
+            let (bdx, bdy) = (-comp_x, -comp_y)
+            let (brx, bry) = match rot {
+                90 => (bdy, -bdx),
+                180 => (-bdx, -bdy),
+                270 => (-bdy, bdx),
+                _ => (bdx, bdy),
+            }
+            if comp_mirror { brx = -brx }
+            let (bx_bom, by_bom) = (comp_x + brx, comp_y + bry)
             let emitted: Set<str> = Set.new()
             for k in EPRO3_DEVICE_FIELDS {
                 if k == "Value" || k == "Datasheet" { continue }
                 let raw = comp_attrs.lookup(k) ?? ""
                 if raw.is_empty() { continue }
                 emitted.insert(k.clone())
-                sym_items.push(epro_prop_tree(k, tidy(epro_resolve_vars(raw, comp_attrs)), comp_x, comp_y, 0, false, EproFont {}, true))
+                sym_items.push(epro_prop_tree(k, tidy(epro_resolve_vars(raw, comp_attrs)), bx_bom, by_bom, 0, false, EproFont {}, true))
             }
 
             // Other visible component attributes
