@@ -26,6 +26,7 @@ pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(
     }
     // Where each goes: a link stays one, and the file it leads to is replaced.
     let mut places = vec![];
+    let mut taken = std::collections::HashMap::new();
     for name in &names {
         let mut to = dir.join(name);
         let wrong = |e: io::Error| format!("{}: {e}", dir.join(name).display());
@@ -37,6 +38,9 @@ pub(super) fn export(dir: &Path, job: &Job, make: impl FnOnce(&Path) -> Result<(
                 let m = to.metadata().map_err(wrong)?;
                 if !m.is_file() {
                     return Err(format!("{} is {}", dir.join(name).display(), if m.is_dir() { "a folder" } else { "not a file" }));
+                }
+                if let Some(other) = taken.insert(to.canonicalize().map_err(wrong)?, name) {
+                    return Err(format!("{} and {} are the same file", dir.join(other).display(), dir.join(name).display()));
                 }
                 fs::copy(&to, old.join(name)).map_err(wrong)?;
             }
@@ -129,7 +133,7 @@ mod tests {
     #[test]
     fn a_linked_file_stays_linked() {
         let (dir, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (link, real) = (dir.path().join("b.emp"), far.path().join("real.emp"));
+        let (link, real) = (dir.path().join("b.gbr"), far.path().join("real.gbr"));
         fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let linked = |text: &str| {
@@ -137,18 +141,32 @@ mod tests {
             assert_eq!(fs::read_to_string(&real).unwrap(), text);
         };
         let late = |to: &Path| {
-            write(&["a.emn", "b.emp"], "new")(to)?;
+            write(&["a.gbr", "b.gbr"], "new")(to)?;
             fs::create_dir(to.join("c")).map_err(|e| e.to_string())?;
             fs::write(dir.path().join("c"), "old").map_err(|e| e.to_string())
         };
         assert!(export(dir.path(), &job(), late).is_err());
         linked("old");
-        assert!(!dir.path().join("a.emn").exists());
-        export(dir.path(), &job(), write(&["a.emn", "b.emp"], "new")).unwrap();
+        assert!(!dir.path().join("a.gbr").exists());
+        export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "new")).unwrap();
         linked("new");
         // A link that leads nowhere is refused before anything is placed.
         fs::remove_file(&real).unwrap();
-        assert!(export(dir.path(), &job(), write(&["a.emn", "b.emp"], "3")).is_err());
-        assert_eq!(fs::read_to_string(dir.path().join("a.emn")).unwrap(), "new");
+        assert!(export(dir.path(), &job(), write(&["a.gbr", "b.gbr"], "3")).is_err());
+        assert_eq!(fs::read_to_string(dir.path().join("a.gbr")).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_outputs_that_lead_to_one_file_are_refused() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        // A folder named from the working directory, and a link with an absolute target.
+        let near = Path::new(dir.path().file_name().unwrap());
+        fs::write(near.join("a.gbr"), "old").unwrap();
+        std::os::unix::fs::symlink(near.canonicalize().unwrap().join("a.gbr"), near.join("b.gbr")).unwrap();
+        let both = |to: &Path| fs::write(to.join("a.gbr"), "front").and_then(|_| fs::write(to.join("b.gbr"), "back")).map_err(|e| e.to_string());
+        assert!(export(near, &job(), both).unwrap_err().ends_with("are the same file"));
+        is(near, &[("a.gbr", "old"), ("b.gbr", "old")]);
+        assert!(near.join("b.gbr").is_symlink());
     }
 }
