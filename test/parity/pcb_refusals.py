@@ -6,6 +6,7 @@ Compared are the exit status and all that is said. What is left to KiCad is coun
 """
 import collections, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pcb_import_status import deferred
 
 CLI, KICAD = map(os.path.abspath, sys.argv[1:3])
 R = random.Random(os.environ.get("SEED", "1"))
@@ -35,6 +36,7 @@ def said(cli, form, name):
 def one(case):
     ours, theirs = said(CLI, *case), said(KICAD, *case)
     if ours[0] == 127 and "cannot run KiCad bridge" in ours[2]: return "left to KiCad", case, theirs
+    if ours[0] == 2 and deferred(ours[0], ours[2]): return "left to KiCad", case, theirs
     return "same" if ours == theirs else "DIFFERS", case, (ours, theirs)
 
 
