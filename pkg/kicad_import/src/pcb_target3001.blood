@@ -188,10 +188,10 @@ fn t3001_pcb_parse_base(mut r: T3001Reader, expected_tag: u8) -> T3001Base fails
     b.status = r.u8()?
     b.layer = r.u8()?
     b.class_tag = r.u8()?
-    if b.class_tag != expected_tag { fail broken("invalid TARGET 3001! element") }
+    if b.class_tag != expected_tag { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unexpected element class).") }
     if (b.flags & 0xfe) == 2 { let _ = r.u32()? }
     let nstrs = r.count(4)?
-    if (nstrs % 2) != 0 { fail broken("odd property count") }
+    if (nstrs % 2) != 0 { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (odd property count).") }
     let pi: u64 = 0
     while pi < nstrs {
         let k = r.lstr()?
@@ -203,7 +203,7 @@ fn t3001_pcb_parse_base(mut r: T3001Reader, expected_tag: u8) -> T3001Base fails
 }
 
 fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: i64) fails { Broken } {
-    if depth > T3001_MAX_DEPTH { fail broken("nesting too deep") }
+    if depth > T3001_MAX_DEPTH { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (element nesting too deep).") }
     let tag = r.u8()?
     if tag == T3001_TAG_NONE { return }
     if tag == T3001_TAG_LIST {
@@ -331,13 +331,13 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
         15 => { // DRC_MARKER
             let _ = r.s32()?; let _ = r.lstr()?
         }
-        _ => fail broken("unknown TARGET 3001! element tag"),
+        _ => fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unknown element class)."),
     }
     out.push(move e)
 }
 
 fn t3001_pcb_parse_top_list(mut r: T3001Reader) -> (Vec<T3001PcbElem>, u64) fails { Broken } {
-    if r.u8()? != T3001_TAG_LIST { fail broken("element list expected") }
+    if r.u8()? != T3001_TAG_LIST { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (element list expected).") }
     let n = r.count(1)?
     let out: Vec<T3001PcbElem> = []
     for _ in 0..n {
@@ -1422,7 +1422,6 @@ fn T3001PcbBuilder.build_known_footprints(mut tb: T3001PcbBuilder) {
 }
 
 pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { Broken } {
-    if !is_target3001_pcb(data) { fail broken("") }
     let proj = t3001_pcb_parse_project(path, move data)?
     let tb = T3001PcbBuilder {
         p: move proj,

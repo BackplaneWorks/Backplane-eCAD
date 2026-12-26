@@ -777,7 +777,7 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     if o.t.find(0, "asciiHeader") is .Some(h) { if o.t.find(h, "fileUnits") is .Some(u) { o.unit = trimmed(lower(o.t.all[u].text)) } }
     let usual: [i64; 11] = [F_CU, B_CU, EDGE, F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, F_FAB, B_FAB]
     for i in 0..11u64 { o.layers.insert(i.to_i64() + 1, PcadLayer { id: usual[i], kind: if i < 2 { 0 } else { 1 } }) }
-    let design = o.t.find(0, "pcbDesign") ?? fail broken("")
+    let design = o.t.find(0, "pcbDesign") ?? return
     o.read_stack(design)?
     let kids = o.t.all[design].kids.clone()
     for k in kids { if called(o.t.all[k].name, "layerDef") { o.map_layer(k)? } }
