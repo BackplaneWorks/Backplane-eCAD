@@ -105,6 +105,10 @@ fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
     let sheet = exact_doc_key(sheet);
     exact_doc_key(&root) == sheet || tree.nodes.iter().any(|n| exact_doc_key(&n.file.strip_prefix(shown).map_or_else(|_| n.file.clone(), |f| real.join(f))) == sheet)
 }
+/// Whether an open sheet is of the schematic on screen. One that no hierarchy has counts as such.
+pub(super) fn on_screen(shown: &HierarchyNavState, sheet: &Path) -> bool {
+    shown.tree.as_ref().is_none_or(|t| in_tree(t, sheet)) || !shown.trees().any(|t| in_tree(t, sheet))
+}
 fn all_saved(left: &[PathBuf]) -> Result<(), String> {
     if left.is_empty() { Ok(()) } else { Err(format!("Not closed, there are still unsaved changes: {}", left.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))) }
 }
@@ -542,7 +546,7 @@ impl KicadBloodPane {
         let chosen: Vec<_> = apart.iter().cloned().chain(self.schematic_files()).collect();
         crate::engine::saves_only(&apart, &chosen)
     }
-    fn schematic_files(&self) -> Vec<PathBuf> {
+    pub(super) fn schematic_files(&self) -> Vec<PathBuf> {
         self.sheets.get(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values()).map(|s| s.doc.path().to_owned()).collect()
     }
     /// Whether a sheet that is not open belongs to this open one: by the hierarchy as it was read, or else by
@@ -589,18 +593,24 @@ impl KicadBloodPane {
         let tabs = self.tabs.schematic_tabs();
         self.hierarchy.trees().filter(move |t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
     }
-    /// Saves what agents changed on sheets of the hierarchies open here. Another project's in a folder below is
-    /// left alone: nobody asked for that one, and closing still tells of it.
-    pub(super) fn save_apart(&self) -> Result<(), String> {
-        let open = self.schematic_files();
+    /// The hierarchies that are saved: all open here, or that on screen.
+    fn saved_trees(&self, all: bool) -> impl Iterator<Item = &HierarchyTree> {
+        let shown = self.hierarchy.tree.as_ref().map(|t| t.root_file.as_path());
+        self.open_trees().filter(move |t| all || shown == Some(t.root_file.as_path()))
+    }
+    /// Saves what agents changed on sheets of the hierarchies open here, or only of that on screen. Another
+    /// project's in a folder below is left alone: nobody asked for that one, and closing still tells of it.
+    pub(super) fn save_apart(&self, all: bool) -> Result<(), String> {
+        let mut open = self.schematic_files();
+        open.retain(|f| all || on_screen(&self.hierarchy, f));
         if open.is_empty() {
             return Ok(());
         }
         let _turn = crate::engine::person_turn();
         let apart = crate::engine::unsaved_apart()?;
-        crate::engine::save_apart(&apart.iter().filter(|f| self.open_trees().any(|t| names(t, f))).cloned().collect::<Vec<_>>())?;
+        crate::engine::save_apart(&apart.iter().filter(|f| self.saved_trees(all).any(|t| names(t, f))).cloned().collect::<Vec<_>>())?;
         // An agent may have put a new sheet below one that nobody has open. The files tell of it only now.
-        let mut roots: Vec<_> = self.open_trees().map(|t| t.root_file.clone()).collect();
+        let mut roots: Vec<_> = self.saved_trees(all).map(|t| t.root_file.clone()).collect();
         roots.extend(open.iter().filter(|f| !self.open_trees().any(|t| in_tree(t, f))).cloned());
         // Each round reaches one level deeper at least.
         for _ in 0..32 {
@@ -1442,6 +1452,91 @@ mod tests {
                 ended.set(true);
                 cx.update(|cx| cx.quit()).unwrap();
             }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
+    /// Two unrelated schematics as tabs of one pane. Each has a change of the person, one of an agent in a sheet
+    /// nobody has open, and a new sheet without a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn save_writes_the_schematic_on_screen() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = move |id: u32, file: &str, root: u32| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "{id}")))))"#, u(id), u(root));
+        let label = move |id: u32| format!(r#"(label "L{id}" (at 50 {id} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id));
+        for (n, project) in [(1, "one"), (2, "two")] {
+            std::fs::create_dir(dir.join(project)).unwrap();
+            for (id, name, body) in [
+                (n, "top.kicad_sch", format!("{} {}", sheet(10 + n, "sub.kicad_sch", n), sheet(20 + n, "new.kicad_sch", n))),
+                (30 + n, "sub.kicad_sch", format!("{} {}", label(40 + n), label(50 + n))),
+            ] {
+                std::fs::write(dir.join(project).join(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+            }
+            std::fs::write(dir.join(project).join("top.kicad_pro"), "{}").unwrap();
+        }
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(dir.join("one/top.kicad_sch")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let pane = host.clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                    pane.update(cx, |p, cx| {
+                        let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
+                        let delete = |project: &str, id: u32| {
+                            let document = [vec![8, 1], field(3, &field(2, b"sub.kicad_sch")), field(4, dir.join(project).join("top.kicad_sch").to_str().unwrap().as_bytes())].concat();
+                            let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                            let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                            let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                            agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        };
+                        add(p, 60);
+                        p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
+                        add(p, 61);
+                        delete("one", 41);
+                        delete("two", 42);
+                        p.hierarchy.new_files = vec![dir.join("one/new.kicad_sch"), dir.join("two/new.kicad_sch")];
+                        assert_eq!((p.open_trees().count(), p.parked_schematics.len()), (2, 1));
+                        p.title(cx);
+                        assert!(p.ui.toolbar.dirty);
+
+                        let disk = || ["one/top", "one/sub", "one/new", "two/top", "two/sub", "two/new"].map(|f| std::fs::read(dir.join(f).with_extension("kicad_sch")).ok());
+                        let was = disk();
+                        let written = |now: &[Option<Vec<u8>>; 6]| std::array::from_fn::<_, 6, _>(|i| now[i] != was[i]);
+                        p.save().unwrap();
+                        assert_eq!(written(&disk()), [false, false, false, true, true, true]);
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/top.kicad_sch")]);
+                        assert_eq!(crate::engine::unsaved_apart().unwrap(), [dir.join("one/sub.kicad_sch")]);
+                        // The mark is about what Save writes; the frame, which can be closed, has all.
+                        p.title(cx);
+                        assert!(!p.ui.toolbar.dirty && p.dirty(EditorMode::Schematic));
+                        p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
+                        p.title(cx);
+                        assert!(p.ui.toolbar.dirty);
+                        // Everything, as Save All and closing do.
+                        p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
+                        p.save_here(cx).unwrap();
+                        assert_eq!(written(&disk()), [true; 6]);
+                        assert!(p.unsaved(cx).is_empty());
+                    }).unwrap();
+                    ended.set(true);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                host
+            }).unwrap();
         });
         assert!(done.get(), "the check did not finish");
     }

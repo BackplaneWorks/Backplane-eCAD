@@ -1996,7 +1996,7 @@ impl KicadBloodPane {
             .values_mut()
             .chain(self.parked_schematics.values_mut())
             .try_for_each(|s| if s.doc.unsaved_now() { s.doc.save() } else { Ok(()) })?;
-        self.save_apart()?;
+        self.save_apart(true)?;
         self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
@@ -2015,9 +2015,12 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Schematic {
             return self.sheet()?.doc.save_changed();
         }
-        self.make_sheets()?;
-        Document::save_each(self.open_schematics().map(|s| &mut s.doc))?;
-        self.save_apart()
+        // All sheets of the schematic on screen, as in KiCad. Another one in a tab here is left as it is.
+        let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| t.nodes.iter().map(|n| n.file.clone()).chain([t.root_file.clone()])).collect();
+        self.make_sheets_on(Some(&shown))?;
+        let ours: Vec<PathBuf> = self.schematic_files().into_iter().filter(|f| tabs::on_screen(&self.hierarchy, f)).collect();
+        Document::save_each(self.open_schematics().map(|s| &mut s.doc).filter(|d| ours.iter().any(|f| f == d.path())))?;
+        self.save_apart(false)
     }
     fn unsaved_in(&mut self, mode: EditorMode) -> bool {
         self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.unsaved_now())
@@ -2521,7 +2524,10 @@ impl KicadBloodPane {
         if let Some(name) = path.as_deref().and_then(Path::file_name) {
             self.ui.toolbar.project_title = name.to_string_lossy().into_owned();
         }
-        self.ui.toolbar.dirty = dirty || self.dirty(mode);
+        // What Save would write: not another schematic in a tab here.
+        let shown = &self.hierarchy;
+        let others = mode == EditorMode::Schematic && self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(shown, f));
+        self.ui.toolbar.dirty = dirty || others || self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty());
     }
 
     /// The board as it stands, unsaved edits included.
@@ -2927,7 +2933,7 @@ impl KicadBloodPane {
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
             }
-            let others = mode == EditorMode::Schematic && self.parked_schematics.values_mut().any(|s| s.doc.dirty());
+            let others = mode == EditorMode::Schematic && self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(&self.hierarchy, f));
             self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
