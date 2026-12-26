@@ -350,7 +350,8 @@ impl KicadBloodPane {
         {
             let still_open = self.tabs.all.iter().any(|t| {
                 t.mode == EditorMode::Schematic
-                    && (is_file(&t.path, &hidden_root)
+                    && ((is_file(&t.path, &hidden_root)
+                        && matches!(t.instance.as_deref(), None | Some("/")))
                         || self.hierarchy.trees().any(|tree| {
                             is_file(&tree.root_file, &hidden_root)
                                 && tree.nodes.iter().any(|n| {
