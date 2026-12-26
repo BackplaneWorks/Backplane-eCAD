@@ -1,5 +1,6 @@
 //! Break Track, corners rounded, cut or drawn on until they meet, and drawn areas put together.
 use super::*;
+use crate::editors::recut::Recut;
 use crate::editors::tools::{Corner, Form, Keepout, Mend, Together, ZoneSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8,6 +9,8 @@ pub enum Act {
     /// Wires only: the halves are no longer joined.
     Slice,
     Corner(Corner),
+    /// By pointing at a shape, until Escape.
+    Point(Recut),
     Together(Together),
     Convert(To),
     Mend(Mend),
@@ -74,12 +77,22 @@ impl KicadBloodPane {
             self.message = Some(if last.keep { "Converting replaces the originals" } else { "Converting keeps the originals from now on" }.into());
             return Ok(());
         }
+        if let Act::Point(how) = act {
+            self.message = Some(match how {
+                Recut::Trim => "Click the part of a shape to remove between its nearest crossings, Esc to exit",
+                Recut::Extend => "Click a line or arc near the end to draw on to the next shape, Esc to exit",
+            }.into());
+            let tools = &mut self.sheet()?.tools;
+            tools.selection.clear();
+            tools.set_mode(Mode::Recut(how));
+            return self.guide_on();
+        }
         let sheet = self.sheet()?;
         if act != Act::Break && sheet.tools.selection.is_empty() {
             return Err(if matches!(act, Act::Together(_)) { "Select two or more outlines, rectangles or circles first" } else if matches!(act, Act::Convert(_)) { "Select what to convert first" } else { "Select the lines or tracks first" }.into());
         }
         match act {
-            Act::Keep | Act::Slice => {}
+            Act::Keep | Act::Slice | Act::Point(_) => {}
             Act::Break => return self.break_track(),
             Act::Mend(how) => {
                 let mm = match how {
@@ -109,6 +122,12 @@ impl KicadBloodPane {
             }
         }
         Ok(())
+    }
+    /// What a click has just cut is no longer what was shown.
+    pub(super) fn point_again(&mut self) {
+        if self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Recut(_))) && let Err(why) = self.guide_on() {
+            self.message = Some(why);
+        }
     }
     /// The selection as something else, on the active layer.
     fn convert(&mut self, to: To) -> Result<(), String> {

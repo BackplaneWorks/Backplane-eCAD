@@ -103,6 +103,8 @@ mod mend;
 pub mod via_stacks;
 #[path = "outset.rs"]
 pub mod outset;
+#[path = "recut.rs"]
+mod recut;
 #[path = "corner_cuts.rs"]
 pub(crate) mod corner_cuts;
 #[path = "zone_settings.rs"]
@@ -374,6 +376,7 @@ struct Doc {
     fans: pair::Fans,
     stacks: via_stacks::Stacks,
     measured: tune::Measured,
+    cutters: recut::Cutters,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
     sheet_nets: sheet_nets::SheetNets,
@@ -625,6 +628,8 @@ impl Doc {
         self.rev = info.revision;
         self.redo_count = info.redo_count;
         self.remote_keys.get_mut().clear();
+        // A document that is read anew can be at the same revision as the one before.
+        self.cutters = Default::default();
         if before.is_some() {
             self.items = std::mem::take(&mut self.spare);
         }
@@ -1360,6 +1365,7 @@ impl Doc {
 
 /// What the undo history calls an edit.
 fn op_label(edit: &Edit) -> &'static str {
+    use crate::editors::recut::Recut;
     use crate::editors::tools::{Corner, Form, Mend, Together};
     match edit {
         Edit::DragTrack { .. } => "Drag",
@@ -1394,6 +1400,10 @@ fn op_label(edit: &Edit) -> &'static str {
             Corner::Chamfer { .. } => "Chamfer",
             Corner::Dogbone { .. } => "Dogbone corners",
             Corner::Extend => "Extend lines to meet",
+        },
+        Edit::Recut { how, .. } => match how {
+            Recut::Trim => "Trim shape",
+            Recut::Extend => "Extend line or arc",
         },
         Edit::PutTogether { how, .. } => match how {
             Together::Merge => "Merge outlines",
@@ -1511,6 +1521,9 @@ impl Session for Doc {
     }
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
         self.tune_lead(path, at, layer, reach, spec)
+    }
+    fn recut_lead(&mut self, ids: &[u64], at: XY, how: crate::editors::recut::Recut, unseen: u16) -> R<Option<crate::editors::recut::Lead>> {
+        self.recut_lead(ids, at, how, unseen)
     }
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> R<PairStart> {
         self.pair_start(path, at, layer, reach)
@@ -1948,6 +1961,7 @@ impl Session for Doc {
         self.kind = doc.kind;
         self.groups = std::mem::take(&mut doc.groups);
         self.items = std::mem::take(&mut doc.items);
+        self.cutters = Default::default();
         self.ids = std::mem::take(&mut doc.ids);
         self.index = std::mem::take(&mut doc.index);
         self.stable = std::mem::take(&mut doc.stable);

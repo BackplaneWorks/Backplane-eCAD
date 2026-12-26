@@ -6,6 +6,7 @@ use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, Swing, dimensions::{s
 use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::line_modes::Lines;
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
+use crate::editors::recut::Recut;
 use crate::editors::rotation::{self, Rotation, Twist};
 use crate::editors::track_corners::{Bend, Corners, Curve};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -377,6 +378,9 @@ pub enum Edit {
     },
     /// Where these lines, or tracks, end in the same place. Boards only.
     CutCorners { ids: Vec<u64>, how: Corner },
+    /// The piece of a drawn shape at this place cut out, or its nearer end drawn on to the next shape. Footprints of
+    /// a side that is `unseen` do not count. Boards only.
+    Recut { id: u64, at: XY, how: Recut, #[serde(default)] unseen: u16 },
     /// Drawn outlines, rectangles and circles as one. Boards only.
     PutTogether { ids: Vec<u64>, how: Together },
     /// What is drawn as something else, on this layer, instead of the originals unless `keep`.
@@ -618,6 +622,8 @@ pub enum Mode {
     Dimension(Kind),
     /// Interactive click-to-delete tool (`common.Interactive.deleteTool`).
     Delete,
+    /// Trim Shape and Extend Line or Arc.
+    Recut(Recut),
     /// Interactive drag-to-zoom-area tool (`common.Control.zoomTool`).
     ZoomArea,
 }
@@ -701,6 +707,10 @@ pub trait Picker {
         Lead { points, clear: true, joined, pushed: vec![], arc }
     }
     /// What tuning the track here comes to.
+    /// What Trim Shape or Extend Line or Arc would do here.
+    fn recut_lead(&mut self, _raw: XY, _how: Recut) -> Option<super::recut::Lead> {
+        None
+    }
     fn tune_lead(&mut self, _tools: &Tools, _raw: XY) -> Option<Tuned> {
         None
     }
@@ -928,6 +938,8 @@ pub struct Tools {
     lead: Option<Lead>,
     pair_lead: Option<PairLead>,
     tuned: Option<Tuned>,
+    /// What a click would cut or draw on.
+    pub recut: Option<super::recut::Lead>,
     pub tune: TuneSpec,
     /// Settings for the next zone.
     pub zone: ZoneSpec,
@@ -1006,6 +1018,7 @@ impl Default for Tools {
             lead: None,
             pair_lead: None,
             tuned: None,
+            recut: None,
             tune: TuneSpec::default(),
             zone: ZoneSpec::default(),
             angle: 0.,
@@ -1281,6 +1294,7 @@ impl Tools {
         self.lead = None;
         self.pair_lead = None;
         self.tuned = None;
+        self.recut = None;
         self.part = Part::default();
         // A label does not start out turned as the last part was.
         let sort = |m: &Mode| match m {
@@ -1867,7 +1881,7 @@ impl Tools {
     }
     /// The tool looks at what is under the cursor at every move.
     pub fn guided(&self) -> bool {
-        self.routing() || self.mode == Mode::Tune || matches!(self.phase, Phase::Stepping { .. })
+        self.routing() || matches!(self.mode, Mode::Tune | Mode::Recut(_)) || matches!(self.phase, Phase::Stepping { .. })
     }
     pub fn tuned(&self) -> Option<&Tuned> {
         self.tuned.as_ref().filter(|_| self.mode == Mode::Tune)
@@ -1976,6 +1990,10 @@ impl Tools {
     pub fn guide(&mut self, raw: XY, doc: &mut dyn Picker) {
         if self.mode == Mode::Tune {
             self.tuned = doc.tune_lead(self, raw);
+            return;
+        }
+        if let Mode::Recut(how) = self.mode {
+            self.recut = doc.recut_lead(raw, how);
             return;
         }
         if matches!(self.phase, Phase::Pairing { .. }) {
@@ -2529,6 +2547,14 @@ impl Tools {
                 self.phase = Phase::ZoomBox { from: raw, to: raw, zoom_out: false };
                 vec![]
             }
+            Mode::Recut(how) => {
+                let Some(lead) = doc.recut_lead(raw, how) else { return vec![] };
+                if let Err(no) = lead.outcome {
+                    doc.refuse(no.why(how));
+                    return vec![];
+                }
+                vec![Edit::Recut { id: lead.id, at: raw, how, unseen: lead.unseen }]
+            }
             Mode::Delete => {
                 if let Some(hit) = doc.hit(raw) {
                     let ids = doc.whole(vec![hit]);
@@ -3072,6 +3098,10 @@ impl Tools {
                 out.extend(t.mate.iter().flat_map(|m| run(&m.points, m.width, color)));
                 out
             }).collect(),
+            Phase::Idle if matches!(self.mode, Mode::Recut(_)) => {
+                let Mode::Recut(how) = self.mode else { return vec![] };
+                self.recut.iter().flat_map(|lead| lead.sketch(how, hair)).collect()
+            }
             Phase::Idle if self.start.is_some() && self.mode == Mode::Select => self.start.iter().map(|&(at, starts)| {
                 let name = match starts {
                     Starts::Wire => "Wires",

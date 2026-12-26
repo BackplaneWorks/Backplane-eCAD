@@ -415,6 +415,13 @@ impl Picker for Pick<'_> {
             }
         }
     }
+    fn recut_lead(&mut self, raw: XY, how: super::recut::Recut) -> Option<super::recut::Lead> {
+        let found = self.doc.hits_seen(raw, self.tolerance, self.scene);
+        let mut ids = self.ok(found);
+        ids.retain(|id| self.allowed(*id));
+        let lead = self.doc.recut_lead(&ids, raw, how, self.scene.veiled);
+        self.ok(lead)
+    }
     fn tune_lead(&mut self, tools: &Tools, raw: XY) -> Option<Tuned> {
         match self.doc.tune_lead(raw, &tools.layer, self.tolerance, &tools.tune) {
             Ok(tuned) => tuned,
@@ -772,6 +779,7 @@ impl Sheet {
         self.show_unrouted(Default::default());
         self.show_unseen();
         self.stale = true;
+        self.tools.recut = None;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
         let live: std::collections::HashSet<u64> = self.scene.items().iter().map(|i| i.id).chain(self.scene.pieces.iter().map(|p| p.1)).collect();
@@ -2210,6 +2218,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::Autoplace { .. } => "autoplace_fields",
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
+        Edit::Recut { .. } => "recut",
         Edit::Convert { .. } => "convert",
         Edit::Mend { .. } => "mend",
         Edit::Outset { .. } => "outset",
@@ -4100,7 +4109,7 @@ impl KicadBloodPane {
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
-            Mode::Delete | Mode::ZoomArea => ToolKind::Select,
+            Mode::Delete | Mode::ZoomArea | Mode::Recut(_) => ToolKind::Select,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -7334,6 +7343,7 @@ impl KicadBloodPane {
         };
         self.message = error;
         self.commit(edits);
+        self.point_again();
         let on = self.go_on_routing();
         self.say(on);
         self.sync();
@@ -8462,6 +8472,8 @@ fn palette(id: &str) -> Option<Entry> {
         "shape.fillet" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Fillet { radius: 1. }))),
         "shape.chamfer" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Chamfer { setback: 1. }))),
         "shape.dogbone" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Dogbone { radius: 1. }))),
+        "shape.trim" => return Some(Reshape(reshape::Act::Point(crate::editors::recut::Recut::Trim))),
+        "shape.extend_to" => return Some(Reshape(reshape::Act::Point(crate::editors::recut::Recut::Extend))),
         "shape.extend" => return Some(Reshape(reshape::Act::Corner(crate::editors::tools::Corner::Extend))),
         "shape.merge" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Merge))),
         "shape.subtract" => return Some(Reshape(reshape::Act::Together(crate::editors::tools::Together::Subtract))),

@@ -604,7 +604,8 @@ const BOARD: &[(&str, Does)] = {
         ("Control.zoneDisplayDisable", Run(ZoneDisplayOutlines)),
         ("Control.zoneDisplayOutlines", Run(ZoneDisplayFractured)),
         ("Control.zoneDisplayTesselation", Run(ZoneDisplayTriangulated)),
-        ("GraphicEdit.extend", Id("shape.extend")),
+        ("GraphicEdit.extend", Id("shape.extend_to")),
+        ("GraphicEdit.trim", Id("shape.trim")),
         ("InteractiveSelection.unrouteSegment", UnrouteSegment),
         ("Plan.edit", Run(PlanView)),
     ]
@@ -1024,7 +1025,8 @@ mod tests {
         assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::Run(Command::ZoneDisplayOutlines)));
         assert_eq!(find("pcbnew.Control.zoneDisplayOutlines"), Ok(Does::Run(Command::ZoneDisplayFractured)));
         assert_eq!(find("pcbnew.Control.zoneDisplayTesselation"), Ok(Does::Run(Command::ZoneDisplayTriangulated)));
-        assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));
+        assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend_to")));
+        assert_eq!(find("pcbnew.GraphicEdit.trim"), Ok(Does::Id("shape.trim")));
         assert_eq!(find("pcbnew.InteractiveSelection.unrouteSegment"), Ok(Does::UnrouteSegment));
         assert_eq!(find("pcbnew.Plan.edit"), Ok(Does::Run(Command::PlanView)));
         assert_eq!(find("common.Control.highContrastMode"), Ok(Does::Run(Command::HighContrastMode)));
