@@ -3088,7 +3088,7 @@ impl KicadBloodPane {
                     return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
                 }
                 let has_subsheets = target_set.len() > 1
-                    || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
+                    || std::fs::read_to_string(&path).is_ok_and(|t| has_sheets(&t));
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
                 }
@@ -5647,6 +5647,11 @@ fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]
     files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
 }
 
+/// Whether there are sheets in a schematic, also when their files are not there. One that cannot be read may have some.
+fn has_sheets(text: &str) -> bool {
+    super::sexpr::parse(text).map_or(true, |t| t.all("sheet").next().is_some())
+}
+
 fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
     unsaved.into_iter().filter(|p| target_set.contains(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect()
 }
@@ -7483,6 +7488,9 @@ mod tests {
         assert_eq!(targets.len(), 3);
         assert_eq!(sheets_now_in(&root_sch, None, &[root_sch.clone()]), targets);
         assert_eq!(sheets_now_in(&root_sch, None, &[other_sch.clone()]), targets);
+        // Only a real sheet is one, be its file there or not.
+        assert!(!has_sheets(r#"(kicad_sch (text "Sheetfile" (at 0 0 0)) (symbol (property "Sheetfile" "Other.kicad_sch")) (sheet_instances (path "/")))"#));
+        assert!(has_sheets(r#"(kicad_sch (sheet (property "Sheetfile" "gone.kicad_sch")))"#) && has_sheets("(kicad_sch"));
         // The open sheet counts as it is on screen, here without the one inside, or with another.
         assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).len(), 2);
         let with_other = std::fs::read_to_string(&sub_sch).unwrap().replace("leaf.", "other.");
