@@ -941,7 +941,8 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
             }
             "symbol_instances" => if rename && !lossy && !unknown_references(x, whole).is_empty() { fail NoUpgrade { what: "a list of references that KiCad would lose" } },
             "embedded_files" => if rename && seed.is_empty() { if !files_whole(x) { fail NoUpgrade { what: "a damaged embedded file" } }; if !lossy { fail NoUpgrade { what: "embedded files, which KiCad would lose" } } } else { rows.push(x.clone()) },
-            "embedded_fonts" => if x.arg(0) == "yes" { fail NoUpgrade { what: "embedded fonts" } },
+            // KiCad embeds no font in an upgrade and forgets that it was asked to.
+            "embedded_fonts" => if x.arg(0) == "yes" && !(lossy && rename && seed.is_empty()) { fail NoUpgrade { what: "embedded fonts" } },
             "lib_symbols" => rows.push(library(sheet_item(x, "kicad_sch", on)?)),
             _ => rows.push(sheet_item(x, "kicad_sch", on)?),
         }

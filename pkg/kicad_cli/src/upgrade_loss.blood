@@ -54,6 +54,7 @@ pub fn sheet_losses(src: str, aliases: Map<str, Vec<str>>, table: bool) -> Vec<s
     let version = whole.value("version", 0)
     let root = kicad_sexpr.unquote(whole.value("uuid", 0))
     let (chains, buses, pages, names, files, units, texts): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [], [])
+    let fonts = false
     for x in whole.parts() {
         if x is .Atom(_) { continue }
         match x.head() {
@@ -62,6 +63,7 @@ pub fn sheet_losses(src: str, aliases: Map<str, Vec<str>>, table: bool) -> Vec<s
             "sheet_instances" => for p in x.parts() { if is_list(p, "path") && page_lost(p, root) { pages.push(p.value("page", 0)) } },
             "symbol_instances" => for r in unknown_references(x, whole) { names.push(r.clone()) },
             "embedded_files" => for f in x.parts() { if is_list(f, "file") { files.push(f.value("name", 0)) } },
+            "embedded_fonts" => if x.arg(0) == "yes" { fonts = true },
             "symbol" => if unit_lost(x) { units.push(reference_of(x)) },
             "lib_symbols" => for part in x.parts() { if is_list(part, "symbol") { unseen_texts(part, mut texts) } },
             _ => {}
@@ -73,6 +75,7 @@ pub fn sheet_losses(src: str, aliases: Map<str, Vec<str>>, table: bool) -> Vec<s
     if !pages.is_empty() { out.push(counted("page number of a sheet", "page numbers of sheets", pages)) }
     if !names.is_empty() { out.push(counted("reference in the list of symbols", "references in the list of symbols", names)) }
     if !files.is_empty() { out.push(counted("embedded file", "embedded files", files)) }
+    if fonts { out.push("the setting to embed fonts") }
     if !units.is_empty() { out.push(counted("symbol that becomes unit 1", "symbols that become unit 1", units)) }
     if !texts.is_empty() { out.push(counted("private hidden text of a library symbol", "private hidden texts of library symbols", texts)) }
     out

@@ -16,6 +16,15 @@ test "upgrade names all that KiCad would lose, once for each kind" {
     assert counted("x", "xs", ["1", "2", "3", "4", "5", "6"]) == "6 xs: 1, 2, 3, 4, 5, ..."
 }
 
+test "the setting to embed fonts is lost, and only that of the sheet" {
+    let src = "(kicad_sch (version 20260306) (uuid \"10000000-0000-0000-0000-000000000000\") (paper \"A4\") (lib_symbols (symbol \"L:A\" (embedded_fonts yes))) (embedded_fonts yes))"
+    assert sheet_losses(src, Map.new(), false) == ["the setting to embed fonts"]
+    assert sheet_losses(src.replace("(embedded_fonts yes))", "(embedded_fonts no))"), Map.new(), false).is_empty()
+    assert (try upgrade_schematic(src, "")).is_err()
+    let text = upgrade_schematic(src, "", Map.new(), true, "", false, true) catch { NoUpgrade { what } => what }
+    assert text.starts_with("(kicad_sch") && text.split("(embedded_fonts yes)").len() == 2
+}
+
 test "what is lost is gone when that is allowed" {
     assert (try upgrade_schematic(LOST_SHEET, "")).is_err()
     let text = upgrade_schematic(LOST_SHEET, "", Map.new(), true, "", false, true) catch { NoUpgrade { what } => what }
