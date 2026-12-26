@@ -499,7 +499,7 @@ const UNMAPPED: str = "A layer map was provided, but this importer does not supp
 fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board, mut pens: kicad_import.Pens) -> kicad_import.Board needs { std.sys.Fs } fails { kicad_import.Broken } {
     if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached)? }
     if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id)? }
-    kicad_import.read_easyeda_with_fonts(name, data, mut pens)?
+    kicad_import.read_easyeda_with_fonts(name, data, mut pens, mut reached)?
 }
 
 // A seekable ZIP must have an end-of-central-directory record, even

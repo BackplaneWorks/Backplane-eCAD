@@ -137,7 +137,9 @@ pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
 }
 
 /// Like `read_easyeda`, using `pens` to measure outline-font texts inside footprint courtyards.
-pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens) -> Board needs { std.sys.Fs } fails { Broken } {
+/// `reached` receives the board texts and footprints parsed before a failure so KiCad's missing-font
+/// warnings are emitted in order before the load error.
+pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens, mut reached: Board) -> Board needs { std.sys.Fs } fails { Broken } {
     let doc = easy_document(name, data)? ?? fail broken("")
     let head = doc.get_view("head") ?? fail broken("")
     let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(head, "x")?, y: easy_coordinate(head, "y")? } }
@@ -150,6 +152,8 @@ pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens) -> Board n
         let res = if s.starts_with("LIB~") { try e.easy_part_with_fonts(s, mut pens) } else { try e.record(mut all, s, true) }
         if res is .Err(Broken { what }) {
             if what.is_empty() { fail broken("") }
+            reached.words = all.texts.clone()
+            reached.foots = e.board.foots.clone()
             fail broken("Error loading board '$name': $what")
         }
     }
