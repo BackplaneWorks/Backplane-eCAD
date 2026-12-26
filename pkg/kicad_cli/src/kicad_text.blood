@@ -27,30 +27,32 @@ priv const EMPTIED: str = " kicad_pcb/gr_text#1 kicad_pcb/gr_text_box#1 footprin
 priv const DROPPED: str = " title_block/title#1 title_block/date#1 title_block/rev#1 title_block/company#1 title_block/comment#2 footprint/descr#1 footprint/tags#1 "
 
 /// A list that is open: its name, how many items follow the name so far, and where it starts.
-priv struct Open { name: str = "", items: u64 = 0, from: u64, drop: bool = false }
+priv struct Open { name: str = "", items: u64 = 0, from: u64, first_edit: u64, drop: bool = false }
+priv struct Edit { start: u64, end: u64, empty: bool = false }
 
 /// The file as KiCad understands it when some of its texts are not UTF-8. Nothing when we do not know how it does.
 pub fn without_broken(bytes: [u8]) -> Option<str> {
-    let out = std.bytes.Bytes.new()
+    let edits: Vec<Edit> = []
     let open: Vec<Open> = []
-    let (at, kept) = (0u64, 0u64)
+    let at = 0u64
     while at < bytes.len() {
         let c = bytes[at]
         if blank(c) { at += 1; continue }
         if c == '#' && comment_line(bytes, at) {
             // A comment can itself be the source of the invalid bytes.
-            out.push_bytes(bytes[kept..at])
-            at = after_comment(bytes, at)
-            kept = at
+            let end = after_comment(bytes, at)
+            edits.push(Edit { start: at, end })
+            at = end
             continue
         }
-        if c == '(' { open.push(Open { from: at }); at += 1; continue }
+        if c == '(' { open.push(Open { from: at, first_edit: edits.len() }); at += 1; continue }
         if c == ')' {
             at += 1
             let .Some(done) = (try open.pop()).ok() else { return .None }
             if done.drop {
-                out.push_bytes(bytes[kept..done.from])
-                kept = at
+                // Removing the whole list supersedes any comment edits inside it.
+                edits.truncate(done.first_edit)
+                edits.push(Edit { start: done.from, end: at })
             }
             continue
         }
@@ -78,10 +80,15 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
         if DROPPED.contains(place) {
             open[depth - 1].drop = true
         } else if EMPTIED.contains(place) {
-            out.push_bytes(bytes[kept..from])
-            out.push_str("\"\"")
-            kept = at
+            edits.push(Edit { start: from, end: at, empty: true })
         } else { return .None }
+    }
+    let out = std.bytes.Bytes.new()
+    let kept = 0u64
+    for edit in edits {
+        out.push_bytes(bytes[kept..edit.start])
+        if edit.empty { out.push_str("\"\"") }
+        kept = edit.end
     }
     out.push_bytes(bytes[kept..bytes.len()])
     (try out.to_str()).ok()
@@ -160,6 +167,8 @@ test "comments cannot end or extend the first board or schematic list" {
     assert end_of(whole).is_none()
     assert (end_of("${whole}junk") ?? 0) == whole.len()
     assert closed_at("(kicad_sch\n # )\n").is_none()
+    let title = latin("(kicad_sch (title_block (title\n # ~\n \"~\"\n # )\n) (rev \"1\")))")
+    assert (without_broken(title) ?? "") == "(kicad_sch (title_block  (rev \"1\")))"
     let broken = latin("(kicad_sch\n # ~ ) \"\n (text \"~\"))")
     assert (without_broken(broken) ?? "") == "(kicad_sch\n \n (text \"\"))"
 }
