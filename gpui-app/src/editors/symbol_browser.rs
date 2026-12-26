@@ -1670,7 +1670,7 @@ mod tests {
         std::fs::write(dir.path().join("sym-lib-table"), r#"(sym_lib_table
             (lib (name "Off") (uri "${KIPRJMOD}/Parts.kicad_symdir") (disabled))
             (lib (name "On") (uri "${KIPRJMOD}/Parts.kicad_symdir")))"#).unwrap();
-        let libs = discover_libraries_for(Some(dir.path()), HostPlatform::Linux, &|_| None, None);
+        let libs = discover_libraries_for(Some(dir.path()), HostPlatform::Linux, &|_| None, &[]);
         let local: Vec<_> = libs.iter().filter(|l| l.is_project).map(|l| l.nickname.as_str()).collect();
         assert_eq!(local, ["On"]);
     }
