@@ -18,9 +18,13 @@ struct AltSheetBox {
     /// Its number among the sheets, `NO_ENTRY` until it is read.
     to: u64 = NO_ENTRY
     gone: bool = false
+    /// Its number on a way that leads nowhere any more.
+    ways: str = ""
 }
 
 struct AltPage {
+    /// Its id, and the way to it when it was read.
+    word: str = "", born: str = ""
     file: str, paper: str = "(paper \"A4\")", title: str = "", date: str = "", issue: str = "", company: str = ""
     parts: Vec<AltPart> = [], lines: Vec<AltWire> = [], entries: Vec<(kicad_plot.P, kicad_plot.P)> = [], joints: Vec<kicad_plot.P> = []
     crosses: Vec<kicad_plot.P> = [], texts: Vec<AltText> = [], shapes: Vec<AltShape> = [], images: Vec<AltImage> = [], labels: Vec<AltLabel> = [], boxes: Vec<AltSheetBox> = []
@@ -94,7 +98,7 @@ fn AltSheetBox.text(b: AltSheetBox) -> str {
     out.push(b.file.text_of())
     if !b.suffix.is_empty() { out.push(AltField { name: "Reference Suffix", text: b.suffix.clone(), at: pt(0, 0) }.text_of()) }
     for p in b.pins { out.push("(pin ${kicad_sexpr.quote(p.text)} ${p.shape} (at ${alt_spot(p.at)} ${p.way})${alt_effects(AltFont.new(), AltLie { across: if p.way == 0 || p.way == 90 { 1 } else { -1 } })})") }
-    out.push("(page ${kicad_sexpr.quote(b.page)}))")
+    out.push(if b.ways.is_empty() { "(page ${kicad_sexpr.quote(b.page)}))" } else { "${b.ways})" })
     out
 }
 

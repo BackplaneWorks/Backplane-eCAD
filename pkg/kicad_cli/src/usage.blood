@@ -141,6 +141,8 @@ fn parser_of(cmd: str) -> Parser {
         if l.contains("[required]") { p.options[k].required = true }
         if l.contains("[may be repeated]") { p.options[k].repeats = true }
     }
+    // Ours, and not in KiCad's text: the project that an Altium schematic belongs to.
+    if cmd == "import" { p.options.push(Arg { names: ["--altium-project"], full: "[--altium-project FILE]", least: 1 }) }
     p
 }
 

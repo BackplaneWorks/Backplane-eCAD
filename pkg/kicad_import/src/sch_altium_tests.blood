@@ -135,9 +135,10 @@ test "Altium project lists a child before its parent and a second root" {
             "|RECORD=33|OwnerIndex=1|OwnerPartId=-1|Text=child.SchDoc",
         ])) ?? ()
         let d = read_altium_roots(child, "/child.SchDoc", "demo", ["/top.SchDoc", "/other.SchDoc"])?
-        assert d.sheets.len() == 3 && d.sheets[0].name == "top"
-        assert d.sheets[1].file == "child.kicad_sch" && !d.sheets[1].top
-        assert d.sheets[2].top && d.sheets[2].name == "other"
+        // The child leaves the list of top sheets and the last takes its place; every sheet keeps the number it was read with.
+        assert d.sheets.len() == 3 && d.sheets[0].name == "other" && d.sheets[0].page == "3"
+        assert d.sheets[1].top && d.sheets[1].name == "top" && d.sheets[1].page == "2"
+        assert d.sheets[2].file == "child.kicad_sch" && !d.sheets[2].top
     }
 }
 
@@ -162,4 +163,21 @@ test "an Altium project gives words, variants and what names a net" {
     assert p.fitted("ZZZ", "R9") == ""
     assert read_altium_project(std.bytes.of_str("[Design]\nPowerPortNamesTakePriority=1\n")).ports_first
     assert AltProject {}.ports_first
+}
+
+test "a project's sheets are taken in the order of their names as text, and top sheets connect by global labels" {
+    let docs: Vec<str> = []
+    for i in 0..12 { docs.push("$i") }
+    let row = alt_told_order(docs)
+    assert row[1] == "1" && row[2] == "10" && row[3] == "11" && row[4] == "2"
+    let t = alt_global(alt_tree("(hierarchical_label \"A\" (shape input)(at 1 2 90)(effects (font (size 1.27 1.27))))")?)
+    assert t.is("global_label") && t.arg(0) == "A" && t.value("shape", 0) == "input" && t.find("property").is_some()
+    assert alt_ref_prefix("R12") == "R" && alt_ref_prefix("#PWR?") == "#PWR" && alt_ref_prefix("7") == "U"
+}
+
+test "of two ways to a sheet whole numbers come first" {
+    let way = AltWay { page: "9", turn: 5, first: true }
+    assert way.before(AltWay { page: "10", turn: 1, first: false }) && way.before(AltWay { page: "", turn: 1, first: false })
+    assert AltWay { page: "", turn: 1, first: false }.before(AltWay { page: "#", turn: 1, first: false })
+    assert !way.before(AltWay { page: "9", turn: 2, first: false })
 }

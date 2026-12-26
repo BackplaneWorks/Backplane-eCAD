@@ -527,6 +527,7 @@ fn validate_layer_map(v: std.json.Value, file: str) -> Option<str> {
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let output_arg = ""
     let layer_map = ""
+    let altium_project = ""
     let inputs: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -547,6 +548,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             i += 1
         } else if a.starts_with("--layer-map=") {
             layer_map = a[12..a.len()].clone()
+        } else if a == "--altium-project" {
+            // Ours: KiCad's command line reads no PrjPcb, only its editor does.
+            if i >= args.len() { std.sys.Stdio.eprintln("Missing value for $a"); return 1 }
+            altium_project = full_path(kicad_cli.paths.portable(args[i]))
+            i += 1
         } else if a.starts_with("-") {
             return 254
         } else {
@@ -708,9 +714,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
 
         if !have_sch {
             let sargs: Vec<str> = ["-o", sch_path.clone(), raw_in.clone()]
-            let (src, meta, look) = if group {
-                kicad_cli.sch_import.run_project(sargs.view_of(), altium[1..altium.len()])
-            } else { kicad_cli.sch_import.run_project(sargs.view_of(), []) }
+            let beside: Vec<str> = if group { altium[1..altium.len()].to_vec() } else { [] }
+            if !altium_project.is_empty() { beside.push(altium_project.clone()) }
+            let (src, meta, look) = kicad_cli.sch_import.run_project(sargs.view_of(), beside.view_of())
             if src == 254 {
                 if accepted {
                     kicad_cli.import_job.say("No schematic importer recognizes the file format of '$raw_in'\n")

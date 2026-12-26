@@ -22,6 +22,8 @@ struct AltState {
     /// The way down: a sheet, and the box in it.
     way: Vec<(u64, u64)> = [], now: u64 = 0
     open: Vec<str> = [], taken: Set<str>, loaded: Map<str, u64>, missing: Map<str, u64>, ruler: SchMeasure
+    /// Files that a sheet symbol shows, in small letters.
+    shown_below: Set<str>
     /// The file asked for.
     source: str = ""
     documents: Vec<str> = []
@@ -42,69 +44,33 @@ pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { st
     read_altium_roots(d, path, stem, [])?
 }
 
-/// Project import can receive all documents in a PrjPcb, including children
-/// before their parent. Load into one symbol cache and one filename namespace.
-/// The PrjPcb itself can be among `others`: it gives parameters and variants.
+/// `path` and `others` are the sheets of a project, in any order; the PrjPcb itself can be among `others`: it gives
+/// parameters and variants. With nothing in `others` it is one schematic, whose number its own file gives.
 pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let project = AltProject {}
-    let more: Vec<str> = []
+    let docs: Vec<str> = [alt_path("/", path)]
     for f in others {
-        if !lower(f).ends_with(".prjpcb") { more.push(f.clone()); continue }
+        if !lower(f).ends_with(".prjpcb") { docs.push(alt_path("/", f)); continue }
         let text = std.sys.Fs.read(f) catch { _ => fail broken("Cannot read $f") }
         project = read_altium_project(text)
     }
-    let docs: Vec<str> = []
-    if !more.is_empty() {
-        docs.push(alt_path("/", path))
-        for f in more { docs.push(f.clone()) }
-    }
-    alt_roots(d, path, stem, more, docs.view_of(), project)?
-}
-
-// Keep the complete document list even when re-reading just the roots.
-// A child can be named without its folder by any other project sheet.
-fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str], project: AltProject) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let whole = !others.is_empty()
     let a = AltState {
-        documents: docs.to_vec(),
+        documents: if whole { alt_told_order(docs.clone()) } else { [] },
         stem: stem.clone(), folder: "", offset: pt(0, 0), notes: Map.new(), powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(),
-        boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(), project: project.clone(),
+        boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), shown_below: Set.new(), ruler: SchMeasure.new(), told: Map.new(), project: project.clone(),
     }
     a.taken.insert(lower(stem))
-    a.source = path.clone()
-    a.pages.push(AltPage { file: "$stem.kicad_sch" })
-    a.read_file(alt_path("/", path), d)?
-    let roots: Vec<u64> = [0]
-    let sources: Vec<str> = [alt_path("/", path)]
-    let numbers: Vec<str> = [a.page.clone()]
-    for f in others {
-        if sources.contains(f) || a.loaded.contains("$f\n") { continue }
-        let data = std.sys.Fs.read(f) catch { _ => fail broken("Cannot read $f") }
-        let file = a.claim(alt_name_parts(alt_leaf(f)).0)
-        a.now = a.pages.len()
-        roots.push(a.now)
-        sources.push(f.clone())
-        a.pages.push(AltPage { file })
-        a.page = "#"
-        a.stored = []
-        a.read_file(f, data)?
-        numbers.push(a.page.clone())
+    let roots: Vec<AltRoot> = []
+    if whole { roots = a.read_all()? }
+    else {
+        a.source = path.clone()
+        a.pages.push(AltPage { word: "page-0", born: "/page-0", file: "$stem.kicad_sch" })
+        a.read_file(docs[0], d)?
+        roots.push(AltRoot { page: 0, number: a.page.clone(), name: "" })
     }
-    if !others.is_empty() {
-        // A later sheet may reference an earlier input. Rebuild once using
-        // only actual roots, including for semicolon-separated stacked pages.
-        let children: Set<str> = Set.new()
-        for key in a.loaded.keys() { for f in key.split("\n") { children.insert(f.clone()) } }
-        let tops: Vec<str> = []
-        for f in sources { if !children.contains(f) { tops.push(f.clone()) } }
-        if tops.is_empty() { fail broken("No top-level Altium schematic") }
-        if tops.len() < sources.len() {
-            let first = std.sys.Fs.read(tops[0]) catch { _ => fail broken("Cannot read ${tops[0]}") }
-            return alt_roots(first, tops[0], stem, tops[1..tops.len()], docs, project)?
-        }
-        a.now = 0
-        a.page = numbers[0].clone()
-    }
-    a.number_channels(roots.view_of())?
+    a.page = roots[0].number.clone()
+    a.number_channels(roots)?
     a.drop_unknown_values()
     let orders: Vec<Vec<u64>> = []
     let boxes: Vec<Vec<u64>> = []
@@ -127,21 +93,19 @@ fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str], proje
         orders.push(order)
         boxes.push(under)
     }
+    a.keep_first_ways(roots)
     let out = SchDesign.new()
     out.shared = true
     out.numbered_once = true
-    for root in roots { a.visit(root, boxes, mut out.sheet_order) }
+    for r in roots { a.visit(r.page, boxes, mut out.sheet_order) }
     for i in 0..a.looks.len() { out.looks.insert("look/$i", alt_tree(a.looks[i].text())?) }
     for i in 0..a.pages.len() {
-        let page = ""
-        let name = ""
-        for k in 0..roots.len() {
-            if roots[k] != i { continue }
-            page = numbers[k].clone()
-            if roots.len() > 1 { name = alt_name_parts(alt_leaf(sources[k])).0 }
-        }
-        out.sheets.push(SchSheet { file: a.pages[i].file.clone(), name, top: i != 0 && roots.contains(i),
-            page, items: a.pages[i].items("page-$i", a.looks)?, library_order: orders[i].clone() })
+        let (page, name, top) = ("", "", false)
+        for r in roots { if r.page == i { page = r.number.clone(); name = r.name.clone(); top = true } }
+        let items = a.pages[i].items(a.pages[i].word, a.looks)?
+        // A sheet of a project that is in no other has nobody above to connect to.
+        if whole && top { for k in 0..items.len() { if items[k].is("hierarchical_label") { items[k] = alt_global(items[k]) } } }
+        out.sheets.push(SchSheet { file: a.pages[i].file.clone(), name, top: i != 0 && top, page, items, library_order: orders[i].clone() })
     }
     let thin: (i64, i64) = (0, 0)
     for s in out.sheets { for x in s.items {
@@ -927,7 +891,7 @@ fn AltState.read_below(mut a: AltState, folder: str) needs { std.sys.Fs } fails 
             continue
         }
         let key = ""
-        for f in files { key.push("$f\n") }
+        for f in files { key.push("$f\n"); a.shown_below.insert(lower(f)) }
         if a.loaded.lookup(key) is .Some(to) { a.pages[here].boxes[i].to = to; a.pages[here].boxes[i].file.text = a.pages[to].file.clone(); continue }
         if trimmed_end(a.pages[here].boxes[i].name.text).is_empty() {
             let had: Set<str> = Set.new()
@@ -935,7 +899,7 @@ fn AltState.read_below(mut a: AltState, folder: str) needs { std.sys.Fs } fails 
             a.pages[here].boxes[i].name.text = alt_sheet_name(files[0], had)
         }
         let to = a.pages.len()
-        a.pages.push(AltPage { file: "" })
+        a.pages.push(AltPage { word: "page-$to", born: "${a.pages[here].born}/${a.pages[here].boxes[i].word}", file: "" })
         a.pages[here].boxes[i].to = to
         let depth = a.open.len()
         for f in files { a.open.push(f.clone()) }
@@ -984,7 +948,7 @@ fn AltState.empty_sheet(mut a: AltState, here: u64, i: u64, file: str) {
     let to = a.missing.lookup(stem) ?? a.pages.len()
     if to == a.pages.len() {
         let name = a.claim(stem)
-        a.pages.push(AltPage { file: name })
+        a.pages.push(AltPage { word: "page-$to", born: "${a.pages[here].born}/${a.pages[here].boxes[i].word}", file: name })
         a.missing.insert(stem, to)
     }
     a.pages[here].boxes[i].to = to
@@ -1006,10 +970,10 @@ fn alt_number(s: str) -> i64 {
 
 /// Suffixes that hold only for some of a sheet's places switch KiCad's suffixes off; that is left to KiCad.
 /// NormalizeRepeatedSheetInstances: one sheet drawn several times gets numbers in a row, and a suffix for its parts.
-fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
+fn AltState.number_channels(mut a: AltState, roots: [AltRoot]) fails { Broken } {
     let ways: Vec<u64> = []
     for _ in a.pages { ways.push(0) }
-    for root in roots { a.walk(root, 0, mut ways)? }
+    for r in roots { a.walk(r.page, 0, mut ways)? }
     let used: Set<str> = Set.new()
     let shared: Set<u64> = Set.new()
     for s in 0..a.pages.len() {
@@ -1028,7 +992,7 @@ fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
             for r in row { let n = alt_number(a.pages[s].boxes[r.2].page); if n > 0 && (base == 0 || n < base) { base = n } }
             if base == 0 {
                 let taken: Set<i64> = Set.new()
-                taken.insert(alt_number(a.page))
+                for r in roots { taken.insert(alt_number(r.number)) }
                 for q in a.pages { for b in q.boxes { if !b.gone { taken.insert(alt_number(b.page)) } } }
                 base = 1
                 while taken.contains(base) { base += 1 }
@@ -1047,7 +1011,7 @@ fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
             // The file has every reference with its suffix.
             let to = a.pages[s].boxes[row[0].2].to
             shared.insert(to)
-            if !roots.any({ r => r == s }) || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
+            if !roots.any({ r => r.page == s }) || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
             for k in 0..a.pages[to].parts.len() {
                 let p = a.pages[to].parts[k]
                 let name = p.fields[0].text.clone()
@@ -1055,7 +1019,7 @@ fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
                 for r in row {
                     let b = a.pages[s].boxes[r.2]
                     let mark = if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" }
-                    text.push("(path \"/page-$s/${b.word}\" (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
+                    text.push("(path \"/${a.pages[s].word}/${b.word}\" (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
                 }
                 a.pages[to].parts[k].ways = "$text))"
             }
