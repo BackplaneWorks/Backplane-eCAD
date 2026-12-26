@@ -83,7 +83,7 @@ impl KicadBloodPane {
         }
         self.free_to_revert(&files, cx)?;
         let below = if trees.is_empty() { "" } else { " (and all sub-sheets)" };
-        let what = format!("These changes are lost, those of agents too:\n{}", self.told_apart(&files).join("\n"));
+        let what = format!("These changes are lost, agents’ too:\n{}", self.told_apart(&files).join("\n"));
         let answer = window.prompt(gpui::PromptLevel::Warning, &format!("Revert '{name}'{below} to last version saved?"), Some(&what), &["Revert", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
             if answer.await.unwrap_or(1) != 0 {
