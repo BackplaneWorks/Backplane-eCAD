@@ -22,11 +22,11 @@ priv fn blank(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
 // What becomes of a text with bytes that are not UTF-8, by the list around its own, its own, and its place in it (3 for
 // any later one). KiCad reads most as empty. Each place was measured with KiCad (test/parity/broken_text.py), and where
 // it does the same without the text, or with a uuid of zeros, the file says that instead. One in another place is left to it.
-priv const BOARD_EMPTIED: str = " barcode/text#1 cells/table_cell#1 dimension/gr_text#1 dimension/uuid#1 footprint/custom_property#1 footprint/custom_property#2 footprint/fp_text#2 footprint/fp_text_box#1 footprint/generator#1 footprint/generator_version#1 footprint/pad#1 footprint/property#2 footprint/uuid#1 format/override_value#1 format/prefix#1 fp_arc/uuid#1 fp_circle/uuid#1 fp_ellipse/uuid#1 fp_ellipse_arc/uuid#1 fp_line/uuid#1 fp_poly/uuid#1 fp_rect/uuid#1 fp_text/uuid#1 generated/last_netname#1 generated/last_tuning#1 generated/preset#1 gr_arc/uuid#1 gr_circle/uuid#1 gr_curve/uuid#1 gr_ellipse/uuid#1 gr_ellipse_arc/uuid#1 gr_line/uuid#1 gr_poly/uuid#1 gr_rect/uuid#1 gr_text/uuid#1 gr_text_box/uuid#1 group/id#1 group/uuid#1 image/uuid#1 kicad_pcb/footprint#1 kicad_pcb/generator#1 kicad_pcb/generator_version#1 kicad_pcb/gr_text#1 kicad_pcb/gr_text_box#1 kicad_pcb/group#1 kicad_pcb/host#2 kicad_pcb/module#1 kicad_pcb/net_class#1 kicad_pcb/net_class#2 kicad_pcb/property#1 kicad_pcb/property#2 layer/color#1 layer/material#1 layer/type#1 members/net#1 module/descr#1 module/fp_text#2 module/model#1 module/pad#1 module/tags#1 net_chain/terminal_pad#1 net_class/add_net#1 pad/uuid#1 placement/group#1 placement/sheetname#1 property/uuid#1 segment/uuid#1 unit/name#1 unit/pins#1 unit/pins#2 unit/pins#3 via/net#1 via/uuid#1 zone/name#1 zone/uuid#1 "
+priv const BOARD_EMPTIED: str = " barcode/text#1 cells/table_cell#1 dimension/gr_text#1 dimension/uuid#1 footprint/custom_property#1 footprint/custom_property#2 footprint/fp_text#2 footprint/fp_text_box#1 footprint/generator#1 footprint/generator_version#1 footprint/pad#1 footprint/property#2 footprint/uuid#1 format/override_value#1 format/prefix#1 fp_arc/uuid#1 fp_circle/uuid#1 fp_ellipse/uuid#1 fp_ellipse_arc/uuid#1 fp_line/uuid#1 fp_poly/uuid#1 fp_rect/uuid#1 fp_text/uuid#1 generated/last_netname#1 generated/last_tuning#1 generated/preset#1 gr_arc/uuid#1 gr_circle/uuid#1 gr_curve/uuid#1 gr_ellipse/uuid#1 gr_ellipse_arc/uuid#1 gr_line/uuid#1 gr_poly/uuid#1 gr_rect/uuid#1 gr_text/uuid#1 gr_text_box/uuid#1 group/id#1 group/uuid#1 image/uuid#1 kicad_pcb/footprint#1 kicad_pcb/generator#1 kicad_pcb/generator_version#1 kicad_pcb/gr_text#1 kicad_pcb/gr_text_box#1 kicad_pcb/group#1 kicad_pcb/host#2 kicad_pcb/module#1 kicad_pcb/net_class#1 kicad_pcb/net_class#2 kicad_pcb/property#1 kicad_pcb/property#2 layer/color#1 layer/material#1 layer/type#1 members/net#1 module/descr#1 module/fp_text#2 module/model#1 module/pad#1 module/tags#1 net_chain/terminal_pad#1 net_class/add_net#1 pad/uuid#1 placement/group#1 placement/sheetname#1 property/uuid#1 segment/uuid#1 stackup/copper_finish#1 stackup/layer#1 unit/name#1 unit/pins#1 unit/pins#2 unit/pins#3 via/net#1 via/uuid#1 zone/name#1 zone/uuid#1 "
 priv const SHEET_EMPTIED: str = " cells/table_cell#1 field/name#1 field/value#1 global_label/property#2 hierarchical_label/property#2 instances/project#1 kicad_sch/generator#1 kicad_sch/generator_version#1 kicad_sch/global_label#1 kicad_sch/group#1 kicad_sch/hierarchical_label#1 kicad_sch/label#1 kicad_sch/netclass_flag#1 kicad_sch/text#1 kicad_sch/text_box#1 label/property#2 netclass_flag/property#2 path/page#1 pin/name#1 pin/number#1 symbol/body_styles#1 symbol/body_styles#2 symbol/body_styles#3 symbol/pin#1 symbol/property#2 symbol/text#1 "
 /// The same as if the list with the text were not there.
 priv const BOARD_DROPPED: str = " footprint/descr#1 footprint/model#1 footprint/path#1 footprint/sheetfile#1 footprint/sheetname#1 footprint/tags#1 generated/guarded_net_name#1 generated/net_name#1 gr_arc/net#1 module/path#1 pad/net#1 pad/net#2 pad/pinfunction#1 pad/pintype#1 title_block/comment#2 title_block/company#1 title_block/date#1 title_block/rev#1 title_block/title#1 variant/description#1 zone/net#1 "
-priv const SHEET_DROPPED: str = " bus/uuid#1 bus_entry/uuid#1 font/face#1 image/uuid#1 junction/uuid#1 kicad_sch/uuid#1 no_connect/uuid#1 pin/alternate#1 pin/uuid#1 polyline/uuid#1 table/uuid#1 title_block/comment#2 title_block/company#1 title_block/date#1 title_block/rev#1 title_block/title#1 wire/uuid#1 "
+priv const SHEET_DROPPED: str = " bus/uuid#1 bus_entry/uuid#1 font/face#1 image/uuid#1 junction/uuid#1 kicad_sch/uuid#1 no_connect/uuid#1 pin/alternate#1 pin/uuid#1 polyline/uuid#1 project/path#1 table/uuid#1 title_block/comment#2 title_block/company#1 title_block/date#1 title_block/rev#1 title_block/title#1 wire/uuid#1 "
 /// The same as if only the text were not there.
 priv const BOARD_LEFT_OUT: str = " generated/members#1 generated/members#2 generated/members#3 group/members#2 group/members#3 zone/layers#2 zone/layers#3 "
 priv const SHEET_LEFT_OUT: str = " group/members#1 group/members#2 "
@@ -38,42 +38,130 @@ priv const BOARD_REFUSED: str = " arc/layer#1 backdrill/layers#1 backdrill/layer
 priv const SHEET_REFUSED: str = " directive_label/property#1 file/checksum#1 global_label/property#1 hierarchical_label/property#1 image/data#1 image/data#2 image/data#3 kicad_sch/paper#1 label/property#1 lib_symbols/symbol#1 netclass_flag/property#1 sheet/property#1 symbol/property#1 symbol/symbol#1 "
 /// These are read again as Latin-1. On Windows it is the code page of the system.
 priv const BOARD_LATIN: str = " component_classes/class#1 pcbplotparams/outputdirectory#1 "
+/// The same as if the enclosing list were not there (empty variant or variant-field name).
+priv const BOARD_DROP_PARENT: str = " field/name#1 variant/name#1 "
+/// Unknown pad layer names map to the Rescue layer.
+priv const BOARD_RESCUE: str = " pad/layers#1 pad/layers#2 pad/layers#3 "
 
 @derive(Eq)
-priv enum Fate { Becomes(str), Dropped, Refused, Latin, Unknown }
+priv enum Fate { Becomes(str), Dropped, DropParent, Refused, Latin, Unknown }
 
 /// What KiCad makes of a broken text; `next` is what follows it in the file.
-priv fn fate(root: str, around: str, list: str, item: u64, next: [u8]) -> Fate {
+priv fn fate(root: str, around: str, list: str, item: u64, next: [u8], pos: u64, list_bytes: [u8], rel_from: u64, rel_to: u64) -> Fate {
     let board = root == "kicad_pcb"
     if !board && root != "kicad_sch" { return .Unknown }
     if board && around == "layers" {
         // An entry of the table of layers: number, name, type, and the name people see.
         if item == 3 { return latin() }
         // Copper layers go by where they are in the table, the others by name.
-        return if item == 1 && is_user_layer(next) { .Refused } else { .Unknown }
+        if item == 1 {
+            let kind = next_word(next)
+            if kind == "user" { return .Refused }
+            if is_copper_kind(kind) {
+                return match copper_layer_name(pos, has_more_copper(next)) {
+                    .Some(name) => .Becomes("\"$name\"")
+                    .None => .Unknown
+                }
+            }
+        }
+        return .Unknown
     }
     let place = " $around/$list#${std.num.min(item, 3)} "
     if (if board { BOARD_EMPTIED } else { SHEET_EMPTIED }).contains(place) { return .Becomes("\"\"") }
     if (if board { BOARD_DROPPED } else { SHEET_DROPPED }).contains(place) { return .Dropped }
+    if board && BOARD_DROP_PARENT.contains(place) { return .DropParent }
     if (if board { BOARD_LEFT_OUT } else { SHEET_LEFT_OUT }).contains(place) { return .Becomes("") }
     if (if board { BOARD_ZEROED } else { SHEET_ZEROED }).contains(place) { return .Becomes("\"00000000-0000-0000-0000-000000000000\"") }
+    if board && BOARD_RESCUE.contains(place) {
+        return if other_copper_layer(list_bytes, rel_from, rel_to) { .Becomes("\"Rescue\"") } else { .Unknown }
+    }
+    if !board && around == "sheet_instances" && list == "path" && item == 1 { return .Becomes("\"/\"") }
     if (if board { BOARD_REFUSED } else { SHEET_REFUSED }).contains(place) { return .Refused }
     if board && BOARD_LATIN.contains(place) { return latin() }
     .Unknown
 }
 
-priv fn is_user_layer(next: [u8]) -> bool {
+priv fn next_word(next: [u8]) -> str {
     let at = 0u64
     while at < next.len() && blank(next[at]) { at += 1 }
     let from = at
     while at < next.len() && !blank(next[at]) && next[at] != ')' { at += 1 }
-    ((try std.bytes.to_str(next[from..at])).ok() ?? "") == "user"
+    (try std.bytes.to_str(next[from..at])).ok() ?? ""
+}
+
+priv fn is_copper_kind(kind: str) -> bool {
+    kind == "signal" || kind == "power" || kind == "mixed" || kind == "jumper"
+}
+
+/// Whether another token in `(layers ...)` outside `rel_from..rel_to` names a copper layer (`*.Cu`).
+priv fn other_copper_layer(list_bytes: [u8], rel_from: u64, rel_to: u64) -> bool {
+    let end = rel_to
+    while end < list_bytes.len() && list_bytes[end] != ')' {
+        if list_bytes[end] == '"' {
+            end += 1
+            while end < list_bytes.len() && list_bytes[end] != '"' { end += if list_bytes[end] == '\\' { 2 } else { 1 } }
+        }
+        end = std.num.min(end + 1, list_bytes.len())
+    }
+    has_cu_token(list_bytes[0..rel_from]) || has_cu_token(list_bytes[rel_to..end])
+}
+
+priv fn has_cu_token(s: [u8]) -> bool {
+    if s.len() < 4 { return false }
+    for i in 0..s.len() - 3 {
+        if s[i] == '.' && s[i + 1] == 'C' && s[i + 2] == 'u' && (s[i + 3] == '"' || blank(s[i + 3]) || s[i + 3] == ')') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn copper_layer_name(pos: u64, more_copper: bool) -> Option<str> {
+    if !more_copper { return .Some("B.Cu") }
+    if pos == 1 { return .Some("F.Cu") }
+    if pos >= 2 && pos <= 31 { return .Some("In${pos - 1}.Cu") }
+    .None
+}
+
+/// Whether another copper layer entry follows the current `(N "name" kind ...)` inside `(layers ...)`.
+priv fn has_more_copper(next: [u8]) -> bool {
+    let at = 0u64
+    // Advance past the closing `)` of the current layer entry.
+    while at < next.len() && next[at] != ')' {
+        if next[at] == '"' {
+            at += 1
+            while at < next.len() && next[at] != '"' { at += if next[at] == '\\' { 2 } else { 1 } }
+        }
+        at = std.num.min(at + 1, next.len())
+    }
+    if at >= next.len() { return false }
+    at += 1
+    while at < next.len() {
+        if blank(next[at]) { at += 1; continue }
+        if next[at] == '#' { at = after_comment(next, at); continue }
+        break
+    }
+    if at >= next.len() || next[at] != '(' { return false }
+    at += 1
+    // Skip layer number atom, then layer name (quoted or atom), then read layer kind.
+    for _ in 0..2 {
+        while at < next.len() && blank(next[at]) { at += 1 }
+        if at >= next.len() || next[at] == ')' { return false }
+        if next[at] == '"' {
+            at += 1
+            while at < next.len() && next[at] != '"' { at += if next[at] == '\\' { 2 } else { 1 } }
+            at = std.num.min(at + 1, next.len())
+        } else {
+            while at < next.len() && !blank(next[at]) && next[at] != ')' { at += 1 }
+        }
+    }
+    is_copper_kind(next_word(next[at..next.len()]))
 }
 
 priv fn latin() -> Fate { if std.path.host_flavor() is .Windows { .Unknown } else { .Latin } }
 
-/// A list that is open: its name, how many items follow the name so far, and where it starts.
-priv struct Open { name: str = "", items: u64 = 0, from: u64, first_edit: u64, drop: bool = false }
+/// A list that is open: its name, how many items and child lists follow the name so far, and where it starts.
+priv struct Open { name: str = "", items: u64 = 0, children: u64 = 0, from: u64, first_edit: u64, drop: bool = false }
 priv struct Edit { start: u64, end: u64, with: str = "", latin: bool = false }
 
 /// The file as KiCad understands it when some of its texts are not UTF-8: one it does not open ends at the text that is
@@ -93,7 +181,12 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
             at = after
             continue
         }
-        if c == '(' { open.push(Open { from: at, first_edit: edits.len() }); at += 1; continue }
+        if c == '(' {
+            if !open.is_empty() { open[open.len() - 1].children += 1 }
+            open.push(Open { from: at, first_edit: edits.len() })
+            at += 1
+            continue
+        }
         if c == ')' {
             at += 1
             let .Some(done) = (try open.pop()).ok() else { return .None }
@@ -124,8 +217,13 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
         // KiCad keeps half of a UTF-16 pair, which a `str` cannot hold.
         for i in from + 1..at { if bytes[i - 1] == 0xED && bytes[i] >= 0xA0 { return .None } }
         if depth < 2 { return .None }
-        match fate(open[0].name, open[depth - 2].name, open[depth - 1].name, open[depth - 1].items, bytes[at..bytes.len()]) {
+        let list_start = open[depth - 1].from
+        match fate(open[0].name, open[depth - 2].name, open[depth - 1].name, open[depth - 1].items, bytes[at..bytes.len()], open[depth - 2].children, bytes[list_start..bytes.len()], from - list_start, at - list_start) {
             .Dropped => { open[depth - 1].drop = true }
+            .DropParent => {
+                if depth < 3 { return .None }
+                open[depth - 2].drop = true
+            }
             .Becomes(text) => { edits.push(Edit { start: from, end: at, with: text }) }
             .Latin => { edits.push(Edit { start: from, end: at, latin: true }) }
             .Refused => { end = from; break }
@@ -274,7 +372,12 @@ test "a broken text is emptied, left out, refused or read as Latin-1 by where it
     }
     assert (without_broken(with_bytes("(kicad_sch (text \"a\" (uuid \"~\")))")) ?? "") == "(kicad_sch (text \"a\" (uuid \"00000000-0000-0000-0000-000000000000\")))"
     assert (without_broken(with_bytes("(kicad_pcb (layers (5 \"~\" user)) (x))")) ?? "") == "(kicad_pcb (layers (5 "
-    assert without_broken(with_bytes("(kicad_pcb (layers (0 \"~\" signal)) (x))")).is_none()
+    assert (without_broken(with_bytes("(kicad_pcb (layers (0 \"~\" signal) (4 \"~\" signal) (2 \"~\" signal) (5 \"F.SilkS\" user)))")) ?? "") == "(kicad_pcb (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user)))"
+    assert (without_broken(with_bytes("(kicad_pcb (variants (variant (name \"~\") (description \"d\")) (variant (name \"B\"))))")) ?? "") == "(kicad_pcb (variants  (variant (name \"B\"))))"
+    assert (without_broken(with_bytes("(kicad_pcb (footprint (pad \"1\" smd rect (layers \"F.Cu\" \"~\"))))")) ?? "") == "(kicad_pcb (footprint (pad \"1\" smd rect (layers \"F.Cu\" \"Rescue\"))))"
+    assert without_broken(with_bytes("(kicad_pcb (footprint (pad \"1\" smd rect (layers \"~\" \"F.Mask\"))))")).is_none()
+    assert (without_broken(with_bytes("(kicad_sch (sheet_instances (path \"~\" (page \"3\"))))")) ?? "") == "(kicad_sch (sheet_instances (path \"/\" (page \"3\"))))"
+    assert (without_broken(with_bytes("(kicad_sch (symbol (instances (project \"\" (path \"~\" (reference \"R1\"))))))")) ?? "") == "(kicad_sch (symbol (instances (project \"\" ))))"
     // The first one KiCad stops at decides, whatever comes later.
     assert (without_broken(with_bytes("(kicad_sch (uuid \"~\") (paper \"~\") (thing \"~\"))")) ?? "") == "(kicad_sch  (paper "
     // The same place in the other kind of file is another matter.

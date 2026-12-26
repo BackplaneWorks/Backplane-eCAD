@@ -89,8 +89,14 @@ priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
     let duplicated = false
     let count: u64 = 0
     let insulation: u64 = 0
+    let has_finish = false
     for x in t.parts() {
         if is_list(x, "castellated_pads") { continue }
+        if is_list(x, "copper_finish") {
+            has_finish = true
+            if !x.arg(0).is_empty() { out.push(x.clone()) }
+            continue
+        }
         if !is_list(x, "layer") { out.push(x.clone()); continue }
         // parseBoardStackup caps the item count and stops at a repeated board
         // layer. Unknown layer names are numbered dielectrics, even on repeat.
@@ -122,13 +128,19 @@ priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
         if layer.len() > 1 { layer[1] = kicad_sexpr.quoted("dielectric $insulation") }
         out.push(.List(move layer))
     }
-    missing(.List(move out), ["layer"], [kicad_sexpr.strings("copper_finish", ["None"]), node("dielectric_constraints", "no")])
+    let need: Vec<kicad_sexpr.Tree> = []
+    if !has_finish { need.push(kicad_sexpr.strings("copper_finish", ["None"])) }
+    need.push(node("dielectric_constraints", "no"))
+    missing(.List(move out), ["layer"], need)
 }
 
 priv fn dielectric(part: [kicad_sexpr.Tree], first: bool, mut layer: Vec<kicad_sexpr.Tree>) {
     let items: Vec<kicad_sexpr.Tree> = []
     for p in part { items.push(p.clone()) }
     let t: kicad_sexpr.Tree = .List(move items)
+    if t.find("material") is .None {
+        t = missing(t, ["layer", "type", "color"], [node("thickness", "0"), kicad_sexpr.strings("material", ["FR4"]), node("epsilon_r", "4.5")])
+    }
     if t.find("epsilon_r") is .Some(_) {
         t = missing(t, ["layer", "type", "color", "thickness", "material", "epsilon_r"], [node("loss_tangent", "0.02"), node("spec_frequency", if first { "1000000000" } else { "0" }), node("dielectric_model", "constant")])
     }
@@ -534,6 +546,33 @@ priv fn pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let out = if t.arg(1) == "thru_hole" && t.find("remove_unused_layers") is .None {
         after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
     } else { t.clone() }
+    // Unknown pad layers map to "Rescue" (ordered last); SMD/connect pads with no copper layer cannot hold a number.
+    if out.find("layers") is .Some(ls) {
+        let has_rescue = false
+        let has_cu = false
+        for item in ls.parts() {
+            let name = kicad_sexpr.unquote(item.raw())
+            if name == "Rescue" { has_rescue = true }
+            if name.ends_with(".Cu") { has_cu = true }
+        }
+        if has_rescue {
+            let rows = opened(move out)
+            for i in 0..rows.len() {
+                if is_list(rows[i], "layers") {
+                    let fixed: Vec<kicad_sexpr.Tree> = []
+                    for item in rows[i].parts() {
+                        if kicad_sexpr.unquote(item.raw()) != "Rescue" { fixed.push(item.clone()) }
+                    }
+                    fixed.push(kicad_sexpr.quoted("Rescue"))
+                    rows[i] = .List(move fixed)
+                }
+            }
+            if !has_cu && rows.len() > 2 && (rows[2].raw() == "smd" || rows[2].raw() == "connect") {
+                rows[1] = kicad_sexpr.quoted("")
+            }
+            out = .List(move rows)
+        }
+    }
     // PCB_IO_KICAD_SEXPR writes connectivity and die data before local overrides.
     let fields: [str] = ["net", "pinfunction", "pintype", "die_length", "die_delay",
         "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance",
@@ -1394,6 +1433,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false)
             "generator" => out.push(kicad_sexpr.strings("generator", ["pcbnew"])),
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", ["10.99"])),
             "net" | "net_class" => {}
+            "variants" => if x.parts().len() > 1 { out.push(x.clone()) },
             "net_chains" => out.push(without_pads(x)),
             "group" => out.push(missing(x, ["uuid", "locked", "lib_id"], [.List([kicad_sexpr.atom("members")])])),
             "setup" => out.push(setup(x, version < LAYERS_RENUMBERED)?),
@@ -1684,4 +1724,16 @@ test "8.99 padstack retains layer overrides, repairs negative sizes and writes t
     assert rows[2].value("thermal_bridge_angle", 0) == "45" && rows[2].value("zone_connect", 0) == "-1"
     assert rows[3].value("thermal_bridge_angle", 0) == "30" && rows[3].value("zone_connect", 0) == "2"
     assert (try old_stack(p, ["F.Cu", "B.Cu"])).is_err()
+}
+
+test "empty copper finish, dielectric defaults, empty variants, and Rescue pad layers" {
+    let s = stackup(kicad_sexpr.tree(r#"(stackup (layer "" (type "Top Silk Screen")) (copper_finish ""))"#)?)?
+    assert s.find("copper_finish").is_none()
+    let d = s.parts()[1]
+    assert d.arg(0) == "dielectric 1" && d.value("material", 0) == "FR4" && d.value("epsilon_r", 0) == "4.5" && d.value("thickness", 0) == "0"
+    let p = pad(kicad_sexpr.tree(r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "Rescue" "F.Cu" "Rescue"))"#)?)
+    let ls = p.find("layers") ?? .List([])
+    assert ls.parts().len() == 3 && ls.arg(0) == "F.Cu" && ls.arg(1) == "Rescue" && p.arg(0) == "1"
+    let u = upgrade_board(r#"(kicad_pcb (version 20261031) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (variants))"#)?
+    assert !u.contains("(variants)")
 }
