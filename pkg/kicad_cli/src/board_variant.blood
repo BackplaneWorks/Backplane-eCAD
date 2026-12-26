@@ -43,8 +43,9 @@ fn Words.named(w: Words, list: u64, name: str) -> Option<u64> {
 }
 
 /// `src` with the changes of the variant `name`. None when a change cannot be written down as KiCad reads it. Variables
-/// in a field that it sets stay as they are; for a plot they are written with `shut` in a way only the plotter knows.
-pub fn applied(src: str, name: str, shut: bool = false) -> Option<Varied> {
+/// in a field that it sets stay as they are; for a plot they are written with `shut` in a way only the plotter knows,
+/// and for a BOM table `keep_vars` leaves them raw so `board_vars.filled_with` expands them.
+pub fn applied(src: str, name: str, shut: bool = false, keep_vars: bool = false) -> Option<Varied> {
     let plain = Varied { text: src.clone() }
     if name.is_empty() || name.lower() == "default" || !src.contains("(variants") { return .Some(plain) }
     let nodes = kicad_sexpr.parse(src) catch { kicad_sexpr.Bad { .. } => { return .None } }
@@ -81,8 +82,8 @@ pub fn applied(src: str, name: str, shut: bool = false) -> Option<Varied> {
             if !w.is(f, "field") { continue }
             let field = w.value(f, "name")
             let value = w.value(f, "value")
-            // KiCad fills in no variables here, and would in the text of the board.
-            if value.contains("$${") || value.contains("@{") {
+            // KiCad fills in no variables here for plots, and does for BOM tables.
+            if !keep_vars && (value.contains("$${") || value.contains("@{")) {
                 if !shut { return .None }
                 value = value.replace("$${", kicad_plot.SHUT_DOLLAR).replace("@{", kicad_plot.SHUT_AT)
             }
