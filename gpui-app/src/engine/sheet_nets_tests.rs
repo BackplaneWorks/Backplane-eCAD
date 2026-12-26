@@ -74,7 +74,7 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP NEW=X TOP=X");
     assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "TOP=X");
     // The space around a name is not part of it, and what follows the word may be on the next line.
-    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch (bus_alias\n\" DATA \" (members \"D0\")))".into())).0, "DATA=D0 TOP=X");
+    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch ( bus_alias\n\" DATA \" (members \"D0\")))".into())).0, "DATA=D0 TOP=X");
     assert_eq!(known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias(" DATA ", "OWN")), &[]).0, "DATA=OWN OLD=X TOP=X");
     // One in a text, or in something else, is none.
     let note = r#"(kicad_sch (text "Ex. \" (bus_alias DATA (members D0)) (sheet (property Sheetfile deep.kicad_sch))") (group (bus_alias "DATA" (members "D0"))))"#;

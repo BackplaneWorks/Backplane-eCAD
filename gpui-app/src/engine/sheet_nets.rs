@@ -72,7 +72,7 @@ fn all_in(text: &str, word: &str) -> Vec<Sexpr> {
                 }
             }
             b')' if !quoted => {
-                let rest = text[start + 1..].strip_prefix(word).filter(|_| depth == 2);
+                let rest = text[start + 1..].trim_start().strip_prefix(word).filter(|_| depth == 2);
                 if rest.is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"'))) {
                     out.extend(sexpr::parse(&text[start..=i]).ok());
                 }
