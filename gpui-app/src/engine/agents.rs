@@ -316,7 +316,8 @@ pub(crate) fn discard_lazy_children(root_path: &Path) -> Result<(), String> {
 
 /// Explicitly discard one server-owned lazy sheet (`sheet_path`) on behalf of `root_path`
 /// (never touches host-attached docs, foreign roots' sheets, or shared sheets owned by another
-/// currently host-attached root).
+/// currently host-attached root). `sheet_path` is passed verbatim (exact `ListDocuments` `doc_id`,
+/// NOT canonicalized) so symlink aliases match the engine's logical `doc_id`.
 pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<(), String> {
     let server = lock(&DESK).server;
     if server == 0 {
@@ -327,8 +328,7 @@ pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<
     } else {
         canonical_path(root_path).unwrap_or_else(|_| root_path.to_path_buf())
     };
-    let sheet_canon = canonical_path(sheet_path).unwrap_or_else(|_| sheet_path.to_path_buf());
-    let (Some(r), Some(s)) = (root_canon.to_str(), sheet_canon.to_str()) else {
+    let (Some(r), Some(s)) = (root_canon.to_str(), sheet_path.to_str()) else {
         return Ok(());
     };
     let a = library()?;
@@ -338,21 +338,19 @@ pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<
     status("discard lazy sheet", code)
 }
 
-/// Save an engine-only modified document under the caller's turn.
+/// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
+/// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
 pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
-    if kind_word == "sch" {
-        return save_schematic_root(path);
-    }
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(());
     }
+    let Some(s) = path.to_str() else {
+        return Ok(());
+    };
     let a = library()?;
-    let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut spec = vec![8, 3];
-    if let Some(s) = canon.to_str() {
-        spec.extend(field(4, s.as_bytes()));
-    }
+    let doc_type = if kind_word == "sch" { 1u8 } else { 3u8 };
+    let spec = [vec![8, doc_type], field(4, s.as_bytes())].concat();
     let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
     match dispatch(a, server, &req, Duration::ZERO)? {
         Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
@@ -548,6 +546,38 @@ fn strip_verbatim_str(s: &str) -> Option<String> {
 /// Canonicalize `path` and strip any Windows `\\?\` verbatim prefix.
 pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize().map(strip_verbatim_prefix)
+}
+
+/// Exact engine document-ID key: strips Windows verbatim prefixes and normalizes separators and
+/// `.`/`..` lexically WITHOUT resolving symlinks (matching Blood `server.blood::normalize_path`).
+/// Used to distinguish a host-attached canonical document (`Real.kicad_sch`) from a separate lazy
+/// symlink document (`Alias.kicad_sch`) in the engine.
+pub(crate) fn exact_doc_key(path: &Path) -> String {
+    let raw = strip_verbatim_prefix(path.to_path_buf());
+    let s = raw.to_string_lossy().replace('\\', "/");
+    let unc = s.starts_with("//");
+    let rooted = s.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if unc {
+        format!("//{}", parts.join("/"))
+    } else if rooted {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
 }
 
 /// Offer a document to agents. `stamp` is the file from before it was read.
@@ -1606,5 +1636,25 @@ fn strip_verbatim_prefix_handles_drive_unc_and_plain_paths() {
     assert_eq!(
         strip_verbatim_prefix(PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")),
         PathBuf::from(r"\\?\Volume{01234567}\board.kicad_pcb")
+    );
+}
+
+#[test]
+fn exact_doc_key_preserves_symlink_alias_and_normalizes_separators() {
+    assert_eq!(
+        exact_doc_key(Path::new("/p/alias/../alias/Child.kicad_sch")),
+        "/p/alias/Child.kicad_sch"
+    );
+    assert_ne!(
+        exact_doc_key(Path::new("/p/alias/Child.kicad_sch")),
+        exact_doc_key(Path::new("/p/real/Child.kicad_sch"))
+    );
+    assert_eq!(
+        exact_doc_key(Path::new(r"\\?\C:\bp\proj\Child.kicad_sch")),
+        "C:/bp/proj/Child.kicad_sch"
+    );
+    assert_eq!(
+        exact_doc_key(Path::new(r"\\?\UNC\server\share\proj\board.kicad_pcb")),
+        "//server/share/proj/board.kicad_pcb"
     );
 }

@@ -479,31 +479,46 @@ impl KicadBloodPane {
         }
     }
 
-    fn all_open_schematic_paths(&self, cx: &App) -> std::collections::HashSet<PathBuf> {
-        let canon_of = |p: &Path| {
-            crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+    fn all_open_schematic_paths(&self, cx: &App) -> std::collections::HashSet<String> {
+        let key_of = |p: &Path| {
+            let c = crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf());
+            crate::engine::agents::exact_doc_key(&c)
         };
-        let mut out: std::collections::HashSet<PathBuf> = self
+        let mut out: std::collections::HashSet<String> = self
             .sheets
             .values()
             .chain(self.parked_schematics.values())
-            .map(|s| canon_of(s.doc.path()))
+            .map(|s| key_of(s.doc.path()))
             .collect();
         for peer in self.other_panes() {
             let p = peer.read(cx);
             for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                out.insert(canon_of(s.doc.path()));
+                out.insert(key_of(s.doc.path()));
             }
         }
         out
     }
 
-    /// Canonical root paths of schematic trees that still have at least one live tab (matched by
-    /// `(file, instance)` via `schematic_tab_in_tree`, falling back to open sheets when tabless).
-    fn live_schematic_roots(&self) -> std::collections::HashSet<PathBuf> {
-        let mut out = std::collections::HashSet::new();
+    /// Canonical `(live_roots, live_member_files)` of schematic trees that still have at least one
+    /// live tab (matched by `(file, instance)` via `schematic_tab_in_tree`, falling back to open
+    /// sheets when tabless).
+    fn live_schematic_roots_and_files(
+        &self,
+    ) -> (std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>) {
+        let mut roots = std::collections::HashSet::new();
+        let mut files = std::collections::HashSet::new();
         let canon_of = |p: &Path| {
             crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+        };
+        let record_tree = |tree: &crate::editors::schematic_hierarchy::HierarchyTree,
+                           roots: &mut std::collections::HashSet<PathBuf>,
+                           files: &mut std::collections::HashSet<PathBuf>| {
+            let r = canon_of(&tree.root_file);
+            files.insert(r.clone());
+            roots.insert(r);
+            for n in &tree.nodes {
+                files.insert(canon_of(&n.file));
+            }
         };
         let tabs = self.tabs.schematic_tabs();
         if !tabs.is_empty() {
@@ -512,16 +527,18 @@ impl KicadBloodPane {
                     .iter()
                     .any(|(file, instance)| schematic_tab_in_tree(tree, file, *instance))
                 {
-                    out.insert(canon_of(&tree.root_file));
+                    record_tree(tree, &mut roots, &mut files);
                 }
             }
-            if out.is_empty()
+            if roots.is_empty()
                 && self.sheets.contains_key(&EditorMode::Schematic)
                 && let Some(r) = self.schematic_root_path()
             {
-                out.insert(canon_of(&r));
+                let c = canon_of(&r);
+                files.insert(c.clone());
+                roots.insert(c);
             }
-            return out;
+            return (roots, files);
         }
         let live_paths: Vec<PathBuf> = self
             .sheets
@@ -531,7 +548,7 @@ impl KicadBloodPane {
             .map(|s| canon_of(s.doc.path()))
             .collect();
         if live_paths.is_empty() {
-            return out;
+            return (roots, files);
         }
         for tree in self.hierarchy.trees() {
             let root = canon_of(&tree.root_file);
@@ -539,23 +556,30 @@ impl KicadBloodPane {
                 *lp == root || tree.nodes.iter().any(|n| canon_of(&n.file) == *lp)
             });
             if backed {
-                out.insert(root);
+                record_tree(tree, &mut roots, &mut files);
             }
         }
-        if out.is_empty()
+        if roots.is_empty()
             && self.sheets.contains_key(&EditorMode::Schematic)
             && let Some(r) = self.schematic_root_path()
         {
-            out.insert(canon_of(&r));
+            let c = canon_of(&r);
+            files.insert(c.clone());
+            roots.insert(c);
         }
-        out
+        (roots, files)
     }
 
-    fn all_pane_roots(&self, cx: &App) -> Vec<(u64, std::collections::HashSet<PathBuf>)> {
-        let mut out = vec![(self.events.pane_id(), self.live_schematic_roots())];
+    fn all_pane_roots(
+        &self,
+        cx: &App,
+    ) -> Vec<(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>)> {
+        let (roots, files) = self.live_schematic_roots_and_files();
+        let mut out = vec![(self.events.pane_id(), roots, files)];
         for peer in self.other_panes() {
             let p = peer.read(cx);
-            out.push((p.events.pane_id(), p.live_schematic_roots()));
+            let (pr, pf) = p.live_schematic_roots_and_files();
+            out.push((p.events.pane_id(), pr, pf));
         }
         out
     }
@@ -565,8 +589,8 @@ impl KicadBloodPane {
         kind: u64,
         mode_code: u64,
         tx_targets: &[(EditorMode, u64, PathBuf)],
-        all_open_paths: &std::collections::HashSet<PathBuf>,
-        all_pane_roots: &[(u64, std::collections::HashSet<PathBuf>)],
+        all_open_paths: &std::collections::HashSet<String>,
+        all_pane_roots: &[(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>)],
         engine_docs: &crate::engine::agents::EngineDocs,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -637,7 +661,7 @@ impl KicadBloodPane {
         // GPUI's `unsaved_now()` SavePoint check so edit->undo stays clean) with the union of
         // hierarchies being closed on this pane (`../shared/Child` included, unrelated projects excluded).
         let closing_roots: Vec<PathBuf> = if mode == EditorMode::Schematic {
-            self.live_schematic_roots().into_iter().collect()
+            self.live_schematic_roots_and_files().0.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -669,8 +693,9 @@ impl KicadBloodPane {
                     if !d.modified || d.kind != "sch" {
                         return false;
                     }
+                    let exact_key = crate::engine::agents::exact_doc_key(&d.path);
                     let c = canon_of(&d.path);
-                    !all_open_paths.contains(&c)
+                    !all_open_paths.contains(&exact_key)
                         && (hierarchy_files.contains(&c)
                             || fallback_dir.as_ref().is_some_and(|dir| c.starts_with(dir)))
                 })
@@ -766,16 +791,27 @@ impl KicadBloodPane {
         }
         // For `Close(2, CM_DISCARD)` with known lazy engine edits, discard non-retained roots'
         // matched lazy sheets BEFORE dropping tabs so a busy/unsupported engine leaves the frame open.
+        // Skip any sheet referenced by a surviving pane's live hierarchy (even if that pane never
+        // queried the sheet in the engine).
         if mode == EditorMode::Schematic && mode_code == 2 && !engine_only_modified.is_empty() {
             let my_id = self.events.pane_id();
-            for root in &closing_roots {
-                let canon = crate::engine::agents::canonical_path(root)
-                    .unwrap_or_else(|_| root.clone());
-                let retained_elsewhere = all_pane_roots
+            let canon_of = |p: &Path| {
+                crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+            };
+            for (sheet_path, _) in &engine_only_modified {
+                let sheet_canon = canon_of(sheet_path);
+                let file_retained_elsewhere = all_pane_roots
                     .iter()
-                    .any(|(pid, roots)| *pid != my_id && roots.contains(&canon));
-                if !retained_elsewhere {
-                    for (sheet_path, _) in &engine_only_modified {
+                    .any(|(pid, _, files)| *pid != my_id && files.contains(&sheet_canon));
+                if file_retained_elsewhere {
+                    continue;
+                }
+                for root in &closing_roots {
+                    let root_canon = canon_of(root);
+                    let root_retained_elsewhere = all_pane_roots
+                        .iter()
+                        .any(|(pid, roots, _)| *pid != my_id && roots.contains(&root_canon));
+                    if !root_retained_elsewhere {
                         if let Err(why) = crate::engine::agents::discard_lazy_sheet(root, sheet_path) {
                             return Some(Err((
                                 3,
@@ -934,21 +970,23 @@ impl KicadBloodPane {
                     }
                 }
             }
-            // Include any engine-only modified documents (excluding sheets open in any pane, which
-            // keep GPUI's `unsaved_now()` SavePoint check so edit->undo stays clean).
-            let canon_of = |p: &Path| {
-                crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+            // Include any engine-only modified documents (excluding sheets open in any pane, matched
+            // by exact engine `doc_id` so a dirty lazy symlink alias is never masked by a clean open
+            // canonical file).
+            let key_of = |p: &Path| {
+                let c = crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf());
+                crate::engine::agents::exact_doc_key(&c)
             };
-            let mut open_paths: std::collections::HashSet<PathBuf> = self
+            let mut open_keys: std::collections::HashSet<String> = self
                 .sheets
                 .values()
                 .chain(self.parked_schematics.values())
-                .map(|s| canon_of(s.doc.path()))
+                .map(|s| key_of(s.doc.path()))
                 .collect();
             for peer in self.other_panes() {
                 peer.update(cx, |p, _| {
                     for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                        open_paths.insert(canon_of(s.doc.path()));
+                        open_keys.insert(key_of(s.doc.path()));
                     }
                 });
             }
@@ -957,12 +995,14 @@ impl KicadBloodPane {
                 if !d.modified {
                     continue;
                 }
-                let canon = canon_of(&d.path);
-                if open_paths.contains(&canon) {
+                let exact_key = crate::engine::agents::exact_doc_key(&d.path);
+                if open_keys.contains(&exact_key) {
                     continue;
                 }
                 engine_only_modified.push((d.path.clone(), d.kind.clone()));
-                let already = modified.iter().any(|(f, _)| canon_of(Path::new(&f.document)) == canon);
+                let already = modified
+                    .iter()
+                    .any(|(f, _)| crate::engine::agents::exact_doc_key(Path::new(&f.document)) == exact_key);
                 if !already {
                     let gkind = if d.kind == "pcb" { 1 } else if d.kind == "sch" { 2 } else { 0 };
                     let editor = if gkind == 1 { "PCB Editor" } else { "Schematic Editor" };
