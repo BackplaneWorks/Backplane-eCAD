@@ -74,22 +74,31 @@ impl Sheet {
         } else {
             return Ok(0);
         };
-        // A pad or a text of a part is asked about by itself.
-        let whole: Vec<u64> = chosen.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
-        let mut stay = vec![];
-        for id in self.doc.promote_in_group(&whole, entered)? {
-            if self.doc.kind(id)?.1 {
-                stay.push(id);
+        // For a pad its footprint is taken, and for something in a group all of that. A text of a part is by itself.
+        let mut stay = BTreeSet::new();
+        let mut whole = vec![];
+        for &id in &chosen {
+            for taken in if crate::engine::is_piece(id) { self.doc.in_place_of_pins(&[id])? } else { vec![id] } {
+                if crate::engine::is_piece(taken) {
+                    if self.doc.kind(taken)?.1 {
+                        stay.insert(id);
+                    }
+                } else {
+                    whole.push((id, taken));
+                }
             }
         }
-        let mut stay: BTreeSet<u64> = self.doc.promote_in_group(&stay, entered)?.into_iter().chain(stay).collect();
+        let taken: Vec<u64> = whole.iter().map(|t| t.1).collect();
+        let mut locked = vec![];
+        for id in self.doc.promote_in_group(&taken, entered)? {
+            if self.doc.kind(id)?.1 {
+                locked.push(id);
+            }
+        }
+        let locked: BTreeSet<u64> = self.doc.promote_in_group(&locked, entered)?.into_iter().chain(locked).collect();
+        stay.extend(whole.into_iter().filter(|t| locked.contains(&t.1)).map(|t| t.0));
         if pointed {
             return if stay.is_empty() { Ok(0) } else { Err(LOCKED.into()) };
-        }
-        for id in chosen.iter().filter(|id| crate::engine::is_piece(**id)) {
-            if self.doc.kind(*id)?.1 {
-                stay.insert(*id);
-            }
         }
         let free: BTreeSet<u64> = chosen.iter().copied().filter(|id| !stay.contains(id)).collect();
         let left = chosen.len() - free.len();
@@ -572,6 +581,7 @@ mod tests {
     #[test]
     #[ignore = "requires the real Blood library"]
     fn a_group_with_something_locked_stays_whole() {
+        use crate::editors::tools::Picker;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("b.kicad_pcb");
         let uuid = |n: usize| format!("40000000-0000-4000-8000-{n:012}");
@@ -580,6 +590,9 @@ mod tests {
             "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0)) {} {} {} (group \"G\" (uuid \"{}\") (members \"{}\" \"{}\")))",
             line(1, ""), line(2, "(locked yes) "), line(3, ""), uuid(9), uuid(1), uuid(2)
         );
+        let part = |n: usize, more: &str| format!("(footprint \"x:y\" {more}(layer \"F.Cu\") (uuid \"{}\") (at {n}0 10) (pad \"1\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (uuid \"{}\")))", uuid(n), uuid(n + 10));
+        let parts = [part(5, "(locked yes) "), part(6, "(locked yes) "), part(7, ""), part(8, "")].join(" ");
+        let text = text.replace("(group \"G\"", &format!("{parts} (group \"P\" (uuid \"{}\") (members \"{}\" \"{}\")) (group \"G\"", uuid(30), uuid(6), uuid(7)));
         std::fs::write(&file, text).unwrap();
         let mut sheet = super::Sheet::new(super::Sheet::load(&file, None).unwrap());
         let [a, b, c, group] = [1, 2, 3, 9].map(|n| sheet.doc.find(&uuid(n)).unwrap());
@@ -600,6 +613,21 @@ mod tests {
         assert!(sheet.leave_locked(&filter).is_err());
         sheet.tools.point([30., 10.]);
         assert_eq!(sheet.leave_locked(&filter), Ok(0));
+        // A pad stands for its footprint: locked itself, or in a group with one that is.
+        for (x, stays) in [(50., true), (60., true), (70., true), (80., false)] {
+            sheet.tools.selection.clear();
+            sheet.tools.point([x, 10.]);
+            let hit = {
+                let (tools, mut pick) = sheet.picking(&filter);
+                pick.hit(tools.at()).expect("a part or its pad")
+            };
+            // A locked footprint is only hit by its pad.
+            assert!(crate::engine::is_pad(hit) || x > 60.);
+            let pad = sheet.doc.hits_seen([x, 10.], 0.1, &sheet.scene).unwrap().into_iter().find(|id| crate::engine::is_pad(*id)).unwrap();
+            assert_eq!(sheet.leave_locked(&filter).is_err(), stays, "under the cursor at {x}");
+            sheet.tools.choose(&[pad, c]);
+            assert_eq!(sheet.leave_locked(&filter), Ok(usize::from(stays)), "selected at {x}");
+        }
         // Inside the group each is by itself.
         sheet.entered_group = Some(group);
         sheet.tools.choose(&[a, b]);
