@@ -90,6 +90,16 @@ test "drag does not reach the cursor where the way around an arc comes back to i
            (arc (start 3.299301 4.294036) (mid 3.415732 4.609257) (end 3.298318 4.924113) (width 0.2) (layer "F.Cu") (net "") (uuid "o"))"#,pt(3500000,5000000),false).is_none()
 }
 
+test "drag of a line across its own rounded corner keeps the corner whole" {
+    // KiCad cuts the arc in two at the crossing, which is the same copper.
+    assert dragged_past("(start 1.5 2.5) (end 5 2.5)",
+        r#"(segment (start 3.5 7) (end 2.207107 5.707107) (width 0.25) (layer "F.Cu") (net "A") (uuid "lead"))
+           (arc (start 2.207107 5.707107) (mid 1.683771 4.92388) (end 1.5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "bend"))
+           (segment (start 1.5 4) (end 1.5 2.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "tail"))
+           (footprint "p" (layer "F.Cu") (uuid "f") (at 2.48 4.371) (pad "1" smd rect (at 0 0) (size 0.8 0.5) (layers "F.Cu") (uuid "o")))"#,pt(3050000,6210000),false) ==
+        .Some([pt(1500000,4000000),pt(1500000,6000000),pt(2554000,4946000),pt(3205000,4946000),pt(3205000,4295000),pt(5000000,2500000)])
+}
+
 test "a path that crosses itself is found and one that only bends is not" {
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(2000,4000),pt(2000,-4000)]) == .Some(pt(2000,0))
     assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(0,4000)]).is_none()

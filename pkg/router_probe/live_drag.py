@@ -416,18 +416,23 @@ def corners(seed):
 
 
 def whole(theirs, ours):
-    """An arc that KiCad cut in two where the cursor was nearest is the same copper as the one arc of ours."""
+    """An arc that KiCad cut in pieces, where the cursor was nearest or the line crosses it, is the same copper as the one arc of ours."""
     v = [(tuple(a), tuple(b), tuple(m), w, u) for a, b, m, w, u in theirs]
     for a, b, m, w, _ in ours:
         if not m or any(x[:2] == (a, b) for x in v): continue
-        part = [(x, y) for x in v for y in v if x[2] and y[2] and a in x[:2] and b in y[:2] and set(x[:2]) - {a} == set(y[:2]) - {b}]
-        # Both halves lie on the arc: as far from its centre as its ends.
-        for x, y in part:
-            (x1, y1), (x2, y2), (x3, y3) = a, m, b; q = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-            if not q: continue
-            s = [p[0] ** 2 + p[1] ** 2 for p in (a, m, b)]
-            c = ((s[0] * (y2 - y3) + s[1] * (y3 - y1) + s[2] * (y1 - y2)) / q, (s[0] * (x3 - x2) + s[1] * (x1 - x3) + s[2] * (x2 - x1)) / q)
-            if all(abs(math.dist(c, p) - math.dist(c, a)) < 2000 for p in (x[2], y[2], *(set(x[:2]) - {a}))): v = [z for z in v if z not in (x, y)] + [(a, b, m, w, '')]; break
+        (x1, y1), (x2, y2), (x3, y3) = a, m, b; q = 2 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+        if not q: continue
+        s = [p[0] ** 2 + p[1] ** 2 for p in (a, m, b)]
+        c = ((s[0] * (y2 - y3) + s[1] * (y3 - y1) + s[2] * (y1 - y2)) / q, (s[0] * (x3 - x2) + s[1] * (x1 - x3) + s[2] * (x2 - x1)) / q)
+        # Every end of a piece lies on the arc, as far from its centre as its own ends, and a very short piece is a straight track.
+        on = lambda p: abs(math.dist(c, p) - math.dist(c, a)) < 2000
+        part = [x for x in v if on(x[0]) and on(x[1]) and (x[2] and on(x[2]) or not x[2] and math.dist(*x[:2]) < 100000)]
+        chain = []; at = tuple(a)
+        while at != tuple(b):
+            n = next((x for x in sorted(part, key=lambda x: not x[2]) if at in x[:2] and x not in chain), None)
+            if not n: break
+            chain.append(n); at = n[1] if n[0] == at else n[0]
+        if at == tuple(b): v = [z for z in v if z not in chain] + [(a, b, m, w, '')]
     return v
 
 

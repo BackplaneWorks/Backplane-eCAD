@@ -362,7 +362,8 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | Onto two to four of them close together, of several nets | 420 of 420 | |
 | Right onto arcs | 292 of 350 | In 56 the cursor had no clear place. KiCad then halves the way back to the last place that worked, so where it ends depends on how the mouse moved. With the same movement ours gives the same line, within 10 nm. 2 are the same line for a place that KiCad's halving reaches and the tried movements do not |
 | Right onto rule areas | 348 of 350 | KiCad cuts a rule area into triangles. When the track meets two of them at the same distance, the one with the lower memory address goes first. The same two drags copied across one board came out as ours in 63 of 70 and 39 of 46 copies, the other way in the rest |
-| Tracks with rounded corners of their own | 256 of 256, 116 of them right onto other copper | Counted the same: an arc that KiCad cuts in two |
+| Tracks with rounded corners of their own | 435 of 435, 225 of them right onto other copper | Counted the same: an arc that KiCad cuts in pieces |
+| Drawn across their own rounded corner by the way around, about 1 drag in 3000 | 35 of 35, each done twice in KiCad | In 2 KiCad did it differently the second time, ours is one of the two |
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 7 of 7 | |
 
@@ -781,9 +782,8 @@ for each preview in a drag. Discard a refused preview.
   short. That holds for rule areas and arcs too. The line goes on past
   arcs of its own, and the arcs keep their place. As in KiCad, corners
   are not merged while the line has an arc in it. KiCad cuts an arc in
-  two where the cursor is nearest to it; ours stays whole, the copper is
-  the same. Where the way around would use up part of an arc, ours stops
-  short and KiCad makes the arc shorter. KiCad gives up on time (100 ms),
+  two where the cursor is nearest to it and where the line crosses it;
+  ours stays whole, the copper is the same. KiCad gives up on time (100 ms),
   which depends on the machine; ours after 300 hulls per drag, so the same
   drag always gives the same result. If a branch ends in
   the middle of the segment, the drag stops before the branch comes
