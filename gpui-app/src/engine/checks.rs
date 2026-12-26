@@ -1150,10 +1150,20 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let path = root.as_path();
     // Unsaved text of a sub-sheet goes to the CLI, whose snapshot proves that the root uses it.
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
-    let exclusions = ProjectExclusions::load_for(path);
     let mut disk_stamps = HashMap::new();
+    let mut project_deps = HashSet::new();
+    let pro_path = normalize_sheet_path(&path.with_extension("kicad_pro"));
+    disk_stamps.insert(pro_path.clone(), Stamp::of(&pro_path));
+    project_deps.insert(pro_path);
+    if !schematic {
+        let dru_path = normalize_sheet_path(&path.with_extension("kicad_dru"));
+        disk_stamps.insert(dru_path.clone(), Stamp::of(&dru_path));
+        project_deps.insert(dru_path);
+    }
+    let exclusions = ProjectExclusions::load_for(path);
     if schematic && root == live {
-        let mut seen = HashSet::from([root.clone()]);
+        let mut seen = project_deps.clone();
+        seen.insert(root.clone());
         collect_hierarchy_paths(path, &text, &open_sheets, &mut disk_stamps, &mut seen);
         if let Some(data) = blood_erc(path, &text, &open_sheets) {
             let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &seen);
@@ -1212,7 +1222,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             fs::copy(from, input.with_extension(ext)).map_err(|e| e.to_string())?;
         }
     }
-    let mut consumed_seen = HashSet::new();
+    let mut consumed_seen = project_deps;
     if args[0] == "pcb" && parity {
         let sch = path.with_extension("kicad_sch");
         let sch_canon = normalize_sheet_path(&sch);
@@ -1236,7 +1246,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
                     }
                 }
             }
-            consumed_seen = seen;
+            consumed_seen.extend(seen);
         }
     }
     for table in ["fp-lib-table", "sym-lib-table"] {
@@ -1269,7 +1279,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         if !seen.contains(&live) {
             return Err("Root does not reference the live sheet".into());
         }
-        consumed_seen = seen;
+        consumed_seen.extend(seen);
         if root != live {
             let mut child_open = open_sheets.clone();
             child_open.insert(live.clone(), text.clone());
@@ -1963,4 +1973,31 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     );
     assert_eq!(late_consumed, vec![(missing_key.clone(), None, None)]);
     assert!(deps_outdated(&late_consumed));
+    // Project (.kicad_pro) edit and missing->present .kicad_dru creation also mark outdated.
+    let pro_key = normalize_sheet_path(&pro_a);
+    let dru_key = normalize_sheet_path(&proj_a.join("top.kicad_dru"));
+    let pro_stamp = Stamp::of(&pro_key);
+    let mut meta_stamps = HashMap::from([
+        (pro_key.clone(), pro_stamp),
+        (dru_key.clone(), Stamp::of(&dru_key)),
+    ]);
+    let meta_deps = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &meta_stamps,
+        &HashSet::from([pro_key.clone(), dru_key.clone()]),
+    );
+    assert!(!deps_outdated(&meta_deps));
+    fs::write(&pro_a, r#"{"schematic":{"top_level_sheets":[{"filename":"top2.kicad_sch"},{"filename":"top3.kicad_sch"}]}}"#).unwrap();
+    assert!(deps_outdated(&meta_deps));
+    meta_stamps.insert(pro_key.clone(), Stamp::of(&pro_key));
+    let meta_deps_fresh_pro = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &meta_stamps,
+        &HashSet::from([pro_key, dru_key.clone()]),
+    );
+    assert!(!deps_outdated(&meta_deps_fresh_pro));
+    fs::write(&dru_key, "(version 1)").unwrap();
+    assert!(deps_outdated(&meta_deps_fresh_pro));
 }
