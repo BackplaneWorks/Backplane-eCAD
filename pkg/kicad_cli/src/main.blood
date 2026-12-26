@@ -1007,7 +1007,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
                 let lay = layers[li]
                 let full = if out_path.is_empty() { files[li].clone() } else { kicad_cli.paths.join(dir, files[li]) }
                 if pdf.is_empty() {
-                    if !kicad_cli.paths.write_export(full, drawn[li]) { return 1 }
+                    if !kicad_cli.paths.publish(full, drawn[li]) {
+                        std.sys.Stdio.eprintln("Failed to plot to '$full'.")
+                        return 4
+                    }
                 } else {
                     let selection = lay.clone()
                     for name in common { if name != lay { selection = "$selection,$name" } }
@@ -1160,7 +1163,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             let xml = kicad_cli.ipc2581.export_ipc2581_told(board, cfg, mut told)
             for line in told { std.sys.Stdio.eprintln(line) }
             if ipc_zip { return if kicad_cli.job_archive.compressed_xml(dest, xml) { 0 } else { 1 } }
-            if !kicad_cli.paths.write_export(dest, xml) { return 1 }
+            if !kicad_cli.paths.publish(dest, xml) {
+                std.sys.Stdio.eprintln("Error generating IPC-2581 file '$dest'.")
+                return 2
+            }
             return 0
         }
 

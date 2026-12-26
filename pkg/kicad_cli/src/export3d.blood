@@ -455,14 +455,14 @@ priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Stdio
     if kicad_cli.step.profiles(board, 16).is_empty() { std.sys.Stdio.eprintln(NO_OUTLINE) }
 }
 
-priv fn written(path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+priv fn written(kind: str, path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {
     if !kicad_cli.paths.ensure_parent(path) {
         std.sys.Stdio.eprintln("error: cannot create directory for $path")
         fail code(BAD_ARGS)
     }
     kicad_cli.paths.put_bytes(path, data.into_vec()) catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("error: failed to write $path")
-        fail code(BAD_ARGS)
+        std.sys.Stdio.eprintln("\n** Error writing $kind file. **")
+        fail code(WRONG)
     } }
 }
 
@@ -489,7 +489,7 @@ priv fn step(fmt: str, board: kicad_cli.model.BoardModel, flex: Option<kicad_cli
     if a.w.curves { text = kicad_cli.step.with_pcurves(text) }
     let out = std.bytes.Bytes.new()
     if fmt == "stpz" { out = kicad_cli.step.gzip_step(text) } else { out.push_str(text) }
-    written(a.dest, move out)?
+    written("STEP", a.dest, move out)?
     rc
 }
 
@@ -535,7 +535,10 @@ priv fn write_shape(fmt: str, move brep: str, groups: [(str, Vec<u64>)], dest: s
         let leaf = kicad_cli.paths.leaf(dest)
         text = kicad_cli.brep.wrap_xao(text, if leaf.ends_with(".xao") { leaf[0..leaf.len() - 4].clone() } else { leaf }, groups)
     }
-    if !kicad_cli.paths.write_export(dest, text) { fail code(BAD_ARGS) }
+    if !kicad_cli.paths.publish(dest, text) {
+        std.sys.Stdio.eprintln("\n** Error writing ${fmt.upper()} file. **")
+        fail code(WRONG)
+    }
 }
 
 /// The solids of the board as triangles.
@@ -564,7 +567,7 @@ priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<
         }
         fail code(WRONG)
     }
-    written(a.dest, move data)?
+    written(fmt.upper(), a.dest, move data)?
     rc
 }
 
@@ -602,7 +605,7 @@ priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: 
         if a.w.fold.is_none() { std.sys.Stdio.eprintln("error: GLB export produced empty mesh") }
         fail code(if a.w.fold.is_some() { WRONG } else { BAD_ARGS })
     }
-    written(a.dest, move data)?
+    written("Binary GLTF", a.dest, move data)?
     rc
 }
 

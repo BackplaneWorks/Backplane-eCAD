@@ -59,7 +59,7 @@ priv fn replace(named: str, content: [u8], durable: bool) needs { std.sys.Fs } f
 /// Atomic output for generated text files only. Keep durable writes for user documents.
 pub fn write_export(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if publish(path, content) { return true }
-    std.sys.Stdio.eprintln("error: failed to write $path")
+    std.sys.Stdio.eprintln("Failed to create file '$path'.")
     false
 }
 

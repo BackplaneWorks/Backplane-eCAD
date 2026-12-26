@@ -411,9 +411,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
 
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => return error("Failed to create $dir") } }
-    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) { return error("Failed to write $dest") }
+    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\n") catch { _ => return 4 }
+    if !kicad_cli.paths.publish_bytes(dest, out.view_of()) {
+        std.sys.Stdio.eprintln("Unable to save DRC report to $dest")
+        return 4
+    }
     let total = viol_count + unconn_count + parity_count
-    std.sys.Stdio.write_out("Found $viol_count violations\nFound $unconn_count unconnected items\nSaved DRC Report to $dest\n") catch { _ => return 4 }
+    std.sys.Stdio.write_out("Saved DRC Report to $dest\n") catch { _ => return 4 }
     if exit_code && total != 0 { 5 } else { 0 }
 }
 

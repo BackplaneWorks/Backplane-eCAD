@@ -741,6 +741,9 @@ priv fn write_netlist(result: Option<str>, output: str, variant: str, mut said: 
     if (try std.path.parent(output)).ok() is .Some(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { _ => return 1 }
     }
-    kicad_cli.paths.put_bytes(output, std.bytes.of_str(text)) catch { _ => return 1 }
+    kicad_cli.paths.put_bytes(output, std.bytes.of_str(text)) catch { _ => {
+        said.push("Cannot write '$output'.")
+        return 2
+    } }
     0
 }

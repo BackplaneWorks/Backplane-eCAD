@@ -532,7 +532,7 @@ pub fn run_vrml(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         }
         let wrl = export_vrml_assembly(layers.view_of(), src, board_dir, vox_nm, voy_nm, no_dnp, selection, unit_scale, z_shift_mm, folder, models_relative, defined)
         let wrl_str = std.bytes.to_str(wrl.view_of()) ?? ""
-        if !kicad_cli.paths.write_export(dest, wrl_str) {
+        if !kicad_cli.paths.publish(dest, wrl_str) {
             std.sys.Stdio.eprintln("Failed to write VRML file '${dest}'")
             return 2
         }

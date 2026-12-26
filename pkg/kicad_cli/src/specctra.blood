@@ -1517,7 +1517,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         std.sys.Stdio.eprintln("Export failed: Cannot rename temp file over '$dest': Device or resource busy")
         return 2
     }
-    if !kicad_cli.paths.write_export(dest, text) {
+    if !kicad_cli.paths.publish(dest, text) {
         std.sys.Stdio.eprintln("Export failed: Cannot write '$dest'")
         return 2
     }

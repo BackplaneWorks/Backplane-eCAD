@@ -550,8 +550,10 @@ pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         let _ = try std.sys.Stdio.write_out("Exported extruded body for footprint ${fp.reference}\n")
     }
     let res = export_idf(b, leaf, bodies, opts, edges_box(raw, input_path))
-    if !kicad_cli.paths.write_export(emn_path, res.emn) { return 1 }
-    if !kicad_cli.paths.write_export(emp_path, res.emp) { return 1 }
+    if !kicad_cli.paths.publish(emn_path, res.emn) || !kicad_cli.paths.publish(emp_path, res.emp) {
+        std.sys.Stdio.eprintln("Error writing IDF file: basic_ios::clear: iostream error")
+        return 2
+    }
     let _ = try std.sys.Stdio.write_out("Wrote IDF board file to $emn_path\nWrote IDF library file to $emp_path\nSuccessfully created IDFv3 files\n")
     0
 }

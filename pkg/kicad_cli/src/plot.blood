@@ -171,10 +171,22 @@ priv fn save(path: str, move data: std.bytes.Bytes) -> bool needs { std.sys.Fs, 
     tell_saved(path, kicad_cli.paths.publish_bytes(path, data.view_of()))
 }
 
+/// Writes a file for each sheet of a schematic into `dir`; false when one cannot be.
+fn save_sheets(dir: str, move files: Vec<(str, std.bytes.Bytes)>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for (path, data) in move files {
+        if !kicad_cli.paths.publish_bytes(path, data.view_of()) {
+            std.sys.Stdio.eprintln("Failed to write plot files to folder '$dir'.")
+            return false
+        }
+        let _ = tell_saved(path, true)
+    }
+    true
+}
+
 // Says how writing a file went, as KiCad does.
 priv fn tell_saved(path: str, saved: bool) -> bool needs { std.sys.Stdio } {
     if !saved {
-        std.sys.Stdio.eprintln("error: cannot write $path")
+        std.sys.Stdio.eprintln("Failed to create file '$path'.")
         return false
     }
     let _ = try std.sys.Stdio.write_out("Plotted to '$path'.\n")
@@ -361,7 +373,7 @@ pub fn schematic_svg(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std
         done.push((kicad_cli.paths.join(dir, name), kicad_plot.write_svg(p.canvas, page, mut font)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -404,7 +416,7 @@ pub fn schematic_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         done.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.ps"), data))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move done { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move done) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -438,7 +450,7 @@ pub fn schematic_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         files.push((kicad_cli.paths.join(dir, "${p.root}${sheet_tail(p.below)}.png"), kicad_plot.png_of(drawn)))
     }
     if !font.trouble.is_empty() { return give_up(font.trouble) }
-    for (path, data) in move files { if !save(path, move data) { return 1 } }
+    if !save_sheets(dir, move files) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -508,7 +520,7 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let data = kicad_plot.write_pdf(pages, info, mut font) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     let dir = kicad_cli.paths.parent(path)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-    if !save(path, data) { return 1 }
+    if !save(path, data) { return 2 }
     for n in font.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -1085,7 +1097,7 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view, boxed: r.fit, digits: r.digits
             across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
-        if !save(p.0, b.svg(p.1, page)) { return 1 }
+        if !save(p.0, b.svg(p.1, page)) { return 2 }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1134,7 +1146,7 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     for (path, data) in move files {
         let dir = std.path.parent(path) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(path, move data) { return 1 }
+        if !save(path, move data) { return 2 }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1178,7 +1190,7 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     if !b.trouble().is_empty() { return give_up(b.trouble()) }
     let dir = if r.single { std.path.parent(files[0].0) catch { _ => "" } } else { r.out.clone() }
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-    for (path, data) in move files { if !save(path, move data) { return 1 } }
+    for (path, data) in move files { if !save(path, move data) { return 2 } }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
     0
@@ -1242,7 +1254,7 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     for f in files {
         let dir = std.path.parent(f.0) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(f.0, f.1.clone()) { return 1 }
+        if !save(f.0, f.1.clone()) { return 2 }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")

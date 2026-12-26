@@ -234,9 +234,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     }
     let dir = kicad_cli.paths.parent(dest)
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => { std.sys.Stdio.eprintln("Failed to create $dir"); return 4 } } }
-    kicad_cli.paths.put_bytes(dest, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 4 } }
     let count = violation_count(report.rows)
-    std.sys.Stdio.write_out("Found $count violations\nSaved ERC Report to $dest\n") catch { _ => return 4 }
+    std.sys.Stdio.write_out("Found $count violations\n") catch { _ => return 4 }
+    kicad_cli.paths.put_bytes(dest, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.eprintln("Unable to save ERC report to $dest"); return 4 } }
+    std.sys.Stdio.write_out("Saved ERC Report to $dest\n") catch { _ => return 4 }
     if exit_code && count != 0 { 5 } else { 0 }
 }
 

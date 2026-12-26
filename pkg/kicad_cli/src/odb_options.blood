@@ -381,7 +381,11 @@ pub fn export_odb(given: OdbSource, dest: str, packing: str, product: str, want:
         if refusal(target, given.path) is .Some(why) { return .Err("Cannot use ODB++ directory '$target'.\n$why") }
     }
     let stage = kicad_cli.job_archive.stage(target)
-    if stage.is_empty() { return .Err("Cannot create output directory '$target'.") }
+    if stage.is_empty() { 
+        let above = kicad_cli.paths.parent(target)
+        let there = above.is_empty() || (try std.sys.Fs.stat(above)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir
+        return .Err(if packing != "none" && there { "Insufficient permissions to save file '$target'." } else { "Cannot create output directory '$target'." })
+    }
     let root = if packing == "none" { stage.clone() } else { kicad_cli.paths.join(stage, product_name(product)) }
     let ok = build_job(given.board, root, given.heights, given.hidden, given.error, given.text, given.path, want, mut told)
     if packing != "none" {
