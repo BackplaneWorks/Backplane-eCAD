@@ -873,11 +873,12 @@ mod tests {
         let pane = Teller::new(queue.clone());
         let pcb = frame(1, "board", true);
         pane.frames(vec![pcb.clone()]);
-        // Standalone (no poll, no SetReservedKeys): Ctrl+K is not intercepted.
-        assert!(!pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
+        let (ctrl, plat) = (cfg!(not(target_os = "macos")), cfg!(target_os = "macos"));
+        // Standalone (no poll, no SetReservedKeys): Ctrl+K / Cmd+K is not intercepted.
+        assert!(!pane.forward_reserved_key(Some(&pcb), "k", ctrl, false, false, plat));
         // Once a host polls NextEvents, default Ctrl+K (index 0) is intercepted and emitted as ET_RESERVED_KEY (30).
         let before = read(&queue.next(0, Duration::ZERO, 64)).1;
-        assert!(pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
+        assert!(pane.forward_reserved_key(Some(&pcb), "k", ctrl, false, false, plat));
         let body = queue.next(before, Duration::ZERO, 16);
         let ev = part(&body, 1).unwrap();
         assert_eq!(crate::engine::agents::number(ev, 2), 30);
@@ -886,5 +887,8 @@ mod tests {
         assert_eq!(crate::engine::agents::number(rk, 2), u64::from(b'K'));
         assert_eq!(crate::engine::agents::number(rk, 3), u64::from(keys::MOD_CONTROL));
         assert_eq!(part(rk, 5).unwrap(), b"Ctrl+K");
+        // Physical Control matches RawCtrl+K on every platform (aliased to Ctrl+K outside macOS).
+        queue.set_reserved_keys(&["RawCtrl+K".into()]).unwrap();
+        assert!(pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
     }
 }
