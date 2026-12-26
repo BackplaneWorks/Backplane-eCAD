@@ -1038,19 +1038,20 @@ impl Doc {
         if let Grip::Block(block) = &held.grip {
             return self.block_lead(held, block, nm(to), way);
         }
-        let mut lines = held.laid(nm(to));
         let via = if let Grip::Via { span, .. } = &held.grip { Some(span.size) } else { None };
+        // Blood's router drags a via as KiCad does. Where it finds no way, there may be one here.
+        if via.is_some() && way != Way::Free && !held.free {
+            let lead = self.router_lead(held, nm(to), way == Way::Shove)?;
+            if lead.clear {
+                return Ok(lead);
+            }
+        }
+        let mut lines = held.laid(nm(to));
         let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
             // Only at 45 degrees.
             let way = if held.free { Way::Walk } else { way };
-            if !out.clear && way == Way::Shove && via.is_some() {
-                let pushing = self.router_lead(held, out.to, true)?;
-                if pushing.clear {
-                    return Ok(pushing);
-                }
-            }
             if !out.clear && way == Way::Shove {
                 if let Some((paths, drill)) = self.pushing(held, &lines, out.to)? {
                     let halves: Vec<super::routing::Path> = paths.iter().map(|(n, p)| (n.as_str(), &p[..])).collect();
@@ -1255,7 +1256,7 @@ impl Doc {
             return Err("There is no room for the track there".into());
         }
         if lead.routed {
-            self.router_drag(actor, &held, lead.to, way == Way::Shove)?;
+            self.router_drag(actor, &held, lead.aim, way == Way::Shove)?;
             return Ok(ids.to_vec());
         }
         let mut own_part = Batch::default();

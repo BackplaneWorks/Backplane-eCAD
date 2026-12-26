@@ -85,10 +85,8 @@ fn a_stack_of_vias_moves_as_one() {
     }
 }
 
-/// A via with a track that has a rounded corner, pushed at another via. What the preview shows is what is written.
-#[test]
-#[ignore = "requires the real Blood library"]
-fn a_rounded_corner_is_cut_as_shown() {
+/// A via with a track that has a rounded corner, and a via of another net beside it.
+fn cornered(name: &str) -> Document {
     let m = 3. * std::f64::consts::FRAC_1_SQRT_2;
     let board = format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4")
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
@@ -98,10 +96,37 @@ fn a_rounded_corner_is_cut_as_shown() {
         (arc (start 12 10) (mid {:.6} {:.6}) (end 15 13) (width 0.2) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000004"))
         (segment (start 15 13) (end 15 25) (width 0.2) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000005"))
         (via (at 12.5 11.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000006")))"#, 12. + m, 13. - m);
-    let path = std::env::temp_dir().join(format!("cut-corner-{}.kicad_pcb", std::process::id()));
+    let path = std::env::temp_dir().join(format!("{name}-{}.kicad_pcb", std::process::id()));
     std::fs::write(&path, &board).unwrap();
-    let mut doc = Document::open(&path).unwrap();
+    let doc = Document::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+    doc
+}
+/// Around the other via as KiCad goes, though the shortest way at the cursor would be blocked: the via stops
+/// beside the cursor, and is written where it is shown.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_via_is_dragged_around_by_the_router() {
+    let mut doc = cornered("around");
+    let was = doc.text().unwrap();
+    let id = doc.find("20000000-0000-4000-8000-000000000002").unwrap();
+    for (to, there) in [([10., 12.], true), ([12.5, 11.2], false)] {
+        let held = doc.hold_track(&[id], [10., 10.], false, false).unwrap().unwrap();
+        let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
+        assert!(lead.clear && lead.routed && lead.vias.len() == 1 && (lead.to == to) == there, "{lead:?}");
+        doc.apply(&Edit::DragTrack { ids: vec![id], from: [10., 10.], to, way: Way::Walk, free: false, alone: false }).unwrap();
+        let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let at: Vec<XY> = now.all("via").map(|v| v.xy("at").unwrap()).collect();
+        assert!(at.contains(&lead.to) && at.contains(&[12.5, 11.5]), "{at:?} {lead:?}");
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "one step takes it back");
+    }
+}
+/// What the preview shows is what is written.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_rounded_corner_is_cut_as_shown() {
+    let mut doc = cornered("cut-corner");
     let was = doc.text().unwrap();
     let id = doc.find("20000000-0000-4000-8000-000000000002").unwrap();
     let (from, to) = ([10., 10.], [12.5, 11.2]);

@@ -97,6 +97,10 @@ impl Doc {
         for v in list("vias")? {
             let at = v["x"].as_i64().zip(v["y"].as_i64()).ok_or("Invalid Blood reply: a via without a place")?;
             let id = v["uuid"].as_str().and_then(uuid_words).and_then(|k| self.stable.get(&k)).ok_or("Something moved meanwhile")?;
+            // It may stop beside the cursor.
+            if v["uuid"].as_str() == Some(held.seed()) {
+                out.to = xy(at.0, at.1);
+            }
             let size = self.expression(self.get(*id)?)?.get("size").and_then(|s| s.num(0)).unwrap_or(0.);
             out.vias.push((xy(at.0, at.1), size));
         }
