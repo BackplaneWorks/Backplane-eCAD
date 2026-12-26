@@ -305,7 +305,7 @@ priv fn only_obtuse(line: Vec<Point>,n: u64,after: u64,way: Vec<Point>,t: Trace)
 // A drag only tidies up where it changed the line, and leaves the point
 // under the cursor on it.
 @derive(Copy)
-priv struct Hold { area: Bounds, keep: Point }
+priv struct Hold { area: Bounds, keep: Option<Point> = .None }
 
 priv fn within(r: Bounds,p: Point) -> bool { p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom }
 
@@ -321,8 +321,9 @@ priv fn hold_allows(hold: Hold,line: Vec<Point>,n: u64,after: u64,way: Vec<Point
             else { false }
         if !ok { return false }
     }
+    let .Some(keep) = hold.keep else { return true }
     for i in n..after {
-        if apart_squared(hold.keep,line[i],line[i+1]) <= 1.0 { return passes(way,hold.keep) }
+        if apart_squared(keep,line[i],line[i+1]) <= 1.0 { return passes(way,keep) }
     }
     true
 }
@@ -565,7 +566,7 @@ priv fn leg_clear(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,around: C
     let .Some(hits) = query_blockers(mut b,idx,s,false,0,!around.any_width) else { return false }
     for hit in hits {
         let e = idx.entries[hit.0]
-        if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) { continue }
+        if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) || (around.any_width && of_net(b,e,s.trace.net)) { continue }
         // PNS subtracts the board DRC epsilon from positive clearances.
         if hit.1 > 500 {
             let n = b.geo.pts.len()

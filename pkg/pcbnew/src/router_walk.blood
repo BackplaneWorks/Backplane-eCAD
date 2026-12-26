@@ -498,7 +498,8 @@ priv fn without_repeats(line: Vec<Point>) -> Vec<Point> {
 }
 
 // Entry of the index and its clearance to the track.
-priv fn in_the_way(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,gone: Set<u64>) -> Option<Vec<(u64,i64)>> {
+priv fn in_the_way(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,gone: Set<u64>,
+                      only: Set<u64> = Set.new()) -> Option<Vec<(u64,i64)>> {
     let out: Vec<(u64,i64)> = []
     for s in as_line(line,t) {
         // Most legs stay from one step to the next.
@@ -512,12 +513,12 @@ priv fn in_the_way(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: 
                     for j in pieces(mut w,mut b,idx,hit.0) { if leg_touches(mut b,s,part(w,idx,j)) { kept.push((j,0)) } }
                     continue
                 }
-                if (e.net == 0 || e.net != t.net) && !gone.contains(e.item) { kept.push(hit) }
+                if !of_net(b,e,t.net) && !gone.contains(e.item) { kept.push(hit) }
             }
             w.hits.insert(key,move kept)
         }
         for hit in w.hits.lookup(key) ?? [] {
-            let known = false
+            let known = !only.is_empty() && !only.contains(cluster_name(part(w,idx,hit.0),hit.0))
             for x in out { if x.0 == hit.0 { known = true } }
             if !known { out.push(hit) }
         }
@@ -565,6 +566,9 @@ priv struct Walks {
 priv fn part(w: Walks,idx: BoardIndex,i: u64) -> Obstacle {
     if i < idx.entries.len() { idx.entries[i] } else { w.cut[i-idx.entries.len()] }
 }
+
+// What a cluster knows an obstacle by: its item, but each triangle of a rule area by itself.
+priv fn cluster_name(e: Obstacle,i: u64) -> u64 { if e.exact { (1u64 << 40)+i } else { e.item } }
 
 // The triangles of a rule area. Their shapes lie behind those of the board: `drag_segment` takes them off again.
 priv fn pieces(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,i: u64) -> Vec<u64> {
@@ -644,8 +648,12 @@ const MOST_MEMBERS: u64 = 2048
 // Graphics, texts and the board's edge are of no net at all.
 priv fn has_net(b: pcbnew.board.Board,e: Obstacle) -> bool {
     let kind = b.items[e.item].kind
+    if e.kind == .HoleClearance { return kind == .Pad || kind == .Via }
     e.kind == .Clearance && (kind == .Pad || kind == .Via || kind == .Track || kind == .Arc || (kind == .Shape && e.net > 0))
 }
+
+// To KiCad `no net` is a net like any other.
+priv fn of_net(b: pcbnew.board.Board,e: Obstacle,net: i64) -> bool { e.net == net && (net > 0 || has_net(b,e)) }
 
 // TOPOLOGY::AssembleCluster: all copper without room for the track between.
 // None when it is too much.
@@ -666,7 +674,7 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
             for j in these {
                 let e = part(w,idx,j)
                 if known.contains(j) || (!e.exact && e.kind != .Clearance && e.kind != .Edge) { continue }
-                if e.net > 0 && e.net == t.net { continue }
+                if of_net(b,e,t.net) { continue }
                 if top.exact || e.exact {
                     // Only what a rule area keeps out goes with it, and only where it lies on it.
                     if top.exact == e.exact || !(if top.exact { keeps_out(b,top,e) } else { keeps_out(b,e,top) }) { continue }
@@ -741,12 +749,14 @@ priv fn too_near(mut b: pcbnew.board.Board,line: Vec<Point>,e: Obstacle,gap: i64
 }
 
 /// The way round for a line that hits something, with the same two ends.
-priv fn walk_past(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,mut around: Clearing) -> Option<Vec<Point>> {
+/// With `only` other items do not make it start or go on.
+priv fn walk_past(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,t: Trace,mut around: Clearing,
+                  only: Set<u64> = Set.new(),times: i64 = 30) -> Option<Vec<Point>> {
     let now = line.clone()
-    let limit = path_length(line)*30
+    let limit = path_length(line)*times
     let done: Set<u64> = Set.new()
     for _ in 0..WALK_STEPS {
-        let .Some(hits) = in_the_way(mut w,mut b,idx,now,t,around.gone) else { return .None }
+        let .Some(hits) = in_the_way(mut w,mut b,idx,now,t,around.gone,only) else { return .None }
         if hits.is_empty() {
             if now.len() < 2 || now[0] != line[0] || now[now.len()-1] != line[line.len()-1] { return .None }
             return .Some(move now)

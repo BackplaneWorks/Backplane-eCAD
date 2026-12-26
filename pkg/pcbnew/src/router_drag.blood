@@ -112,10 +112,10 @@ priv fn drop_straight(line: Vec<Point>,held: Set<Point>) -> Vec<Point> {
 priv struct Holds { arc_before: bool = false, arc_after: bool = false }
 
 // Close to the line of the parallel track after next, the drag lands on it.
-priv fn smooth_target(line: Vec<Point>,at: u64,cursor: Point,t: Trace) -> Point {
+priv fn smooth_target(line: Vec<Point>,at: u64,cursor: Point,t: Trace,reach: i64) -> Point {
     let way = heading(line[at],line[at+1],t)
     let target = cursor
-    let best = t.width/4+1
+    let best = reach+1
     let consider: Vec<u64> = []
     if at >= 2 { consider.push(at-2) }
     if at+3 < line.len() { consider.push(at+2) }
@@ -131,7 +131,7 @@ priv fn smooth_target(line: Vec<Point>,at: u64,cursor: Point,t: Trace) -> Point 
 // LINE::dragSegment45. The track slides under the cursor. Its neighbours
 // follow along their own lines, and an end of the line stays where it is:
 // also a loose one, as the editor passes no loose ends for a single track.
-priv fn slide(line: Vec<Point>,at: u64,cursor: Point,t: Trace,holds: Holds,held: Set<Point>) -> Option<Vec<Point>> {
+priv fn slide(line: Vec<Point>,at: u64,cursor: Point,t: Trace,holds: Holds,held: Set<Point>,reach: i64) -> Option<Vec<Point>> {
     let way = heading(line[at],line[at+1],t)
     if way < 0 { return .None }
     let first = at == 0
@@ -151,7 +151,7 @@ priv fn slide(line: Vec<Point>,at: u64,cursor: Point,t: Trace,holds: Holds,held:
     let right = if last { [ray(b,way+1),ray(b,way+7)] }
         else if gentle(outgoing%8,way) { [ray(after,way+7),ray(after,way+1)] }
         else { [ray(b,outgoing),ray(b,outgoing)] }
-    let moved = ray(smooth_target(line,at,cursor,t),way)
+    let moved = ray(smooth_target(line,at,cursor,t,reach),way)
     let best: Vec<Point> = []
     let shortest = 2147483647i64
     for l in left {
@@ -231,7 +231,7 @@ priv fn split_at(line: Vec<Point>,p: Point) -> Vec<Point> {
 }
 
 // LINE::ChangedArea, grown by the width.
-priv fn changed_area(now: Vec<Point>,was: Vec<Point>,cursor: Point,t: Trace,held: Set<Point>) -> Bounds {
+priv fn changed_area(now: Vec<Point>,was: Vec<Point>,t: Trace,held: Set<Point>) -> Option<Bounds> {
     let a = drop_straight(now,held)
     let b = drop_straight(was,held)
     let n = std.num.min(a.len(),b.len())
@@ -250,7 +250,7 @@ priv fn changed_area(now: Vec<Point>,was: Vec<Point>,cursor: Point,t: Trace,held
     let area: Option<Bounds> = .None
     for i in start..ends.0 { area = .Some(if area is .Some(r) { merge(r,bounds(a[i],a[i],t.width)) } else { bounds(a[i],a[i],t.width) }) }
     for i in start..ends.1 { area = .Some(if area is .Some(r) { merge(r,bounds(b[i],b[i],t.width)) } else { bounds(b[i],b[i],t.width) }) }
-    area ?? bounds(cursor,cursor,0)
+    move area
 }
 
 priv fn has_leg(line: Vec<Segment>,s: Segment) -> bool {
@@ -324,7 +324,7 @@ priv fn tidied(mut b: pcbnew.board.Board,idx: BoardIndex,way: Vec<Point>,line: V
     let curved = false
     for i in 1..ready.len() { if own.legs.contains(Leg { a:ready[i-1],b:ready[i] }) { curved = true; break } }
     if !curved {
-        let hold = Hold { area:changed_area(ready,line,target,trace,own.points),keep }
+        let hold = Hold { area:changed_area(ready,line,trace,own.points) ?? bounds(target,target,0),keep:.Some(keep) }
         let merged = merge_full(mut b,idx,ready,trace,false,mut around,.Some(hold))
         if !drops_branch(mut b,idx,old,as_line(merged,trace),around.gone) { ready = move merged }
     }
@@ -368,12 +368,16 @@ priv fn cuts_arc(legs: Vec<Segment>,parts: Vec<(u64,u64)>,old: Vec<Segment>,own:
     false
 }
 
-priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point,short: bool) -> Option<LineChanges> {
-    if seed >= b.items.len() { return .None }
-    let it = b.items[seed]
-    if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
-    if cursor.x < -2147483648 || cursor.x > 2147483647 || cursor.y < -2147483648 || cursor.y > 2147483647 { return .None }
-    let trace = track_trace(it)
+// The line of a track, as far as it goes on without a branch.
+priv struct OwnLine {
+    chain: Vec<Link>,
+    /// Each track or arc of the line, and the legs that it has in it.
+    was: Vec<Segment>, parts: Vec<(u64,u64)>, old: Vec<Segment>,
+    own: Bends, holds: Holds, at: u64
+}
+
+priv fn own_line(b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> Option<OwnLine> {
+    let trace = track_trace(b.items[seed])
     let seen: Set<u64> = Set.new()
     let _ = seen.insert(seed)
     let left = follow_line(b,idx,seed,true,mut seen)
@@ -397,7 +401,6 @@ priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Poin
     let old: Vec<Segment> = []
     let own = Bends {}
     let at: u64 = 0
-    let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
     for i in 0..chain.len() {
         let link = chain[i]
         let item = b.items[link.item]
@@ -420,8 +423,26 @@ priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Poin
             if i == mine+1 { holds.arc_after = true }
         } else { old.push(whole) }
         parts.push((from,old.len()))
-        let _ = around.gone.insert(link.item)
     }
+    .Some(OwnLine { chain,was,parts,old,own,holds,at })
+}
+
+priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point,short: bool) -> Option<LineChanges> {
+    if seed >= b.items.len() { return .None }
+    let it = b.items[seed]
+    if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
+    if cursor.x < -2147483648 || cursor.x > 2147483647 || cursor.y < -2147483648 || cursor.y > 2147483647 { return .None }
+    let trace = track_trace(it)
+    let .Some(whole) = own_line(b,idx,seed) else { return .None }
+    let chain = whole.chain.clone()
+    let was = whole.was.clone()
+    let parts = whole.parts.clone()
+    let old = whole.old.clone()
+    let own = whole.own.clone()
+    let holds = whole.holds
+    let at = whole.at
+    let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+    for link in chain { let _ = around.gone.insert(link.item) }
     let line = vertices(old)
     // From the track's own line to the cursor, in steps of a nanometre.
     let u = between(line[at],line[at+1])
@@ -442,7 +463,7 @@ priv fn dragged(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Poin
         let share = step.to_f64()/most.to_f64()
         let p = if step == most { cursor } else { shift(home,(share*away.x.to_f64()).round().to_i64(),(share*away.y.to_f64()).round().to_i64()) }
         let good = false
-        if slide(line,at,p,trace,holds,own.points) is .Some(way) {
+        if slide(line,at,p,trace,holds,own.points,trace.width/4) is .Some(way) {
             let legs = as_line(way,trace)
             let fresh: Vec<Segment> = []
             for s in legs { if !has_leg(old,s) { fresh.push(s) } }

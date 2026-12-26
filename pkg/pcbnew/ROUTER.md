@@ -367,6 +367,24 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 7 of 7 | |
 
+In KiCad's mode "Shove" the same kinds of boards were dragged, and all
+copper of all nets was compared, pushed vias included (`live_drag.py
+record ... 1`, then `shoves`): 1300 of 1306 the same. In 278 of the drags
+KiCad pushed other copper aside, 273 of these are the same. The other 6:
+
+| Drags that differ | Difference |
+|---|---|
+| 1 | One corner is 1 nm away |
+| 1 | A pushed via is 10 nm away |
+| 1 | A via touched a track of another net from the start, and KiCad gives both one net |
+| 3 | Not explained: a pushed track has its corners in another order, a pushed via ends elsewhere, and once KiCad stops the line where ours pushes on |
+
+Drags off the grid are not in these numbers, as KiCad then snaps the
+cursor to lines nearby before the router sees it (68 of 70 the same in one
+set). Also known and not counted: when a locked track of another net ends
+exactly on the dragged line, KiCad refuses the drag and ours goes around
+the track.
+
 For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
 Ours then made room for the paths that KiCad saved:
 
@@ -790,6 +808,19 @@ for each preview in a drag. Discard a refused preview.
   loose. This is deliberate: KiCad leaves it disconnected.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
   with one fresh UUID per segment in `changes.changed`.
+- **Shove while dragging a segment.** `shove_segment(mut board, mut index,
+  seed, mouse)` does the same drag in KiCad's mode "Shove": tracks and vias
+  in the way move aside, and what cannot move is walked around. `mouse` is
+  the way of the cursor from the start of the drag, not just its end: what
+  was pushed returns only where nothing is in its way, so the result
+  depends on it, as in KiCad. `preview_segment_shove(mut snap, seed, mouse,
+  project, rules)` does it on a snapshot with the project's rules. The
+  result, `ShoveChanges`, has the replaced tracks of all nets in `tracks`
+  and the moved vias in `vias`; the vias keep their UUIDs. The board and the
+  index are as before afterwards. KiCad gives up on time (350 ms), ours
+  after a fixed number of steps. Arcs are never pushed: KiCad lays tracks
+  across an arc of another net and leaves a short, ours refuses. An arc in
+  the dragged line stays whole; a drag that would cut one is refused.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.

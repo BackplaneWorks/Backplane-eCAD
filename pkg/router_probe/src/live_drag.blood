@@ -1,7 +1,7 @@
 namespace router_probe.live_drag;
 
 @derive(std.Json)
-priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [] }
+priv struct Move { seed: str, x: i64, y: i64, mouse: Vec<Vec<i64>> = [], shove: bool = false }
 
 // VECTOR2I rounds what it divides.
 priv fn half(v: i64) -> i64 { if v < 0 { -((1-v)/2) } else { (v+1)/2 } }
@@ -54,7 +54,8 @@ priv fn push(board: str,queries: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
 
 // live_drag BOARD MOVES.json: prints what each drag, on its own from the
 // board as it is, leaves of the dragged track's net. live_drag.py compares
-// that with what KiCad's editor saves.
+// that with what KiCad's editor saves. With `shove` it is the drag that
+// pushes other copper aside, and all copper that changed is printed.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -65,10 +66,24 @@ pub fn main() -> u8 {
         let .Ok(board) = try pcbnew.board.parse(src) else { return 3 }
         let slots: Map<str,u64> = Map.new()
         for i in 0..board.items.len() { slots.insert(board.items[i].uuid.clone(),i) }
+        let nets: Vec<str> = []
+        for n in board.nets { nets.push(if n.name.is_empty() { "-" } else { n.name.clone() }) }
         let snap = pcbnew.router.snapshot(board)
         let k = 0u64
         for m in moves {
             let .Some(seed) = slots.lookup(m.seed) else { return 4 }
+            if m.shove {
+                let way: Vec<pcbnew.router.Point> = []
+                for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }
+                if pcbnew.router.preview_segment_shove(mut snap,seed,way,"","") is .Some(p) {
+                    say("$k moved")
+                    for id in p.tracks.removed { say("$k - $id") }
+                    for s in p.tracks.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]}") }
+                    for v in p.vias { say("$k v ${v.id} ${v.to.x} ${v.to.y} ${nets[v.net.to_u64()]}") }
+                } else { say("$k same") }
+                k += 1
+                continue
+            }
             let plan = if m.mouse.is_empty() { pcbnew.router.preview_segment_drag(mut snap,seed,pcbnew.router.Point { x:m.x,y:m.y },"","") } else { followed(mut snap,seed,m.mouse) }
             if plan is .Some(p) {
                 say("$k moved")
