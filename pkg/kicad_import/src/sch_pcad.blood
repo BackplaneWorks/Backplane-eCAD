@@ -295,14 +295,15 @@ fn PcSch.library_part(o: PcSch, c: u64, name: str, id: str, mut d: SchDesign) ->
 fn PcSch.place(o: PcSch, i: u64, stem: str, mut gates: Map<str,PcGate>, mut d: SchDesign) -> str fails { Broken } {
     let reference = o.val(i,"refDesRef")
     let inst = o.defs.lookup("compInst:$reference") ?? 0
-    let c = o.defs.lookup("compDef:${o.val(inst,"compRef")}") ?? 0
-    if c == 0 {
+    let c = if inst != 0 { o.defs.lookup("compDef:${o.val(inst,"compRef")}") ?? 0 } else { 0 }
+    if c == 0 && inst == 0 {
         let symbol = o.val(i,"symbolRef")
         c = o.defs.lookup("symbolDef:$symbol") ?? 0
-        if c == 0 {
-            d.warnings.push("Symbol definition '$symbol' for '$reference' not found.")
-            return ""
-        }
+    }
+    if c == 0 {
+        let symbol = o.val(i,"symbolRef")
+        d.warnings.push("Symbol definition '$symbol' for '$reference' not found.")
+        return ""
     }
     let original = o.t.word_in(c,"originalName") ?? o.word(c)
     let name = original.replace(" ","_").replace(":","_")
@@ -362,25 +363,29 @@ fn PcSch.entry(o: PcSch, i: u64, sheet: u64) -> str fails { Broken } {
     let dir = o.t.says(i,"orient")
     let dx: i64 = if dir == "Left" { -2540000 } else { 2540000 }
     let dy: i64 = if dir == "Up" { -2540000 } else { 2540000 }
-    let vertical = dir == "Up" || dir == "Down"
-    let alt = if vertical { pt(-dx,dy) } else { pt(dx,-dy) }
+    let toward_x = dir == "Left" || dir == "Right"
+    let alt = if toward_x { pt(dx,-dy) } else { pt(-dx,dy) }
     let name = o.val(i,"busNameRef")
     let hit = false
     let other = false
     for b in o.t.all[sheet].kids {
         if o.t.all[b].name != "bus" || o.word(b) != name { continue }
         let ps = o.points(b,false)?
+        if ps.len() < 2 { continue }
         let n: u64 = 1
         while n < ps.len() {
             let a = ps[n-1]; let z = ps[n]
             for delta in [pt(dx,dy),alt] {
                 let x = p.x+delta.x; let y = p.y+delta.y
-                if (a.x == z.x || a.y == z.y) && (x-a.x)*(x-z.x) <= 0 && (y-a.y)*(y-z.y) <= 0 {
+                let on_seg = (a.x == z.x && x == a.x && y >= std.num.min(a.y,z.y) && y <= std.num.max(a.y,z.y))
+                          || (a.y == z.y && y == a.y && x >= std.num.min(a.x,z.x) && x <= std.num.max(a.x,z.x))
+                if on_seg {
                     if delta.x == dx && delta.y == dy { hit = true } else { other = true }
                 }
             }
             n += 1
         }
+        break
     }
     let size = if !hit && other { alt } else { pt(dx,dy) }
     "(bus_entry (at ${mm2(p)}) (size ${mm2(size)}))"
@@ -430,24 +435,37 @@ fn PcSch.draw(o: PcSch, sheet: u64, stem: str, mut sh: SchSheet, mut gates: Map<
     }
 }
 
-fn PcSch.title(mut o: PcSch, header: u64) -> str {
-    let info = o.child(header,"designInfo")
-    let set = o.child(info,"fieldSet")
+fn PcSch.collect_fields(mut o: PcSch, node: u64) {
+    let tag = o.t.all[node].name
+    if tag == "fieldSet" {
+        for k in o.t.all[node].kids {
+            if o.t.all[k].name != "fieldDef" { continue }
+            let s = o.word(k)
+            for key in ["Title","Date","Revision","Company Name","Organization","Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
+                if s.starts_with("$key ") {
+                    let v = trimmed(s[key.len() + 1..s.len()])
+                    if !v.is_empty() { o.fields.insert(key.clone(), v) }
+                    break
+                }
+            }
+        }
+        return
+    }
+    if node != 0 && tag != "schematicDesign" && tag != "schDesignHeader" && tag != "designInfo" { return }
+    let kids = o.t.all[node].kids.clone()
+    for k in kids { o.collect_fields(k) }
+}
+
+fn PcSch.title(mut o: PcSch) -> str {
+    o.collect_fields(0)
     let title = ""
     let n: u64 = 0
-    for k in o.t.all[set].kids {
-        if o.t.all[k].name != "fieldDef" { continue }
-        let s = o.word(k)
-        for key in ["Title","Date","Revision","Company Name","Organization","Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
-            if s.starts_with("$key ") { o.fields.insert(key.clone(),trimmed(s[key.len()..s.len()])); break }
-        }
-    }
     for (name,tag) in [("Title","title"),("Date","date"),("Revision","rev"),("Company Name","company"),("Organization","company")] {
-        if name == "Organization" && o.fields.contains("Company Name") { continue }
-        if o.fields.lookup(name) is .Some(v) { title.push(" ($tag ${quoted(v)})") }
+        if name == "Organization" && !(o.fields.lookup("Company Name") ?? "").is_empty() { continue }
+        if o.fields.lookup(name) is .Some(v) && !v.is_empty() { title.push(" ($tag ${quoted(v)})") }
     }
     for key in ["Author","Drawn By","Checked By","Approved By","Engineer","Drawing Number"] {
-        if o.fields.lookup(key) is .Some(v) { n += 1; title.push(" (comment $n ${quoted("$key: $v")})") }
+        if o.fields.lookup(key) is .Some(v) && !v.is_empty() { n += 1; title.push(" (comment $n ${quoted("$key: $v")})") }
     }
     if title.is_empty() { "" } else { "(title_block$title)" }
 }
@@ -467,7 +485,7 @@ pub fn read_pcad_sch(data: [u8], file: str, stem: str, output_stem: str = "") ->
     let design = o.child(0,"schematicDesign")
     if design == 0 { fail broken("") }
     let header = o.child(design,"schDesignHeader")
-    let title = o.title(header)
+    let title = o.title()
     let paper = "(paper \"B\")"
     if o.t.find(header,"workspaceSize") is .Some(space) {
         let (w,h) = o.pair(space)?
