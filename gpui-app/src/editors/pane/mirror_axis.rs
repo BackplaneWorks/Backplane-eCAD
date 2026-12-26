@@ -74,15 +74,17 @@ impl KicadBloodPane {
         sheet.axis = Some([from, to]);
         if click { self.mirror_about(axis, from, to) } else { Ok(()) }
     }
-    /// The button is up. After a drag that is the second point. True when an axis is being drawn.
-    pub(super) fn drop_axis(&mut self, raw: XY) -> bool {
+    /// The button is up at `raw`, which the last move need not have reached. After a drag that is the second point.
+    /// True when an axis is being drawn.
+    pub(super) fn drop_axis(&mut self, raw: XY, mods: Mods) -> bool {
         let Some(Waits::Axis(mut axis)) = self.placing else { return false };
         let Some(held) = axis.held.take() else { return true };
         self.placing = Some(Waits::Axis(axis));
         let Ok((sheet, _)) = self.board() else { return true };
         let far = (raw[0] - held[0]).hypot(raw[1] - held[1]) * sheet.view.px_per_mm() > 4.;
-        if let Some([from, to]) = sheet.axis.filter(|_| far) {
-            let done = self.mirror_about(axis, from, to);
+        if far {
+            let at = sheet.aimed(raw, mods);
+            let done = self.aim_axis(axis, raw, at, mods, true);
             self.say(done);
         }
         true
