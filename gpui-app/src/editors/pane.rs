@@ -1082,6 +1082,8 @@ pub struct KicadBloodPane {
     fill_job: Option<Job>,
     /// DRC or ERC is running on another thread.
     checking: bool,
+    /// Last DRC/ERC markers per editor mode (kept independently so `GetMarkers` for PCB and SCH don't overwrite each other).
+    last_markers: HashMap<EditorMode, Vec<Value>>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1399,6 +1401,7 @@ impl KicadBloodPane {
             filling: false,
             fill_job: None,
             checking: false,
+            last_markers: HashMap::new(),
             expiring: false,
             behind: false,
             reviewed: None,
@@ -1853,6 +1856,7 @@ impl KicadBloodPane {
                             if let Some(kind) = check_kind(mode) {
                                 this.ui.forget_check(kind);
                             }
+                            this.last_markers.remove(&mode);
                             last = Some(mode);
                         }
                         Err(e) => errors.push(e),
@@ -2708,7 +2712,63 @@ impl KicadBloodPane {
             })
             .collect();
         self.ui.show_erc_drc = true;
+        let stored: Vec<Value> = self
+            .ui
+            .erc_drc
+            .violations
+            .iter()
+            .map(|v| {
+                let (severity, excluded, group) = match v.severity {
+                    ui::ViolationSeverity::Error => ("error", false, "violation"),
+                    ui::ViolationSeverity::Warning => ("warning", false, "violation"),
+                    ui::ViolationSeverity::Unconnected => ("error", false, "unconnected"),
+                    ui::ViolationSeverity::Excluded => ("exclusion", true, "violation"),
+                };
+                let sheet_path = if mode == EditorMode::Schematic {
+                    v.sheet.as_deref().unwrap_or("/")
+                } else {
+                    ""
+                };
+                json!({
+                    "type": v.code,
+                    "severity": severity,
+                    "excluded": excluded,
+                    "message": v.message,
+                    "x_nm": (v.x_mm * 1e6).round() as i64,
+                    "y_nm": (v.y_mm * 1e6).round() as i64,
+                    "sheet_path": sheet_path,
+                    "layer": v.layer.as_deref().unwrap_or(""),
+                    "group": group,
+                })
+            })
+            .collect();
+        self.last_markers.insert(mode, stored);
         Ok(count)
+    }
+
+    fn route_markers(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(Some(peer)) => {
+                window.defer(cx, move |_, cx| {
+                    peer.update(cx, |p, _| {
+                        let markers = p.last_markers.get(&mode).cloned().unwrap_or_default();
+                        request.reply_ok(json!({"status": 0, "markers": markers}));
+                    });
+                });
+            }
+            Some(None) => {
+                let markers = self.last_markers.get(&mode).cloned().unwrap_or_default();
+                request.reply_ok(json!({"status": 0, "markers": markers}));
+            }
+        }
     }
 
     fn route_checks(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
@@ -4635,6 +4695,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.run") {
             return self.route_checks(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.markers") {
+            return self.route_markers(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
             return self.route_show(request, window, cx);

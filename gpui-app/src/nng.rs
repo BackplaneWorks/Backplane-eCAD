@@ -111,13 +111,14 @@ pub fn converse(
         let comment = kind(&request) == Some(comment::COMMENT);
         let reload = matches!(kind(&request), Some(reload::RELOAD | reload::RESOLVE));
         let check = kind(&request) == Some(checks::RUN);
+        let get_markers = kind(&request) == Some(checks::MARKERS);
         let set_theme = kind(&request) == Some(theme::SET);
         let set_chrome = kind(&request) == Some(chrome::SET);
         let field_sim = ems::ours(&request);
         let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::SELECT));
         let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL | keys::SET));
         let probe =
-            (review_cmd.is_some() || select || run || comment || reload || check || set_theme || set_chrome || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || reload || check || get_markers || set_theme || set_chrome || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -165,6 +166,8 @@ pub fn converse(
                 reload::reload(&request, reply, &client)
             } else if check {
                 checks::run(&request, reply, &client)
+            } else if get_markers {
+                checks::markers(&request, reply, &client)
             } else if set_theme {
                 theme::set(&request, reply, &client)
             } else if set_chrome {
