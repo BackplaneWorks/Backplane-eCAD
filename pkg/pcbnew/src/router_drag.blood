@@ -108,6 +108,18 @@ priv fn drop_straight(line: Vec<Point>,held: Set<Point>) -> Vec<Point> {
     move out
 }
 
+// The points of the line that are still on an arc of it. Where an arc is gone,
+// the point it had in common with the next track holds nothing.
+priv fn held_by(line: Vec<Point>,own: Bends) -> Set<Point> {
+    let out: Set<Point> = Set.new()
+    for i in 1..line.len() {
+        if !own.legs.contains(Leg { a:line[i-1],b:line[i] }) { continue }
+        let _ = out.insert(line[i-1])
+        let _ = out.insert(line[i])
+    }
+    move out
+}
+
 // What the ends of the assembled line are held by.
 @derive(Copy)
 priv struct Holds { arc_before: bool = false, arc_after: bool = false }
@@ -329,7 +341,7 @@ priv fn tidied(mut b: pcbnew.board.Board,idx: BoardIndex,way: Vec<Point>,line: V
         let merged = merge_full(mut b,idx,ready,trace,false,mut around,.Some(hold))
         if !drops_branch(mut b,idx,old,as_line(merged,trace),around.gone) { ready = move merged }
     }
-    as_line(merge_straight(ready,own.points),trace)
+    as_line(merge_straight(ready,held_by(ready,own)),trace)
 }
 
 // A line that crosses its own arc has a point there, where KiCad cuts the

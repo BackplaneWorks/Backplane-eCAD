@@ -646,6 +646,7 @@ def shoves(probe, files):
                     for w in rows[i]:
                         if w[0] == '-': del ts[w[1]]
                         if w[0] == '+': q = list(map(int, w[1:6])); j += 1; ts[j] = (*sorted([(q[0], q[1]), (q[2], q[3])]), (), q[4], w[6], w[7] if saved else '')
+                        if w[0] == 'a': q = list(map(int, w[1:8])); j += 1; ts[j] = (*sorted([(q[0], q[1]), (q[4], q[5])]), (q[2], q[3]), q[6], w[8], w[9] if saved else '')
                         if w[0] == 'v' and w[2] == '(at': w[2:5] = [round(float(q.strip(')')) * 1e6) for q in w[3:5]]
                         if w[0] == 'v': vs[w[1]] = (int(w[2]), int(w[3]), name(w[4]), B(w[1]))
                     out.append((cells(ts.values(), vs.values())[i], rows[i][0][0], cells(ts.values(), vs.values(), True)[i]))

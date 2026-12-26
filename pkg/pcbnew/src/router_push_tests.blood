@@ -17,13 +17,14 @@ priv fn copper_after(b: pcbnew.board.Board,s: ShoveChanges) -> Vec<str> {
     let out: Vec<str> = []
     for it in b.items {
         let at = spot(it.at.x,it.at.y)
-        if it.kind == .Track && !s.tracks.removed.contains(it.uuid) { out.push(ends(at,spot(it.end.x,it.end.y))) }
+        if (it.kind == .Track || it.kind == .Arc) && !s.tracks.removed.contains(it.uuid) { out.push(ends(at,spot(it.end.x,it.end.y))) }
         if it.kind == .Via {
             for v in s.vias { if v.id == it.uuid { at = v.to } }
             out.push("via ${at.x},${at.y}")
         }
     }
     for x in s.tracks.changed { out.push(ends(x.a,x.b)) }
+    for x in s.tracks.arcs { out.push(ends(x.a,x.b)) }
     out.sort()
     move out
 }
@@ -107,7 +108,7 @@ test "shove keeps the rounded corner of the dragged track" {
         (segment (start 3.681802 4.318198) (end 2 6) (width 0.25) (layer "F.Cu") (net 1) (uuid "2"))
         (via (at 4 2.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))"#
     assert pushed_as(copper,"2",[spot(2840901,5159099),spot(3500000,5500000),spot(4500000,5500000),spot(5000000,6000000)],
-        "2000000,6000000 3681802,6000000; 3681802,4318198 3681802,6000000; 4000000,2500000 4000000,3550000; via 4000000,2500000")
+        "2000000,6000000 3681802,6000000; 3681802,4318198 3681802,6000000; 3681802,4318198 4000000,3550000; 4000000,2500000 4000000,3550000; via 4000000,2500000")
 }
 
 test "shove pushes a plain track, goes around a locked one and refuses arcs" {

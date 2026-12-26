@@ -162,23 +162,33 @@ priv struct ViaDragged {
     /// The tracks at the via, each from there to its other end.
     leads: Vec<Rope>,
     boxes: Vec<(u64,pcbnew.geom.Box2)>,
+    bend: bool = false,
 }
 
 // LINE::DragCorner for the end at the via, in the direction of the line.
 priv fn lead_to(r: Rope,from: Point,at: Point) -> Vec<Point> {
-    if r.line[0] != from { return drop_straight(end_moved(r.line,at,r.trace),Set.new()) }
+    if r.line[0] != from {
+        let out = end_moved(r.line,at,r.trace)
+        let held = held_by(out,r.bends)
+        return drop_straight(out,held)
+    }
     let line = r.line.clone()
     line.reverse()
     let out = end_moved(line,at,r.trace)
     out.reverse()
-    drop_straight(out,Set.new())
+    let held = held_by(out,r.bends)
+    drop_straight(out,held)
 }
 
 // NODE::Add of a line: a piece that is there already is not laid again.
 priv fn lay(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,r: Rope,line: Vec<Point>) {
-    for i in 1..line.len() {
+    let next: u64 = 1
+    while next < line.len() {
+        let i = next
+        next += 1
         let (a,z) = (line[i-1],line[i])
         if a == z { continue }
+        if put_bend(mut p,mut b,r,line,i) is .Some((_,after)) { next = after; continue }
         let there = false
         for k in joint(b,idx,a,b.items[r.like].net,r.trace.layers) {
             let it = b.items[k]
@@ -189,6 +199,18 @@ priv fn lay(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,r: Rope,li
         if !there { let _ = put_track(mut p,mut b,r.like,a,z,r.trace) }
     }
     reindex(p,mut idx,b)
+}
+
+// SHAPE_ARC::ConstructFromStartEndCenter: the middle, turned from the end that stays.
+priv fn half_way(c: RopeArc,a: Point,z: Point,back: bool) -> Point {
+    let (s,e) = if back { (between(c.center,z),between(c.center,a)) } else { (between(c.center,a),between(c.center,z)) }
+    let by = (e.y.to_f64().atan2(e.x.to_f64())-s.y.to_f64().atan2(s.x.to_f64()))*DEGREES
+    while by < 0.0 { by += 360.0 }
+    while by >= 360.0 { by -= 360.0 }
+    if (c.sweep < 0.0) != back { by -= 360.0 }
+    let half = by/2.0/DEGREES
+    let (x,y) = (s.x.to_f64(),s.y.to_f64())
+    shift(c.center,(x*half.cos()-y*half.sin()).round().to_i64(),(y*half.cos()+x*half.sin()).round().to_i64())
 }
 
 priv fn lifted(mut p: Push,b: pcbnew.board.Board,mut idx: BoardIndex,v: ViaDragged) {
@@ -213,9 +235,9 @@ priv fn via_walk(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: Vi
         let line = lead_to(r,v.from,to)
         let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
         if line.len() > 1 && !points_clear(mut b,idx,line,r.trace,mut around) {
-            let walks = Walks {}
+            let walks = Walks { held:r.bends.points.clone() }
             let .Some(way) = walk_past(mut walks,mut b,idx,line,r.trace,mut around) else { return false }
-            line = vertices(tidied(mut b,idx,way,r.line,as_line(r.line,r.trace),at,r.trace,Bends {},mut around))
+            line = vertices(tidied(mut b,idx,way,r.line,as_line(r.line,r.trace),at,r.trace,r.bends,mut around))
         }
         lay(mut p,mut b,mut idx,r,line)
     }
@@ -239,14 +261,14 @@ priv fn via_mark(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: Vi
 }
 
 // The tracks at a via as the board now is. None where one of them cannot follow.
-priv fn leads_at(b: pcbnew.board.Board,idx: BoardIndex,via: u64) -> Option<Vec<Rope>> {
+priv fn leads_at(b: pcbnew.board.Board,idx: BoardIndex,via: u64,bend: bool) -> Option<Vec<Rope>> {
     let out: Vec<Rope> = []
     let (at,it) = (center(b,via),b.items[via].clone())
     for k in joint(b,idx,at,it.net,it.layers & pcbnew.board.ALL_CU) {
-        if b.items[k].kind == .Arc { return .None }
-        if b.items[k].kind != .Track { continue }
-        // A rounded corner on the way stays, and the track is laid from there.
-        let .Some(r) = assembled(b,idx,k,true) else { return .None }
+        if b.items[k].kind == .Arc && !bend { return .None }
+        if b.items[k].kind != .Track && b.items[k].kind != .Arc { continue }
+        // Without `bend` a rounded corner on the way stays, and the track is laid from there.
+        let .Some(r) = (if bend { assembled_bent(b,idx,k) } else { assembled(b,idx,k,true) }) else { return .None }
         if r.line[0] != at && r.line[r.line.len()-1] != at { return .None }
         out.push(move r)
     }
@@ -301,18 +323,20 @@ priv fn via_shove(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: V
         return true
     }
     go_to(mut p,mut idx,b,gone,added)
-    let .Some(leads) = leads_at(b,idx,via) else { return false }
-    via_walk(mut p,mut b,mut idx,ViaDragged { via,from:center(b,via),first:v.first,leads:move leads,boxes:v.boxes.clone() },at,at)
+    let .Some(leads) = leads_at(b,idx,via,v.bend) else { return false }
+    via_walk(mut p,mut b,mut idx,ViaDragged { via,from:center(b,via),first:v.first,leads:move leads,boxes:v.boxes.clone(),bend:v.bend },at,at)
 }
 
 /// Drag a via as the editor does, along the way of the mouse, in its mode
 /// "Shove" or "Walk around". The board and the index are as before afterwards.
-pub fn follow_via(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool) -> Option<ShoveChanges> {
+/// With `bend` it cuts the rounded corners of the via's own tracks as KiCad
+/// does, see `arcs` of the result; without, they stay whole.
+pub fn follow_via(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool = false) -> Option<ShoveChanges> {
     let sizes = (b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),b.items.len(),b.vias.len())
     let tail: Vec<Obstacle> = []
     for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
     let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone() }
-    let out = following(mut p,mut b,mut idx,seed,mouse,shove)
+    let out = following(mut p,mut b,mut idx,seed,mouse,shove,bend)
     go_to(mut p,mut idx,b,[],[])
     b.geo.prims.truncate(sizes.0)
     b.geo.pts.truncate(sizes.1)
@@ -322,14 +346,15 @@ pub fn follow_via(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse:
     move out
 }
 
-priv fn following(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool) -> Option<ShoveChanges> {
+priv fn following(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool = false) -> Option<ShoveChanges> {
     if seed >= b.items.len() || mouse.is_empty() { return .None }
     let it = b.items[seed].clone()
     if it.kind != .Via || it.locked || it.uuid.is_empty() || !route_member_allowed(b,it.uuid) { return .None }
     let from = center(b,seed)
-    let .Some(leads) = leads_at(b,idx,seed) else { return .None }
-    let v = ViaDragged { via:seed,from,first:mouse[0],leads:move leads,boxes:[] }
+    let .Some(leads) = leads_at(b,idx,seed,bend) else { return .None }
+    let v = ViaDragged { via:seed,from,first:mouse[0],leads:move leads,boxes:[],bend }
     for i in 0..64u64 { if pcbnew.board.has(it.layers & pcbnew.board.ALL_CU,i) { v.boxes.push((i,layer_box(b,idx,i))) } }
+    if bend { p.bent = it.net }
     // DRAGGER::Drag, with the last place that worked.
     let last = mouse[0]
     let good = false

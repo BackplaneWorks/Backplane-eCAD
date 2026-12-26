@@ -1085,9 +1085,9 @@ priv fn stack_plan(mut snap: Snapshot,seed: u64,cursor: Point,project: str,rules
 // via retains its own UUID and all attributes apart from its position.
 pub fn via_drag_delta(snap: Snapshot,preview: ViaDrag,actor: str,seq: u64,ids: Vec<str>,
                       reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
-    if ids.len() != preview.tracks.changed.len() { return .None }
+    if ids.len() != preview.tracks.changed.len()+preview.tracks.arcs.len() { return .None }
     let delta = pcbnew.coedit.OperationDelta.new(actor,seq,"Drag via")
-    if !ids.is_empty() {
+    if !ids.is_empty() || !preview.tracks.removed.is_empty() {
         let .Some(lines) = selection_delta(snap.board,preview.tracks,actor,seq,ids,reg) else { return .None }
         for item in lines.deltas { delta.push_item(item) }
     }

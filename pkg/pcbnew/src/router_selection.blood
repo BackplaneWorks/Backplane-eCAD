@@ -10,7 +10,13 @@ pub struct LineChanges {
     pub removed: Vec<str> = [],
     pub original: Vec<Segment> = [],
     pub changed: Vec<Segment> = [],
+    /// New arcs, behind `changed` in the ids of `selection_delta`.
+    pub arcs: Vec<CutArc> = [],
 }
+
+/// What is left of an arc where a drag cuts it.
+@derive(Copy, std.Json)
+pub struct CutArc { pub a: Point, pub mid: Point, pub b: Point, pub trace: Trace }
 
 @derive(Copy)
 priv struct Link { item: u64, reverse: bool }
@@ -719,9 +725,16 @@ pub fn optimize_selection(b: pcbnew.board.Board,ids: Vec<str>,strict: bool,proje
 }
 
 /// Use only the LineChanges produced against this board and sequence.
+priv fn bend_delta(mut e: pcbnew.coedit.ItemDelta,t: Trace,mid: Point) {
+    let r = bounds(mid,mid,radius(t))
+    e.kind = "arc"
+    e.bbox = e.bbox.union(pcbnew.coedit.BBoxNm.from_rect(r.left,r.top,r.right,r.bottom))
+}
+
 pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq: u64,
                        ids: Vec<str>,reg: pcbnew.coedit.LeaseRegistry) -> Option<pcbnew.coedit.OperationDelta> {
-    if changes.changed.is_empty() || changes.removed.len() != changes.original.len() { return .None }
+    let (n,m) = (changes.changed.len(),changes.arcs.len())
+    if (n == 0 && m == 0 && changes.removed.is_empty()) || ids.len() != n+m || changes.removed.len() != changes.original.len() { return .None }
     // A standalone delta has no group edits to transfer membership.
     for id in changes.removed {
         if b.group_of.contains(id) || b.protected_members.contains(id) { return .None }
@@ -734,10 +747,29 @@ pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq
     let names: Vec<Names> = []
     // A shove can push tracks without a net.
     for i in 0..b.nets.len() { names.push(Names { net:i.to_i64(),name:b.nets[i].name.clone() }) }
-    let .Some(raw) = additions(changes.changed,ids,names,layers,0) else { return .None }
+    let first: Vec<str> = []
+    for i in 0..n { first.push(ids[i].clone()) }
+    let raw: Vec<RawEdit> = []
+    if n > 0 { raw = additions(changes.changed,first,names,layers,0) ?? return .None }
     let d = pcbnew.coedit.OperationDelta.new(actor,seq,"Optimize tracks")
-    for i in 0..changes.removed.len() { d.push_item(item_delta(changes.original[i],changes.removed[i],"")) }
+    let curved: Map<str,Point> = Map.new()
+    for it in b.items { if it.kind == .Arc { curved.insert(it.uuid.clone(),spot(it.mid.x,it.mid.y)) } }
+    for i in 0..changes.removed.len() {
+        let e = item_delta(changes.original[i],changes.removed[i],"")
+        if curved.lookup(changes.removed[i]) is .Some(mid) { bend_delta(mut e,changes.original[i].trace,mid) }
+        d.push_item(e)
+    }
     for i in 0..raw.len() { d.push_item(item_delta(changes.changed[i],raw[i].id,raw[i].sexpr)) }
+    for i in 0..m {
+        let c = changes.arcs[i]
+        let id = ids[n+i].clone()
+        // The text of a track of the same ends, with a middle.
+        let .Some(like) = additions([Segment { a:c.a,b:c.b,trace:c.trace }],[id.clone()],names,layers,0) else { return .None }
+        let text = like[0].sexpr.replace("(segment (start ${coord(c.a)})","(arc (start ${coord(c.a)}) (mid ${coord(c.mid)})")
+        let e = item_delta(Segment { a:c.a,b:c.b,trace:c.trace },id,text)
+        bend_delta(mut e,c.trace,c.mid)
+        d.push_item(e)
+    }
     if d.deltas.len() != d.touched_uuids.len() || !pcbnew.coedit.check_delta_conflicts(d,reg).is_empty() { return .None }
     .Some(move d)
 }

@@ -24,7 +24,13 @@ priv struct Rope {
     rank: i64 = -1,
     /// Legs that stand for the arcs of the dragged line.
     arcs: Set<Leg> = Set.new(),
+    /// The rounded corners of the line of a dragged via, in short legs.
+    bends: Bends = Bends {},
+    curves: Vec<RopeArc> = [],
 }
+
+// An arc of the board as the legs of a line.
+priv struct RopeArc { item: u64, points: Vec<Point>, center: Point, sweep: f64 }
 
 // SHOVE::SPRINGBACK_TAG: a state to fall back to when the cursor returns.
 priv struct Rung { gone: Vec<u64>, added: Vec<u64>, area: Option<Bounds>, via: u64 = pcbnew.board.NONE }
@@ -50,6 +56,8 @@ priv struct Push {
     rungs: Vec<Rung> = [],
     /// The dragged via where the last step left it.
     head_via: u64 = pcbnew.board.NONE,
+    /// The net of a dragged via whose tracks may bring rounded corners along.
+    bent: u64 = pcbnew.board.NONE,
 }
 
 @derive(Copy, Eq)
@@ -83,11 +91,26 @@ priv fn set_rank(mut p: Push,mut r: Rope,rank: i64) {
     for k in r.links { p.ranks.insert(k,rank) }
 }
 
+// LINE::Reverse
+priv fn turn_round(mut r: Rope) {
+    r.line.reverse()
+    r.links.reverse()
+    if r.curves.is_empty() { return }
+    let legs: Set<Leg> = Set.new()
+    for i in 0..r.curves.len() {
+        r.curves[i].points.reverse()
+        r.curves[i].sweep = -r.curves[i].sweep
+        for k in 1..r.curves[i].points.len() { let _ = legs.insert(Leg { a:r.curves[i].points[k-1],b:r.curves[i].points[k] }) }
+    }
+    if !r.arcs.is_empty() { r.arcs = legs.clone() }
+    r.bends.legs = move legs
+}
+
 // LINE::LinkVia and LINE::AppendVia: the via is at the end of the line.
 priv fn end_at_via(mut r: Rope,b: pcbnew.board.Board,via: u64,linked: bool) {
     if r.line.len() > 1 && r.line[0] == spot(b.items[via].at.x,b.items[via].at.y) {
-        r.line.reverse()
-        if linked { r.links.reverse() }
+        turn_round(mut r)
+        if !linked { r.links.reverse() }
     }
     r.via = via
     if linked { r.links.push(via) }
@@ -125,6 +148,16 @@ priv fn put_track(mut p: Push,mut b: pcbnew.board.Board,like: u64,a: Point,z: Po
     b.items.push(move it)
     p.added.push(b.items.len()-1)
     b.items.len()-1
+}
+
+priv fn put_arc(mut p: Push,mut b: pcbnew.board.Board,like: u64,a: Point,m: Point,z: Point,t: Trace) -> u64 {
+    let k = put_track(mut p,mut b,like,a,z,t)
+    let id = b.geo.arc(plane(a),plane(m),plane(z),t.width/2)
+    b.items[k].kind = .Arc
+    b.items[k].mid = plane(m)
+    b.items[k].bb = b.geo.prims[id].bb
+    b.items[k].shapes = [pcbnew.board.LayerShape { mask:t.layers,span:pcbnew.geom.Span { first:id,len:1 },size:t.width }]
+    k
 }
 
 priv fn disc_at(mut b: pcbnew.board.Board,k: u64,at: Point) -> u64 {
@@ -234,10 +267,19 @@ priv fn swap_line(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,mut 
     old.links.clear()
     reindex(p,mut idx,b)
     let rank = new.rank
-    for i in 1..new.line.len() {
+    let next: u64 = 1
+    while next < new.line.len() {
+        let i = next
+        next += 1
         let a = new.line[i-1]
         let z = new.line[i]
         if a == z { continue }
+        if put_bend(mut p,mut b,new,new.line,i) is .Some((k,after)) {
+            p.ranks.insert(k,rank)
+            new.links.push(k)
+            next = after
+            continue
+        }
         let known: Option<u64> = .None
         if !twice { known = laid(b,idx,p,a,z,new.trace) }
         if known is .Some(k) { if !new.links.contains(k) { new.links.push(k) }; continue }
@@ -554,6 +596,71 @@ priv fn may_move(b: pcbnew.board.Board,p: Push,r: Rope) -> bool {
     true
 }
 
+priv fn line_at(p: Push,b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> Option<Rope> {
+    if b.items[seed].net != p.bent { return assembled(b,idx,seed) }
+    let .Some(r) = assembled_bent(b,idx,seed) else { return .None }
+    r.arcs = r.bends.legs.clone()
+    .Some(move r)
+}
+
+// Which rounded corner of the line a leg is of, and where in it.
+priv fn rope_arc_at(r: Rope,a: Point,z: Point) -> Option<(u64,u64)> {
+    if !r.bends.legs.contains(Leg { a,b:z }) { return .None }
+    for i in 0..r.curves.len() {
+        for k in 1..r.curves[i].points.len() { if r.curves[i].points[k-1] == a && r.curves[i].points[k] == z { return .Some((i,k-1)) } }
+    }
+    .None
+}
+
+// Lays what the line has of a rounded corner from its leg `i` on: the arc
+// itself where nothing cut it, or a shorter one. The item, and the next leg.
+priv fn put_bend(mut p: Push,mut b: pcbnew.board.Board,r: Rope,line: Vec<Point>,i: u64) -> Option<(u64,u64)> {
+    let .Some((c,from)) = rope_arc_at(r,line[i-1],line[i]) else { return .None }
+    let whole = r.curves[c]
+    let to = from+1
+    let next = i+1
+    while next < line.len() && to+1 < whole.points.len() && line[next] == whole.points[to+1] { to += 1; next += 1 }
+    if from == 0 && to+1 == whole.points.len() {
+        if whole.item < p.first { p.gone.retain(|k| k != whole.item) } else if !p.added.contains(whole.item) { p.added.push(whole.item) }
+        return .Some((whole.item,next))
+    }
+    let (s,e) = (whole.points[from],whole.points[to])
+    .Some((put_arc(mut p,mut b,r.like,s,half_way(whole,s,e,from > 0),e,r.trace),next))
+}
+
+// The same with its rounded corners, as legs of the line.
+priv fn assembled_bent(b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> Option<Rope> {
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(seed)
+    let left = follow_line(b,idx,seed,true,mut seen)
+    let right = follow_line(b,idx,seed,false,mut seen)
+    let r = Rope { line:[],trace:track_trace(b.items[seed]),like:seed }
+    let chain: Vec<Link> = []
+    for i in 0..left.len() { chain.push(left[left.len()-1-i]) }
+    chain.push(Link { item:seed,reverse:false })
+    for link in right { chain.push(link) }
+    for link in chain {
+        let it = b.items[link.item]
+        let (a,z) = if link.reverse { (spot(it.end.x,it.end.y),spot(it.at.x,it.at.y)) } else { (spot(it.at.x,it.at.y),spot(it.end.x,it.end.y)) }
+        r.links.push(link.item)
+        if r.line.is_empty() { r.line.push(a) }
+        if it.kind != .Arc { r.line.push(z); continue }
+        let m = spot(it.mid.x,it.mid.y)
+        let .Some(points) = arc_line(a,m,z,it.width,1000) else { return .None }
+        let .Some((c,_)) = pcbnew.geom.arc_center(plane(a),plane(m),plane(z)) else { return .None }
+        for i in 0..points.len() {
+            let _ = r.bends.points.insert(points[i])
+            if i == 0 { continue }
+            r.line.push(points[i])
+            let _ = r.bends.legs.insert(Leg { a:points[i-1],b:points[i] })
+        }
+        let center = spot(c.x,c.y)
+        r.curves.push(RopeArc { item:link.item,points:move points,center,sweep:arc_sweep(a,m,z,center) })
+    }
+    r.line = without_repeats(r.line)
+    .Some(move r)
+}
+
 // LINE::DragCorner for the last point of a line: the way there keeps as much
 // of the line as goes on in the direction of its tracks.
 priv fn end_moved(line: Vec<Point>,to: Point,t: Trace) -> Vec<Point> {
@@ -565,7 +672,9 @@ priv fn end_moved(line: Vec<Point>,to: Point,t: Trace) -> Vec<Point> {
         let start = heading(line[i],line[i+1],t)
         let before = if i > 0 { heading(line[i-1],line[i],t) } else { -1 }
         let ways: Vec<Vec<Point>> = []
+        // KiCad asks for both ways round, but gets the one that starts like the leg twice.
         for diagonal in [false,true] {
+            if start >= 0 && diagonal != (start%2 == 1) { continue }
             let way = initial_trace(line[i],to,diagonal)
             if way.len() > 1 { ways.push(move way) }
         }
@@ -606,16 +715,18 @@ priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: 
     let lines: Vec<(Rope,Rope)> = []
     for k in on {
         let other = b.items[k]
-        if other.kind == .Arc { return .Stuck }
-        if other.kind != .Track { continue }
+        if other.kind == .Arc && net != p.bent { return .Stuck }
+        if other.kind != .Track && other.kind != .Arc { continue }
         if other.locked { return .Walk }
-        let .Some(r) = assembled(b,idx,k) else { return .Stuck }
+        let .Some(r) = line_at(p,b,idx,k) else { return .Stuck }
         if !may_move(b,p,r) { return .Walk }
-        if r.line[0] == from { r.line.reverse(); r.links.reverse() }
+        if r.line[0] == from { turn_round(mut r) }
         if r.line[0] == from || r.line[r.line.len()-1] != from { return .Stuck }
         let next = r.clone()
         next.links.clear()
-        next.line = simplify_points(drop_straight(end_moved(r.line,to,r.trace),Set.new()))
+        let moved = end_moved(r.line,to,r.trace)
+        let held = held_by(moved,r.bends)
+        next.line = simplify_points(drop_straight(moved,held),held)
         lines.push((move r,move next))
     }
     if !dragged { unwind(mut p,b,via) }
@@ -788,7 +899,7 @@ priv fn yield_to_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,r
     let on = joint(b,idx,center(b,via),b.items[via].net,b.items[via].layers & pcbnew.board.ALL_CU)
     for k in on {
         if !(b.items[k].kind is .Track | .Arc) || (b.items[k].layers & r.trace.layers) == 0 { continue }
-        let .Some(by) = assembled(b,idx,k) else { return .Stuck }
+        let .Some(by) = line_at(p,b,idx,k) else { return .Stuck }
         end_at_via(mut by,b,via,false)
         let .Some(next) = shoved(b,idx,by,now) else { return .Stuck }
         now = move next
@@ -1024,7 +1135,7 @@ priv fn push_on(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex) -> Pu
             }
             return yield_to_via(mut p,mut b,mut idx,now,k,met.fanout)
         }
-        let .Some(by) = assembled(b,idx,k) else { return .Stuck }
+        let .Some(by) = line_at(p,b,idx,k) else { return .Stuck }
         if p.roots.lookup(k) == .Some(true) { by.arcs = p.own.legs.clone() }
         stack_down(mut p,b)
         unwind_line(mut p,b,by)
@@ -1055,6 +1166,16 @@ priv fn tidy_pushed(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex) {
             let head = false
             for k in old.links { if p.roots.lookup(k) is .Some(r) { head = r; break } }
             if head || old.line.len() < 3 { continue }
+            // With an arc in it KiCad only joins what is straight.
+            let curved = false
+            for k in 1..old.line.len() { if old.bends.legs.contains(Leg { a:old.line[k-1],b:old.line[k] }) { curved = true; break } }
+            if curved {
+                let next = old.clone()
+                next.links.clear()
+                next.line = merge_straight(old.line,old.bends.points)
+                if next.line.len() < old.line.len() { swap_line(mut p,mut b,mut idx,mut old,mut next,false,true); p.queue[i] = move next }
+                continue
+            }
             let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
             let next = old.clone()
             next.links.clear()
@@ -1198,6 +1319,11 @@ priv fn shoving(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: 
     result_of(p,mut b,idx,whole,last.legs)
 }
 
+priv fn mine_too(line: OwnLine,k: u64) -> bool {
+    for link in line.chain { if link.item == k { return true } }
+    false
+}
+
 priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLine,legs: Vec<Segment>) -> Option<ShoveChanges> {
     let out = ShoveChanges { tracks:LineChanges { considered:1,optimized:1 } }
     let fresh: Vec<Segment> = []
@@ -1205,9 +1331,16 @@ priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLin
     let all: Vec<Segment> = []
     for s in legs { all.push(s) }
     let vias: Vec<u64> = []
+    let bent: Vec<Segment> = []
     for k in p.added {
         let it = b.items[k]
         if it.kind == .Via { vias.push(k); continue }
+        if it.kind == .Arc {
+            let cut = CutArc { a:spot(it.at.x,it.at.y),mid:spot(it.mid.x,it.mid.y),b:spot(it.end.x,it.end.y),trace:track_trace(it) }
+            for s in as_line(arc_line(cut.a,cut.mid,cut.b,it.width,1000) ?? [cut.a,cut.b],cut.trace) { all.push(s); bent.push(s) }
+            out.tracks.arcs.push(cut)
+            continue
+        }
         let s = leg(spot(it.at.x,it.at.y),spot(it.end.x,it.end.y),track_trace(it))
         all.push(s)
         fresh.push(s)
@@ -1217,6 +1350,14 @@ priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLin
     slots.sort()
     for k in slots {
         let it = b.items[k]
+        if it.kind == .Arc && !mine_too(line,k) {
+            if it.uuid.is_empty() || !route_member_allowed(b,it.uuid) { return .None }
+            let (a,m,z) = (spot(it.at.x,it.at.y),spot(it.mid.x,it.mid.y),spot(it.end.x,it.end.y))
+            for s in as_line(arc_line(a,m,z,it.width,1000) ?? [a,z],track_trace(it)) { gone.push(s) }
+            out.tracks.removed.push(it.uuid.clone())
+            out.tracks.original.push(leg(a,z,track_trace(it)))
+            continue
+        }
         if it.kind != .Track { continue }
         let s = leg(spot(it.at.x,it.at.y),spot(it.end.x,it.end.y),track_trace(it))
         // What is again as it was keeps its id.
@@ -1244,7 +1385,7 @@ priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLin
     }
     // Arcs do not move here. KiCad takes no notice of them and lays tracks across.
     let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
-    if !clear_path(mut b,idx,fresh,mut around) { return .None }
+    if !clear_path(mut b,idx,fresh,mut around) || !clear_path(mut b,idx,bent,mut around) { return .None }
     for s in gone {
         let now: Vec<Segment> = []
         for x in all { if x.trace.net == s.trace.net && x.trace.layers == s.trace.layers { now.push(x) } }
@@ -1260,6 +1401,6 @@ priv fn result_of(p: Push,mut b: pcbnew.board.Board,idx: BoardIndex,line: OwnLin
         }
     }
     out.tracks.changed = move fresh
-    if out.tracks.changed.is_empty() && out.vias.is_empty() { return .None }
+    if out.tracks.changed.is_empty() && out.vias.is_empty() && out.tracks.arcs.is_empty() && out.tracks.removed.is_empty() { return .None }
     .Some(move out)
 }

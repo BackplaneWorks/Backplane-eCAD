@@ -401,21 +401,22 @@ memory addresses.
 | KiCad did it two ways, ours is one of them | 17 of 21 |
 | Another seed (1100), KiCad did the same both times | 51 of 52 |
 | Another seed, KiCad did it two ways | 7 of 10 |
-| Rounded corners in the via's own tracks, KiCad did the same both times | 24 of 73 |
-| Rounded corners, KiCad did it two ways | 1 of 5 |
+| Rounded corners in the via's own tracks, KiCad did the same both times | 67 of 73 |
+| Rounded corners, KiCad did it two ways | 3 of 5 |
+| Three vias of StickHub and issue11814 with their own tracks, other copper left out | 60 of 60 |
 
-A rounded corner in the via's own track is not done as in KiCad: there the
-drag may cut the arc and leave a shorter one, or straighten it. Ours keeps
-the corner whole and lays the track up to it. KiCad's DRC found nothing new
-in 28 such drags on StickHub.
+The drag may cut a rounded corner in the via's own track and leave a
+shorter arc, or straighten it. That is done only for a caller that asks for
+it (`bend`, or `"arcs":true` through the C ABI), as the result then has
+arcs. For others the corner stays whole and the track is laid up to it.
 
 Of the 13 in the first row that differ, 2 are 1 nm away and 2 leave the board as it was. In
 the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
 not explained yet.
 
 `route.drag.preview` and `route.drag.commit` drag a via this way when it
-has a net, no backdrill or countersink, no other via at its place and no
-arc at it. `shove` picks the mode, `way` holds the places of the mouse
+has a net, no backdrill or countersink, no other via at its place and,
+without `arcs`, no arc at it. `shove` picks the mode, `way` holds the places of the mouse
 before the last one; without it the via goes straight from its own place.
 Any other via takes the older search, which was not compared with the
 editor.
@@ -864,11 +865,19 @@ for each preview in a drag. Discard a refused preview.
   before, oldest first and at most 1000. Send the same `way` for the commit
   as for the preview it follows. Without it the drag goes straight there.
 - **Drag a via as the editor does.** `preview_via_follow(mut snap, seed,
-  mouse, project, rules, shove)` drags a via and its tracks along the way
+  mouse, project, rules, shove, bend)` drags a via and its tracks along the way
   of the mouse, in KiCad's mode "Shove" or, without `shove`, "Walk around".
   `mouse` starts where the via was taken hold of. The result is a
-  `ShoveChanges` as above. Ask `via_follows(snap, seed)` first; for vias it
-  does not take, and for checks of a single place, use the following two.
+  `ShoveChanges` as above. With `bend` the drag may cut the rounded corners
+  of the via's own tracks: what is left of each is in `tracks.arcs`.
+  `selection_delta` and `via_drag_delta` take one more UUID for each of
+  them, after those for `changed`. Ask `via_follows(snap, seed, bend)`
+  first; for vias it does not take, and for checks of a single place, use
+  the following two. Through the C ABI, `"arcs":true` in
+  `route.drag.preview` and `route.drag.commit` stands for `bend`. The reply
+  then lists the new arcs in `arcs`, each with `x1`, `y1`, `mx`, `my` (the
+  middle), `x2`, `y2`, `width`, `layer` and `net`; what they replace is in
+  `removed`. Send the same value for the preview and its commit.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.
