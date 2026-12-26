@@ -157,7 +157,8 @@ priv fn art(mut b: B, j: u64, parent: u32, f: Frame) {
         // A cross as wide as the point is large, in a ring half that size. The pen is the screen's.
         let l = layer_of(mut b, j)
         let it = begin(mut b, j, GRAPHIC, parent, l)
-        let p = xy(b, j, "at", f)
+        // Like zones, footprint points used board coordinates before 20260616.
+        let p = xy(b, j, "at", if b.legacy { HERE } else { f })
         located(mut b, it, p, 0)
         let r = child_num(b, j, "size", 1) / 2
         line(mut b, l, Pt { x: p.x - r, y: p.y - r }, Pt { x: p.x + r, y: p.y + r }, 0, 0)

@@ -495,3 +495,29 @@ test "fields of a global label are set on with its text as KiCad 17.4 plots them
         assert last.kind == TEXT && exact(last.x0, 3_000_000 + x) && exact(last.y0, 5_000_000 + y)
     }
 }
+
+test "footprint points use board coordinates before affine transforms" {
+    let old = "(footprint \"a:b\" (layer \"F.Cu\") (at 50 60 90) (point (at 50 57) (size 1) (layer \"F.Cu\")))"
+    let now = "(footprint \"a:b\" (layer \"F.Cu\") (transform (translate 50 60) (rotate 90)) (point (at 3 0) (size 1) (layer \"F.Cu\")))"
+    for action in 0..3 {
+        let src = old.clone()
+        let local = now.clone()
+        if action == 1 {
+            src = moved(old, 2_000_000, -4_000_000, true)?
+            local = moved(now, 2_000_000, -4_000_000, false)?
+            assert src.contains("(point (at 52 53)") && local.contains("(point (at 3 0)")
+        } else if action == 2 {
+            src = rotated(old, 90_000_000, 50_000_000, 60_000_000, true, false)?
+            local = rotated(now, 90_000_000, 50_000_000, 60_000_000, false, false)?
+            assert src.contains("(point (at 47 60)") && local.contains("(point (at 3 0)")
+        }
+        let a = build("(kicad_pcb (version 20260615) (layers (0 \"F.Cu\" signal)) $src)")?
+        let b = build("(kicad_pcb (version 20260616) (layers (0 \"F.Cu\" signal)) $local)")?
+        assert a.items.len() == 2 && b.items.len() == 2
+        assert a.items[1].at_x == b.items[1].at_x && a.items[1].at_y == b.items[1].at_y
+        for i in 0..2 {
+            assert a.items[i].x0 == b.items[i].x0 && a.items[i].y0 == b.items[i].y0
+            assert a.items[i].x1 == b.items[i].x1 && a.items[i].y1 == b.items[i].y1
+        }
+    }
+}
