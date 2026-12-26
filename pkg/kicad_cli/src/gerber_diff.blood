@@ -261,6 +261,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
     let transparent = false
     let exit_code_only = false
     let no_align = false
+    let tolerance_nm: i64 = 0
     let files: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
@@ -288,7 +289,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
         } else if a == "--strict" {
             i += 1
         } else if flag == "--tolerance" {
-            if inline_val.is_some() { i += 1 } else if i + 1 < args.len() { i += 2 } else { return 1 }
+            let v_s = if inline_val is .Some(s) { i += 1; s } else if i + 1 < args.len() { let s = args[i + 1].clone(); i += 2; s } else { return 1 }
+            let .Some(v) = parse_i64_s(v_s) else { return 1 }
+            tolerance_nm = v
         } else if a == "-h" || a == "--help" {
             return 0
         } else if !a.starts_with("-") {
@@ -303,13 +306,19 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
         return 1
     }
     if files.len() != 2 { return 1 }
-    let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[0]}"); return 1 } }
-    let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to read ${files[1]}"); return 1 } }
+    let raw_a = std.sys.Fs.read_text(files[0]) catch { _ => { std.sys.Stdio.eprintln("Failed to load Gerber file: ${files[0]}"); return 3 } }
+    let raw_b = std.sys.Fs.read_text(files[1]) catch { _ => { std.sys.Stdio.eprintln("Failed to load Gerber file: ${files[1]}"); return 3 } }
     let .Some(items_a) = kicad_cli.gerber_png.parse_file(files[0], raw_a) else { std.sys.Stdio.eprintln("Failed to parse ${files[0]}"); return 3 }
     let .Some(items_b) = kicad_cli.gerber_png.parse_file(files[1], raw_b) else { std.sys.Stdio.eprintln("Failed to parse ${files[1]}"); return 3 }
 
     let poly_a = items_to_polyset(items_a)
     let poly_b = items_to_polyset(items_b)
+    // Match KiCad's gerbIUScale.NmToIU (1 IU = 10 nm, half away from zero) and max error 16 IU (160 nm).
+    let tol_iu_nm = if tolerance_nm > 0 { ((tolerance_nm + 5) / 10) * 10 } else { 0 }
+    if tol_iu_nm > 0 {
+        poly_a = poly_a.grown(tol_iu_nm, .Round, 160)
+        poly_b = poly_b.grown(tol_iu_nm, .Round, 160)
+    }
     if !no_align {
         let (va, ax0, _, _, ay1) = polyset_bbox(poly_a)
         let (vb, bx0, _, _, by1) = polyset_bbox(poly_b)
@@ -353,6 +362,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
             std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
         } else if !kicad_cli.paths.write_export(out_path, out) {
             return 1
+        } else {
+            std.sys.Stdio.write_out(std.bytes.of_str("Output written to: $out_path\n")) ?? ()
         }
         return 0
     }
@@ -378,6 +389,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
             std.sys.Stdio.write_out(std.bytes.of_str(out)) ?? ()
         } else if !kicad_cli.paths.write_export(out_path, out) {
             return 1
+        } else {
+            std.sys.Stdio.write_out(std.bytes.of_str("Output written to: $out_path\n")) ?? ()
         }
         return 0
     }
@@ -419,7 +432,25 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
     let _ = kicad_cli.paths.ensure_parent(dest)
     let png = kicad_plot.png_of(r)
     kicad_cli.paths.put_bytes(dest, png.into_vec()) catch { _ => { std.sys.Stdio.eprintln("Failed to write $dest"); return 1 } }
+    std.sys.Stdio.write_out(std.bytes.of_str("Diff PNG written to: $dest\n")) ?? ()
     0
+}
+
+test "gerber diff CLI parity: missing file exit 3, tolerance inflation, and output messages" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let g1 = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10R,4.0X4.0*%\n%LPD*%\nD10*\nX5000000Y5000000D03*\nM02*\n"
+        std.sys.Fs.write("/a.gbr", std.bytes.of_str(g1)) ?? ()
+        assert run(["/missing.gbr", "/a.gbr"]) == 3
+        // 4 nm rounds to 0 IU (no inflation -> exact 16.0 mm^2); 100000 nm inflates 4x4 mm to > 17.5 mm^2
+        assert run(["--format", "json", "--tolerance", "4", "-o", "/out4.json", "/a.gbr", "/a.gbr"]) == 0
+        let j4 = std.sys.Fs.read_text("/out4.json") ?? ""
+        assert j4.contains("\"area\": 16")
+        assert run(["--format", "json", "--tolerance", "100000", "-o", "/out.json", "/a.gbr", "/a.gbr"]) == 0
+        let j = std.sys.Fs.read_text("/out.json") ?? ""
+        assert j.contains("\"area\": 17.")
+        assert run(["--dpi", "72", "-o", "/diff.png", "/a.gbr", "/a.gbr"]) == 0
+        assert (std.sys.Fs.exists("/diff.png") ?? false)
+    }
 }
 
 test "gerber diff computes exact overlap, additions, removals, and exit codes" {
