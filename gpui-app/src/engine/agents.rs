@@ -220,24 +220,64 @@ pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
         return Err("engine returned malformed ListDocuments".into());
     };
     let val: Value = serde_json::from_slice(json_bytes).map_err(|e| e.to_string())?;
+    parse_engine_docs(&val)
+}
+
+fn parse_engine_docs(val: &Value) -> Result<EngineDocs, String> {
     let Some(raw_docs) = val["documents"].as_array() else {
         return Err("engine returned malformed ListDocuments".into());
     };
-    let has_open_commits = raw_docs.is_empty()
-        || raw_docs.iter().any(|d| d.get("open_commits").is_some());
+    let some_commits = raw_docs.iter().any(|d| d.get("open_commits").is_some());
+    let all_commits = raw_docs.iter().all(|d| d.get("open_commits").is_some());
+    if some_commits != all_commits {
+        return Err("engine returned ListDocuments with mixed open_commits presence".into());
+    }
+    let has_open_commits = raw_docs.is_empty() || all_commits;
     let docs = raw_docs
         .iter()
-        .filter_map(|d| {
-            Some(EngineDoc {
-                path: PathBuf::from(d["doc_id"].as_str()?),
-                kind: d["kind"].as_str().unwrap_or_default().to_owned(),
-                seq: d["seq"].as_u64().unwrap_or(0),
-                modified: d["modified"].as_bool().unwrap_or(false),
-                open_commits: d["open_commits"].as_u64().unwrap_or(0),
-                file: d["file_len"].as_u64().zip(d["file_ns"].as_i64()),
+        .map(|d| {
+            let path = d
+                .get("doc_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "engine returned ListDocuments row without doc_id".to_owned())?;
+            let kind = d
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "engine returned ListDocuments row without kind".to_owned())?;
+            let modified = d
+                .get("modified")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "engine returned ListDocuments row without modified".to_owned())?;
+            let open_commits = match d.get("open_commits") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "engine returned ListDocuments row with invalid open_commits".to_owned())?,
+            };
+            let file = match (d.get("file_len"), d.get("file_ns")) {
+                (None, None) => None,
+                (Some(l), Some(n)) => Some((
+                    l.as_u64()
+                        .ok_or_else(|| "engine returned ListDocuments row with invalid file_len".to_owned())?,
+                    n.as_i64()
+                        .ok_or_else(|| "engine returned ListDocuments row with invalid file_ns".to_owned())?,
+                )),
+                _ => {
+                    return Err("engine returned ListDocuments row with partial file stamp".into());
+                }
+            };
+            Ok(EngineDoc {
+                path: PathBuf::from(path),
+                kind: kind.to_owned(),
+                seq: d.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                modified,
+                open_commits,
+                file,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(EngineDocs { docs, has_open_commits })
 }
 
@@ -1758,4 +1798,35 @@ fn exact_doc_key_preserves_symlink_alias_and_normalizes_separators() {
         exact_doc_key(Path::new(r"\\?\UNC\server\share\proj\board.kicad_pcb")),
         "//server/share/proj/board.kicad_pcb"
     );
+}
+
+#[test]
+fn parse_engine_docs_requires_core_fields_and_allows_older_optional_fields() {
+    let older = json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": true}]});
+    let parsed = parse_engine_docs(&older).unwrap();
+    assert!(!parsed.has_open_commits);
+    assert_eq!(parsed.docs.len(), 1);
+    assert_eq!(parsed.docs[0].path, PathBuf::from("/p/a.kicad_sch"));
+    assert!(parsed.docs[0].modified);
+    assert_eq!(parsed.docs[0].file, None);
+
+    let full = json!({"documents": [{"doc_id": "/p/b.kicad_sch", "kind": "sch", "seq": 4, "modified": false, "open_commits": 2, "file_len": 123, "file_ns": 456}]});
+    let parsed = parse_engine_docs(&full).unwrap();
+    assert!(parsed.has_open_commits);
+    assert_eq!(parsed.docs[0].open_commits, 2);
+    assert_eq!(parsed.docs[0].file, Some((123, 456)));
+
+    for bad in [
+        json!({"documents": [{"kind": "sch", "modified": true}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "modified": true}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch"}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": "yes"}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "open_commits": 0}, {"doc_id": "/p/b.kicad_sch", "kind": "sch", "modified": false}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "open_commits": null}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_len": 123}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_ns": 456}]}),
+        json!({"documents": [{"doc_id": "/p/a.kicad_sch", "kind": "sch", "modified": false, "file_len": 123, "file_ns": null}]}),
+    ] {
+        assert!(parse_engine_docs(&bad).is_err(), "expected error for {bad}");
+    }
 }
