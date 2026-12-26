@@ -115,7 +115,7 @@ def sheets(folder):
 
 
 def run(cli, source, word, folder):
-    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(ORACLE).parent.parent))
     args = [cli, "sch", "import", "--format", word, "--report-format", "json", "--report-file", str(folder / "report.json"), "-o", str(folder / "out.kicad_sch"), str(source)]
     r = subprocess.run(args, capture_output=True, text=True, errors="replace", env=env, timeout=120)
     clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?: [AP]M)?: ", "", l) for l in s.replace(str(folder), "OUT").splitlines())

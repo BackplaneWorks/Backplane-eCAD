@@ -549,8 +549,9 @@ fn wmf_holds_emf(d: [u8], start: u64) -> bool {
     false
 }
 
-/// The picture of a metafile in at most so many pixels; none for a broken one.
-fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters) -> Option<kicad_plot.Pixels> fails { Broken } {
+/// The picture of a metafile in at most so many pixels; none for a broken one. With `shape`, a width over a height, it is
+/// as large as that lets it be, whatever the metafile says.
+fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters, shape: f64 = 0.0) -> Option<kicad_plot.Pixels> fails { Broken } {
     let placeable = little(d, 0, 4) == 0x9AC6CDD7
     let at: u64 = if placeable { 22 } else { 0 }
     if d.len() >= at + 18 && wmf_holds_emf(d, at + 18) { fail broken("") }
@@ -574,6 +575,12 @@ fn wmf_picture(d: [u8], most_w: i64, most_h: i64, letters: WmfLetters) -> Option
     let scale = std.f64.min(std.f64.min(most_w.to_f64() / own.0, most_h.to_f64() / own.1), 1.0)
     w.w = std.num.max(1i64, nearest(own.0 * scale))
     w.h = std.num.max(1i64, nearest(own.1 * scale))
+    if shape > 0.0 {
+        let (across, up) = (most_w.to_f64(), most_w.to_f64() / shape)
+        if up > most_h.to_f64() { up = most_h.to_f64(); across = up * shape }
+        w.w = std.num.max(1i64, nearest(across))
+        w.h = std.num.max(1i64, nearest(up))
+    }
     w.rgb = Vec.filled((w.w * w.h * 3).to_u64(), 255)
     w.draw = true
     w.play() catch { WmfEnd.Bad => return .None, WmfEnd.Beyond => fail broken("") }

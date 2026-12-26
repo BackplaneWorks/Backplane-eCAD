@@ -151,7 +151,7 @@ struct OraPrim {
     font_idx: u64 = 0
     text: str = ""
     children: Vec<OraPrim> = []
-    has_image: bool = false
+    image: Vec<u8> = []
 }
 
 struct OraSymPin {
@@ -606,8 +606,9 @@ fn Reader.ora_prim_fields(mut r: Reader, t: u64) -> (bool, OraPrim) fails { Brok
         let x1 = r.long(); let y1 = r.long(); let x2 = r.long(); let y2 = r.long()
         r.skip(16)
         let dlen = r.uint(4)
+        let from = r.pos
         r.skip(dlen)
-        return (true, OraPrim { kind: 9, x1, y1, x2, y2, has_image: true })
+        return (true, OraPrim { kind: 9, x1, y1, x2, y2, image: r.d[from..r.pos].to_vec() })
     }
     (false, OraPrim { kind: 0 })
 }
@@ -628,9 +629,10 @@ fn Reader.ora_prim_body(mut r: Reader, t1: u64, limit: u64) -> (bool, OraPrim) f
         r.skip(16)
         let to = start + size
         if to < r.pos { fail broken("") }
-        r.pos = to
+        if to > r.d.len() { fail broken("") }
         has = true
-        prim = OraPrim { kind: 9, x1, y1, x2, y2, has_image: true }
+        prim = OraPrim { kind: 9, x1, y1, x2, y2, image: r.d[r.pos..to].to_vec() }
+        r.pos = to
     } else {
         let (ok, p) = r.ora_prim_fields(t1)?
         has = ok

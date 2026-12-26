@@ -4,14 +4,14 @@
     sch_orcad_designs.py path/to/kicad_cli CLAYR6.DSN
 
 Where sch_orcad_cases.py changes bytes where they lie, this adds what that design does not have: off-page connectors,
-ports, buses, more pages, folders that nothing links to, and blocks with pages below them. SEED, N, ONLY, KEEP and
+ports, buses, more pages, folders that nothing links to, blocks with pages below them, and pictures. SEED, N, ONLY, KEEP and
 SHOW as there. An exit of 254 counts as left to KiCad.
 """
 import concurrent.futures, os, random, re, struct, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
-from orcad_design import MARK, Occurrences, Page, block, block_spots, body_at, cache_data, cache_items, compound, empty_scope, record, rename_pin, stops, streams, word
+from orcad_design import LONG, MARK, Occurrences, Page, block, block_spots, body_at, cache_data, cache_items, compound, empty_scope, record, rename_pin, stops, streams, word
 from sch_orcad_cases import KICAD, compare, run
 
 ROOT = ("Views", "SCHEMATIC1")
@@ -328,12 +328,14 @@ def build(data, seed, only):
     strings = Strings(tree[("Library",)])
     source = tree[ROOT + ("Pages", "PAGE1")]
     page = Page(source)
-    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part", "bus", "busblock", "units"], rng.choice([1, 1, 2]))
+    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part", "bus", "busblock", "units", "picture"], rng.choice([1, 1, 2]))
     if "units" in kinds:
         units(tree, page, strings, rng, done)
         source = page.data()
         if rng.random() < .5:
             kinds.append(rng.choice(["block", "block", "pages", "spare"]))
+    if "picture" in kinds:
+        pictures(tree, page, rng, done)
     if "busblock" in kinds:
         # Buses that go into blocks.
         bus_pins(page, rng, done)
@@ -383,6 +385,91 @@ def build(data, seed, only):
     return compound(tree), done
 
 
+def pictures(tree, page, rng, done):
+    """Bitmaps, files behind bitmaps and OLE objects: on the page, in the title block and in the symbols of parts."""
+    import importlib.util, io
+    # A copy of its own, as designs are made at the same time.
+    of = importlib.util.spec_from_file_location("picture_cases", Path(__file__).with_name("sch_pads_picture_cases.py"))
+    other = importlib.util.module_from_spec(of)
+    of.loader.exec_module(other)
+    other.R = rng
+
+    def payload():
+        """The data of a picture, and what it is."""
+        def dib():
+            """Without color masks: KiCad counts those twice, and the last pixels are what was in memory."""
+            while True:
+                d = other.bitmap()[14:]
+                if struct.unpack_from("<I", d, 16)[0] != 3:
+                    return d
+
+        how = rng.choice(["dib", "dib", "own", "own", "wmf", "wmf", "wmf", "contents", "native", "packed", "shown", "none", "odd"])
+        if how == "dib":
+            return dib(), how
+        if how == "odd":
+            return rng.choice([b"\x89PNG1234", b"BM12", b"\xd7\xcd\xc6\x9a99", b"\xd0\xcf\x11\xe0" + bytes(9), bytes(40) + b"EMF ", b"\1\2\xab"]), how
+        try:
+            from PIL import Image
+            w, h = rng.randint(1, 60), rng.randint(1, 50)
+            image = Image.frombytes(rng.choice(["RGB", "L"]), (w, h), rng.randbytes(w * h * 3)) if rng.random() < .7 else Image.frombytes("RGBA", (w, h), rng.randbytes(w * h * 4))
+            made = io.BytesIO()
+            kind = "PNG" if image.mode == "RGBA" or rng.random() < .6 else "JPEG"
+            image.save(made, kind, **({"dpi": (rng.choice([72, 96, 300]),) * 2} if rng.random() < .5 else {}))
+            made = made.getvalue()
+        except ImportError:
+            made, kind = other.bitmap(), "BMP"
+        if how == "own":
+            w, h = rng.randint(1, 9), rng.randint(1, 9)
+            size = str(len(made)).encode()
+            return struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, 0, 0, 0, 0, 0) + rng.randbytes((w * 24 + 31) // 32 * 4 * h) + b"~~CI_IMAGE~~\0" + bytes([len(size)]) + size + made, how + kind
+        native = lambda d: struct.pack("<I", len(d)) + d
+        inside = {
+            "wmf": lambda: {("\2OlePres000",): bytes(4) + struct.pack("<I", 3) + bytes(32) + other.metafile()} if rng.random() < .6 else {("CONTENTS",): other.metafile()},
+            "contents": lambda: {("CONTENTS",): rng.choice([made, other.bitmap(), dib()])},
+            "shown": lambda: {("\2OlePres000",): bytes(4) + struct.pack("<I", 8) + bytes(32) + dib()},
+            "native": lambda: {("\1Ole10Native",): native(rng.choice([made, other.bitmap(), dib()]))},
+            "packed": lambda: {("\1Ole10Native",): native(b"\2\0name\0C:\\path\0" + bytes(4) + struct.pack("<I", 5) + b"temp\0" + native(made))},
+            "none": lambda: {("Other",): b"nothing here"},
+        }[how]()
+        file = compound(inside)
+        return struct.pack("<I", len(file) + 22) + bytes(18) + struct.pack("<I", len(file)) + file, how
+
+    def drawn(x, y, most=90):
+        data, how = payload()
+        w, h = rng.randint(1, most), rng.randint(1, most)
+        old = rng.random() < .4
+        body = struct.pack("<4i", *((x, y, x + w, y + h) if rng.random() < .8 else (x + w, y + h, x, y))) + bytes(16) + (struct.pack("<I", len(data)) if old else b"") + data
+        done.append(f"picture {how} {w}x{h}")
+        return bytes([47, 47] if old else [90, 90]) + struct.pack("<2I", len(body) + 8, 0) + body + MARK + bytes(4)
+
+    for _ in range(rng.randint(1, 2)):
+        x, y = rng.randint(50, 1500), rng.randint(50, 1000)
+        shape = record(2, word(b"") + word(b"") + struct.pack("<IH", 48, 1) + drawn(x, y, 300) + bytes(8))
+        kind = rng.choice([62, 89, 89])
+        page.graphics.append(record(kind, bytes(8) + word(b"") + struct.pack("<I6h", rng.randrange(1 << 20), y, x, y, x, x, y) + bytes([rng.choice([48, 8, 47]), 0, 0, 0]) + bytes(2) + b"\2" + shape))
+        done.append(f"on page {kind}")
+    if rng.random() < .8:
+        lists = cache_items(tree[("Cache",)])
+        for name in rng.sample([b"TitleBlock0", b"VCC", b"RESISTOR.Normal", b"LED.Normal", b"CON_2PIN.Normal", b"ZENER.Normal"], 2):
+            for group in lists:
+                for n, rows in group:
+                    if n != name:
+                        continue
+                    for i, (source, stamp, r) in enumerate(rows):
+                        # The first thing the symbol draws, after its two names and its color.
+                        a = body_at(r, 0)[0]
+                        at = a + 6 + sum(struct.unpack_from("<H", r, q)[0] for q in (a, a + 3 + struct.unpack_from("<H", r, a)[0])) + 4
+                        new = drawn(rng.randint(-20, 40), rng.randint(-20, 40))
+                        b = bytearray(r[:at] + struct.pack("<H", struct.unpack_from("<H", r, at)[0] + 1) + new + r[at + 2:])
+                        for q in range(0, 9 * LONG.get(r[0], 2) - 9, 9):
+                            size = struct.unpack_from("<I", r, q + 1)[0]
+                            if q + 9 + size > at:
+                                struct.pack_into("<I", b, q + 1, size + len(new))
+                        rows[i] = (source, stamp, bytes(b))
+                        done.append(f"in {name.decode()}")
+        tree[("Cache",)] = cache_data(lists)
+
+
 def folder(b, order, name=b"SCHEMATIC1"):
     """The stream that says which pages a folder has, the last one first."""
     a = body_at(b, 0)[0]
@@ -412,6 +499,8 @@ def one(cli, data, seed, only, keep):
         if ours[0] == 2 and not ours[3]:
             return seed, "left", done, "\n".join(ours[2])
         theirs = run(KICAD, source, at / "kicad")
+        if theirs[0] < 0 <= ours[0]:
+            return seed, "KiCad crashed", done, ""
         how, done, bad = compare(theirs, ours, done)
         said = [" ".join(r[2]).split("'")[0] for r in (theirs, ours)]
         if how == "differ" and theirs[0] == ours[0] == 3 and said[0] == said[1] and "'" in " ".join(ours[2]):
@@ -427,7 +516,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for seed, how, done, bad in pool.map(lambda s: one(cli, data, s, os.environ.get("ONLY"), os.environ.get("KEEP")), range(first, first + n)):
             counts[how] += 1
-            if not how.startswith("same"):
+            if how in ("differ", "left"):
                 print(how, seed, done, "\n   " + bad[:int(os.environ.get("SHOW", "700"))].replace("\n", "\n   ") if bad else "")
     print(", ".join(f"{v} {k}" for k, v in sorted(counts.items())), f"of {n}")
     return 1 if counts["differ"] else 0

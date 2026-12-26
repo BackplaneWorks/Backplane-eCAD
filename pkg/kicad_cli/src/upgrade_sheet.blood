@@ -63,7 +63,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "field" => "name value",
         "sheet_instances" => "path",
         "title_block" => "title date rev company comment",
-        "image" => "at scale uuid data",
+        "image" => "at rotate scale opacity uuid locked data",
         "group" => "uuid locked members",
         "table" => "column_count border separators column_widths row_heights uuid cells",
         "border" => "external header stroke",
@@ -822,7 +822,10 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     if whole.find("uuid") is .None { rows.push(made_id("${seed}sheet")) }
     for i in 0..rows.len() {
         let head = rows[i].head()
-        if head == "image" { rows[i] = picture(rows[i], version, false, !rename) }
+        if head == "image" {
+            if !rename && (rows[i].find("rotate").is_some() || rows[i].find("opacity").is_some() || rows[i].find("locked").is_some()) { fail NoUpgrade { what: "a picture that is turned, faint or locked" } }
+            rows[i] = placed_picture(picture(rows[i], version, false, !rename))
+        }
         if whole_number(sheet_place(rows[i])[0..2]) < 10 || head == "rule_area" || head == "sheet_instances" || head == "embedded_files" || rows[i].find("uuid") is .Some(_) { continue }
         let last: [str] = match head { "table" => ["cells"], "image" => ["data"], "global_label" | "label" | "hierarchical_label" | "netclass_flag" | "symbol" | "sheet" => ["property", "pin", "instances", "custom_property"], _ => ["custom_property"] }
         let old = rows[i].items().clone()

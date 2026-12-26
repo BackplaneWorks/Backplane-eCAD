@@ -235,6 +235,7 @@ fn OraState.apply_title_block(st: OraState, mut pens: OraPens, page: OraPage, mu
                 ora_emit_page_prim(mut pens, st.lib, p, 40, ox, oy, mut sh, false, 35.0 / 32.0, 6.0 / 5.0, true)?
             }
         }
+        if has_sdef { pens.part_pictures(sdef, ox, oy, tb.rotation & 3 | (if tb.mirror { 4 } else { 0 }), mut sh)? } else if tb.has_nested { pens.part_pictures(tb.nested, ox, oy, tb.rotation & 3 | (if tb.mirror { 4 } else { 0 }), mut sh)? }
         // Display properties on title block
         for dp in tb.display_props {
             if !ora_display_visible(dp) { continue }
@@ -361,14 +362,23 @@ fn ora_norm_newlines(s: str) -> str {
 /// KiCad writes a colour with hatching, here none.
 fn ora_page_fill(prim: OraPrim) -> str { "${ora_fill_str(prim.fill_style, prim.hatch_style)}${if prim.fill_style == 2 { ") (color 0 0 0 0" } else { "" }}" }
 
-fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false, vertical: bool = false) fails { Broken } {
+fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false, vertical: bool = false, framed: bool = false) fails { Broken } {
     let c = if color <= 0 || color >= 47 { 40i64 } else { color }
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, c, is_page_width)
-    // Pictures are left to KiCad.
-    if prim.kind == 9 { fail broken("") }
+    if prim.kind == 9 {
+        // Those of title blocks come later.
+        if !is_page_gfx { return }
+        let p = prim.clone()
+        let by: i64 = if framed { 10 } else { 0 }
+        p.x1 += ox + by; p.y1 += oy + by; p.x2 += ox; p.y2 += oy
+        pens.picture(p, 0, mut sh)?
+        // KiCad moves the first corner only.
+        if framed { ora_emit_page_prim(mut pens, lib, OraPrim { kind: 1, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }, c, 0, 0, mut sh, is_page_width)? }
+        return
+    }
     if prim.kind == 0 {
         for ch in prim.children {
-            ora_emit_page_prim(mut pens, lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical)?
+            ora_emit_page_prim(mut pens, lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical, framed)?
         }
         return
     }
@@ -689,6 +699,7 @@ fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst:
         }
     }
     sh.ora_add(s)?
+    pens.part_pictures(sdef, inst.x, inst.y, ori, mut sh)?
     for q in inst.pins { if q.is_no_connect() && q.word_a == 0 && q.word_b == 0 { sh.ora_add("(no_connect (at ${ora_xy(q.x, q.y)}))")? } }
 }
 
@@ -789,9 +800,11 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
     for gfx in page.graphics {
         if !gfx.has_nested { continue }
         for p in gfx.nested.primitives {
-            ora_emit_page_prim(mut pens, st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true, gfx.rotation == 1)?
+            ora_emit_page_prim(mut pens, st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true, gfx.rotation == 1, gfx.type_id == 89)?
         }
     }
+
+    st.hear(mut pens)
 
     // Placed instances
     let room = if s.known { "room ${s.room}" } else { "sheet $at" }
@@ -799,6 +812,7 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at:
         let implied: Set<u64> = Set.new()
         for q in wiring.implied { if q.0 == i { implied.insert(q.1) } }
         st.place_instance(mut pens, page.name, page.instances[i], scope, implied, at, room, mut sh)?
+        st.hear(mut pens)
     }
 
     // Power symbols (globals)
@@ -1052,6 +1066,10 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
     let pens = OraPens.new(lib, places)
+    let drawings: Vec<Vec<u8>> = []
+    for k in syms.keys() { if syms.lookup(k) is .Some(def) { for p in def.primitives { p.metafiles(mut drawings) } } }
+    for q in parsed_pages { for g in q.graphics { for p in g.nested.primitives { p.metafiles(mut drawings) } }; for t in q.title_blocks { for p in t.nested.primitives { p.metafiles(mut drawings) } } }
+    for d in drawings { pens.letters.fetch(d, places) }
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
 
     let every = tree.every_page()

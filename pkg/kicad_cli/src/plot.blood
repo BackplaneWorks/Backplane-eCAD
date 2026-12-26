@@ -820,6 +820,8 @@ fn kicad_shares() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let named = std.sys.Env.var("KICAD_SHARE") ?? ""
     if !named.is_empty() { out.push(named) }
+    if std.sys.Env.var("KICAD_STOCK_DATA_HOME") is .Some(stock) { out.push(stock) }
+    if std.sys.Env.var("KICAD_RUNTIME") is .Some(root) { out.push("$root/share/kicad"); out.push("$root/SharedSupport") }
     let program = (std.sys.Env.var("BLOOD_KICAD_BRIDGE") ?? "").replace("\\", "/")
     let bin = std.path.parent(program) ?? ""
     if !bin.is_empty() { out.push("$bin/../share/kicad"); out.push("$bin/../SharedSupport") }

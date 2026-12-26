@@ -37,7 +37,8 @@ fn ora_id(source: str, what: str) -> str { ora_named_id("orcad-import:$source:$w
 fn ora_screen_id(source: str, page: u64) -> str { ora_id(source, "screen:$page") }
 
 /// The fonts of this computer, and the number of each one asked for.
-struct OraPens { font: kicad_plot.Font, faces: Map<str, u64> }
+/// `letters` are for metafiles, and `notes` say what could not be drawn.
+struct OraPens { font: kicad_plot.Font, faces: Map<str, u64>, letters: WmfLetters = wmf_no_letters(), notes: Vec<str> = [] }
 
 fn ora_face_key(face: str, bold: bool, italic: bool) -> str { "${if bold { "b" } else { "-" }}${if italic { "i" } else { "-" }}$face" }
 
@@ -337,7 +338,7 @@ fn SchDesign.ora_name_items(mut d: SchDesign, source: str, joined: Map<str, kica
             if t.is("symbol") {} else if t.find("uuid").is_some() { continue }
             let kind = match t.head() {
                 "polyline" | "bezier" | "arc" | "circle" | "rectangle" => ORA_SHAPE,
-                "text" => ORA_TEXT, "junction" => ORA_JOINT, "no_connect" => ORA_OPEN, "bus_entry" => ORA_ENTRY, "wire" | "bus" => ORA_LINE,
+                "text" => ORA_TEXT, "junction" => ORA_JOINT, "no_connect" => ORA_OPEN, "bus_entry" => ORA_ENTRY, "image" => ORA_LINE + 1, "wire" | "bus" => ORA_LINE,
                 "global_label" => ORA_LABEL + 1, "hierarchical_label" => ORA_LABEL + 2, "symbol" => ORA_SYMBOL, _ => 0,
             }
             if kind == 0 { continue }

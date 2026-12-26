@@ -227,7 +227,7 @@ def in_order(text):
 
 def run(cli, source, out):
     out.mkdir()
-    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1")
+    env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(KICAD).parent.parent))
     r = subprocess.run([cli, "sch", "import", "--report-format", "json", "--report-file", str(out / "report.json"), "-o", str(out / "out.kicad_sch"), str(source)],
                        capture_output=True, text=True, errors="replace", env=env, timeout=120)
     clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?: [AP]M)?: ", "", l) for l in s.replace(str(out), "OUT").splitlines())
