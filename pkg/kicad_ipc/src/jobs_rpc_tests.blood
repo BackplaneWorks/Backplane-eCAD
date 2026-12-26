@@ -30,7 +30,8 @@ test "IPC jobs isolate same-named boards and schematic roots by project" {
                         if op.starts_with("kiapi.board.") != (kind == DOC_PCB) { continue }
                         let c = Call { kind: op.clone(), client: "c", actor: "a", arrived: 0, now: 1 }
                         let .Some(reply) = dispatch_jobs_tasks(mut s, c, settings.view_of()) else { assert false; return }
-                        assert reply.code == unhandled(op).code
+                        // KiCad says of this one that the board is not open.
+                        assert reply.code == (if op == "kiapi.board.tasks.StartDrcTask" { BAD } else { unhandled(op).code })
                     }
                 }
             }
