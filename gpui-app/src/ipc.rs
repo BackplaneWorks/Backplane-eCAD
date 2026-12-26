@@ -595,9 +595,8 @@ pub struct IpcBridge {
     ready_ms: f64,
     /// What the hosts of this socket are told.
     events: Arc<Queue>,
-    /// Closing them, as dropping the bridge does, ends the listeners' wait.
     #[cfg(unix)]
-    _listening: Vec<std::os::unix::net::UnixStream>,
+    _listening: Vec<Listening>,
 }
 
 impl IpcBridge {
@@ -794,11 +793,6 @@ impl Drop for IpcBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.events.shut();
-        #[cfg(unix)]
-        if let Some(ref path) = self.socket_path {
-            let _ = std::fs::remove_file(path);
-            let _ = std::fs::remove_file(events_path(path));
-        }
     }
 }
 
@@ -831,7 +825,7 @@ fn events_listener(
     path: &Path,
     stop: &Arc<AtomicBool>,
     events: &Arc<Queue>,
-) -> Result<std::os::unix::net::UnixStream, String> {
+) -> Result<Listening, String> {
     let (stop_bg, events) = (Arc::clone(stop), Arc::clone(events));
     listen(&events_path(path), stop, move |stream| {
         let (stop, events) = (Arc::clone(&stop_bg), Arc::clone(&events));
@@ -859,25 +853,61 @@ fn events_listener(path: &Path, stop: &Arc<AtomicBool>, events: &Arc<Queue>) -> 
     })
 }
 
+/// A socket that takes clients. Dropping it ends the wait for the next one and removes its file.
+#[cfg(unix)]
+struct Listening {
+    _open: std::os::unix::net::UnixStream,
+    _file: SocketFile,
+}
+
+/// The file of a bound socket, and which one it is: another program may have put its own there since.
+#[cfg(unix)]
+struct SocketFile {
+    path: PathBuf,
+    id: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+impl SocketFile {
+    fn id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let file = std::fs::symlink_metadata(path).ok()?;
+        file.file_type().is_socket().then(|| (file.dev(), file.ino()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if self.id.is_some() && Self::id(&self.path) == self.id {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Take clients on the socket at `path`, each handed to `serve`, until that gives false or `stop` is
-/// set. Closing the stream given back ends the wait for the next one.
+/// set. A socket that nobody listens on, left by an earlier run, is replaced; any other file is not.
 #[cfg(unix)]
 fn listen(
     path: &Path,
     stop: &Arc<AtomicBool>,
     serve: impl Fn(std::os::unix::net::UnixStream) -> bool + Send + 'static,
-) -> Result<std::os::unix::net::UnixStream, String> {
+) -> Result<Listening, String> {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create ipc socket dir {}: {e}", parent.display()))?;
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    if SocketFile::id(path).is_some() {
+        match UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => drop(std::fs::remove_file(path)),
+            _ => return Err(format!("another program listens on {}", path.display())),
+        }
     }
     let listener =
         UnixListener::bind(path).map_err(|e| format!("bind ipc socket {}: {e}", path.display()))?;
+    let file = SocketFile { path: path.to_owned(), id: SocketFile::id(path) };
     {
         // Whoever can connect can edit and save the open documents.
         use std::os::unix::fs::PermissionsExt;
@@ -910,7 +940,7 @@ fn listen(
             }
         })
         .map_err(|e| format!("spawn ipc thread: {e}"))?;
-    Ok(open)
+    Ok(Listening { _open: open, _file: file })
 }
 
 /// Take clients on the pipe for `path`, each handed to `serve`, until that gives false or `stop` is set.
@@ -1376,6 +1406,60 @@ mod tests {
         assert_eq!(bridge.tx_count(), 1);
         assert!(!bridge.has_clients());
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bridge_removes_only_the_sockets_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let events = events_path(&path);
+        let start = || IpcBridge::start(Some(path.clone()));
+        drop(start().unwrap());
+        assert!(!path.exists() && !events.exists());
+        // Left by a run that was killed.
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&events).unwrap());
+        let bridge = start().unwrap();
+        // A later run took the name over.
+        std::fs::remove_file(&path).unwrap();
+        let later = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(bridge);
+        assert!(path.exists() && !events.exists());
+        drop(later);
+        // Somebody's file: the editor starts without events.
+        std::fs::write(&events, "mine").unwrap();
+        let bridge = start().unwrap();
+        assert!(path.exists());
+        drop(bridge);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&events).unwrap(), b"mine");
+        // Without the first socket there is no second one.
+        std::fs::remove_file(&events).unwrap();
+        std::fs::write(&path, "mine").unwrap();
+        assert!(start().is_err());
+        assert!(!events.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_bridge_leaves_the_first_one_its_sockets() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let first = IpcBridge::start(Some(path.clone())).unwrap();
+        assert!(IpcBridge::start(Some(path.clone())).is_err());
+        for path in [path.clone(), events_path(&path)] {
+            let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"\0SP\0\0\x30\0\0").unwrap();
+            let mut hello = [0; 8];
+            client.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, b"\0SP\0\0\x31\0\0");
+        }
+        drop(first);
+        assert!(!path.exists() && !events_path(&path).exists());
     }
 
     #[cfg(unix)]
