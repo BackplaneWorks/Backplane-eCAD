@@ -336,7 +336,7 @@ fn run_cadstar(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>) -> u8 nee
     let kind = "CADSTAR PCB Archive"
     let start = "Importing '${a.file}' using $kind format...\n"
     let told: Vec<str> = []
-    let b = kicad_import.read_cadstar(data, map, mut told) catch { kicad_import.Broken { what } => {
+    let b = kicad_import.read_cadstar(data, map, mut told, a.file) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
         for t in told { say("$t\n") }

@@ -62,8 +62,8 @@ def appearance(material):
 
 
 def board_label(name):
-    # OCCT emits an unnamed assembly label, Blood emits a named mesh.
-    return name == "PCB" or name.startswith("=>[")
+    # OCCT emits an unnamed assembly label, Blood emits a named mesh (`PCB` or `<stem>_PCB`).
+    return name == "PCB" or name.endswith("_PCB") or name.startswith("=>[")
 
 
 def parts(path, surfaces=False, materials=False, combined=False):
