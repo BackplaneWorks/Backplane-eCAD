@@ -200,7 +200,8 @@ fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
         let turn = turned(w.angle + (if f is .Some(o) { o.angle } else { 0.0 }))
         s.put("(barcode (at ${mm2(w.at)} ${angle_text(turn)})(layer ${quoted(layer_text(w.layer))})(size ${mm(w.wide)} ${mm(w.high)})(text ${quoted(w.text)})(text_height 1.27)(type ${c.kind})(hide no)(knockout ${yes_no(w.knock)})")
         if c.margin.x != 0 || c.margin.y != 0 { s.put("(margins ${mm(c.margin.x)} ${mm(c.margin.y)})") }
-        s.put_id(id, w.stamp)
+        // Where it stands in the file tells it from another with the same words.
+        s.put_id(if id.is_empty() { id_of("barcode ${s.out.len()} ${w.text} ${mm2(w.at)}") } else { id }, w.stamp)
         s.put(")")
         return
     }

@@ -176,6 +176,10 @@ def one(job):
         p = subprocess.run([sys.executable, HERE / "import_diff.py", top / "ours/a.kicad_pcb", top / "kicad/a.kicad_pcb", "--show", "3"], capture_output=True, text=True)
         if p.returncode:
             why.append(p.stdout[:900])
+        ids = [m.group(1) for f in [top / "ours/a.kicad_pcb"] for part in f.read_text().split("(barcode")[1:]
+               if (m := re.search(r'\(knockout \w+\)\s*(?:\(margins [^)]*\)\s*)?\(uuid "([^"]+)"\)', part[:900]))]
+        if len(set(ids)) != (top / "kicad/a.kicad_pcb").read_text().count("(barcode"):
+            why.append(f"barcodes with an id of their own: {len(set(ids))}")
     if why and KEEP:
         shutil.copytree(top, Path(KEEP) / re.sub(r"\W", "_", name), dirs_exist_ok=True)
     shutil.rmtree(top)
