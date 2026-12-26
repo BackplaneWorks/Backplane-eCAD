@@ -132,16 +132,28 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
     let text = upgrade_symbols(src)?
-    std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
     if out_is_dir {
         let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+        let input_resolved = (try std.sys.Fs.resolve(input)).ok() ?? kicad_cli.paths.normalize(input)
+        let seen: Vec<str> = []
+        let planned: Vec<(str, str)> = []
         for e in entries {
-            let one = eeschema.symbol_format.write([e.clone()])
             let dest = kicad_cli.paths.join(output, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym")
+            let dest_norm = (try std.sys.Fs.resolve(dest)).ok() ?? kicad_cli.paths.normalize(dest)
+            if dest_norm == input_resolved || (std.sys.Fs.exists(dest) ?? false) || seen.contains(dest_norm) {
+                std.sys.Stdio.eprintln("Output path must not conflict with existing path")
+                return 4
+            }
+            seen.push(dest_norm)
+            planned.push((dest, eeschema.symbol_format.write([e.clone()])))
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
+        for (dest, one) in planned {
             kicad_cli.paths.save_bytes(dest, std.bytes.of_str(one)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
         }
         return 0
     }
+    std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
     if output.is_empty() { output = input }
     kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
     0
@@ -264,4 +276,40 @@ test "a footprint copied from a board loses its net numbers" {
 test "a hidden text of a footprint becomes a field" {
     let text = upgrade_footprint("(footprint \"old\" (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\") (layer \"F.Cu\") (fp_text user \"30\" (at 1 2 0) (layer \"F.SilkS\") (hide yes) (uuid \"00000000-0000-0000-0000-000000000001\") (effects (font (size 1 1) (thickness 0.15)))))", "new") catch { _ => { assert false; "" } }
     assert text.contains("(property \"Field4\" \"30\"") && !text.contains("fp_text")
+}
+
+test "sym upgrade to a folder refuses source alias, existing targets, and duplicate normalized names without partial writes" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture(), std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/d")?
+        let src_alias = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Foo\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"Bar\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d/Foo.kicad_sym", src_alias)?
+        let rc_alias = run_symbols(["--force", "-o", "/d", "/d/Foo.kicad_sym"]) catch { _ => 99 }
+        assert rc_alias == 4
+        assert std.sys.Fs.read_text("/d/Foo.kicad_sym")? == src_alias
+        assert !(std.sys.Fs.exists("/d/Bar.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d2")?
+        let src_exist = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Alpha\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"Beta\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d2/lib.kicad_sym", src_exist)?
+        std.sys.write_text("/d2/Beta.kicad_sym", "keep-me")?
+        let rc_exist = run_symbols(["--force", "-o", "/d2", "/d2/lib.kicad_sym"]) catch { _ => 99 }
+        assert rc_exist == 4
+        assert std.sys.Fs.read_text("/d2/Beta.kicad_sym")? == "keep-me"
+        assert !(std.sys.Fs.exists("/d2/Alpha.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d3")?
+        let src_dup = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"A?B\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))) (symbol \"A_B\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d3/dup.kicad_sym", src_dup)?
+        let rc_dup = run_symbols(["--force", "-o", "/d3", "/d3/dup.kicad_sym"]) catch { _ => 99 }
+        assert rc_dup == 4
+        assert !(std.sys.Fs.exists("/d3/A_B.kicad_sym") ?? true)
+
+        std.sys.Fs.make_dir_all("/d4")?
+        let src_ok = "(kicad_symbol_lib (version 20211014) (generator x) (symbol \"Only\" (property \"Reference\" \"U\" (at 0 0 0) (effects (font (size 1.27 1.27))))))"
+        std.sys.write_text("/d4/one.kicad_sym", src_ok)?
+        let rc_ok = run_symbols(["-o", "/d4", "/d4/one.kicad_sym"]) catch { _ => 99 }
+        assert rc_ok == 0
+        assert std.sys.Fs.read_text("/d4/one.kicad_sym")? == src_ok
+        assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
+    }
 }
