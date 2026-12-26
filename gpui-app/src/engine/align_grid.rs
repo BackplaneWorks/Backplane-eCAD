@@ -55,6 +55,62 @@ fn project_onto_segment(p: XY, [a, b]: [XY; 2]) -> XY {
     [a[0] + v[0] * t, a[1] + v[1] * t]
 }
 
+fn point_on_seg(p: XY, seg: [XY; 2]) -> bool {
+    let k = nm_key(p);
+    nm_key(seg[0]) == k || nm_key(seg[1]) == k || on_segment(p, seg, 1.3e-4)
+}
+
+fn wire_interior_target(p: XY, moved_wires: &[([XY; 2], [XY; 2])]) -> R<Option<XY>> {
+    let k = nm_key(p);
+    let mut found: Option<XY> = None;
+    for &(old_seg, new_seg) in moved_wires {
+        let to = if nm_key(old_seg[0]) == k {
+            new_seg[0]
+        } else if nm_key(old_seg[1]) == k {
+            new_seg[1]
+        } else if on_segment(p, old_seg, 1.3e-4) {
+            let da = [new_seg[0][0] - old_seg[0][0], new_seg[0][1] - old_seg[0][1]];
+            let db = [new_seg[1][0] - old_seg[1][0], new_seg[1][1] - old_seg[1][1]];
+            if !moved_by(da, db) {
+                [p[0] + da[0], p[1] + da[1]]
+            } else {
+                project_onto_segment(p, new_seg)
+            }
+        } else {
+            continue;
+        };
+        if let Some(prev) = found {
+            if moved_by(prev, to) {
+                return Err("Align Items to Grid: conflicting moves at a shared connection".into());
+            }
+        } else {
+            found = Some(to);
+        }
+    }
+    Ok(found)
+}
+
+fn point_or_wire_target(
+    p: XY,
+    point_targets: &HashMap<(i64, i64), XY>,
+    moved_wires: &[([XY; 2], [XY; 2])],
+) -> R<Option<XY>> {
+    let pt = point_targets.get(&nm_key(p)).copied();
+    let wt = wire_interior_target(p, moved_wires)?;
+    match (pt, wt) {
+        (Some(a), Some(b)) => {
+            if moved_by(a, b) {
+                Err("Align Items to Grid: conflicting moves at a shared connection".into())
+            } else {
+                Ok(Some(a))
+            }
+        }
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn record_target(targets: &mut HashMap<(i64, i64), XY>, from: XY, to: XY) -> R<()> {
     let key = nm_key(from);
     if let Some(&prev) = targets.get(&key) {
@@ -153,6 +209,22 @@ pub(crate) fn plan_schematic_align(
     let mut seen_selected: HashSet<u64> = HashSet::new();
     let mut point_targets: HashMap<(i64, i64), XY> = HashMap::new();
     let mut moved_wires: Vec<([XY; 2], [XY; 2])> = Vec::new();
+    let mut final_wires: HashMap<u64, [XY; 2]> = all_items
+        .iter()
+        .filter(|(_, n)| matches!(n.key(), "wire" | "bus"))
+        .filter_map(|(id, n)| {
+            let v = pts_of(n);
+            (v.len() == 2).then(|| (*id, [v[0], v[1]]))
+        })
+        .collect();
+    let mut final_bus_entries: HashMap<u64, [XY; 2]> = all_items
+        .iter()
+        .filter(|(_, n)| n.key() == "bus_entry")
+        .filter_map(|(id, n)| {
+            let (at, sz) = (n.xy("at")?, n.xy("size")?);
+            Some((*id, [at, [at[0] + sz[0], at[1] + sz[1]]]))
+        })
+        .collect();
     let mut put: Vec<Sexpr> = Vec::new();
 
     for &id in selected {
@@ -188,7 +260,9 @@ pub(crate) fn plan_schematic_align(
                 }
                 if changed {
                     if is_electrical && old_pts.len() == 2 {
-                        moved_wires.push(([old_pts[0], old_pts[1]], [new_pts[0], new_pts[1]]));
+                        let new_seg = [new_pts[0], new_pts[1]];
+                        moved_wires.push(([old_pts[0], old_pts[1]], new_seg));
+                        final_wires.insert(id, new_seg);
                     }
                     n.set(points(&new_pts)?);
                     put.push(n);
@@ -283,6 +357,7 @@ pub(crate) fn plan_schematic_align(
                 let end = [at[0] + sz[0], at[1] + sz[1]];
                 record_target(&mut point_targets, end, [end[0] + delta[0], end[1] + delta[1]])?;
                 if moved_by(at, to) {
+                    final_bus_entries.insert(id, [to, [end[0] + delta[0], end[1] + delta[1]]]);
                     shift(&mut n, delta);
                     put.push(n);
                 }
@@ -313,131 +388,177 @@ pub(crate) fn plan_schematic_align(
         .map(|(&k, &v)| (k, v))
         .collect();
 
-    // Check if an unselected bus_entry's other end touches any item that won't follow it.
-    let has_other_connection_at = |skip_id: u64, p: XY| -> bool {
-        let k = nm_key(p);
-        all_items.iter().any(|(id, n)| {
-            if *id == skip_id {
-                return false;
-            }
-            match n.key() {
-                "wire" | "bus" => {
-                    let pts = pts_of(n);
-                    pts.len() == 2
-                        && (nm_key(pts[0]) == k
-                            || nm_key(pts[1]) == k
-                            || on_segment(p, [pts[0], pts[1]], 1.3e-4))
-                }
-                "bus_entry" => {
-                    let (Some(at), Some(sz)) = (n.xy("at"), n.xy("size")) else { return false };
-                    let end = [at[0] + sz[0], at[1] + sz[1]];
-                    nm_key(at) == k || nm_key(end) == k
-                }
-                "symbol" => pins_by_symbol
-                    .get(id)
-                    .is_some_and(|pins| pins.iter().any(|&pin| nm_key(pin) == k)),
-                "sheet" => n
-                    .all("pin")
-                    .filter_map(|pin| pin.xy("at"))
-                    .any(|pin_at| nm_key(pin_at) == k),
-                "label" | "global_label" | "hierarchical_label" => {
-                    n.get("locked").is_some_and(|l| l.arg(0) != "no")
-                        && n.xy("at").is_some_and(|at| nm_key(at) == k)
-                }
-                _ => false,
-            }
-        })
-    };
-
-    // Stage 1: Follow unselected connected wires, buses, and bus_entries first so every
-    // moved wire segment is recorded in `moved_wires` before resolving interior labels.
+    // Stage 1a: Follow unselected connected wires and buses first so every moved wire/bus
+    // segment is in `moved_wires` and `final_wires` before resolving bus entries and labels.
     if !moved_points.is_empty() {
         for (other_id, orig) in all_items {
-            if selected_set.contains(other_id) {
+            if selected_set.contains(other_id) || !matches!(orig.key(), "wire" | "bus") {
                 continue;
             }
-            match orig.key() {
-                "wire" | "bus" => {
-                    let old_pts = pts_of(orig);
-                    if old_pts.len() != 2 {
-                        continue;
-                    }
-                    let mut new_pts = old_pts.clone();
-                    let mut changed = false;
-                    for (slot, &pt) in new_pts.iter_mut().zip(&old_pts) {
-                        if let Some(&to) = moved_points.get(&nm_key(pt))
-                            && moved_by(pt, to)
-                        {
-                            *slot = to;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        if !moved_by(new_pts[0], new_pts[1]) {
-                            return Err(
-                                "Align Items to Grid: move would collapse a connected wire".into()
-                            );
-                        }
-                        moved_wires.push(([old_pts[0], old_pts[1]], [new_pts[0], new_pts[1]]));
-                        let mut n = orig.clone();
-                        n.set(points(&new_pts)?);
-                        put.push(n);
-                    }
+            let old_pts = pts_of(orig);
+            if old_pts.len() != 2 {
+                continue;
+            }
+            let mut new_pts = old_pts.clone();
+            let mut changed = false;
+            for (slot, &pt) in new_pts.iter_mut().zip(&old_pts) {
+                if let Some(&to) = moved_points.get(&nm_key(pt))
+                    && moved_by(pt, to)
+                {
+                    *slot = to;
+                    changed = true;
                 }
-                "bus_entry" => {
-                    let (Some(at), Some(sz)) = (orig.xy("at"), orig.xy("size")) else { continue };
-                    let end = [at[0] + sz[0], at[1] + sz[1]];
-                    let ta = point_targets.get(&nm_key(at)).copied();
-                    let tb = point_targets.get(&nm_key(end)).copied();
-                    let delta = match (ta, tb) {
-                        (Some(a_to), Some(b_to)) => {
-                            let da = [a_to[0] - at[0], a_to[1] - at[1]];
-                            let db = [b_to[0] - end[0], b_to[1] - end[1]];
-                            if moved_by(da, db) {
+            }
+            if changed {
+                if !moved_by(new_pts[0], new_pts[1]) {
+                    return Err("Align Items to Grid: move would collapse a connected wire".into());
+                }
+                let new_seg = [new_pts[0], new_pts[1]];
+                moved_wires.push(([old_pts[0], old_pts[1]], new_seg));
+                final_wires.insert(*other_id, new_seg);
+                let mut n = orig.clone();
+                n.set(points(&new_pts)?);
+                put.push(n);
+            }
+        }
+    }
+
+    // Stage 1b: Follow unselected bus entries from either endpoint targets or moved wire/bus
+    // interiors (e.g. a bus entry midway along a translating bus).
+    if !moved_points.is_empty() || !moved_wires.is_empty() {
+        for (other_id, orig) in all_items {
+            if selected_set.contains(other_id) || orig.key() != "bus_entry" {
+                continue;
+            }
+            let (Some(at), Some(sz)) = (orig.xy("at"), orig.xy("size")) else { continue };
+            let end = [at[0] + sz[0], at[1] + sz[1]];
+            let ta = point_or_wire_target(at, &point_targets, &moved_wires)?;
+            let tb = point_or_wire_target(end, &point_targets, &moved_wires)?;
+            let delta = match (ta, tb) {
+                (Some(a_to), Some(b_to)) => {
+                    let da = [a_to[0] - at[0], a_to[1] - at[1]];
+                    let db = [b_to[0] - end[0], b_to[1] - end[1]];
+                    if moved_by(da, db) {
+                        return Err(
+                            "Align Items to Grid: conflicting moves at bus entry ends".into(),
+                        );
+                    }
+                    moved_by([0.0, 0.0], da).then_some(da)
+                }
+                (Some(a_to), None) => {
+                    let d = [a_to[0] - at[0], a_to[1] - at[1]];
+                    moved_by([0.0, 0.0], d).then_some(d)
+                }
+                (None, Some(b_to)) => {
+                    let d = [b_to[0] - end[0], b_to[1] - end[1]];
+                    moved_by([0.0, 0.0], d).then_some(d)
+                }
+                (None, None) => None,
+            };
+            if let Some(d) = delta {
+                final_bus_entries
+                    .insert(*other_id, [[at[0] + d[0], at[1] + d[1]], [end[0] + d[0], end[1] + d[1]]]);
+                let mut n = orig.clone();
+                shift(&mut n, d);
+                put.push(n);
+            }
+        }
+    }
+
+    // Stage 1c: Verify every bus_entry (selected or unselected) retains all connections at both
+    // ends against the final geometry, refusing rather than silently disconnecting either end.
+    for (entry_id, orig) in all_items {
+        if orig.key() != "bus_entry" {
+            continue;
+        }
+        let (Some(old_at), Some(sz)) = (orig.xy("at"), orig.xy("size")) else { continue };
+        let old_end = [old_at[0] + sz[0], old_at[1] + sz[1]];
+        let &[new_at, new_end] = final_bus_entries.get(entry_id).unwrap_or(&[old_at, old_end]);
+        for (old_p, new_p) in [(old_at, new_at), (old_end, new_end)] {
+            let old_k = nm_key(old_p);
+            let new_k = nm_key(new_p);
+            for (other_id, other) in all_items {
+                if other_id == entry_id {
+                    continue;
+                }
+                match other.key() {
+                    "wire" | "bus" => {
+                        let old_pts = pts_of(other);
+                        if old_pts.len() == 2 && point_on_seg(old_p, [old_pts[0], old_pts[1]]) {
+                            let new_seg =
+                                final_wires.get(other_id).copied().unwrap_or([old_pts[0], old_pts[1]]);
+                            if !point_on_seg(new_p, new_seg) {
                                 return Err(
-                                    "Align Items to Grid: conflicting moves at bus entry ends"
+                                    "Align Items to Grid: bus entry connection cannot follow"
                                         .into(),
                                 );
                             }
-                            moved_by([0.0, 0.0], da).then_some(da)
                         }
-                        (Some(a_to), None) => {
-                            let d = [a_to[0] - at[0], a_to[1] - at[1]];
-                            if moved_by([0.0, 0.0], d) {
-                                if has_other_connection_at(*other_id, end) {
-                                    return Err(
-                                        "Align Items to Grid: bus entry other end cannot follow"
-                                            .into(),
-                                    );
-                                }
-                                Some(d)
-                            } else {
-                                None
-                            }
-                        }
-                        (None, Some(b_to)) => {
-                            let d = [b_to[0] - end[0], b_to[1] - end[1]];
-                            if moved_by([0.0, 0.0], d) {
-                                if has_other_connection_at(*other_id, at) {
-                                    return Err(
-                                        "Align Items to Grid: bus entry other end cannot follow"
-                                            .into(),
-                                    );
-                                }
-                                Some(d)
-                            } else {
-                                None
-                            }
-                        }
-                        (None, None) => None,
-                    };
-                    if let Some(d) = delta {
-                        let mut n = orig.clone();
-                        shift(&mut n, d);
-                        put.push(n);
                     }
+                    "bus_entry" => {
+                        let (Some(o_at), Some(o_sz)) = (other.xy("at"), other.xy("size")) else {
+                            continue;
+                        };
+                        let o_end = [o_at[0] + o_sz[0], o_at[1] + o_sz[1]];
+                        let &[o_new_at, o_new_end] =
+                            final_bus_entries.get(other_id).unwrap_or(&[o_at, o_end]);
+                        if (nm_key(o_at) == old_k && nm_key(o_new_at) != new_k)
+                            || (nm_key(o_end) == old_k && nm_key(o_new_end) != new_k)
+                        {
+                            return Err(
+                                "Align Items to Grid: bus entry connection cannot follow".into(),
+                            );
+                        }
+                    }
+                    "symbol" => {
+                        if pins_by_symbol
+                            .get(other_id)
+                            .is_some_and(|pins| pins.iter().any(|&pin| nm_key(pin) == old_k))
+                        {
+                            let stays = if selected_set.contains(other_id) {
+                                point_targets.get(&old_k).is_some_and(|&t| !moved_by(t, new_p))
+                            } else {
+                                !moved_by(old_p, new_p)
+                            };
+                            if !stays {
+                                return Err(
+                                    "Align Items to Grid: bus entry connection cannot follow"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                    "sheet" => {
+                        if other
+                            .all("pin")
+                            .filter_map(|pin| pin.xy("at"))
+                            .any(|pin_at| nm_key(pin_at) == old_k)
+                        {
+                            let stays = if selected_set.contains(other_id) {
+                                point_targets.get(&old_k).is_some_and(|&t| !moved_by(t, new_p))
+                            } else {
+                                !moved_by(old_p, new_p)
+                            };
+                            if !stays {
+                                return Err(
+                                    "Align Items to Grid: bus entry connection cannot follow"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                    "label" | "global_label" | "hierarchical_label" => {
+                        if other.get("locked").is_some_and(|l| l.arg(0) != "no")
+                            && other.xy("at").is_some_and(|at| nm_key(at) == old_k)
+                            && moved_by(old_p, new_p)
+                        {
+                            return Err(
+                                "Align Items to Grid: bus entry connection cannot follow".into(),
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -718,5 +839,41 @@ mod tests {
             on_segment(l_at, [w_pts[0], w_pts[1]], 1e-6),
             "SIG label {l_at:?} must stay on dragged wire {w_pts:?}"
         );
+    }
+
+    #[test]
+    fn mid_bus_entry_follows_matching_bus_and_wire_and_refuses_partial_disconnect() {
+        // Bus (0.2,0)->(0.2,5), entry at (0.2,2) size (1,1), wire (1.2,3)->(4,3).
+        let mid_bus = vec![
+            (1, parse(r#"(bus (pts (xy 0.2 0) (xy 0.2 5)) (uuid "b1"))"#).unwrap()),
+            (2, parse(r#"(bus_entry (at 0.2 2) (size 1 1) (uuid "be1"))"#).unwrap()),
+            (3, parse(r#"(wire (pts (xy 1.2 3) (xy 4 3)) (uuid "w1"))"#).unwrap()),
+        ];
+        // Bus alone, entry alone, or wire alone would disconnect one end -> must refuse.
+        assert!(plan_schematic_align(&mid_bus, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
+        assert!(plan_schematic_align(&mid_bus, &HashMap::new(), &[2], 1.0, [0.0, 0.0]).is_err());
+        assert!(plan_schematic_align(&mid_bus, &HashMap::new(), &[3], 1.0, [0.0, 0.0]).is_err());
+
+        // Bus + wire (either order) both translate the connection by (-0.2, 0) -> entry follows cleanly.
+        for sel in [&[1, 3][..], &[3, 1][..]] {
+            let put = plan_schematic_align(&mid_bus, &HashMap::new(), sel, 1.0, [0.0, 0.0]).unwrap();
+            assert_eq!(put.len(), 3);
+            let bus = put.iter().find(|n| n.key() == "bus").unwrap();
+            let be = put.iter().find(|n| n.key() == "bus_entry").unwrap();
+            let wire = put.iter().find(|n| n.key() == "wire").unwrap();
+            assert_eq!(pts_of(bus), vec![[0.0, 0.0], [0.0, 5.0]]);
+            assert_eq!(be.xy("at"), Some([0.0, 2.0]));
+            assert_eq!(pts_of(wire), vec![[1.0, 3.0], [4.0, 3.0]]);
+        }
+
+        // Bus + entry (either order) -> wire follows too, all three stay connected.
+        for sel in [&[1, 2][..], &[2, 1][..]] {
+            let put = plan_schematic_align(&mid_bus, &HashMap::new(), sel, 1.0, [0.0, 0.0]).unwrap();
+            assert_eq!(put.len(), 3);
+            let be = put.iter().find(|n| n.key() == "bus_entry").unwrap();
+            let wire = put.iter().find(|n| n.key() == "wire").unwrap();
+            assert_eq!(be.xy("at"), Some([0.0, 2.0]));
+            assert_eq!(pts_of(wire), vec![[1.0, 3.0], [4.0, 3.0]]);
+        }
     }
 }
