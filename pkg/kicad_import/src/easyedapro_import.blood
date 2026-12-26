@@ -415,11 +415,13 @@ pub fn easyeda_pro_root_sch_name(data: [u8]) -> str {
 
 /// A board of the professional edition's second version. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
-    read_easyeda_pro_id(name, data, "")?
+    let reached = Board.new()
+    read_easyeda_pro_id(name, data, "", mut reached)?
 }
 
-/// Like `read_easyeda_pro`, choosing `want_id` when non-empty.
-pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails { Broken } {
+/// Like `read_easyeda_pro`, choosing `want_id` when non-empty. `reached` gets the texts and parts read
+/// before a failure: KiCad has opened their fonts by then.
+pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str, mut reached: Board) -> Board fails { Broken } {
     let no_project = "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json."
     if !is_zip(data) { fail broken("") }
     let members = zip_members(data)?
@@ -491,6 +493,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
         let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
         if at == 0 {
             p.read_row(mut all, blocks[rows][i], own, blobs) catch { Broken { what } => {
+                reached.words = all.texts.clone()
                 fail epro_said(board_member, what)
             } }
             continue
@@ -505,7 +508,11 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     for id in names {
         let mine: Vec<std.json.Value> = []
         for i in placed.lookup(id) ?? [] { mine.push(blocks[rows][i].clone()) }
-        p.read_placed(mut a, mine) catch { Broken { what } => fail epro_said(board_member, what) }
+        p.read_placed(mut a, mine) catch { Broken { what } => {
+            reached.words = all.texts.clone()
+            reached.foots = p.board.foots.clone()
+            fail epro_said(board_member, what)
+        } }
     }
     // Of the project's footprints with one name the library takes the first, whether a part uses it or not.
     let wanted: Set<str> = Set.new()

@@ -496,8 +496,8 @@ fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_imp
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
 
-fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str = "") -> kicad_import.Board fails { kicad_import.Broken } {
-    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id)? }
+fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str, mut reached: kicad_import.Board) -> kicad_import.Board fails { kicad_import.Broken } {
+    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id, mut reached)? }
     if version == 3 { return kicad_import.read_easyeda_pro3_id(name, data, pcb_id)? }
     kicad_import.read_easyeda(name, data)?
 }
@@ -540,14 +540,17 @@ fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.
         }
         return 3
     }
-    let b = easy_board(version, a.file, data, a.pcb_id) catch { kicad_import.Broken { what } => {
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    let reached = kicad_import.Board.new()
+    let b = easy_board(version, a.file, data, a.pcb_id, mut reached) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
+        reached.meet_fonts(mut pens)
+        for n in pens.font.missed { std.sys.Stdio.eprintln(n) }
         std.sys.Stdio.eprintln("Failed to load board: $what")
         return 3
     } }
     if !map.is_empty() { b.late.push(UNMAPPED.clone()) }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     if version != 0 { b.meet_fonts(mut pens) }
     finish(mut a, move b, [], kind, start, mut pens)
 }
