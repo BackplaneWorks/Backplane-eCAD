@@ -78,6 +78,7 @@ def compare(cli, board, flags):
     env = dict(os.environ)
     env.pop("BLOOD_KICAD_UNVERIFIED", None)
     env.pop("BLOOD_KICAD_BRIDGE", None)
+    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
     with tempfile.TemporaryDirectory() as root:
         dirs = [Path(root) / name for name in ("oracle", "blood")]
         for exe, out in zip((ORACLE, cli), dirs):
@@ -100,7 +101,8 @@ def compare(cli, board, flags):
 
 def one(cli, path, flags):
     env = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
-    with tempfile.TemporaryDirectory() as root:
+    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as root:
         dirs = [Path(root) / name for name in ("oracle", "blood")]
         ran = [subprocess.run([exe, "sch", "export", "dxf", *flags, "-o", str(out), str(path)], env=env, capture_output=True, text=True, timeout=300)
                for exe, out in zip((ORACLE, cli), dirs)]
@@ -135,7 +137,44 @@ def everything(cli, flags):
     return not bad
 
 
+def run_options(cli):
+    top = Path(subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True,
+                              cwd=Path(__file__).parent).stdout.strip()).parent / ".ref/Backplane_KiCad"
+    sch = top / "demos/complex_hierarchy/complex_hierarchy.kicad_sch"
+    var_sch = top / "qa/data/cli/variants/variants.kicad_sch"
+    cli_abs = str(Path(cli).resolve())
+    cases = [
+        ("default", sch, []),
+        ("bw", sch, ["--black-and-white"]),
+        ("no_sheet", sch, ["--exclude-drawing-sheet"]),
+        ("theme_classic", sch, ["--theme", "KiCad Classic"]),
+        ("pages_1", sch, ["--pages", "1"]),
+        ("pages_1_2", sch, ["--pages", "1,2"]),
+        ("define_var", sch, ["-D", "TESTVAR=HELLO"]),
+        ("hop_over", sch, ["--draw-hop-over"]),
+        ("default_font", sch, ["--default-font", "KiCad Font"]),
+        ("err_unknown_flag", sch, ["--bogus-flag"]),
+        ("err_missing_file", Path("/nonexistent/sheet.kicad_sch"), []),
+    ]
+    if var_sch.exists():
+        cases.append(("variant_v1", var_sch, ["--variant", "v1"]))
+    passed = 0
+    failed = []
+    for name, path, flags in cases:
+        why = one(cli_abs, path, flags)
+        if why:
+            failed.append((name, why))
+        else:
+            passed += 1
+    print(f"options: {passed}/{passed + len(failed)} passed")
+    for name, why in failed:
+        print(f"OPT DIFF {name}: {why}")
+    return not failed
+
+
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--options"]:
+        sys.exit(0 if run_options(sys.argv[1]) else 1)
     if sys.argv[2:3] == ["--all"]:
         sys.exit(0 if everything(sys.argv[1], sys.argv[3:]) else 1)
     if sys.argv[2:] and all(a.endswith(".kicad_sch") for a in sys.argv[2:]):
