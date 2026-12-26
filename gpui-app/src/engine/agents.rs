@@ -633,7 +633,12 @@ pub(crate) fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
 /// symlink document (`Alias.kicad_sch`) in the engine.
 pub(crate) fn exact_doc_key(path: &Path) -> String {
     let raw = strip_verbatim_prefix(path.to_path_buf());
-    let s = raw.to_string_lossy().replace('\\', "/");
+    let raw_s = raw.to_string_lossy();
+    // Match Blood `server.blood::file_path`: keep literal backslashes on single-leading-slash
+    // POSIX absolute paths (`/p/sub\Leaf`), while normalizing Windows drive (`C:\...`) and
+    // UNC (`\\server\share\...`) separators to `/`.
+    let posix_abs = raw_s.starts_with('/') && !raw_s.starts_with("//");
+    let s = if posix_abs { raw_s.into_owned() } else { raw_s.replace('\\', "/") };
     let unc = s.starts_with("//");
     let rooted = s.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -1828,6 +1833,15 @@ fn exact_doc_key_preserves_symlink_alias_and_normalizes_separators() {
     assert_eq!(
         exact_doc_key(Path::new(r"\\?\UNC\server\share\proj\board.kicad_pcb")),
         "//server/share/proj/board.kicad_pcb"
+    );
+    // Literal backslash on POSIX absolute path stays distinct from slash separator.
+    assert_eq!(
+        exact_doc_key(Path::new(r"/p/sub\Leaf.kicad_sch")),
+        r"/p/sub\Leaf.kicad_sch"
+    );
+    assert_ne!(
+        exact_doc_key(Path::new(r"/p/sub\Leaf.kicad_sch")),
+        exact_doc_key(Path::new("/p/sub/Leaf.kicad_sch"))
     );
 }
 
