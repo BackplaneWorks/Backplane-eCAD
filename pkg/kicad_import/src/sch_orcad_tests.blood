@@ -80,3 +80,35 @@ test "OrCAD symbol helpers, calendar date, and orientation transforms" {
     assert ora_norm_newlines("a\r\nb\rc") == "a\nb\nc"
     assert ora_format_f64_10(23813.0 / 28560.0) == "0.8337885154"
 }
+
+test "orcad pages get files and sheets of their own" {
+    assert ora_page_file(2, "PAGE1") == "P02_PAGE1.kicad_sch"
+    assert ora_page_file(12, " a/b:c. ") == "P12_a_b_c.kicad_sch"
+    assert ora_page_file(3, "") == "P03_unnamed.kicad_sch"
+    let used: Set<str> = Set.new()
+    assert ora_sheet_name(mut used, "Main") == "Main"
+    assert ora_sheet_name(mut used, "MAIN") == "MAIN (2)"
+    assert ora_sheet_name(mut used, "main") == "main (3)"
+}
+
+fn ora_test_node(kind: u64, x: i64, name: str, sheet: u64) -> OraNode { OraNode { kind, at: pt(x, 0), end: pt(x, 0), key: "", name: name.clone(), sheet } }
+
+test "orcad nets go from sheet to sheet by wide names and sheet pins only" {
+    let nodes = [ora_test_node(ORA_NODE_LABEL, 0, "A", 0), ora_test_node(ORA_NODE_LABEL, 10, "A", 0), ora_test_node(ORA_NODE_LABEL, 0, "A", 1)]
+    let nets = ora_nets_of(nodes, true)
+    assert nets[0] == nets[1]
+    assert nets[0] != nets[2]
+    let power = ora_test_node(ORA_NODE_PIN, 20, "A", 0)
+    power.wide = true
+    let other = ora_test_node(ORA_NODE_PIN, 20, "A", 1)
+    other.wide = true
+    nets = ora_nets_of([nodes[0].clone(), nodes[2].clone(), power, other], true)
+    assert nets[0] == nets[1]
+    let port = ora_test_node(ORA_NODE_PORT, 0, "IN", 0)
+    port.inner = .Some(1)
+    let inside = ora_test_node(ORA_NODE_LABEL, 50, "IN", 1)
+    inside.inner = .Some(1)
+    nets = ora_nets_of([port, inside, ora_test_node(ORA_NODE_LABEL, 90, "IN", 0)], true)
+    assert nets[0] == nets[1]
+    assert nets[0] != nets[2]
+}

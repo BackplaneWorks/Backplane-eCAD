@@ -1,0 +1,23 @@
+{
+  "errors": [],
+  "output_file": "out.kicad_sch",
+  "source_file": "case.DSN",
+  "source_format": "OrCAD",
+  "statistics": {
+    "renamed_board_nets": 6,
+    "sheets": 3,
+    "symbols": 51
+  },
+  "warnings": [
+    "Hierarchical block 'IMU' could not be linked to an imported schematic.",
+    "Hierarchical block 'I2C_PULL_UP' could not be linked to an imported schematic.",
+    "Hierarchical block 'MESH' could not be linked to an imported schematic.",
+    "Hierarchical block 'BATTERY_CHARGER' could not be linked to an imported schematic.",
+    "Hierarchical block 'VREG' could not be linked to an imported schematic.",
+    "Hierarchical block 'BUZZER' could not be linked to an imported schematic.",
+    "Hierarchical block 'SOFT_PWR_SW' could not be linked to an imported schematic.",
+    "Hierarchical block 'RGB_LED' could not be linked to an imported schematic.",
+    "Hierarchical block 'WiFi' could not be linked to an imported schematic.",
+    "Hierarchical block 'uC' could not be linked to an imported schematic."
+  ]
+}

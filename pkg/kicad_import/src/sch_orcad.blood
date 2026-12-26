@@ -83,10 +83,7 @@ struct OraState {
     power_count: u64 = 0
     names: OraNames = OraNames {}
     wirings: Vec<OraWiring> = []
-    /// Whether the pages now read are those of a block.
-    child_pages: bool = false
     hier_links: Map<u64, str> = Map.new()
-    child_sheet_files: Map<str, str> = Map.new()
     warnings: Vec<str> = []
     /// Pins of the file that the placed symbols do not have.
     unmapped: Vec<str> = []
@@ -720,7 +717,8 @@ fn OraState.place_power(mut st: OraState, g: OraGraphicInst, raw_net: str, spot:
     sh.ora_add(s)?
 }
 
-fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, page_idx: u64, scope: OraOccScope, file: str) -> SchSheet fails { Broken } {
+fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, page_idx: u64, known: Option<OraOccScope>, file: str) -> SchSheet fails { Broken } {
+    let scope = known ?? OraOccScope {}
     let sh = SchSheet { file: file.clone(), page: "${page_idx + 1}", top: true, items: [] }
     sh.ora_frame_settings(page.settings)?
     st.apply_title_block(mut pens, page, mut sh)?
@@ -741,7 +739,7 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, pag
 
     let wiring = nets.wire_up(page, st.lib, st.syms, joints)?
     wiring.sheet = page_idx
-    wiring.far = nets.far_labels(page, st.lib, st.syms, scope.net_names.len() > 0 || !st.child_pages)?
+    wiring.far = nets.far_labels(page, st.lib, st.syms, true)?
     for w in page.wires {
         let (some, rgb) = ora_color_rgb(w.color)
         let color = if some { " (color $rgb)" } else { "" }
@@ -754,34 +752,6 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, pag
         if !gfx.has_nested { continue }
         for p in gfx.nested.primitives {
             ora_emit_page_prim(mut pens, st.lib, p, gfx.color.to_i64(), 0, 0, mut sh, true, 1.0, 1.0, false, true, gfx.rotation == 1)?
-        }
-    }
-
-    // Hierarchical blocks linked to child folders -> (sheet ...) items
-    for blk in page.blocks {
-        let cname = blk.child_name.clone()
-        if cname.is_empty() { cname = st.hier_links.lookup(blk.db_id) ?? "" }
-        let ckey = ora_lower(cname)
-        if st.child_sheet_files.lookup(ckey) is .Some(cfile) {
-            let sname = if !blk.reference.is_empty() { blk.reference.clone() } else { blk.name.clone() }
-            let bw = if blk.w > 0 { blk.w } else { 100 }
-            let bh = if blk.h > 0 { blk.h } else { 100 }
-            let sh_s = "(sheet (at ${ora_xy(blk.x1, blk.y1)}) (size ${ora_xy(bw, bh)}) (fields_autoplaced yes) (stroke (width 0.1524) (type solid)) (fill (color 0 0 0 0))"
-            sh_s.push(" (property \"Sheetname\" ${quoted(sname)} (at ${ora_xy(blk.x1, blk.y1 - 3)} 0) (effects (font (size 1.27 1.27)) (justify left bottom)))")
-            sh_s.push(" (property \"Sheetfile\" ${quoted(cfile)} (at ${ora_xy(blk.x1, blk.y1 + bh + 3)} 0) (effects (font (size 1.27 1.27)) (justify left top)))")
-            for bp in blk.pins {
-                let pdir = match bp.port_type {
-                    0 => "input",
-                    1 => "bidirectional",
-                    2 => "output",
-                    5 => "tri_state",
-                    _ => "passive",
-                }
-                let pang: i64 = if bp.x <= blk.x1 { 180 } else if bp.x >= blk.x1 + bw { 0 } else if bp.y <= blk.y1 { 270 } else { 90 }
-                sh_s.push(" (pin ${quoted(bp.name)} $pdir (at ${ora_xy(bp.x, bp.y)} $pang) (effects (font (size 1.27 1.27))))")
-            }
-            sh_s.push(")")
-            sh.ora_add(sh_s)?
         }
     }
 
@@ -857,7 +827,7 @@ fn ora_page(move data: Vec<u8>, source: str, lib_bytes: [u8]) -> SchSheet fails 
     let p = ora_parse_full_page(move data, lib.strings)?
     let st = OraState { lib, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {}, source_id: source.clone() }
     let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
-    st.convert_page(mut pens, p, 0, OraOccScope {}, "")?
+    st.convert_page(mut pens, p, 0, .Some(OraOccScope {}), "")?
 }
 
 fn ora_library(c: Compound) -> bool {
@@ -875,6 +845,93 @@ fn ora_collect_occ_links(scope: OraOccScope, mut links: Map<u64, str>) {
         links.insert(blk.target_db_id, blk.child_folder.clone())
         ora_collect_occ_links(blk.scope, mut links)
     }
+}
+
+/// The pages of a folder in the order it gives.
+fn Compound.ora_pages(c: Compound, folder: str, have: [(str, str)], strings: [str]) -> Vec<OraPage> fails { Broken } {
+    let order: Vec<str> = []
+    let known = false
+    for key in c.places.keys() {
+        let parts = key.split("\\")
+        if parts.len() == 3 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == folder && called(parts[2], "Schematic") {
+            if c.stream(key) is .Some(b) { order = ora_parse_page_order(move b)?; known = true }
+        }
+    }
+    let row: Vec<(str, str)> = []
+    for name in order { for h in have { if h.0 == name && !row.any({ r => r.0 == name }) { row.push(h.clone()) } } }
+    let rest: Vec<(str, str)> = []
+    for h in have { if !row.any({ r => r.0 == h.0 }) { rest.push(h.clone()) } }
+    if !known { rest.sort() }
+    for h in rest { row.push(h.clone()) }
+    let out: Vec<OraPage> = []
+    for i in 0..row.len() {
+        let p = ora_parse_full_page(c.stream(row[i].1) ?? fail broken(""), strings)?
+        p.source_page_number = i + 1
+        p.source_page_count = row.len()
+        out.push(move p)
+    }
+    out
+}
+
+fn ora_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// The number at the start of a page's name, or -1, and the name without `N -`.
+fn ora_page_order(name: str) -> (i64, str) {
+    let from: u64 = 0
+    let low = ora_lower(name)
+    for word in ["page", "sch", "pag"] {
+        let k = word.len()
+        if !low.starts_with(word) || (name.len() > k && !digit(name.byte(k)) && !ora_blank(name.byte(k)) && name.byte(k) != '_') { continue }
+        from = k
+        while from < name.len() && (ora_blank(name.byte(from)) || name.byte(from) == '_') { from += 1 }
+        break
+    }
+    let end = from
+    while end < name.len() && digit(name.byte(end)) { end += 1 }
+    let n = std.text.parse_u64(name[from..end]) catch { _ => return (-1, name.clone()) }
+    let at = end
+    while at < name.len() && ora_blank(name.byte(at)) { at += 1 }
+    if at < name.len() && at == end && !"-.:_".contains(name[at..at + 1]) { return (-1, name.clone()) }
+    if at < name.len() && name.byte(at) == '-' {
+        at += 1
+        while at < name.len() && ora_blank(name.byte(at)) { at += 1 }
+        return (n.to_i64(), name[at..name.len()].clone())
+    }
+    (n.to_i64(), name.clone())
+}
+
+/// The pages by number: that, which one it is and what its sheet is called.
+fn ora_page_row(pages: [OraPage]) -> Vec<(i64, u64, str)> {
+    let out: Vec<(i64, u64, str)> = []
+    for i in 0..pages.len() {
+        let (order, name) = ora_page_order(pages[i].name)
+        for tb in pages[i].title_blocks {
+            if order >= 0 { break }
+            let n = std.text.parse_u64(trimmed(tb.props.lookup("Page Number") ?? "")) ?? 0
+            if n > 0 { order = n.to_i64() }
+        }
+        if order < 0 { order = pages[i].source_page_number.to_i64() }
+        out.push((order, i, if name.is_empty() { "PAGE${i + 1}" } else { name }))
+    }
+    out.sort()
+    out
+}
+
+fn ora_page_file(number: u64, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { let b = name.byte(i); if b < 32 || "<>:\"/\\|?*".contains(name[i..i + 1]) { out.push_byte('_') } else { out.push_byte(b) } }
+    let s = out.into_str_lossy()
+    while s.ends_with(" ") || s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    while s.starts_with(" ") || s.starts_with(".") { s = s[1..s.len()].clone() }
+    "P${if number < 10 { "0" } else { "" }}${number}_${if s.is_empty() { "unnamed" } else { s }}.kicad_sch"
+}
+
+/// `name`, or with a number behind it when a sheet has it already.
+fn ora_sheet_name(mut used: Set<str>, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    while !used.insert(ora_lower(out)) { out = "$name ($n)"; n += 1 }
+    out
 }
 
 /// `told` gets what was said about a design that cannot be brought over in the end.
@@ -903,104 +960,56 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
         if ora_lower(key).ends_with("variantstore\\bom\\bomdatastream") { if (c.stream(key) ?? []).len() > 5 { fail broken("") } }
     }
 
-    // Discover Views/<folder> and Pages
+    // The folders of the design, and those it shows in their order.
     let folder_pages: Map<str, Vec<(str, str)>> = Map.new()
-    let folder_names: Vec<str> = []
-    let seen_folders: Set<str> = Set.new()
+    let folders: Vec<str> = []
     for key in c.places.keys() {
         let parts = key.split("\\")
-        if parts.len() == 4 && called(parts[0], "Views") && called(parts[2], "Pages") {
-            let fname = parts[1].clone()
-            let pname = parts[3].clone()
-            if !seen_folders.contains(fname) {
-                seen_folders.insert(fname.clone())
-                folder_names.push(fname.clone())
-            }
-            let list = folder_pages.remove(fname) ?? []
-            list.push((pname, key.clone()))
-            folder_pages.insert(fname, move list)
-        }
+        if parts.len() < 3 || !called(parts[0], "Views") { continue }
+        let name = ora_normalize_cfb_name(parts[1])
+        ora_put(mut folders, name)
+        if parts.len() == 4 && called(parts[2], "Pages") { Map.push_entry(mut folder_pages, name, (ora_normalize_cfb_name(parts[3]), key.clone())) }
     }
-    if folder_names.is_empty() { fail broken("") }
+    if c.stream("Views Directory") is .Some(b) {
+        let shown: Vec<str> = []
+        for f in ora_parse_folder_order(move b)? { if folders.contains(f) { ora_put(mut shown, f) } }
+        folders = move shown
+    } else { folders.sort() }
+    if folders.is_empty() { fail broken("The design contains no schematic folders.") }
 
-    // Determine root folder
+    let warnings: Vec<str> = []
     let root_folder = ""
-    let sch_low = ora_lower(lib.schematic_name)
-    if !sch_low.is_empty() {
-        for f in folder_names {
-            if ora_lower(f) == sch_low { root_folder = f.clone(); break }
-        }
+    for f in folders { if root_folder.is_empty() && !lib.schematic_name.is_empty() && ora_ieq(f, lib.schematic_name) { root_folder = f.clone() } }
+    if root_folder.is_empty() {
+        root_folder = folders[0].clone()
+        warnings.push(if lib.schematic_name.is_empty() { "The design does not name its root schematic; the first schematic folder is used instead." }
+            else { "The design names '${lib.schematic_name}' as its root schematic, but no such folder is present; the first schematic folder is used instead." })
     }
-    if root_folder.is_empty() { root_folder = folder_names[0].clone() }
+
+    let parsed_pages: Vec<OraPage> = c.ora_pages(root_folder, folder_pages.lookup(root_folder) ?? [], lib.strings)?
+    if parsed_pages.is_empty() { fail broken("No schematic pages could be read from the design.") }
 
     // Occurrence tree
     let occ_root = OraOccScope {}
     for key in c.places.keys() {
         let parts = key.split("\\")
-        if parts.len() == 4 && called(parts[0], "Views") && called(parts[1], root_folder) && called(parts[2], "Hierarchy") && called(parts[3], "Hierarchy") {
+        if parts.len() == 4 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == root_folder && called(parts[2], "Hierarchy") && called(parts[3], "Hierarchy") {
             if c.stream(key) is .Some(hb) { occ_root = ora_parse_occ_tree(move hb, lib.strings) }
         }
     }
     let hier_links: Map<u64, str> = Map.new()
     ora_collect_occ_links(occ_root, mut hier_links)
-
-    // Page order for root folder
-    let page_order: Vec<str> = []
-    for key in c.places.keys() {
-        let parts = key.split("\\")
-        if parts.len() == 3 && called(parts[0], "Views") && called(parts[1], root_folder) && called(parts[2], "Schematic") {
-            if c.stream(key) is .Some(sb) {
-                page_order = ora_parse_page_order(move sb) catch { _ => [] }
-            }
-        }
-    }
-    let avail = folder_pages.lookup(root_folder) ?? []
-    let ordered: Vec<(str, str)> = []
-    for pn in page_order {
-        for av in avail {
-            if av.0 == pn { ordered.push(av.clone()); break }
-        }
-    }
-    for av in avail {
-        let has = false
-        for o in ordered { if o.0 == av.0 { has = true; break } }
-        if !has { ordered.push(av.clone()) }
-    }
-
-    // Parse all root pages
-    let parsed_pages: Vec<OraPage> = []
-    for entry in ordered {
-        if c.stream(entry.1) is .Some(pb) {
-            let p = ora_parse_full_page(move pb, lib.strings)?
-            parsed_pages.push(move p)
-        }
-    }
-    if parsed_pages.is_empty() { fail broken("") }
+    // Pages below blocks are KiCad's to bring over.
+    for key in folder_pages.keys() { for name in hier_links.values() { if ora_ieq(key, name) && !ora_ieq(key, root_folder) { fail broken("") } } }
+    let spare: Vec<OraPage> = []
+    let rest: Vec<(str, str)> = []
+    for f in folders { if f != root_folder { rest.push((ora_lower(f), f.clone())) } }
+    rest.sort()
+    for f in rest { for q in c.ora_pages(f.1, folder_pages.lookup(f.1) ?? [], lib.strings)? { spare.push(q.clone()) } }
 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
     let pens = OraPens.new(lib, places)
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
-
-    // Map folder names case-insensitively and register linked child sheet files
-    let folder_by_low: Map<str, str> = Map.new()
-    for fnm in folder_names { folder_by_low.insert(ora_lower(fnm), fnm.clone()) }
-    let child_order: Vec<(str, str)> = []
-    let seen_child: Set<str> = Set.new()
-    for p in parsed_pages {
-        for blk in p.blocks {
-            let cname = blk.child_name.clone()
-            if cname.is_empty() { cname = hier_links.lookup(blk.db_id) ?? "" }
-            let ckey = ora_lower(cname)
-            if !ckey.is_empty() && ckey != ora_lower(root_folder) && folder_by_low.contains(ckey) {
-                if !seen_child.contains(ckey) {
-                    seen_child.insert(ckey.clone())
-                    let cfile = "${ora_symbol_id(cname)}.kicad_sch"
-                    st.child_sheet_files.insert(ckey.clone(), cfile.clone())
-                    child_order.push((ckey, cfile))
-                }
-            }
-        }
-    }
 
     st.names = OraNames.of(parsed_pages)
     let occ: Vec<(u64, str)> = []
@@ -1008,50 +1017,31 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     st.names.join(parsed_pages, occ)
     st.names.rename_power(parsed_pages, occ, st.syms)
 
-    // Check unlinked hierarchical blocks & emit KiCad warnings
     let design = SchDesign.new()
-    for p in parsed_pages {
-        for blk in p.blocks {
-            let cname = blk.child_name.clone()
-            if cname.is_empty() { cname = hier_links.lookup(blk.db_id) ?? "" }
-            let ckey = ora_lower(cname)
-            let linked = !ckey.is_empty() && ckey != ora_lower(root_folder) && folder_by_low.contains(ckey)
-            if !linked {
-                design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.")
-            }
-        }
-    }
+    design.warnings = move warnings
+    for p in parsed_pages { for blk in p.blocks { design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.") } }
 
-    let below: Vec<(str, OraPage)> = []
     let every: Vec<OraPage> = []
     for p in parsed_pages { every.push(p.clone()) }
-    for ch in child_order {
-        let real_folder = folder_by_low.lookup(ch.0) ?? continue
-        let cp_list = folder_pages.lookup(real_folder) ?? []
-        for cpi in 0..cp_list.len() {
-            if c.stream(cp_list[cpi].1) is .Some(cpb) {
-                let cp = ora_parse_full_page(move cpb, st.lib.strings)?
-                every.push(cp.clone())
-                below.push((if cpi == 0 { ch.1.clone() } else { "${ora_symbol_id(real_folder)}_${cpi + 1}.kicad_sch" }, move cp))
-            }
-        }
-    }
+    for p in spare { every.push(p.clone()) }
     st.prepare(every)?
 
-    for pi in 0..parsed_pages.len() {
-        let p = parsed_pages[pi]
-        let file = if pi == 0 { "" } else { "page_${pi + 1}.kicad_sch" }
-        let sh = st.convert_page(mut pens, p, pi, st.occ_root, file)?
+    // The pages of the design by number, and then those that nothing links to.
+    let row = ora_page_row(parsed_pages)
+    let used: Set<str> = Set.new()
+    for i in 0..row.len() {
+        let p = parsed_pages[row[i].1].clone()
+        if row.len() > 1 { p.source_page_number = i + 1; p.source_page_count = row.len() }
+        let sh = st.convert_page(mut pens, p, i, .Some(st.occ_root.clone()), if i == 0 { "" } else { ora_page_file(i + 1, p.name) })?
+        if row.len() > 1 { sh.name = ora_sheet_name(mut used, row[i].2) }
         design.sheets.push(move sh)
     }
-
-    // Convert linked child folder pages
-    st.child_pages = true
-    for q in below {
-        let csh = st.convert_page(mut pens, q.1, parsed_pages.len(), OraOccScope {}, q.0.clone())?
-        csh.top = false
-        design.sheets.push(move csh)
-        parsed_pages.push(q.1.clone())
+    for i in 0..spare.len() {
+        let at = row.len() + i
+        let sh = st.convert_page(mut pens, spare[i], at, .None, ora_page_file(at + 1, spare[i].name))?
+        sh.name = ora_sheet_name(mut used, spare[i].name)
+        for k in 0..sh.items.len() { if sh.items[k].is("symbol") { sh.items[k] = sh.items[k].with("on_board", kicad_sexpr.atoms("on_board", ["no"])) } }
+        design.sheets.push(move sh)
     }
 
     for t in st.warnings { design.warnings.push(t.clone()) }
@@ -1066,8 +1056,10 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     }
 
     for t in design.warnings { told.push(t.clone()) }
-    for w in st.wirings { design.ora_wire_sheet(w, st.source_id, leaf)? }
+    let files: Vec<str> = []
+    for w in st.wirings { files.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else if row.len() > 1 { ora_page_file(1, row[0].2) } else { leaf.clone() }) }
+    design.ora_wire_sheets(st.wirings, st.source_id, files)?
     design.ora_name_items(st.source_id)
-    design.ora_count_renames(parsed_pages, st.occ_root, st.lost)
+    design.ora_count_renames(parsed_pages, spare, st.occ_root, st.lost)
     move design
 }

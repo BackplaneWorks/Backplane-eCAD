@@ -24,6 +24,8 @@ pub struct SchSheet {
     pub top: bool = false
     /// The number of a sheet that stands by itself, as KiCad's importer gives it: often `1` or `#`. Empty where it gives none.
     pub page: str = ""
+    /// The ids of the sheets that lead to it and its own, where its place counts.
+    pub way: Vec<str> = []
     /// `uuid`, `paper`, `title_block` and all that is drawn.
     pub items: Vec<kicad_sexpr.Tree>
     /// The numbers of its symbols, the first in `items` being 0, in the order KiCad comes to them when it makes the library:
@@ -55,6 +57,8 @@ pub struct SchDesign {
     pub line_order: Map<str, u64> = Map.new()
     /// Lines for stderr that are in no report.
     pub said: Vec<str> = []
+    /// Lines for stdout that are in no report.
+    pub noted: Vec<str> = []
     pub warnings: Vec<str> = []
     pub errors: Vec<str> = []
     /// How many nets of the board go by another name in the schematic.

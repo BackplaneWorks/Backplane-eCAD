@@ -200,7 +200,24 @@ def run(cli, source, out):
     r = subprocess.run([cli, "sch", "import", "--report-format", "json", "--report-file", str(out / "report.json"), "-o", str(out / "out.kicad_sch"), str(source)],
                        capture_output=True, text=True, errors="replace", env=env, timeout=120)
     clean = lambda s: sorted(re.sub(r"^\d\d:\d\d:\d\d(?: [AP]M)?: ", "", l) for l in s.replace(str(out), "OUT").splitlines())
-    return r.returncode, clean(r.stdout), clean(r.stderr), {f.name: f.read_text(errors="replace") for f in out.iterdir()}
+    return r.returncode, clean(r.stdout), clean(r.stderr), {str(f.relative_to(out)): f.read_text(errors="replace") for f in out.rglob("*") if f.is_file()}
+
+
+def compare(kicad, ours, done):
+    """How the two results compare, what was changed, and where they differ."""
+    bad, ids = "", False
+    for word, a, b in zip(("status", "stdout", "stderr"), kicad, ours):
+        if a != b:
+            bad += f"{word}: {a} / {b}\n"
+    for name in sorted(kicad[3].keys() | ours[3].keys()):
+        a, b = kicad[3].get(name, ""), ours[3].get(name, "")
+        if name == "report.json":
+            a, b = in_order(a), in_order(b)
+        if a != b and name.endswith(".kicad_sch") and len(set(without_joined_ids(a, b))) == 1:
+            ids = True
+        elif a != b:
+            bad += f"{name}:\n" + "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), "KiCad", "ours", "", "", 1, ""))[:1500] + "\n"
+    return "differ" if bad else "same but for a joined wire's id" if ids else "same", done, bad
 
 
 def one(cli, data, seed, only, keep):
@@ -214,20 +231,7 @@ def one(cli, data, seed, only, keep):
         ours = run(cli, source, folder / "ours")
         if ours[0] == 2 and not ours[3]:
             return seed, "left", done, ""
-        kicad = run(KICAD, source, folder / "kicad")
-    bad, ids = "", False
-    for word, a, b in zip(("status", "stdout", "stderr"), kicad, ours):
-        if a != b:
-            bad += f"{word}: {a} / {b}\n"
-    for name in sorted(kicad[3].keys() | ours[3].keys()):
-        a, b = kicad[3].get(name, ""), ours[3].get(name, "")
-        if name == "report.json":
-            a, b = in_order(a), in_order(b)
-        if a != b and name.endswith(".kicad_sch") and len(set(without_joined_ids(a, b))) == 1:
-            ids = True
-        elif a != b:
-            bad += f"{name}:\n" + "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), "KiCad", "ours", "", "", 1, ""))[:1500] + "\n"
-    return seed, "differ" if bad else "same but for a joined wire's id" if ids else "same", done, bad
+        return (seed, *compare(run(KICAD, source, folder / "kicad"), ours, done))
 
 
 def main():

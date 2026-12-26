@@ -423,6 +423,7 @@ fn run_inner(args: [str], for_project: bool) -> (u8, Vec<ProjectSheet>) needs { 
             meta.push(ProjectSheet { file: fname, name: sname, uuid: suid, top: is_top })
         }
     }
+    for t in d.noted { kicad_cli.import_job.say("$t\n") }
     kicad_cli.import_job.say("Successfully saved imported schematic to '$out'\n")
     if !for_project && tops > 1 { kicad_cli.import_job.say("${sheet_count(d)} sheets were written, but only '${kicad_cli.paths.leaf(out)}' is reachable: top-level sheets are recorded in a project file. Use 'kicad-cli import' to create one.\n") }
     if a.report == "none" {

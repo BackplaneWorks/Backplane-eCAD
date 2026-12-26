@@ -1026,7 +1026,14 @@ fn ora_root(mut up: Vec<u64>, i: u64) -> u64 { let k = i; while up[k] != k { up[
 fn ora_tie(mut up: Vec<u64>, a: u64, b: u64) { let (x, y) = (ora_root(mut up, a), ora_root(mut up, b)); if x < y { up[y] = x } else { up[x] = y } }
 
 /// What takes part in the nets of a sheet: wires, buses, pins, junctions and labels.
-struct OraNode { kind: u64, at: kicad_plot.P, end: kicad_plot.P, key: str, name: str = "", wide: bool = false, given: bool = false }
+struct OraNode { kind: u64, at: kicad_plot.P, end: kicad_plot.P, key: str, name: str = "", wide: bool = false, given: bool = false,
+    /// The number of its sheet; of a sheet pin or interface, the sheet whose interface it is.
+    sheet: u64 = 0, inner: Option<u64> = .None,
+    /// What a pin alone would name its net.
+    alone: str = "" }
+
+/// A sheet whose wires, junctions and labels have their places.
+struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<OraTag>, far: Vec<kicad_plot.P>, ends: Vec<(kicad_plot.P, kicad_plot.P)>, from: u64 = 0, to: u64 = 0 }
 const ORA_NODE_WIRE: u64 = 0
 const ORA_NODE_BUS: u64 = 1
 const ORA_NODE_PIN: u64 = 2
@@ -1034,6 +1041,8 @@ const ORA_NODE_JOINT: u64 = 3
 const ORA_NODE_LABEL: u64 = 4
 /// A label that only shows what belongs together.
 const ORA_NODE_TRY: u64 = 5
+/// A pin of a sheet symbol.
+const ORA_NODE_PORT: u64 = 6
 
 fn OraNode.is_line(n: OraNode) -> bool { n.kind <= ORA_NODE_BUS }
 
@@ -1041,11 +1050,12 @@ fn OraNode.is_line(n: OraNode) -> bool { n.kind <= ORA_NODE_BUS }
 fn ora_nets_of(nodes: [OraNode], tries: bool) -> Vec<u64> {
     let up: Vec<u64> = []
     for i in 0..nodes.len() { up.push(i) }
-    let at: Map<(i64, i64), Vec<u64>> = Map.new()
+    let at: Map<(u64, i64, i64), Vec<u64>> = Map.new()
+    let lines: Map<u64, Vec<u64>> = Map.new()
     for i in 0..nodes.len() {
         if !tries && nodes[i].kind == ORA_NODE_TRY { continue }
-        Map.push_entry(mut at, (nodes[i].at.x, nodes[i].at.y), i)
-        if nodes[i].is_line() { Map.push_entry(mut at, (nodes[i].end.x, nodes[i].end.y), i) }
+        Map.push_entry(mut at, (nodes[i].sheet, nodes[i].at.x, nodes[i].at.y), i)
+        if nodes[i].is_line() { Map.push_entry(mut at, (nodes[i].sheet, nodes[i].end.x, nodes[i].end.y), i); Map.push_entry(mut lines, nodes[i].sheet, i) }
     }
     for l in at.values() { for k in 1..l.len() { for j in 0..k { if !(nodes[l[j]].is_line() && nodes[l[k]].is_line() && nodes[l[j]].kind != nodes[l[k]].kind) { ora_tie(mut up, l[j], l[k]) } } } }
     let named: Map<str, u64> = Map.new()
@@ -1054,15 +1064,19 @@ fn ora_nets_of(nodes: [OraNode], tries: bool) -> Vec<u64> {
         if nodes[i].is_line() || (!tries && n.kind == ORA_NODE_TRY) { continue }
         if n.kind != ORA_NODE_PIN {
             let on: Map<u64, u64> = Map.new()
-            for j in 0..nodes.len() {
-                if !nodes[j].is_line() || !ora_along(nodes[j].at, nodes[j].end, n.at) { continue }
+            for j in lines.lookup(n.sheet) ?? [] {
+                if !ora_along(nodes[j].at, nodes[j].end, n.at) { continue }
                 if on.lookup(nodes[j].kind) is .Some(o) { ora_tie(mut up, j, o) } else { on.insert(nodes[j].kind, j) }
             }
             for kind in [ORA_NODE_BUS, ORA_NODE_WIRE] { if on.lookup(kind) is .Some(o) { ora_tie(mut up, i, o); if kind == ORA_NODE_BUS { break } } }
         }
         if n.name.is_empty() || n.kind == ORA_NODE_JOINT { continue }
-        let key = "${if n.wide { "/" } else { "" }}${n.name}"
-        if named.lookup(key) is .Some(o) { ora_tie(mut up, i, o) } else { named.insert(key, i) }
+        // A name for all sheets goes with the same name of its own sheet as well.
+        let keys: Vec<str> = []
+        if n.inner is .Some(k) { keys.push("$k>${n.name}") }
+        if n.kind != ORA_NODE_PORT { keys.push("${n.sheet}:${n.name}") }
+        if n.wide { keys.push("/${n.name}") }
+        for key in keys { if named.lookup(key) is .Some(o) { ora_tie(mut up, i, o) } else { named.insert(key.clone(), i) } }
     }
     let out: Vec<u64> = []
     for i in 0..nodes.len() { out.push(ora_root(mut up, i)) }
@@ -1077,8 +1091,8 @@ fn OraWiring.lie_of(w: OraWiring, p: OraPiece) -> str {
     "${w.lines[p.wire].0} ${w.lines[p.wire].1.replace("solid", "default")} ${a.x} ${a.y} ${b.x} ${b.y}"
 }
 
-/// Puts the wires and labels of a page on its sheet, once its symbols are there.
-fn SchDesign.ora_wire_sheet(mut d: SchDesign, w: OraWiring, source: str, file: str) fails { Broken } {
+/// Finds the places of the wires and labels of a page, once its symbols are there, and lists in `nodes` what makes nets.
+fn SchDesign.ora_lay_sheet(mut d: SchDesign, w: OraWiring, source: str, file: str, sheet: u64, mut nodes: Vec<OraNode>) -> OraLaid fails { Broken } {
     let s = w.sheet
     let g = OraGround {}
     let pieces: Vec<OraPiece> = []
@@ -1142,105 +1156,187 @@ fn SchDesign.ora_wire_sheet(mut d: SchDesign, w: OraWiring, source: str, file: s
     g.wires = []
     for p in pieces { if !p.note { g.wires.push((p.a, p.b)) } }
 
-    let nodes: Vec<OraNode> = []
-    for p in pieces { if !p.note { nodes.push(OraNode { kind: if w.lines[p.wire].0 { ORA_NODE_BUS } else { ORA_NODE_WIRE }, at: p.a, end: p.b, key: p.id.clone() }) } }
-    for l in leads { nodes.push(OraNode { kind: ORA_NODE_PIN, at: l.at, end: l.at, key: l.key.clone(), name: l.power.clone(), wide: true }) }
-    for q in g.joints.items() { nodes.push(OraNode { kind: ORA_NODE_JOINT, at: pt(q.0, q.1), end: pt(q.0, q.1), key: "" }) }
-    for t in tags { nodes.push(OraNode { kind: if t.look.is_empty() { ORA_NODE_TRY } else { ORA_NODE_LABEL }, at: t.at, end: t.at, key: t.id.clone(), name: t.text.clone(), given: t.given }) }
+    let start = nodes.len()
+    for p in pieces { if !p.note { nodes.push(OraNode { kind: if w.lines[p.wire].0 { ORA_NODE_BUS } else { ORA_NODE_WIRE }, at: p.a, end: p.b, key: p.id.clone(), sheet }) } }
+    for l in leads { nodes.push(OraNode { kind: ORA_NODE_PIN, at: l.at, end: l.at, key: l.key.clone(), name: l.power.clone(), wide: true, sheet, alone: l.name.clone() }) }
+    for q in g.joints.items() { nodes.push(OraNode { kind: ORA_NODE_JOINT, at: pt(q.0, q.1), end: pt(q.0, q.1), key: "", sheet }) }
+    for t in tags { nodes.push(OraNode { kind: if t.look.is_empty() { ORA_NODE_TRY } else { ORA_NODE_LABEL }, at: t.at, end: t.at, key: t.id.clone(), name: t.text.clone(), given: t.given, sheet }) }
     for i in 0..far.len() {
         let wide = w.far[i].kind == "global_label"
-        nodes.push(OraNode { kind: ORA_NODE_LABEL, at: far[i], end: far[i], key: ora_id(source, "page:$s:item:${ORA_LABEL + if wide { 1 } else { 2 }}:$i"), name: w.far[i].text.clone(), wide })
+        nodes.push(OraNode { kind: ORA_NODE_LABEL, at: far[i], end: far[i], key: ora_id(source, "page:$s:item:${ORA_LABEL + if wide { 1 } else { 2 }}:$i"), name: w.far[i].text.clone(), wide, sheet, inner: if wide { .None } else { .Some(sheet) } })
     }
+    OraLaid { w: w.clone(), g, pieces, tags, far, ends, from: start, to: nodes.len() }
+}
+
+/// The ids of the sheets that lead to this one, as KiCad compares them: a shorter way comes first.
+fn SchSheet.ora_path(h: SchSheet, source: str, s: u64) -> str {
+    if h.way.is_empty() { return "1 ${ora_screen_id(source, s)}" }
+    let out = "${h.way.len()}"
+    for id in h.way { out.push(" $id") }
+    out
+}
+
+/// The way to a sheet as KiCad writes it, which leaves out the first.
+fn SchSheet.ora_below(h: SchSheet) -> str { let out = "/"; for i in 1..h.way.len() { out.push("${h.way[i]}/") }; out }
+
+/// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
+fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str]) fails { Broken } {
+    let nodes: Vec<OraNode> = []
+    let laid: Vec<OraLaid> = []
+    for i in 0..wirings.len() { let one = d.ora_lay_sheet(wirings[i], source, files[i], i, mut nodes)?; laid.push(move one) }
     let kept: Set<str> = Set.new()
     let tried = ora_nets_of(nodes, true)
     // A wire that leaves a bus keeps the name of the line it takes.
-    for e in ends {
-        let (wire, bus): (Option<u64>, Option<u64>) = (.None, .None)
-        for i in 0..nodes.len() {
-            if nodes[i].kind > ORA_NODE_BUS { continue }
-            for p in [e.0, e.1] {
-                if nodes[i].kind == ORA_NODE_BUS && ora_along(nodes[i].at, nodes[i].end, p) { bus = .Some(tried[i]) }
-                if nodes[i].kind == ORA_NODE_WIRE && (ora_on(nodes[i].at, p) || ora_on(nodes[i].end, p)) { wire = .Some(tried[i]) }
-            }
-        }
-        let .Some(own) = wire else { continue }
-        let .Some(from) = bus else { continue }
-        for i in 0..nodes.len() {
-            if tried[i] != from || nodes[i].name.is_empty() { continue }
-            for member in eeschema.erc.bus_members(nodes[i].name) {
-                let best = ""
-                let there = false
-                for j in 0..nodes.len() {
-                    if tried[j] != own || nodes[j].name != member { continue }
-                    if nodes[j].kind == ORA_NODE_LABEL || kept.contains(nodes[j].key) { there = true }
-                    else if nodes[j].kind == ORA_NODE_TRY && (best.is_empty() || nodes[j].key < best) { best = nodes[j].key.clone() }
+    for l in laid {
+        for e in l.ends {
+            let (wire, bus): (Option<u64>, Option<u64>) = (.None, .None)
+            for i in l.from..l.to {
+                if nodes[i].kind > ORA_NODE_BUS { continue }
+                for p in [e.0, e.1] {
+                    if nodes[i].kind == ORA_NODE_BUS && ora_along(nodes[i].at, nodes[i].end, p) { bus = .Some(tried[i]) }
+                    if nodes[i].kind == ORA_NODE_WIRE && (ora_on(nodes[i].at, p) || ora_on(nodes[i].end, p)) { wire = .Some(tried[i]) }
                 }
-                if !there && !best.is_empty() { kept.insert(best) }
+            }
+            let .Some(own) = wire else { continue }
+            let .Some(from) = bus else { continue }
+            for i in l.from..l.to {
+                if tried[i] != from || nodes[i].name.is_empty() { continue }
+                for member in eeschema.erc.bus_members(nodes[i].name) {
+                    let best = ""
+                    let there = false
+                    for j in l.from..l.to {
+                        if tried[j] != own || nodes[j].name != member { continue }
+                        if nodes[j].kind == ORA_NODE_LABEL || kept.contains(nodes[j].key) { there = true }
+                        else if nodes[j].kind == ORA_NODE_TRY && (best.is_empty() || nodes[j].key < best) { best = nodes[j].key.clone() }
+                    }
+                    if !there && !best.is_empty() { kept.insert(best) }
+                }
             }
         }
     }
     for i in 0..nodes.len() { if nodes[i].kind == ORA_NODE_TRY && (kept.contains(nodes[i].key) || eeschema.erc.is_bus_name(nodes[i].name)) { kept.insert(nodes[i].key.clone()); nodes[i].kind = ORA_NODE_LABEL } }
+    let repairs = ora_repairs(d, nodes, laid, tried, source)?
+    for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs)? }
+}
+
+/// The labels that give each net of the source one name again: sheet, text, place and id.
+fn ora_repairs(d: SchDesign, nodes: [OraNode], laid: [OraLaid], tried: [u64], source: str) -> Vec<(u64, str, kicad_plot.P, str)> fails { Broken } {
     let plain = ora_nets_of(nodes, false)
+    // KiCad goes through the sheets by their ids.
+    let ids: Vec<(str, u64)> = []
+    for i in 0..laid.len() { ids.push((d.sheets[laid[i].w.sheet].ora_path(source, laid[i].w.sheet), i)) }
+    ids.sort()
+    let rank: Map<u64, u64> = Map.new()
+    for i in 0..ids.len() { rank.insert(ids[i].1, i) }
+
     let groups: Map<u64, Vec<u64>> = Map.new()
     let buses: Set<u64> = Set.new()
     for i in 0..nodes.len() { Map.push_entry(mut groups, tried[i], i); if nodes[i].kind == ORA_NODE_BUS { buses.insert(tried[i]) } }
-    let repairs: Vec<(str, kicad_plot.P, str)> = []
+    let nets: Vec<(u64, Vec<(u64, str, u64)>, Vec<str>)> = []
+    // The names that the nets have on a sheet, or everywhere.
+    let taken: Map<(u64, str), Vec<u64>> = Map.new()
     for k in ora_sorted_keys(groups.keys()) {
         if buses.contains(k) { continue }
-        let members: Vec<(str, u64)> = []
+        let members: Vec<(u64, str, u64)> = []
         let given: Vec<str> = []
+        let on: Vec<u64> = []
         for i in groups.lookup(k) ?? [] {
             let n = nodes[i]
-            if n.kind == ORA_NODE_TRY { if n.given { ora_put(mut given, n.name) } } else if n.kind != ORA_NODE_JOINT { members.push((n.key.clone(), i)) }
+            if n.kind == ORA_NODE_TRY { if n.given { ora_put(mut given, n.name) } }
+            else if n.kind != ORA_NODE_JOINT {
+                members.push((rank.lookup(n.sheet) ?? 0, n.key.clone(), i))
+                ora_put_number(mut on, n.sheet)
+                if !n.name.is_empty() && n.kind != ORA_NODE_PORT {
+                    Map.push_entry(mut taken, (n.sheet, n.name.clone()), k)
+                    if n.wide { Map.push_entry(mut taken, (laid.len(), n.name.clone()), k) }
+                }
+            }
         }
         if members.is_empty() { continue }
         members.sort()
         given.sort()
-        let parts: Vec<u64> = []
+        for s in on { for g in given { Map.push_entry(mut taken, (s, g.clone()), k) } }
+        nets.push((k, move members, move given))
+    }
+    let repairs: Vec<(u64, str, kicad_plot.P, str)> = []
+    for net in nets {
         let name = ""
-        for m in members { ora_put_number(mut parts, plain[m.1]); if name.is_empty() { name = nodes[m.1].name.clone() } }
-        if parts.len() < 2 && (!name.is_empty() || given.is_empty()) { continue }
-        if name.is_empty() && !given.is_empty() { name = given[0].clone() }
-        if name.is_empty() { for m in members { if nodes[m.1].kind == ORA_NODE_PIN { for l in leads { if l.key == m.0 && (name.is_empty() || l.name < name) { name = l.name.clone() } } } } }
-        if name.is_empty() { name = "Net-(${members[0].0})" }
-        for part in parts {
-            let own: Vec<(kicad_plot.P, kicad_plot.P)> = []
-            let front = ""
-            let from = pt(0, 0)
-            let there = false
-            for m in members {
-                if plain[m.1] != part { continue }
-                let n = nodes[m.1]
-                if front.is_empty() { front = m.0.clone(); from = n.at }
-                if n.kind == ORA_NODE_WIRE { own.push((n.at, n.end)) }
-                if n.name == name { there = true }
+        let driven = false
+        // The sheets of the net in their order, and what hangs together on each.
+        let on: Vec<(u64, Vec<u64>)> = []
+        for m in net.1 {
+            let n = nodes[m.2]
+            if !n.name.is_empty() { driven = true; if name.is_empty() && n.kind != ORA_NODE_PORT { name = n.name.clone() } }
+            if on.is_empty() || on[on.len() - 1].0 != n.sheet { on.push((n.sheet, [])) }
+            let last = on.len() - 1
+            ora_put_number(mut on[last].1, plain[m.2])
+        }
+        let bare = !driven && !net.2.is_empty()
+        if !bare && !on.any({ o => o.1.len() > 1 }) { continue }
+        if name.is_empty() && !net.2.is_empty() { name = net.2[0].clone() }
+        if name.is_empty() {
+            for m in net.1 { let n = nodes[m.2]; if !n.alone.is_empty() && (name.is_empty() || n.alone < name) { name = n.alone.clone() } }
+            if name.is_empty() { name = "Net-(${net.1[0].1})" }
+            let base = name.clone()
+            let turn: u64 = 2
+            while on.any({ o => (taken.lookup((o.0, name.clone())) ?? []).any({ k => k != net.0 }) }) || (taken.lookup((laid.len(), name.clone())) ?? []).any({ k => k != net.0 }) {
+                name = "${base}_$turn"
+                turn += 1
             }
-            if there { continue }
-            let at = g.place(from, own) ?? fail broken("Cannot place OrCAD net repair '$name' without a wire intersection.")
-            repairs.push((name.clone(), at, ora_id(source, "net-repair:/:$front:$name:0")))
+        }
+        for o in on {
+            if o.1.len() < 2 && !bare { continue }
+            let rows: Vec<(str, u64)> = []
+            for m in net.1 { if nodes[m.2].sheet == o.0 && !rows.any({ r => r.1 == plain[m.2] }) { rows.push((m.1.clone(), plain[m.2])) } }
+            rows.sort()
+            for r in rows {
+                let own: Vec<(kicad_plot.P, kicad_plot.P)> = []
+                let from: Option<kicad_plot.P> = .None
+                let there = false
+                for m in net.1 {
+                    let n = nodes[m.2]
+                    if n.sheet != o.0 || plain[m.2] != r.1 { continue }
+                    if from.is_none() { from = .Some(n.at) }
+                    if n.kind == ORA_NODE_WIRE { own.push((n.at, n.end)) }
+                    if n.name == name && n.kind != ORA_NODE_PORT { there = true }
+                }
+                if there { continue }
+                let at = laid[o.0].g.place(from ?? pt(0, 0), own) ?? fail broken("Cannot place OrCAD net repair '$name' without a wire intersection.")
+                let s = laid[o.0].w.sheet
+                repairs.push((o.0, name.clone(), at, ora_id(source, "net-repair:${d.sheets[s].ora_below()}:${r.0}:$name:0")))
+                Map.push_entry(mut taken, (o.0, name.clone()), net.0)
+                bare = false
+            }
         }
     }
+    repairs
+}
 
+fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
+    let s = l.w.sheet
     // Of wires that lie on each other KiCad keeps the last.
     let last: Map<str, u64> = Map.new()
-    for i in 0..pieces.len() { if !pieces[i].note { last.insert(w.lie_of(pieces[i]), i) } }
-    for i in 0..pieces.len() {
-        let p = pieces[i]
-        d.line_order.insert(p.id.clone(), pieces.len() - i)
-        if !p.note && last.lookup(w.lie_of(p)) != .Some(i) { continue }
-        let kind = if p.note { "polyline" } else if w.lines[p.wire].0 { "bus" } else { "wire" }
-        d.sheets[s].ora_add("($kind (pts (xy ${ora_iu_mm(p.a.x)} ${ora_iu_mm(p.a.y)}) (xy ${ora_iu_mm(p.b.x)} ${ora_iu_mm(p.b.y)})) ${w.lines[p.wire].1} (uuid ${quoted(p.id)}))")?
+    for i in 0..l.pieces.len() { if !l.pieces[i].note { last.insert(l.w.lie_of(l.pieces[i]), i) } }
+    for i in 0..l.pieces.len() {
+        let p = l.pieces[i]
+        d.line_order.insert(p.id.clone(), l.pieces.len() - i)
+        if !p.note && last.lookup(l.w.lie_of(p)) != .Some(i) { continue }
+        let kind = if p.note { "polyline" } else if l.w.lines[p.wire].0 { "bus" } else { "wire" }
+        d.sheets[s].ora_add("($kind (pts (xy ${ora_iu_mm(p.a.x)} ${ora_iu_mm(p.a.y)}) (xy ${ora_iu_mm(p.b.x)} ${ora_iu_mm(p.b.y)})) ${l.w.lines[p.wire].1} (uuid ${quoted(p.id)}))")?
     }
     let plain_look = "0|(effects (font (size 1.27 1.27)))"
-    for t in tags {
+    for t in l.tags {
         let look = if !t.look.is_empty() { t.look.clone() } else if kept.contains(t.id) { plain_look.clone() } else { continue }
         let bits = look.split("|")
         d.sheets[s].ora_add("(label ${quoted(t.text)} (at ${ora_iu_mm(t.at.x)} ${ora_iu_mm(t.at.y)} ${bits[0]}) ${look[bits[0].len() + 1..look.len()]} (uuid ${quoted(t.id)}))")?
     }
-    for r in repairs { d.sheets[s].ora_add("(label ${quoted(r.0)} (at ${ora_iu_mm(r.1.x)} ${ora_iu_mm(r.1.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.2)}))")? }
-    for i in 0..far.len() {
-        let f = w.far[i]
-        d.sheets[s].ora_add("(${f.kind} ${quoted(f.text)} (shape ${f.shape}) (at ${ora_iu_mm(far[i].x)} ${ora_iu_mm(far[i].y)} ${f.turn}) ${f.look})")?
+    for i in 0..repairs.len() {
+        let r = repairs[i]
+        if r.0 == row { d.sheets[s].ora_add("(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))")? }
+    }
+    for i in 0..l.far.len() {
+        let f = l.w.far[i]
+        d.sheets[s].ora_add("(${f.kind} ${quoted(f.text)} (shape ${f.shape}) (at ${ora_iu_mm(l.far[i].x)} ${ora_iu_mm(l.far[i].y)} ${f.turn}) ${f.look})")?
     }
 }
 

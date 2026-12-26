@@ -265,15 +265,16 @@ fn OraPage.unnamed_nets(page: OraPage, scope: OraOccScope, lost: Set<(u64, u64)>
 }
 
 /// GetBoardNetNameMap: how many nets of the board get the schematic's name.
-fn SchDesign.ora_count_renames(mut d: SchDesign, pages: [OraPage], scope: OraOccScope, lost: Set<(u64, u64)>) {
+fn SchDesign.ora_count_renames(mut d: SchDesign, pages: [OraPage], spare: [OraPage], scope: OraOccScope, lost: Set<(u64, u64)>) {
     let all: Vec<str> = []
     for p in pages { for n in p.unnamed_nets(scope, lost) { all.push(n.clone()) } }
+    for p in spare { for n in p.unnamed_nets(OraOccScope {}, lost) { all.push(n.clone()) } }
     all.sort()
     let i: u64 = 0
     while i < all.len() {
         let end = i + 1
         while end < all.len() && all[end] == all[i] { end += 1 }
-        if end == i + 1 { d.renamed += 1 } else { d.warnings.push("Ambiguous imported net name '${all[i]}'; board net rename omitted.") }
+        if end == i + 1 { d.renamed += 1 } else { d.noted.push("Ambiguous imported net name '${all[i]}'; board net rename omitted.") }
         i = end
     }
 }

@@ -448,7 +448,12 @@ fn OraState.lib_for_instance(mut st: OraState, inst: OraPlacedInst, scope: OraOc
     let unit = OraUnitInfo { letter: letter.clone(), sym_name, sym_variant: variant, pin_numbers, pin_num_visible, pin_ignore, pin_steps, pin_netted }
     let key = "$family\n${inst.pkg_name}\n$vi\n$letter"
     if st.pkg_to_lib.lookup(key) is .Some(had) {
-        if st.entries.lookup(had.0) is .Some(e) { if had.1 > 0 && had.1 <= e.units.len() && e.units[had.1 - 1].same_pins(unit) { return had } }
+        if st.entries.lookup(had.0) is .Some(e) {
+            if had.1 > 0 && had.1 <= e.units.len() && e.units[had.1 - 1].same_pins(unit) {
+                if placing && !e.emitted { let on_sheet = e.clone(); on_sheet.emitted = true; st.entries.insert(had.0.clone(), move on_sheet) }
+                return had
+            }
+        }
     }
     let base = ora_symbol_id(package)
     if vi > 0 { base = "${base}_v${vi + 1}" }
