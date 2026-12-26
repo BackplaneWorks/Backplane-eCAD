@@ -370,6 +370,10 @@ pub fn render_export_dialog(
     if let Some(status) = &state.last_status {
         modal = modal.child(
             div()
+                .id("export-dialog-status")
+                .min_w_0()
+                .max_h(px(120.0))
+                .overflow_y_scroll()
                 .px_3()
                 .py_2()
                 .bg(theme.bg())
