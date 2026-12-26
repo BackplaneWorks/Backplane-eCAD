@@ -1649,7 +1649,22 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         if line.is_empty() {
             continue;
         }
-        let upper = line.to_ascii_uppercase();
+        let upper_full = line.to_ascii_uppercase();
+        if let Some(rest) = upper_full.strip_prefix(";FILE_FORMAT=") {
+            if let Some((a, b)) = rest.split_once(':') {
+                if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                    int_digits = id;
+                    dec_digits = dd;
+                    explicit_format = true;
+                }
+            }
+            continue;
+        }
+        let code = upper_full.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let upper = code;
         if upper == "%" {
             saw_pct = true;
             continue;
@@ -1662,19 +1677,6 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             if saw_pct {
                 saw_m30_after_pct = true;
             }
-            continue;
-        }
-        if let Some(rest) = upper.strip_prefix(";FILE_FORMAT=") {
-            if let Some((a, b)) = rest.split_once(':') {
-                if let (Ok(id), Ok(dd)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
-                    int_digits = id;
-                    dec_digits = dd;
-                    explicit_format = true;
-                }
-            }
-            continue;
-        }
-        if upper.starts_with(';') {
             continue;
         }
         if upper.starts_with("METRIC") {
@@ -1848,6 +1850,31 @@ fn looks_like_excellon(text: &str) -> bool {
         || (saw_m48 && saw_tool && saw_unit)
 }
 
+fn parse_gerber_or_excellon(path: &Path, text: &str) -> Result<GerbLayer, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if looks_like_excellon(text) {
+        match parse_excellon(path.to_path_buf(), text) {
+            Ok(layer) => Ok(layer),
+            Err(ex_err) => parse_gerber(path.to_path_buf(), text).map_err(|_| ex_err),
+        }
+    } else {
+        match parse_gerber(path.to_path_buf(), text) {
+            Ok(layer) => Ok(layer),
+            Err(gb_err) => {
+                if ext == "drl" || ext == "xln" {
+                    parse_excellon(path.to_path_buf(), text)
+                } else {
+                    Err(gb_err)
+                }
+            }
+        }
+    }
+}
+
 /// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
 /// Returns an error if any file referenced by a `.gbrjob` is missing or unreadable.
 pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
@@ -1920,25 +1947,7 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if looks_like_excellon(&text) {
-        match parse_excellon(path.to_path_buf(), &text) {
-            Ok(layer) => Ok(vec![layer]),
-            Err(ex_err) => parse_gerber(path.to_path_buf(), &text)
-                .map(|l| vec![l])
-                .map_err(|_| ex_err),
-        }
-    } else {
-        match parse_gerber(path.to_path_buf(), &text) {
-            Ok(layer) => Ok(vec![layer]),
-            Err(gb_err) => {
-                if ext == "drl" || ext == "xln" {
-                    parse_excellon(path.to_path_buf(), &text).map(|l| vec![l])
-                } else {
-                    Err(gb_err)
-                }
-            }
-        }
-    }
+    Ok(vec![parse_gerber_or_excellon(path, &text)?])
 }
 
 /// Reloads the root file (or `.gbrjob`) and any explicitly added sibling layers from disk,
@@ -2693,11 +2702,7 @@ fn load_gerber_job_partial(path: &Path) -> Result<(Vec<GerbLayer>, Vec<String>),
                 continue;
             }
         };
-        let parsed = if child_ext == "drl" || child_ext == "xln" {
-            parse_excellon(child.clone(), &text)
-        } else {
-            parse_gerber(child.clone(), &text)
-        };
+        let parsed = parse_gerber_or_excellon(&child, &text);
         match parsed {
             Ok(mut layer) => {
                 if let Some(func) = func {
@@ -4736,5 +4741,27 @@ M02*
         assert_eq!(minimal_layers.len(), 1);
         assert!(is_drill_layer(&minimal_layers[0]));
         assert!(!minimal_layers[0].primitives.is_empty());
+
+        // Inline `;` comments in Excellon must not create phantom holes or break M30 detection.
+        let inline_cmt = parse_excellon(
+            PathBuf::from("inline.drl"),
+            "M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM30; X9.0Y9.0\n",
+        )
+        .unwrap();
+        assert_eq!(inline_cmt.primitives.len(), 1);
+        assert!(parse_excellon(PathBuf::from("empty_cmt.drl"), "M48\n%\nT01\nM30;end\n").is_ok());
+
+        // .gbrjob listing copper.drl (containing SAMPLE_GERBER) succeeds via both direct load and OpenGerbers.
+        let gdrl_job = tmp.path().join("gdrl.gbrjob");
+        std::fs::write(
+            &gdrl_job,
+            r#"{"FilesAttributes":[{"Path":"copper.drl","FileFunction":"Copper,L1,Top"}]}"#,
+        )
+        .unwrap();
+        let (j_layers, _, j_loaded, j_errors) = load_gerber_files_batch(&[gdrl_job]);
+        assert!(j_errors.is_empty());
+        assert_eq!(j_loaded.len(), 1);
+        assert_eq!(j_layers.len(), 1);
+        assert!(!is_drill_layer(&j_layers[0]));
     }
 }
