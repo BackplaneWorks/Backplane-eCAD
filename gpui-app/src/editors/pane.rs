@@ -3002,7 +3002,7 @@ impl KicadBloodPane {
                     })
                     .and_then(|_| validate_and_persist_png(&staged, &out, 1920, 1200, &job))
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => return Ok(Vec::new()),
                     // The picture was good, and its place is not: another renderer would not help.
                     Err(e) if job.kept() => return Err(e),
                     Err(e) => e,
@@ -3013,16 +3013,19 @@ impl KicadBloodPane {
                         "3D render failed (SexyRendr: {sexy_err}; blood-kicad-cli not found for software fallback)"
                     )
                 })?;
-                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job).map_err(|cli_err| {
-                    if job.stop().asked() {
-                        return cli_err;
-                    }
-                    format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
-                });
+                return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job)
+                    .map(|()| Vec::new())
+                    .map_err(|cli_err| {
+                        if job.stop().asked() {
+                            return cli_err;
+                        }
+                        format!("3D render failed (SexyRendr: {sexy_err}; software fallback: {cli_err})")
+                    });
             }
             let cli = find_blood_cli()
                 .ok_or("blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)")?;
-            let export_to = |out: &Path| {
+            let mut warnings = Vec::new();
+            let mut export_to = |out: &Path| {
                 let mut cmd = std::process::Command::new(&cli);
                 #[cfg(windows)]
                 {
@@ -3040,12 +3043,13 @@ impl KicadBloodPane {
                 let said = String::from_utf8_lossy(&run.stderr);
                 let written = export_written(out, is_dir_output, format);
                 if run.status.success() && !said.contains("exited with status") && written {
+                    warnings = export_stderr_warnings(&said);
                     Ok(())
                 } else {
                     Err(format!("{domain} export {verb} failed: {}", said.lines().next().unwrap_or("nothing was written")))
                 }
             };
-            if verb == "idf" {
+            let res = if verb == "idf" {
                 idf::export(&out, |to| {
                     export_to(to)?;
                     if job.keep() { Ok(()) } else { Err(progress::STOPPED.into()) }
@@ -3054,19 +3058,22 @@ impl KicadBloodPane {
                 staged::export(&out, &job, export_to)
             } else {
                 staged::export(&dir, &job, |to| export_to(&to.join(out.file_name().unwrap_or_default())))
-            }
+            };
+            res.map(|()| warnings)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.ui.export_dialog.busy = false;
-                this.ui.export_dialog.last_status =
-                    Some(result.clone().map_or_else(|e| e, |_| format!("Wrote {}", made.display())));
+                this.ui.export_dialog.last_status = Some(match &result {
+                    Ok(warnings) => format_export_status(&made, warnings),
+                    Err(e) => e.clone(),
+                });
                 cx.notify();
             });
             if let Some(reply) = reply {
                 match result {
-                    Ok(()) => reply.reply_ok(json!({ "path": made })),
+                    Ok(warnings) => reply.reply_ok(json!({ "path": made, "warnings": warnings })),
                     Err(e) => reply.reply_err(e),
                 }
             }
@@ -5488,6 +5495,34 @@ fn export_written(out: &Path, is_dir: bool, format: ui::ExportFormat) -> bool {
     files.into_iter().any(|p| p.is_file() && export_matches_ext(format, &p))
 }
 
+fn export_stderr_warnings(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in stderr.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg = trimmed
+            .strip_prefix("warning:")
+            .or_else(|| trimmed.strip_prefix("Warning:"))
+            .or_else(|| trimmed.strip_prefix("WARNING:"))
+            .unwrap_or(trimmed)
+            .trim();
+        if !msg.is_empty() && !out.iter().any(|prev| prev == msg) {
+            out.push(msg.to_owned());
+        }
+    }
+    out
+}
+
+fn format_export_status(made: &Path, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        format!("Wrote {}", made.display())
+    } else {
+        format!("Wrote {} (warning: {})", made.display(), warnings.join("; "))
+    }
+}
+
 /// Runs the exporter until it ends or its job is cancelled.
 fn run_until(cmd: &mut std::process::Command, cli: &Path, stop: &progress::Stop) -> Result<std::process::Output, String> {
     progress::output(cmd, stop).map_err(|e| if stop.asked() { e } else { format!("{}: {e}", cli.display()) })
@@ -6999,6 +7034,27 @@ mod tests {
         );
         assert_eq!(export_format("odb"), Some(ui::ExportFormat::Odb));
         assert_eq!(export_format("odb++"), Some(ui::ExportFormat::Odb));
+        assert!(export_stderr_warnings("  \n\t\n").is_empty());
+        let warnings = export_stderr_warnings(
+            "warning: 10 3D models skipped; component heights may be missing\n\
+             warning: 10 3D models skipped; component heights may be missing\n\
+             Warning: fallback font used\n",
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "10 3D models skipped; component heights may be missing",
+                "fallback font used",
+            ]
+        );
+        assert_eq!(
+            format_export_status(Path::new("/out/demo-odb.zip"), &[]),
+            "Wrote /out/demo-odb.zip"
+        );
+        assert_eq!(
+            format_export_status(Path::new("/out/demo-odb.zip"), &warnings[..1]),
+            "Wrote /out/demo-odb.zip (warning: 10 3D models skipped; component heights may be missing)"
+        );
         for verb in ["drill", "bom", "pos", "ipc2581", "ipcd356", "gencad", "vrml", "glb"] {
             assert!(
                 export_cli_extra_args("pcb", verb, layers).is_empty(),
