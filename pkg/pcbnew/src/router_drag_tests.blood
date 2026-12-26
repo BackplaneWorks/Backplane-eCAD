@@ -82,8 +82,10 @@ test "opposite diagonal flanks keep both bends on the same integer intercept" {
         (segment (start 5 2) (end 8 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "c")))"#)?
     let idx = board_index(b,clearance())
     let .Some(plan) = drag_segment(mut b,idx,1,pt(4000001,4000000)) else { assert false; return }
-    assert plan.changed[1].a == pt(2500000,5500000) && plan.changed[1].b == pt(6000000,2000000)
-    assert drag_segment(mut b,idx,1,pt(3000001,4000000)).is_none()
+    assert plan.changed[1].a == pt(2500001,5500001) && plan.changed[1].b == pt(6000001,2000000)
+    // Half a nanometre rounds away from the old line, here too.
+    let .Some(tiny) = drag_segment(mut b,idx,1,pt(3000001,4000000)) else { assert false; return }
+    assert tiny.changed[1].a == pt(2000001,5000001) && tiny.changed[1].b == pt(5000001,2000000)
 }
 
 test "drag leaves the ends of a lone track where they are and undoes once" {

@@ -148,9 +148,9 @@ def board(cases):
     for i, c in enumerate(cases):
         for k, (a, b) in enumerate(zip(c['pts'], c['pts'][1:])):
             a, b = place(i, a), place(i, b)
-            o.append('(segment (start %g %g) (end %g %g) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *b, c.get('w', 0.25), i + 1, uid(i, k)))
+            o.append('(segment (start %.6f %.6f) (end %.6f %.6f) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *b, c.get('w', 0.25), i + 1, uid(i, k)))
         for k, t in enumerate(c.get('extra', [])):
-            t = re.sub(r'%([-\d.]+),([-\d.]+)%', lambda m: '%g %g' % place(i, (float(m[1]), float(m[2]))), t)
+            t = re.sub(r'%([-\d.]+),([-\d.]+)%', lambda m: '%.6f %.6f' % place(i, (float(m[1]), float(m[2]))), t)
             o.append(t.replace('OTHER', str(len(cases) + i + 1)).replace('NET', str(i + 1)).replace('UUID', uid(i, 100 + k)))
     return '\n'.join(o) + ')\n'
 

@@ -356,7 +356,7 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | Drags | Same to the nanometer | The others |
 |---|---|---|
 | On the grid | 349 of 350 | A track dragged along itself: KiCad joins two pieces of one line, the copper is the same |
-| Off the grid, odd angles | 207 of 210 | KiCad snaps the cursor to the axes through the start of the drag, before the router sees it |
+| Off the grid, odd angles | 296 of 304 | In 6 KiCad snaps the cursor to the axes through the start of the drag, before the router sees it. In 2 one corner is 1 nm away |
 | Other copper in the way | 137 of 140 | No room at the cursor: ours stops short, KiCad goes around |
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 6 of 7 | No room at the cursor |
