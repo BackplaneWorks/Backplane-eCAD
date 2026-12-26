@@ -1012,6 +1012,15 @@ struct Transaction {
     pending: Vec<PendingEdit>,
 }
 
+/// Key for `GetMarkers` results shared across split panes on `self.group.main`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MarkerKey {
+    /// Board handle (automatically invalidated on reload, which creates a new handle).
+    Pcb(u64),
+    /// Canonical schematic root path (preserved across sheet switches within the same project).
+    Schematic(PathBuf),
+}
+
 pub struct KicadBloodPane {
     options: Options,
     me: WeakEntity<KicadBloodPane>,
@@ -1082,8 +1091,8 @@ pub struct KicadBloodPane {
     fill_job: Option<Job>,
     /// DRC or ERC is running on another thread.
     checking: bool,
-    /// Last DRC/ERC markers per editor mode (kept independently so `GetMarkers` for PCB and SCH don't overwrite each other).
-    last_markers: HashMap<EditorMode, Vec<Value>>,
+    /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
+    last_markers: HashMap<MarkerKey, Vec<Value>>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1816,6 +1825,27 @@ impl KicadBloodPane {
                                 loaded
                             };
                             if mode == EditorMode::Schematic {
+                                let has_open_sheet_in_tree = |pane: &Self| {
+                                    let open = pane
+                                        .sheets
+                                        .get(&EditorMode::Schematic)
+                                        .into_iter()
+                                        .chain(pane.parked_schematics.values())
+                                        .map(|s| s.doc.path())
+                                        .collect::<Vec<_>>();
+                                    if open.iter().any(|p| is_file(p, &new_path)) {
+                                        return true;
+                                    }
+                                    pane.hierarchy.trees().any(|t| {
+                                        (is_file(&t.root_file, &new_path) || !t.find_by_file(&new_path).is_empty())
+                                            && open.iter().any(|p| is_file(&t.root_file, p) || !t.find_by_file(p).is_empty())
+                                    })
+                                };
+                                let reopened_fresh = !has_open_sheet_in_tree(this)
+                                    && !this.other_panes().iter().any(|p| has_open_sheet_in_tree(p.read(cx)));
+                                if reopened_fresh {
+                                    this.forget_markers_for(EditorMode::Schematic, &new_path, None, cx);
+                                }
                                 // Park any other open schematic sheet instead of refusing dirty edits.
                                 if let Some(old) = this.sheets.remove(&EditorMode::Schematic) {
                                     let old_path = old.doc.path().to_path_buf();
@@ -1856,7 +1886,6 @@ impl KicadBloodPane {
                             if let Some(kind) = check_kind(mode) {
                                 this.ui.forget_check(kind);
                             }
-                            this.last_markers.remove(&mode);
                             last = Some(mode);
                         }
                         Err(e) => errors.push(e),
@@ -2666,7 +2695,7 @@ impl KicadBloodPane {
                 let result = if job.keep() { report } else { Err("The check was cancelled".into()) }.and_then(|report| {
                     let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
-                    let count = this.show_report(mode, &report)?;
+                    let count = this.show_report(mode, &report, cx)?;
                     if outdated {
                         this.message = Some("The document changed during the check; run it again".into());
                     }
@@ -2690,7 +2719,57 @@ impl KicadBloodPane {
         })
         .detach();
     }
-    fn show_report(&mut self, mode: EditorMode, report: &Report) -> Result<usize, String> {
+    fn marker_key(&self, mode: EditorMode) -> Option<MarkerKey> {
+        let sheet = self.sheets.get(&mode)?;
+        match mode {
+            EditorMode::Pcb => Some(MarkerKey::Pcb(sheet.doc.handle())),
+            EditorMode::Schematic => {
+                let root = self.schematic_root_path().unwrap_or_else(|| sheet.doc.path().to_path_buf());
+                let canon = root.canonicalize().unwrap_or(root);
+                Some(MarkerKey::Schematic(canon))
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn forget_markers_for(&mut self, mode: EditorMode, path: &Path, old_handle: Option<u64>, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        match mode {
+            EditorMode::Pcb => {
+                if let Some(handle) = old_handle.or_else(|| self.sheets.get(&EditorMode::Pcb).map(|s| s.doc.handle())) {
+                    keys.push(MarkerKey::Pcb(handle));
+                }
+            }
+            EditorMode::Schematic => {
+                for tree in self.hierarchy.trees() {
+                    if is_file(&tree.root_file, path) || !tree.find_by_file(path).is_empty() {
+                        let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                        keys.push(MarkerKey::Schematic(root));
+                    }
+                }
+                let self_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                keys.push(MarkerKey::Schematic(self_canon));
+            }
+            _ => return,
+        }
+        if keys.is_empty() {
+            return;
+        }
+        if self.group.main.entity_id() == self.id() {
+            for key in keys {
+                self.last_markers.remove(&key);
+            }
+        } else {
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, _| {
+                    for key in keys {
+                        m.last_markers.remove(&key);
+                    }
+                });
+            });
+        }
+    }
+    fn show_report(&mut self, mode: EditorMode, report: &Report, cx: &mut Context<Self>) -> Result<usize, String> {
         let kind = check_kind(mode).ok_or("Only schematics and boards are checked")?;
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
         let found = sheet.doc.markers(report)?;
@@ -2727,37 +2806,19 @@ impl KicadBloodPane {
             })
             .collect();
         self.ui.show_erc_drc = true;
-        let stored: Vec<Value> = self
-            .ui
-            .erc_drc
-            .violations
-            .iter()
-            .map(|v| {
-                let (severity, excluded, group) = match v.severity {
-                    ui::ViolationSeverity::Error => ("error", false, "violation"),
-                    ui::ViolationSeverity::Warning => ("warning", false, "violation"),
-                    ui::ViolationSeverity::Unconnected => ("error", false, "unconnected"),
-                    ui::ViolationSeverity::Excluded => ("exclusion", true, "violation"),
-                };
-                let sheet_path = if mode == EditorMode::Schematic {
-                    v.sheet.as_deref().unwrap_or("/")
-                } else {
-                    ""
-                };
-                json!({
-                    "type": v.code,
-                    "severity": severity,
-                    "excluded": excluded,
-                    "message": v.message,
-                    "x_nm": (v.x_mm * 1e6).round() as i64,
-                    "y_nm": (v.y_mm * 1e6).round() as i64,
-                    "sheet_path": sheet_path,
-                    "layer": v.layer.as_deref().unwrap_or(""),
-                    "group": group,
-                })
-            })
-            .collect();
-        self.last_markers.insert(mode, stored);
+        if let Some(key) = self.marker_key(mode) {
+            let stored = report.embed_markers();
+            if self.group.main.entity_id() == self.id() {
+                self.last_markers.insert(key, stored);
+            } else {
+                let main = self.group.main.clone();
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |m, _| {
+                        m.last_markers.insert(key, stored);
+                    });
+                });
+            }
+        }
         Ok(count)
     }
 
@@ -2769,20 +2830,26 @@ impl KicadBloodPane {
             2 => EditorMode::Schematic,
             _ => return request.reply_ok(json!({"status": 5, "error": ""})),
         };
-        match self.pane_with(mode, cx) {
-            None => request.reply_ok(json!({"status": 5, "error": ""})),
-            Some(Some(peer)) => {
-                window.defer(cx, move |_, cx| {
-                    peer.update(cx, |p, _| {
-                        let markers = p.last_markers.get(&mode).cloned().unwrap_or_default();
-                        request.reply_ok(json!({"status": 0, "markers": markers}));
-                    });
-                });
-            }
-            Some(None) => {
-                let markers = self.last_markers.get(&mode).cloned().unwrap_or_default();
+        let key = match self.pane_with(mode, cx) {
+            None => return request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(Some(peer)) => peer.read(cx).marker_key(mode),
+            Some(None) => self.marker_key(mode),
+        };
+        let Some(key) = key else {
+            return request.reply_ok(json!({"status": 5, "error": ""}));
+        };
+        if self.group.main.entity_id() == self.id() {
+            let markers = self.last_markers.get(&key).cloned().unwrap_or_default();
+            request.reply_ok(json!({"status": 0, "markers": markers}));
+        } else {
+            let main = self.group.main.clone();
+            window.defer(cx, move |_, cx| {
+                let markers = main
+                    .upgrade()
+                    .and_then(|m| m.read(cx).last_markers.get(&key).cloned())
+                    .unwrap_or_default();
                 request.reply_ok(json!({"status": 0, "markers": markers}));
-            }
+            });
         }
     }
 
@@ -2915,7 +2982,7 @@ impl KicadBloodPane {
                 let applied = result.and_then(|report| {
                     let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == finish_path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
-                    this.show_report(mode, &report)?;
+                    this.show_report(mode, &report, cx)?;
                     if outdated {
                         this.message = Some("The document changed during the check; run it again".into());
                     }

@@ -576,6 +576,80 @@ impl ProjectExclusions {
     }
 }
 
+impl Report {
+    /// Markers for `kiapi.backplane.embed.GetMarkers`, read directly from the raw report JSON
+    /// so `type`, `severity`, `excluded`, `items` UUIDs, `sheet_path`, `rule`, `layer`, `group`,
+    /// and exclusion `comment` survive without UI-list flattening.
+    pub fn embed_markers(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut push_one = |v: &Value, group: &str, sheet_path: &str| {
+            let excluded = v["excluded"].as_bool().unwrap_or(false)
+                || self.exclusions.is_excluded(v, self.schematic);
+            let raw_sev = v["severity"].as_str().unwrap_or("error");
+            let severity = if excluded {
+                "exclusion"
+            } else if raw_sev == "warning" {
+                "warning"
+            } else {
+                "error"
+            };
+            let items = v["items"].as_array();
+            let first_pos = items
+                .and_then(|arr| arr.first())
+                .and_then(|i| i.get("pos"));
+            let x_nm = first_pos
+                .and_then(|p| p["x"].as_f64())
+                .map_or(0, |mm| (mm * 1e6).round() as i64);
+            let y_nm = first_pos
+                .and_then(|p| p["y"].as_f64())
+                .map_or(0, |mm| (mm * 1e6).round() as i64);
+            let item_uuids: Vec<String> = items
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["uuid"].as_str().filter(|u| !u.is_empty()).map(str::to_owned))
+                .collect();
+            out.push(json!({
+                "type": v["type"].as_str().unwrap_or(""),
+                "severity": severity,
+                "excluded": excluded,
+                "message": v["description"].as_str().unwrap_or(""),
+                "x_nm": x_nm,
+                "y_nm": y_nm,
+                "items": item_uuids,
+                "sheet_path": sheet_path,
+                "rule": v["rule"].as_str().unwrap_or(""),
+                "layer": v["layer"].as_str().unwrap_or(""),
+                "group": group,
+                "comment": v["comment"].as_str().unwrap_or(""),
+                "unresolved_sheet_path": v["unresolved_sheet_path"].as_str().unwrap_or(""),
+            }));
+        };
+        if self.schematic {
+            for sheet in self.data["sheets"].as_array().into_iter().flatten() {
+                let sheet_path = sheet["uuid_path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| sheet["path"].as_str())
+                    .unwrap_or("/");
+                for v in sheet["violations"].as_array().into_iter().flatten() {
+                    push_one(v, "violation", sheet_path);
+                }
+            }
+        } else {
+            for (key, group) in [
+                ("violations", "violation"),
+                ("unconnected_items", "unconnected"),
+                ("schematic_parity", "parity"),
+            ] {
+                for v in self.data[key].as_array().into_iter().flatten() {
+                    push_one(v, group, "");
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
         Ok(Check {
@@ -792,15 +866,20 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
             items.push(json!({ "uuid": i["uuid"], "pos": { "x": mm(0)?, "y": mm(1)? } }));
         }
         let found = json!({
-            "type": v.get("type").or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
+            "type": v.get("type").or_else(|| v.get("code")).or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
             "severity": v["severity"],
             "description": v["message"],
             "excluded": v["excluded"],
             "items": items
         });
-        let at = sheets.iter().position(|s| s["path"] == v["sheet_path"]);
+        let uuid_path = v["sheet_uuid_path"].as_str().unwrap_or("");
+        let at = if !uuid_path.is_empty() {
+            sheets.iter().position(|s| s["uuid_path"] == uuid_path)
+        } else {
+            sheets.iter().position(|s| s["path"] == v["sheet_path"])
+        };
         let at = at.unwrap_or_else(|| {
-            sheets.push(json!({ "path": v["sheet_path"], "violations": [] }));
+            sheets.push(json!({ "path": v["sheet_path"], "uuid_path": uuid_path, "violations": [] }));
             sheets.len() - 1
         });
         sheets[at]["violations"].as_array_mut()?.push(found);
@@ -867,7 +946,8 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     builder.create(&dir).map_err(|e| e.to_string())?;
     let _scratch = Scratch(dir.clone());
     let scratch = dir;
-    let dir = if schematic {
+    let mirror = schematic || (args[0] == "pcb" && parity);
+    let dir = if mirror {
         let mirrored = snapshot_path(&scratch, path.parent().ok_or("Missing project directory")?)?;
         fs::create_dir_all(&mirrored).map_err(|e| e.to_string())?;
         mirrored
@@ -886,7 +966,23 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if args[0] == "pcb" && parity {
         let sch = path.with_extension("kicad_sch");
         if sch.is_file() {
-            fs::copy(&sch, input.with_extension("kicad_sch")).map_err(|e| e.to_string())?;
+            let sch_text = fs::read_to_string(&sch).map_err(|e| e.to_string())?;
+            persist(&input.with_extension("kicad_sch"), sch_text.as_bytes()).map_err(|e| e.to_string())?;
+            let sch_canon = super::agents::strip_verbatim_prefix(
+                sch.canonicalize().map_err(|e| e.to_string())?,
+            );
+            let mut seen = HashSet::from([sch_canon.clone()]);
+            sheets((&sch_canon, &sch_text), base, &scratch, &sch_text, &mut seen)?;
+            if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
+                && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
+            {
+                for top in tops {
+                    if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
+                        snapshot_sheet((&sch_canon, &sch_text), base, &scratch, name, &mut seen)?;
+                    }
+                }
+            }
         }
     }
     for table in ["fp-lib-table", "sym-lib-table"] {
@@ -1316,4 +1412,103 @@ fn secondary_top_opens_its_project() {
         ("/Root/", 1), ("/Root/shared1/", 2),
         ("/top_level_sheet_1/", 0), ("/top_level_sheet_1/shared1/", 0),
     ]);
+}
+
+#[test]
+fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
+    let pcb_report = Report {
+        data: json!({
+            "violations": [{
+                "type": "clearance",
+                "severity": "error",
+                "description": "Clearance violation",
+                "rule": "HV_Clearance",
+                "layer": "F.Cu",
+                "excluded": false,
+                "items": [
+                    { "uuid": "u-1", "pos": { "x": -12.5, "y": 4.2 } },
+                    { "uuid": "u-2", "pos": { "x": 1.0, "y": 2.0 } }
+                ]
+            }],
+            "unconnected_items": [{
+                "type": "unconnected_items",
+                "severity": "error",
+                "description": "Unconnected items",
+                "excluded": false,
+                "items": [{ "uuid": "u-3", "pos": { "x": 3.0, "y": 4.0 } }]
+            }],
+            "schematic_parity": [{
+                "type": "extra_footprint",
+                "severity": "warning",
+                "description": "Extra footprint",
+                "excluded": true,
+                "comment": "Intentional test fiducial",
+                "items": [{ "uuid": "u-4", "pos": { "x": 5.0, "y": 6.0 } }]
+            }]
+        }),
+        text: String::new(),
+        root: true,
+        schematic: false,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+    };
+    let pcb_markers = pcb_report.embed_markers();
+    assert_eq!(pcb_markers.len(), 3);
+    assert_eq!(pcb_markers[0]["type"], "clearance");
+    assert_eq!(pcb_markers[0]["severity"], "error");
+    assert_eq!(pcb_markers[0]["rule"], "HV_Clearance");
+    assert_eq!(pcb_markers[0]["layer"], "F.Cu");
+    assert_eq!(pcb_markers[0]["group"], "violation");
+    assert_eq!(pcb_markers[0]["x_nm"], -12_500_000);
+    assert_eq!(pcb_markers[0]["items"], json!(["u-1", "u-2"]));
+    assert_eq!(pcb_markers[1]["group"], "unconnected");
+    assert_eq!(pcb_markers[1]["severity"], "error");
+    assert_eq!(pcb_markers[2]["group"], "parity");
+    assert_eq!(pcb_markers[2]["severity"], "exclusion");
+    assert_eq!(pcb_markers[2]["excluded"], true);
+    assert_eq!(pcb_markers[2]["comment"], "Intentional test fiducial");
+
+    let sch_report = Report {
+        data: json!({
+            "sheets": [
+                {
+                    "path": "/",
+                    "violations": [{
+                        "type": "pin_not_connected",
+                        "severity": "error",
+                        "description": "Pin not connected",
+                        "items": [{ "uuid": "s-1", "pos": { "x": 10.0, "y": 20.0 } }]
+                    }]
+                },
+                {
+                    "path": "/Amplifier/",
+                    "uuid_path": "/abcd-1234/",
+                    "violations": [{
+                        "type": "power_pin_not_driven",
+                        "severity": "warning",
+                        "description": "Power pin not driven",
+                        "unresolved_sheet_path": "/removed/",
+                        "items": [{ "uuid": "s-2", "pos": { "x": 30.0, "y": 40.0 } }]
+                    }]
+                }
+            ]
+        }),
+        text: String::new(),
+        root: true,
+        schematic: true,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+    };
+    let sch_markers = sch_report.embed_markers();
+    assert_eq!(sch_markers.len(), 2);
+    assert_eq!(sch_markers[0]["sheet_path"], "/");
+    assert_eq!(sch_markers[0]["items"], json!(["s-1"]));
+    assert_eq!(sch_markers[1]["sheet_path"], "/abcd-1234/");
+    assert_eq!(sch_markers[1]["unresolved_sheet_path"], "/removed/");
+    assert_eq!(sch_markers[1]["severity"], "warning");
+    assert_eq!(sch_markers[1]["items"], json!(["s-2"]));
 }

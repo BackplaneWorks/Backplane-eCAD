@@ -36,14 +36,28 @@ fn encode_marker(m: &Value) -> Vec<u8> {
     let y_nm = m["y_nm"].as_i64().unwrap_or(0);
     let pos = [events::count(1, x_nm as u64), events::count(2, y_nm as u64)].concat();
     out.extend(field(5, &pos));
+    for uuid in m["items"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !uuid.is_empty() {
+            out.extend(field(6, &events::text(1, uuid)));
+        }
+    }
     if let Some(sheet) = m["sheet_path"].as_str() {
         out.extend(events::text(7, sheet));
+    }
+    if let Some(rule) = m["rule"].as_str() {
+        out.extend(events::text(10, rule));
     }
     if let Some(layer) = m["layer"].as_str() {
         out.extend(events::text(11, layer));
     }
     if let Some(group) = m["group"].as_str() {
         out.extend(events::text(13, group));
+    }
+    if let Some(comment) = m["comment"].as_str() {
+        out.extend(events::text(14, comment));
+    }
+    if let Some(unresolved) = m["unresolved_sheet_path"].as_str() {
+        out.extend(events::text(15, unresolved));
     }
     out
 }
@@ -209,12 +223,15 @@ mod tests {
             let pos0 = part(&got[0], 5).unwrap();
             assert_eq!(crate::engine::agents::number(pos0, 1) as i64, -12_500_000);
             assert_eq!(crate::engine::agents::number(pos0, 2) as i64, 4_200_000);
+            assert_eq!(part(part(&got[0], 6).unwrap(), 1).unwrap(), b"u-1");
+            assert_eq!(part(&got[0], 10).unwrap(), b"HV");
             assert_eq!(part(&got[0], 11).unwrap(), b"F.Cu");
             assert_eq!(part(&got[0], 13).unwrap(), b"violation");
 
             assert_eq!(part(&got[1], 2).unwrap(), b"exclusion");
             assert_eq!(crate::engine::agents::number(&got[1], 3), 1);
             assert_eq!(part(&got[1], 13).unwrap(), b"unconnected");
+            assert_eq!(part(&got[1], 14).unwrap(), b"waived");
 
             // Absent schematic frame answers AS_UNHANDLED (5).
             let absent = markers(&ask(&[8, 2]), probe.clone(), &client);
@@ -227,8 +244,8 @@ mod tests {
                 json!({
                     "status": 0,
                     "markers": [
-                        {"type": "clearance", "severity": "error", "excluded": false, "message": "Clearance violation", "x_nm": -12500000, "y_nm": 4200000, "layer": "F.Cu", "group": "violation"},
-                        {"type": "", "severity": "exclusion", "excluded": true, "message": "Unrouted", "x_nm": 0, "y_nm": 0, "group": "unconnected"}
+                        {"type": "clearance", "severity": "error", "excluded": false, "message": "Clearance violation", "x_nm": -12500000, "y_nm": 4200000, "items": ["u-1"], "rule": "HV", "layer": "F.Cu", "group": "violation"},
+                        {"type": "", "severity": "exclusion", "excluded": true, "message": "Unrouted", "x_nm": 0, "y_nm": 0, "group": "unconnected", "comment": "waived"}
                     ]
                 }),
             ),

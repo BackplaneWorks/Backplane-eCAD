@@ -362,13 +362,14 @@ impl KicadBloodPane {
             read
         };
         read.0.publish();
+        let old_handle = sheet.doc.handle();
         let mut old = sheet.take_over(read);
         old.doc.withdraw();
         // Freeing a large document is slow enough to miss a frame.
         cx.background_executor().spawn(async move { drop(old.doc) }).detach();
         self.settle(&path, stamp);
         self.message = None;
-        self.reread(mode, cx);
+        self.reread(mode, &path, old_handle, cx);
         if let Some(frame) = self.frame_at(&path, cx) {
             self.events.file(&frame, false, &path.display().to_string());
         }
@@ -510,7 +511,7 @@ impl KicadBloodPane {
                 old.doc.withdraw();
                 cx.background_executor().spawn(async move { drop(old.doc) }).detach();
                 self.outside.remove(path);
-                self.reread(mode, cx);
+                self.reread(mode, path, was, cx);
                 if let Some(frame) = self.frame_at(path, cx) {
                     self.events.file(&frame, false, &path.display().to_string());
                 }
@@ -523,10 +524,11 @@ impl KicadBloodPane {
     }
 
     /// What was made from the document before it was read again.
-    fn reread(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
+    fn reread(&mut self, mode: EditorMode, path: &Path, old_handle: u64, cx: &mut Context<Self>) {
         if let Some(kind) = check_kind(mode) {
             self.ui.forget_check(kind);
         }
+        self.forget_markers_for(mode, path, Some(old_handle), cx);
         self.stale_3d |= mode == EditorMode::Pcb;
         if mode == EditorMode::Schematic {
             let read = self.reread_tree();
