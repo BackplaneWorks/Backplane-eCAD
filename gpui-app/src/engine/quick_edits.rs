@@ -75,8 +75,12 @@ fn set_fp_attr(footprint: &mut Sexpr, flag: FootprintAttr, enable: bool) -> bool
     true
 }
 
+fn variant_name(v: &Sexpr) -> Option<String> {
+    v.get("name").map(|n| n.arg(0)).filter(|s| !s.is_empty())
+}
+
 /// Effective boolean value of `flag` on `footprint`, honoring `active_variant` override if set
-/// (`edit_tool.cpp:1249-1266`).
+/// (`edit_tool.cpp:1249-1266`, `pcb_io_kicad_sexpr.cpp:1858-1874`).
 pub(crate) fn effective_fp_attr(
     footprint: &Sexpr,
     flag: FootprintAttr,
@@ -85,7 +89,7 @@ pub(crate) fn effective_fp_attr(
     let want = flag.atom_name();
     if let Some(vname) = active_variant.filter(|s| !s.is_empty()) {
         for v in footprint.all("variant") {
-            if v.arg(0) == vname {
+            if variant_name(v).as_deref() == Some(vname) {
                 if let Some(entry) = v.get(want) {
                     return entry.arg(0) == "yes";
                 }
@@ -96,8 +100,10 @@ pub(crate) fn effective_fp_attr(
     has_fp_attr(footprint, flag)
 }
 
-/// Set or clear `flag` inside `(variant "<vname>" ...)` on `footprint` without modifying base
-/// `(attr ...)`. Returns `true` if the footprint changed.
+/// Set or clear `flag` inside `(variant (name "<vname>") ...)` on `footprint` without modifying
+/// base `(attr ...)` (`pcb_io_kicad_sexpr.cpp:1858-1874`). Omits the override child when it
+/// matches the base attribute, and drops the `(variant ...)` node if no other overrides remain.
+/// Returns `true` if the footprint changed.
 fn set_fp_variant_attr(
     footprint: &mut Sexpr,
     flag: FootprintAttr,
@@ -105,21 +111,43 @@ fn set_fp_variant_attr(
     enable: bool,
 ) -> bool {
     let want = flag.atom_name();
+    let base = has_fp_attr(footprint, flag);
     let val = if enable { "yes" } else { "no" };
-    if let Some(v) = footprint
-        .items_mut()
-        .iter_mut()
-        .find(|c| c.key() == "variant" && c.arg(0) == vname)
+    if let Some(v_idx) = footprint
+        .items()
+        .iter()
+        .position(|c| c.key() == "variant" && variant_name(c).as_deref() == Some(vname))
     {
+        if enable == base {
+            let v = &mut footprint.items_mut()[v_idx];
+            let before = v.items().len();
+            v.items_mut().retain(|c| c.key() != want);
+            if v.items().len() == before {
+                return false;
+            }
+            // Drop the variant node only if `(name ...)` is its sole remaining child.
+            if v.items().len() <= 2 {
+                footprint.items_mut().remove(v_idx);
+            }
+            return true;
+        }
+        let v = &mut footprint.items_mut()[v_idx];
         if v.get(want).is_some_and(|e| e.arg(0) == val) {
             return false;
         }
         v.set(list(want, [atom(val)]));
         return true;
     }
-    footprint
-        .items_mut()
-        .push(list("variant", [crate::editors::sexpr::quote(vname), list(want, [atom(val)])]));
+    if enable == base {
+        return false;
+    }
+    footprint.items_mut().push(list(
+        "variant",
+        [
+            list("name", [crate::editors::sexpr::quote(vname)]),
+            list(want, [atom(val)]),
+        ],
+    ));
     true
 }
 
@@ -319,22 +347,50 @@ mod tests {
         assert!(!has_fp_attr(&put2[1], FootprintAttr::ExcludeFromBom));
 
         // Active variant control: base R1 excluded / R2 included under variant "V1".
-        // First toggle sets both excluded in "V1" while leaving base `(attr ...)` unchanged;
-        // second toggle sets both included in "V1" while still leaving base unchanged.
+        // First toggle sets both excluded in "V1" (only fp1 changes since fp2's base is already
+        // excluded), leaving base `(attr ...)` unchanged; second toggle sets both included in "V1".
         let (vs1, vput1) = plan_toggle_footprint_attr(&[fp2.clone(), fp1.clone()], FootprintAttr::ExcludeFromBom, Some("V1")).unwrap();
         assert!(vs1);
-        assert_eq!(vput1.len(), 2);
-        assert!(effective_fp_attr(&vput1[0], FootprintAttr::ExcludeFromBom, Some("V1")));
-        assert!(effective_fp_attr(&vput1[1], FootprintAttr::ExcludeFromBom, Some("V1")));
+        assert_eq!(vput1.len(), 1);
+        let fp1_v1 = vput1[0].clone();
+        assert_eq!(fp1_v1.all("variant").count(), 1);
+        let v1_node = fp1_v1.get("variant").unwrap();
+        assert_eq!(v1_node.get("name").unwrap().arg(0), "V1");
+        assert_eq!(v1_node.get("exclude_from_bom").unwrap().arg(0), "yes");
+        assert!(effective_fp_attr(&fp2, FootprintAttr::ExcludeFromBom, Some("V1")));
+        assert!(effective_fp_attr(&fp1_v1, FootprintAttr::ExcludeFromBom, Some("V1")));
         // Switching back to base (None) sees original base attributes untouched!
-        assert!(effective_fp_attr(&vput1[0], FootprintAttr::ExcludeFromBom, None));
-        assert!(!effective_fp_attr(&vput1[1], FootprintAttr::ExcludeFromBom, None));
-        let (vs2, vput2) = plan_toggle_footprint_attr(&vput1, FootprintAttr::ExcludeFromBom, Some("V1")).unwrap();
+        assert!(effective_fp_attr(&fp2, FootprintAttr::ExcludeFromBom, None));
+        assert!(!effective_fp_attr(&fp1_v1, FootprintAttr::ExcludeFromBom, None));
+        let (vs2, vput2) = plan_toggle_footprint_attr(&[fp2.clone(), fp1_v1], FootprintAttr::ExcludeFromBom, Some("V1")).unwrap();
         assert!(!vs2);
+        assert_eq!(vput2.len(), 2);
         assert!(!effective_fp_attr(&vput2[0], FootprintAttr::ExcludeFromBom, Some("V1")));
         assert!(!effective_fp_attr(&vput2[1], FootprintAttr::ExcludeFromBom, Some("V1")));
         assert!(effective_fp_attr(&vput2[0], FootprintAttr::ExcludeFromBom, None));
         assert!(!effective_fp_attr(&vput2[1], FootprintAttr::ExcludeFromBom, None));
+        // fp2 got `(variant (name "V1") (exclude_from_bom no))`; fp1's now-empty variant was pruned.
+        assert_eq!(vput2[0].get("variant").unwrap().get("name").unwrap().arg(0), "V1");
+        assert_eq!(vput2[0].get("variant").unwrap().get("exclude_from_bom").unwrap().arg(0), "no");
+        assert!(vput2[1].get("variant").is_none());
+
+        // Existing `(variant (name "A") (exclude_from_bom no) (dnp yes))` over base `exclude_from_bom`:
+        // toggling BOM on variant "A" keeps exactly one variant node, retains `(dnp yes)`, and
+        // makes effective BOM exclusion `true` without altering base `(attr ...)`.
+        let fp_var = parse(
+            r#"(footprint "R" (layer "F.Cu") (attr smd exclude_from_bom) (variant (name "A") (exclude_from_bom no) (dnp yes)))"#,
+        )
+        .unwrap();
+        assert!(!effective_fp_attr(&fp_var, FootprintAttr::ExcludeFromBom, Some("A")));
+        let (va_on, va_put) = plan_toggle_footprint_attr(&[fp_var], FootprintAttr::ExcludeFromBom, Some("A")).unwrap();
+        assert!(va_on);
+        assert_eq!(va_put.len(), 1);
+        assert_eq!(va_put[0].all("variant").count(), 1);
+        let va_node = va_put[0].get("variant").unwrap();
+        assert_eq!(va_node.get("name").unwrap().arg(0), "A");
+        assert_eq!(va_node.get("dnp").unwrap().arg(0), "yes");
+        assert!(effective_fp_attr(&va_put[0], FootprintAttr::ExcludeFromBom, Some("A")));
+        assert!(effective_fp_attr(&va_put[0], FootprintAttr::ExcludeFromBom, None));
 
         // Footprint with no `(attr ...)` at all gets `(attr exclude_from_pos_files)` inserted before `(pad ...)`,
         // and toggling it back off removes the now-empty `(attr)` node completely.
@@ -405,5 +461,78 @@ mod tests {
         // Single-style symbol returns Ok(None) (no-op).
         let single = parse(r#"(symbol (lib_id "Device:R") (at 30 30 0) (unit 1) (body_style 1))"#).unwrap();
         assert!(plan_cycle_body_style(&sch, &single).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "needs libkicad_blood"]
+    fn real_engine_variant_attr_round_trips_through_pcbnew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("variant_test.kicad_pcb");
+        let board = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+	)
+	(setup)
+	(net 0 "")
+	(footprint "R"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(attr smd)
+	)
+	(footprint "C"
+		(layer "F.Cu")
+		(uuid "22222222-2222-2222-2222-222222222222")
+		(at 20 10)
+		(attr smd exclude_from_bom)
+		(variant
+			(name "A")
+			(exclude_from_bom no)
+			(dnp yes)
+		)
+	)
+)
+"#;
+        std::fs::write(&path, board).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let id_r = doc.find("11111111-1111-1111-1111-111111111111").expect("R");
+        let id_c = doc.find("22222222-2222-2222-2222-222222222222").expect("C");
+
+        // 1. Base-only footprint R with absent variant "A" -> creates `(variant (name "A") (exclude_from_bom yes))`.
+        let on_r = doc.toggle_footprint_attr(&[id_r], FootprintAttr::ExcludeFromBom, Some("A")).unwrap();
+        assert!(on_r);
+        // 2. Footprint C with `(attr smd exclude_from_bom) (variant (name "A") (exclude_from_bom no) (dnp yes))` ->
+        // toggling BOM on "A" keeps 1 variant, retains `(dnp yes)`, effective yes, base untouched.
+        let on_c = doc.toggle_footprint_attr(&[id_c], FootprintAttr::ExcludeFromBom, Some("A")).unwrap();
+        assert!(on_c);
+
+        // Save and reopen through real libkicad_blood / pcbnew parser to confirm round-trip validity.
+        let out = doc.text().unwrap();
+        let path2 = dir.path().join("variant_reopen.kicad_pcb");
+        std::fs::write(&path2, &out).unwrap();
+        let mut doc2 = crate::engine::Document::open(&path2).unwrap();
+        let root = parse(&doc2.text().unwrap()).unwrap();
+        let fps: Vec<_> = root.all("footprint").collect();
+        assert_eq!(fps.len(), 2);
+        let fp_r = fps.iter().find(|f| f.arg(0) == "R").unwrap();
+        let fp_c = fps.iter().find(|f| f.arg(0) == "C").unwrap();
+        assert!(effective_fp_attr(fp_r, FootprintAttr::ExcludeFromBom, Some("A")));
+        assert!(!effective_fp_attr(fp_r, FootprintAttr::ExcludeFromBom, None));
+        assert_eq!(fp_r.all("variant").count(), 1);
+        assert_eq!(fp_r.get("variant").unwrap().get("name").unwrap().arg(0), "A");
+
+        assert!(effective_fp_attr(fp_c, FootprintAttr::ExcludeFromBom, Some("A")));
+        assert!(effective_fp_attr(fp_c, FootprintAttr::ExcludeFromBom, None));
+        assert_eq!(fp_c.all("variant").count(), 1);
+        assert_eq!(fp_c.get("variant").unwrap().get("name").unwrap().arg(0), "A");
+        assert_eq!(fp_c.get("variant").unwrap().get("dnp").unwrap().arg(0), "yes");
     }
 }
