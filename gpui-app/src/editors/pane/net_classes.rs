@@ -106,7 +106,6 @@ impl KicadBloodPane {
         let was = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let next = assigned(&was, pattern, class)?;
         crate::engine::replace_unchanged(&file, &was, &next).map_err(|e| e.to_string())?;
-        self.reread_project()?;
         self.message = Some(format!("{pattern} is in net class {class}"));
         Ok(())
     }
