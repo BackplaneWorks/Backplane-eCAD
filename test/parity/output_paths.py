@@ -28,6 +28,8 @@ WAYS = OrderedDict([
 
 # KiCad writes all variants to one file with ${VARIANT} in its name; here each has its own.
 KNOWN = {(c, "one variant") for c in ("pcb export vrml", "pcb export ipc2581", "pcb render")}
+# KiCad says these went well although it wrote nothing.
+KNOWN |= {("pcb export vrml", "escape"), ("pcb render", "escape")}
 
 def run(exe, cmd, way):
     file, extra = COMMANDS[cmd]
