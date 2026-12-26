@@ -183,13 +183,21 @@ fn ends_in(name: str, all: [str]) -> bool { all.any({ e => name.ends_with(e) }) 
 /// Whether one of KiCad's readers may take a file, by its ending and how it begins. True when in doubt.
 fn may_be_board(name: str, d: [u8]) -> bool {
     let low = lower(name)
-    if kicad_import.is_pcad(d) || kicad_import.is_easy_name(name) || low.ends_with(".kicad_pcb") { return true }
+    if kicad_import.is_pcad(d) || low.ends_with(".kicad_pcb") { return true }
+    if low.ends_with(".json") {
+        // EasyEDA needs a head, either at the root or under dataStr.
+        // Leave escaped keys and byte-order marks to the full reader.
+        let text = std.text.from_utf8_slice(d) ?? return false
+        let doc = std.json.Value.parse(text) catch { _ => return text.contains("\\u") || text.starts_with("\u{feff}") }
+        return doc.get_view("head") is .Some(_) || doc.get_view("dataStr") is .Some(_)
+    }
+    if kicad_import.is_easy_name(name) { return true }
     if ends_in(low, [".pcbdoc", ".cspcbdoc", ".cmpcbdoc", ".swpcbdoc"]) { return kicad_import.is_compound_head(d) }
     if ends_in(low, [".brd", ".mdd"]) {
         return kicad_import.is_allegro(d) || kicad_import.is_legacy(d) || kicad_import.is_binary_eagle(d) || std.text.from_utf8_lossy(d).contains("<eagle")
     }
     if ends_in(low, [".pcb", ".asc"]) {
-        return kicad_import.is_compound_head(d) || kicad_import.is_geda(d) || kicad_import.is_autotrax(d) || kicad_import.is_binary_pads(d) || std.text.from_utf8_lossy(d).split("\n")[0].contains("!PADS-")
+        return kicad_import.is_compound(d) || kicad_import.is_geda(d) || kicad_import.is_autotrax(d) || kicad_import.is_binary_pads(d) || std.text.from_utf8_lossy(d).split("\n")[0].contains("!PADS-")
     }
     if ends_in(low, [".txt", ".fab"]) { return kicad_import.is_fabmaster(d) }
     if low.ends_with(".dip") { return kicad_import.is_diptrace(d) }
@@ -266,7 +274,13 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
     else if low.ends_with(".cmpcbdoc") { maker = 2; kind = "Altium Circuit Maker" }
     else if !low.ends_with(".pcbdoc") { return 254 }
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
-    if !kicad_import.is_compound(data) { return 254 }
+    if !kicad_import.is_compound(data) {
+        if !kicad_import.is_compound_head(data) { return 254 }
+        // KiCad selects the importer from the signature before loading the header.
+        say("Importing '${a.file}' using $kind format...\n")
+        std.sys.Stdio.eprintln("Failed to load board: Wrong file format")
+        return 3
+    }
     let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { .. } => return 254 }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
     let start = "Importing '${a.file}' using $kind format...\n"
@@ -422,12 +436,42 @@ fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str = "") -> kicad
     kicad_import.read_easyeda(name, data)?
 }
 
+// A seekable ZIP must have an end-of-central-directory record, even
+// when empty. A record we cannot decode may still be readable by KiCad.
+fn missing_zip_directory(data: [u8]) -> bool {
+    if data.len() < 22 { return true }
+    let i = data.len() - 22
+    loop {
+        if data[i] == 'P' && data[i+1] == 'K' && data[i+2] == 5 && data[i+3] == 6 { return false }
+        if i == 0 || data.len() - i >= 65535 + 22 { return true }
+        i -= 1
+    }
+}
+
 /// A board of EasyEDA's. 254 for what is another program's, or only KiCad reads.
 fn run_easyeda(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let data = std.sys.Fs.read(path) catch { _ => return 254 }
     let version = kicad_import.pro_version(a.file, data)
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
     let start = "Importing '${a.file}' using $kind format...\n"
+    // Pro v2 claims .epro by extension. For .zip, all three readers
+    // inspect the archive before the CLI reports an unknown format.
+    if !lower(a.file).ends_with(".json") && missing_zip_directory(data) {
+        if kicad_import.is_pcad(data) { return 254 }
+        let why = if data.len() < 22 { "error reading zip local header" } else { "invalid zip file" }
+        if version == 2 { say(start) }
+        let probes:u64 = if lower(a.file).ends_with(".zip") { 3 } else { 1 }
+        for _ in 0..probes {
+            let now = kicad_cli.date_words.iso_now()
+            std.sys.Stdio.eprintln("${now[11..19]}: Error: $why")
+        }
+        if version == 2 {
+            std.sys.Stdio.eprintln("Failed to load board: '${a.file}' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json.")
+        } else {
+            say("No PCB importer recognizes the file format of '${a.file}'\n")
+        }
+        return 3
+    }
     let b = easy_board(version, a.file, data, a.pcb_id) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
@@ -514,7 +558,13 @@ test "a file that is no board is refused in KiCad's words" {
     let text = std.bytes.of_str("|RECORD=Board|KIND=Protel_Advanced_PCB\n")
     // Altium's boards in text are none of KiCad's.
     for name in ["a.PcbDoc", "a.pcb", "a.brd", "a.txt", "a.lay6", "a.t3001", "a.foo", "a"] { assert !may_be_board(name, text) }
-    assert may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))
+    let truncated: Vec<u8> = [208,207,17,224,161,177,26,225]
+    assert may_be_board("a.PcbDoc", truncated) && !may_be_board("a.pcb", truncated)
+    assert !may_be_board("a.json", std.bytes.of_str(r#"{"a":1}"#))
+    assert may_be_board("a.json", std.bytes.of_str(r#"{"dataStr":{"head":{}}}"#))
+    assert missing_zip_directory(text) && missing_zip_directory([])
+    assert !missing_zip_directory(std.bytes.of_str("PK\u{5}\u{6}000000000000000000"))
+    assert !may_be_board("a.json", text) && may_be_board("a.foo", std.bytes.of_str("ACCEL_ASCII\n(pcbDesign"))
     assert may_be_board("a.asc", std.bytes.of_str("!PADS-POWERPCB")) && !may_be_board("a.asc", std.bytes.of_str("x\n!PADS-POWERPCB"))
     assert refusal("altium", "a.txt", text) == .Some(("Altium Designer", "Wrong file format"))
     assert refusal("pcad", "a.txt", text) == .Some(("P-Cad", "'a.txt' is not a P-CAD ASCII file."))

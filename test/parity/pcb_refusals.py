@@ -28,7 +28,7 @@ def said(cli, form, name):
     os.mkdir(home)
     open(f"{home}/{name}", "wb").write(FILES[name.split(".")[0]])
     r = subprocess.run([cli, "pcb", "import", "--format", form, name, "-o", "out.kicad_pcb"], cwd=home, env=dict(os.environ, BLOOD_KICAD_BRIDGE="/nonexistent"), capture_output=True, timeout=120)
-    clean = lambda t: re.sub(r"(?m)^\d\d:\d\d:\d\d [AP]M: ", "", t.decode("utf-8", "replace"))
+    clean = lambda t: re.sub(r"(?m)^\d{1,2}:\d\d:\d\d(?: [AP]M)?: ", "", t.decode("utf-8", "replace"))
     return r.returncode, clean(r.stdout), clean(r.stderr)
 
 
