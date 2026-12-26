@@ -578,6 +578,70 @@ fn t3001_apply_lang_list(mut list: Vec<T3001Elem>, key: str) {
     }
 }
 
+fn t3001_parse_settings_tail(mut r: T3001Reader, version: i32, comp_slots: u64) -> (Vec<str>, i64) fails { Broken } {
+    let sheet_names: Vec<str> = []
+    let text_lang: i64 = -1
+    let _ = r.u32()?
+    r.skip_counted_strings()?
+    r.skip(100 + 13 + 208)?
+    r.skip_strings(16)?
+    let _ = r.u8()?
+    let _ = r.lstr_raw()?
+    let _ = r.lstr_raw()?
+    r.skip(22 + 15)?
+    let _ = r.lstr_raw()?
+    let _ = r.lstr_raw()? // savedBy
+    let recs9 = r.count(4 + 9)?
+    for _ in 0..recs9 {
+        let _ = r.lstr_raw()?
+        r.skip(9)?
+    }
+    let _ = r.u8()?
+    for _ in 0..100 { sheet_names.push(r.lstr()?) }
+    r.skip_strings(32)?
+    let _ = r.u8()?
+
+    if version >= T3001_V_SETTINGS_A { let _ = r.lstr_raw()?; let _ = r.lstr_raw()?; r.skip(49)? }
+    if version >= T3001_V_SETTINGS_B { let _ = r.lstr_raw()? }
+    if version >= T3001_V_TRACK_WIDTH { r.skip(8)? }
+    if version >= T3001_V_LOGBOOK { r.skip_strings(3)? }
+    if version >= T3001_V_SETTINGS_C { let _ = r.lstr_raw()? }
+    if version >= T3001_V_SETTINGS_D { let _ = r.u16()? }
+    if version >= T3001_V_SETTINGS_E { let _ = r.lstr_raw()? }
+    if version >= T3001_V_SETTINGS_E && !r.at_end() {
+        for _ in 0..12 { let _ = r.lstr_raw()?; r.skip(10)? }
+        for _ in 0..12 { let _ = r.lstr_raw()?; r.skip(18)? }
+    }
+    if version >= T3001_V_COMPONENT_EXTRA {
+        for _ in 0..comp_slots {
+            if r.u8()? != 0 { r.skip(28)? }
+        }
+        r.skip_strings(223)?
+    }
+    if version >= T3001_V_SETTINGS_F { r.skip_strings(2)? }
+    if version >= T3001_V_SAVE_TIME { r.skip(8)? }
+    if version >= T3001_V_SETTINGS_G { r.skip(80)? }
+    if version >= T3001_V_SETTINGS_H { r.skip(2)? }
+    if version >= T3001_V_SETTINGS_I {
+        let lang = r.u8()?
+        if lang <= 2 { text_lang = lang.to_i64() }
+    }
+    if version >= T3001_V_SETTINGS_J { r.skip(32)? }
+    if version >= T3001_V_SETTINGS_K { r.skip(1)? }
+    if version >= T3001_V_BLOBS {
+        let blobs = r.count(8)?
+        for _ in 0..blobs {
+            let _ = r.lstr_raw()?
+            let blen = r.count(1)?
+            r.skip(blen)?
+        }
+    }
+    if version >= T3001_V_SETTINGS_L { r.skip_strings(12)? }
+    if version >= T3001_V_CHECKSUM { r.skip(8)? }
+    if version >= T3001_V_SETTINGS_M { r.skip(32)? }
+    (move sheet_names, text_lang)
+}
+
 fn t3001_parse(path: str, data: [u8]) -> T3001Project fails { Broken } {
     let buf: Vec<u8> = []
     for b in data { buf.push(b) }
@@ -598,7 +662,11 @@ fn t3001_parse(path: str, data: [u8]) -> T3001Project fails { Broken } {
     }
     let _ = r.lstr_raw()? // boardTextFont
     let _ = r.lstr_raw()? // signalNameFont
-    r.skip(70 + 94 + 100 + 100 + 119)?
+    r.skip(70)?
+    r.skip(94)?
+    r.skip(100)?
+    r.skip(100)?
+    r.skip(119)?
     let pfx_count = r.u8()?
     for _ in 0..pfx_count.to_u64() {
         let _ = r.u16()?
@@ -620,7 +688,11 @@ fn t3001_parse(path: str, data: [u8]) -> T3001Project fails { Broken } {
     t3001_append_flat(mut r, mut board_ignored, 0)?
 
     // Parse settings block
-    r.skip(16 + 16 + 52 + 12 + 40 + 40 + 20 + 29 + 29)?
+    r.skip(16 + 16 + 52)?
+    r.skip(3 * 4)?
+    r.skip(40 + 40)?
+    r.skip(5 * 4)?
+    r.skip(29 + 29)?
     let recs = r.count(16)?
     r.skip(recs * 16)?
     r.skip_counted_strings()?
@@ -642,65 +714,11 @@ fn t3001_parse(path: str, data: [u8]) -> T3001Project fails { Broken } {
         let _ = r.lstr_raw()?
         r.skip(5 + 100 + 400)?
     }
-    r.skip(route_layers * 5 + padstacks * 8)?
-    let _ = r.u32()?
-    r.skip_counted_strings()?
-    r.skip(100 + 13 + 208)?
-    r.skip_strings(16)?
-    let _ = r.u8()?
-    let _ = r.lstr_raw()?
-    let _ = r.lstr_raw()?
-    r.skip(22 + 15)?
-    let _ = r.lstr_raw()?
-    let _ = r.lstr_raw()? // savedBy
-    let recs9 = r.count(4 + 9)?
-    for _ in 0..recs9 {
-        let _ = r.lstr_raw()?
-        r.skip(9)?
-    }
-    let _ = r.u8()?
-    for _ in 0..100 { p.sheet_names.push(r.lstr()?) }
-    r.skip_strings(32)?
-    let _ = r.u8()?
-
-    if p.version >= T3001_V_SETTINGS_A { let _ = r.lstr_raw()?; let _ = r.lstr_raw()?; r.skip(49)? }
-    if p.version >= T3001_V_SETTINGS_B { let _ = r.lstr_raw()? }
-    if p.version >= T3001_V_TRACK_WIDTH { r.skip(8)? }
-    if p.version >= T3001_V_LOGBOOK { r.skip_strings(3)? }
-    if p.version >= T3001_V_SETTINGS_C { let _ = r.lstr_raw()? }
-    if p.version >= T3001_V_SETTINGS_D { let _ = r.u16()? }
-    if p.version >= T3001_V_SETTINGS_E { let _ = r.lstr_raw()? }
-    if p.version >= T3001_V_SETTINGS_E && !r.at_end() {
-        for _ in 0..12 { let _ = r.lstr_raw()?; r.skip(10)? }
-        for _ in 0..12 { let _ = r.lstr_raw()?; r.skip(18)? }
-    }
-    if p.version >= T3001_V_COMPONENT_EXTRA {
-        for _ in 0..comp_slots {
-            if r.u8()? != 0 { r.skip(28)? }
-        }
-        r.skip_strings(223)?
-    }
-    if p.version >= T3001_V_SETTINGS_F { r.skip_strings(2)? }
-    if p.version >= T3001_V_SAVE_TIME { r.skip(8)? }
-    if p.version >= T3001_V_SETTINGS_G { r.skip(80)? }
-    if p.version >= T3001_V_SETTINGS_H { r.skip(2)? }
-    if p.version >= T3001_V_SETTINGS_I {
-        let lang = r.u8()?
-        if lang <= 2 { p.text_lang = lang.to_i64() }
-    }
-    if p.version >= T3001_V_SETTINGS_J { r.skip(32)? }
-    if p.version >= T3001_V_SETTINGS_K { r.skip(1)? }
-    if p.version >= T3001_V_BLOBS {
-        let blobs = r.count(8)?
-        for _ in 0..blobs {
-            let _ = r.lstr_raw()?
-            let blen = r.count(1)?
-            r.skip(blen)?
-        }
-    }
-    if p.version >= T3001_V_SETTINGS_L { r.skip_strings(12)? }
-    if p.version >= T3001_V_CHECKSUM { r.skip(8)? }
-    if p.version >= T3001_V_SETTINGS_M { r.skip(32)? }
+    r.skip(route_layers * 5)?
+    r.skip(padstacks * 8)?
+    let (sheet_names, text_lang) = t3001_parse_settings_tail(mut r, p.version, comp_slots)?
+    p.sheet_names = move sheet_names
+    p.text_lang = text_lang
 
     // ApplyTextLanguage
     if p.text_lang >= 0 && (t3001_has_autolang(p.signals) || t3001_has_autolang(p.components) || t3001_has_autolang(p.sch_items)) {

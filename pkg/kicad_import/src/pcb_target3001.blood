@@ -178,30 +178,6 @@ fn t3001_pcb_parse_poly_pour(val: str) -> Option<T3001PcbPolyPour> {
     .Some(T3001PcbPolyPour { layer, id, width, hatch_gap, rank, thermals, remove_islands, edge_clearance, aura, outline })
 }
 
-fn t3001_pcb_parse_base(mut r: T3001Reader, expected_tag: u8) -> T3001Base fails { Broken } {
-    let b = T3001Base { props: [] }
-    b.component = r.u16()?
-    b.signal = r.u16()?
-    b.x = r.s32()?
-    b.y = r.s32()?
-    b.flags = r.u8()?
-    b.status = r.u8()?
-    b.layer = r.u8()?
-    b.class_tag = r.u8()?
-    if b.class_tag != expected_tag { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unexpected element class).") }
-    if (b.flags & 0xfe) == 2 { let _ = r.u32()? }
-    let nstrs = r.count(4)?
-    if (nstrs % 2) != 0 { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (odd property count).") }
-    let pi: u64 = 0
-    while pi < nstrs {
-        let k = r.lstr()?
-        let v = r.lstr()?
-        b.props.push((k, v))
-        pi += 2
-    }
-    move b
-}
-
 fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: i64) fails { Broken } {
     if depth > T3001_MAX_DEPTH { fail broken("Invalid TARGET 3001! file at offset ${r.pos} (element nesting too deep).") }
     let tag = r.u8()?
@@ -212,12 +188,15 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
         return
     }
     if tag == T3001_TAG_LAYER_FUNCS {
-        r.skip(200)?
+        r.skip_counted_strings()?
         return
+    }
+    if tag < T3001_TAG_LINE || tag > T3001_TAG_DRC_MARKER {
+        fail broken("Invalid TARGET 3001! file at offset ${r.pos} (unknown element class).")
     }
     let e = t3001_pcb_empty()
     e.tag = tag
-    e.base = t3001_pcb_parse_base(mut r, tag)?
+    e.base = t3001_parse_base(mut r)?
     match tag {
         1 => { // LINE
             e.line.x2 = r.s32()?
@@ -259,6 +238,10 @@ fn t3001_pcb_append_flat(mut r: T3001Reader, mut out: Vec<T3001PcbElem>, depth: 
             e.arc.clearance = r.s32()?
             e.arc.start_angle = r.f32()?
             e.arc.end_angle = r.f32()?
+            if e.arc.start_angle.is_nan() || e.arc.start_angle.is_infinite()
+                || e.arc.end_angle.is_nan() || e.arc.end_angle.is_infinite() {
+                fail broken("Invalid TARGET 3001! file at offset ${r.pos} (arc angle is not a number).")
+            }
         }
         7 => { e.disc_radius = r.s32()? }
         8 => { // TEXT
@@ -378,8 +361,11 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
     }
     let _ = r.lstr_raw()?
     let _ = r.lstr_raw()?
-    r.skip(70 + 94)?
+    r.skip(70)?
+    r.skip(94)?
+    r.require(T3001_BOARD_LAYER_COUNT)?
     for _ in 0..T3001_BOARD_LAYER_COUNT { p.layer_funcs.push(r.u8()?) }
+    r.require(T3001_BOARD_LAYER_COUNT)?
     for _ in 0..T3001_BOARD_LAYER_COUNT { p.layer_assocs.push(r.u8()?) }
     r.skip(119)?
     let pfx_count = r.u8()?
@@ -400,7 +386,11 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
     t3001_pcb_append_flat(mut r, mut p.board_items, 0)?
 
     // Parse settings block (padstacks + properties + textLanguage)
-    r.skip(16 + 16 + 52 + 12 + 40 + 40 + 20 + 29 + 29)?
+    r.skip(16 + 16 + 52)?
+    r.skip(3 * 4)?
+    r.skip(40 + 40)?
+    r.skip(5 * 4)?
+    r.skip(29 + 29)?
     let recs = r.count(16)?
     r.skip(recs * 16)?
     r.skip_counted_strings()?
@@ -428,7 +418,9 @@ fn t3001_pcb_parse_project(path: str, move data: Vec<u8>) -> T3001PcbProject fai
         for _ in 0..T3001_BOARD_LAYER_COUNT { ovs.push(r.s32()?.to_i64()) }
         p.padstacks.push(T3001PcbPadstack { name: pname, on_layer: on_l, oversize: ovs })
     }
-    r.skip(route_layers * 5 + pstacks * 8)?
+    r.skip(route_layers * 5)?
+    r.skip(pstacks * 8)?
+    let _ = t3001_parse_settings_tail(mut r, p.version, comp_slots)?
     move p
 }
 
@@ -638,6 +630,62 @@ fn t3001_pcb_line_style(dash: u8) -> u64 {
     match dash { 1 => 1, 2 => 3, 3 => 4, 4 => 2, _ => 0 }
 }
 
+fn t3001_ellipse_eval(a: f64, b: f64, cos_rot: f64, sin_rot: f64, theta: f64) -> kicad_plot.P {
+    let lx = a * std.f64.cos(theta)
+    let ly = b * std.f64.sin(theta)
+    let wx = lx * cos_rot - ly * sin_rot
+    let wy = lx * sin_rot + ly * cos_rot
+    pt(nearest(wx), nearest(wy))
+}
+
+fn t3001_subdivide_ellipse(
+    t0: f64,
+    p0: kicad_plot.P,
+    t1: f64,
+    p1: kicad_plot.P,
+    max_err_sq: f64,
+    depth: i64,
+    a: f64,
+    b: f64,
+    cos_rot: f64,
+    sin_rot: f64,
+    mut out: Vec<kicad_plot.P>,
+) {
+    if depth <= 0 {
+        out.push(p1)
+        return
+    }
+    let tm = 0.5 * (t0 + t1)
+    let pm = t3001_ellipse_eval(a, b, cos_rot, sin_rot, tm)
+    let mx = 0.5 * (p0.x.to_f64() + p1.x.to_f64())
+    let my = 0.5 * (p0.y.to_f64() + p1.y.to_f64())
+    let ex = pm.x.to_f64() - mx
+    let ey = pm.y.to_f64() - my
+    if ex * ex + ey * ey <= max_err_sq {
+        out.push(p1)
+        return
+    }
+    t3001_subdivide_ellipse(t0, p0, tm, pm, max_err_sq, depth - 1, a, b, cos_rot, sin_rot, mut out)
+    t3001_subdivide_ellipse(tm, pm, t1, p1, max_err_sq, depth - 1, a, b, cos_rot, sin_rot, mut out)
+}
+
+fn t3001_ellipse_poly(sx: i64, sy: i64) -> Vec<kicad_plot.P> {
+    let wide = sx > sy
+    let a = (std.num.max(sx, sy) / 2).to_f64()
+    let b = (std.num.min(sx, sy) / 2).to_f64()
+    let (cos_rot, sin_rot) = if wide { (1.0f64, 0.0f64) } else { (0.0f64, 1.0f64) }
+    let t_start = 0.0
+    let t_end = 2.0 * PI
+    let p_start = t3001_ellipse_eval(a, b, cos_rot, sin_rot, t_start)
+    let p_end = t3001_ellipse_eval(a, b, cos_rot, sin_rot, t_end)
+    let out: Vec<kicad_plot.P> = [p_start]
+    t3001_subdivide_ellipse(t_start, p_start, t_end, p_end, 5000.0 * 5000.0, 20, a, b, cos_rot, sin_rot, mut out)
+    if out.len() > 1 && out[0].x == out[out.len() - 1].x && out[0].y == out[out.len() - 1].y {
+        let _ = try out.pop()
+    }
+    out
+}
+
 fn T3001PcbBuilder.add_pad(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: bool, mut fp: Foot) {
     let src = e.pad
     let b = e.base
@@ -658,12 +706,7 @@ fn T3001PcbBuilder.add_pad(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: boo
                 look = Look.Circle
             } else {
                 look = Look.Custom
-                let rx = sx.to_f64() / 2.0
-                let ry = sy.to_f64() / 2.0
-                for k in 0..32u64 {
-                    let a = 2.0 * PI * k.to_f64() / 32.0
-                    custom_poly.push(pt(nearest(rx * std.f64.cos(a)), nearest(ry * std.f64.sin(a))))
-                }
+                custom_poly = t3001_ellipse_poly(sx, sy)
                 let a = std.num.min(sx, sy)
                 anchor_sz = pt(a, a)
             }

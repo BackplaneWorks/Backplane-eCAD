@@ -42,3 +42,23 @@ test "Form.Curve gr_curve serialization omits fill" {
     assert text.contains("(gr_curve (pts (xy 0 0) (xy 2 4) (xy 6 4) (xy 9 0))(stroke (width 0.2) (type solid))(layer \"F.SilkS\")")
     assert !text.contains("(fill ")
 }
+
+test "TARGET 3001 PCB adaptive ellipse pad polygon" {
+    let pts = t3001_ellipse_poly(268935456, 500000)
+    assert pts.len() > 32
+    assert pts[0].x == 134467728 && pts[0].y == 0
+    let small = t3001_ellipse_poly(3538912, 3500000)
+    assert small.len() > 32
+}
+
+test "TARGET 3001 PCB parser validates settings tail and unknown tags" {
+    // Unknown element tag (99) must fail before reading base bytes
+    let r = T3001Reader { data: [99u8] }
+    let out: Vec<T3001PcbElem> = []
+    let err_tag = (try t3001_pcb_append_flat(mut r, mut out, 0))
+    assert err_tag.is_err()
+    // Truncated settings tail must fail with Unexpected end of TARGET 3001! file
+    let r2 = T3001Reader { data: [0u8, 0u8] }
+    let err_tail = (try t3001_parse_settings_tail(mut r2, 0x2320, 0))
+    assert err_tail.is_err()
+}
