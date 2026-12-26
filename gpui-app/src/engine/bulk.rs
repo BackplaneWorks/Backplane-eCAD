@@ -318,7 +318,13 @@ fn sample_arc(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Vec<[f64; 2]> {
     let ccw_b = norm(tb - ta);
     let ccw_c = norm(tc - ta);
     let sweep = if ccw_b <= ccw_c { ccw_c } else { ccw_c - std::f64::consts::TAU };
-    let steps = 32usize;
+    let max_sagitta = 0.00005_f64;
+    let step_angle = if r > max_sagitta {
+        2.0 * (1.0 - max_sagitta / r).clamp(-1.0, 1.0).acos()
+    } else {
+        std::f64::consts::FRAC_PI_8
+    };
+    let steps = ((sweep.abs() / step_angle.max(1e-6)).ceil() as usize).clamp(16, 8192);
     (0..=steps)
         .map(|i| {
             let t = ta + sweep * (i as f64 / steps as f64);
@@ -418,10 +424,11 @@ fn line_inside_area(
             }
         }
     }
-    // 3. Effective copper half-width / via radius overlap with DRC epsilon (`pcbexpr_functions.cpp:569,699-702`):
-    //    tangent touching (dist == half) does NOT match.
+    // 3. Effective copper half-width / via radius overlap with KiCad default DRC epsilon 0.0005 mm
+    //    (500 nm, `common/advanced_config.cpp:258`, `pcbexpr_functions.cpp:569,699-702`):
+    //    tangent touching (dist >= half - eps) does NOT match.
     let half = line.size.max(line.drill) * 0.5;
-    let eps = 1e-5;
+    let eps = 0.0005;
     if half <= eps {
         return false;
     }
@@ -1103,8 +1110,8 @@ mod tests {
 (rule "BGA via" (condition "A.intersectsArea('BGA')") (constraint via_diameter (opt 0.45mm)))
 "#,
         );
-        let trk_over = mk(20, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.1], [8.0, -0.1]]);
-        let trk_tang = mk(21, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.2], [8.0, -0.2]]);
+        let trk_over = mk(20, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.1994], [8.0, -0.1994]]);
+        let trk_tang = mk(21, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.1998], [8.0, -0.1998]]);
         assert_eq!(resolve_track_width(&intersects_dru, &trk_over, "Default", Some(0.25), None, &areas), Some(0.12));
         assert_eq!(resolve_track_width(&intersects_dru, &trk_tang, "Default", Some(0.25), None, &areas), Some(0.25));
         let via_over = mk(22, Class::Through, "SIG", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[5.0, -0.2]]);
@@ -1124,6 +1131,23 @@ mod tests {
         assert_eq!(resolve_track_width(&arc_dru, &arc_line, "Default", Some(0.25), None, &[chord_box.clone(), arc_box.clone()]), Some(0.15));
         let neg_arc_dru = parse_dru_rules(r#"(version 1) (rule "not chord" (condition "!A.insideArea('CHORD')") (constraint track_width (opt 0.33mm)))"#);
         assert_eq!(resolve_track_width(&neg_arc_dru, &arc_line, "Default", Some(0.25), None, &[chord_box, arc_box]), Some(0.33));
+        // Large-radius semicircle (r = 100 mm, width 0.10 mm): 0.04 mm square on true centerline at pi/64 hits.
+        let big_arc = line(r#"(arc (start 100 0) (mid 0 100) (end -100 0) (width 0.1) (layer "F.Cu") (net "SIG"))"#);
+        let (ax, ay) = (99.879546, 4.906767);
+        let tiny_box = DruArea {
+            name: "ARC".into(),
+            layers: vec!["F.Cu".into()],
+            poly: vec![[ax - 0.02, ay - 0.02], [ax + 0.02, ay - 0.02], [ax + 0.02, ay + 0.02], [ax - 0.02, ay + 0.02]],
+        };
+        assert_eq!(resolve_track_width(&arc_dru, &big_arc, "Default", Some(0.25), None, &[tiny_box]), Some(0.15));
+        // Near-tangent large-radius arc (r=100.5, width=0.4, area at y=100.6994 -> gap 0.1994 < 0.1995 hits).
+        let near_arc = line(r#"(arc (start 100.5 0) (mid 0 100.5) (end -100.5 0) (width 0.4) (layer "F.Cu") (net "SIG"))"#);
+        let near_box = DruArea {
+            name: "ARC".into(),
+            layers: vec!["F.Cu".into()],
+            poly: vec![[-1.0, 100.6994], [1.0, 100.6994], [1.0, 102.0], [-1.0, 102.0]],
+        };
+        assert_eq!(resolve_track_width(&arc_dru, &near_arc, "Default", Some(0.25), None, &[near_box]), Some(0.15));
         // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
         let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &areas).unwrap();
         assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);
