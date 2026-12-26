@@ -792,6 +792,9 @@ trait Session {
     fn export_table_csv(&self, _ids: &[u64], _sheet_path: Option<&str>) -> Result<String, String> {
         Err("Table CSV export is not supported by this engine".into())
     }
+    fn chamfer_corner(&mut self, _actor: &str, _ids: &[u64], _cursor: XY) -> Result<(), String> {
+        Err("Chamfer Corner is not supported by this engine".into())
+    }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
     }
@@ -2256,6 +2259,12 @@ impl Document {
     ) -> Result<String, String> {
         let _turn = self.turn()?;
         self.engine.export_table_csv(ids, sheet_path)
+    }
+    pub(crate) fn chamfer_corner(&mut self, ids: &[u64], cursor: XY) -> Result<(), String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.chamfer_corner(actor, ids, cursor)
+        })
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         let _turn = self.turn()?;

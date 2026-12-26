@@ -125,6 +125,8 @@ pub(crate) mod pad_tools;
 pub(crate) mod swap_pad_nets;
 #[path = "table_edits.rs"]
 pub(crate) mod table_edits;
+#[path = "chamfer_corner.rs"]
+pub(crate) mod chamfer_corner;
 pub(crate) use group_edits::{GroupOp, GroupPropertiesInfo};
 pub(crate) use table_edits::TableOp;
 pub(crate) use pad_tools::{PadSettings, PushPadFilter};
@@ -2310,6 +2312,9 @@ impl Session for Doc {
     }
     fn export_table_csv(&self, ids: &[u64], sheet_path: Option<&str>) -> R<String> {
         Doc::export_table_csv(self, ids, sheet_path)
+    }
+    fn chamfer_corner(&mut self, actor: &str, ids: &[u64], cursor: XY) -> R<()> {
+        Doc::chamfer_corner(self, actor, ids, cursor)
     }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();

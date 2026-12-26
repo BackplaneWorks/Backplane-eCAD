@@ -299,6 +299,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.push_pad_settings", "Push Pad Settings to Footprint Pads", "Edit", ""),
         CommandEntry::new("edit.swap_pad_nets", "Swap Pad Nets", "Edit", ""),
         CommandEntry::new("edit.swap_gate_nets", "Swap Gate Nets", "Edit", ""),
+        CommandEntry::new("edit.chamfer_corner", "Chamfer Corner", "Edit", ""),
         CommandEntry::new("edit.sch_toggle_dnp", "Do Not Populate (Schematic)", "Edit", ""),
         CommandEntry::new("edit.sch_toggle_exclude_bom", "Exclude from BOM (Schematic)", "Edit", ""),
         CommandEntry::new("edit.sch_toggle_exclude_board", "Exclude from Board (Schematic)", "Edit", ""),

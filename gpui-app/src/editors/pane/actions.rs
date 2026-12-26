@@ -538,6 +538,7 @@ const BOARD: &[(&str, Does)] = {
         ("Plan.togglePlanView", Run(PlanView)),
         ("PointEditor.addCorner", Run(AddCorner)),
         ("PointEditor.removeCorner", Run(RemoveCorner)),
+        ("PointEditor.chamferCorner", Id("edit.chamfer_corner")),
         ("PositionRelative.positionRelative", Run(PositionRelative)),
         ("ZoneFiller.zoneFillAll", Run(FillZones)),
         ("ZoneFiller.zoneUnfill", Id("zone.unfill")),
@@ -1036,6 +1037,7 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromSim"), Ok(Does::Id("edit.toggle_exclude_sim")));
         assert_eq!(find("pcbnew.InteractiveEdit.swapPadNets"), Ok(Does::Id("edit.swap_pad_nets")));
         assert_eq!(find("pcbnew.InteractiveEdit.swapGateNets"), Ok(Does::Id("edit.swap_gate_nets")));
+        assert_eq!(find("pcbnew.PointEditor.chamferCorner"), Ok(Does::Id("edit.chamfer_corner")));
         assert_eq!(find("eeschema.EditorControl.setDNP"), Ok(Does::Id("edit.sch_toggle_dnp")));
         assert_eq!(find("eeschema.EditorControl.setExcludeFromBOM"), Ok(Does::Id("edit.sch_toggle_exclude_bom")));
         assert_eq!(find("eeschema.EditorControl.setExcludeFromBoard"), Ok(Does::Id("edit.sch_toggle_exclude_board")));

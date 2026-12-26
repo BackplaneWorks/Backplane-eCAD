@@ -3327,6 +3327,23 @@ impl KicadBloodPane {
                     op.label().into()
                 });
             }
+            QuickAction::ChamferCorner => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Chamfer Corner is available on boards only".into());
+                }
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let Some(cursor) = sheet.view.cursor else {
+                    return Err("Chamfer Corner: point at a corner of the polygon or zone".into());
+                };
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                sheet.doc.chamfer_corner(&ids, cursor)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some("Chamfered corner".into());
+            }
             QuickAction::ExportTableCsv => {
                 let (sheet, _) = self.picked()?;
                 if sheet.tools.busy() {
@@ -7970,6 +7987,7 @@ enum QuickAction {
     ToggleSymAttr(crate::engine::SymbolAttr),
     Table(crate::engine::TableOp),
     ExportTableCsv,
+    ChamferCorner,
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -8167,6 +8185,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
         "edit.swap_pad_nets" => return Some(Entry::QuickEdit(QuickAction::SwapPadNets)),
         "edit.swap_gate_nets" => return Some(Entry::Bulk(bulk::Kind::SwapGateNets)),
+        "edit.chamfer_corner" => return Some(Entry::QuickEdit(QuickAction::ChamferCorner)),
         "edit.sch_toggle_dnp" => {
             return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
                 crate::engine::SymbolAttr::Dnp,
