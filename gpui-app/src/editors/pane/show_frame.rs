@@ -111,9 +111,16 @@ impl Answer {
     }
 }
 
-/// The items named on each copy of the sheets, by the place of the copy in `copies`: parts, then pins, then the rest.
-fn look_up(copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> Vec<(usize, String)> {
-    let mut hits = vec![];
+/// The copy that a host calls `path`: KiCad's path of it, or `/` for the first sheet.
+fn copy_named(places: &[(PathBuf, String)], copies: &[(String, &Sexpr)], path: &str) -> Option<usize> {
+    let path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+    copies.iter().position(|c| c.0 == path).or_else(|| places.iter().position(|p| path == "/" && p.1 == "/"))
+}
+
+/// The parts and pins named on each copy of the sheets, by the place of the copy in `copies`, and the items named
+/// by their ids. KiCad has the nets between them.
+fn look_up(copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> [Vec<(usize, String)>; 2] {
+    let (mut hits, mut by_id) = (vec![], vec![]);
     let parts = |reference: &str| -> Vec<(usize, &Sexpr, String, String)> {
         let mut out = vec![];
         for (at, (copy, sheet)) in copies.iter().enumerate() {
@@ -126,27 +133,27 @@ fn look_up(copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> V
         }
         out
     };
-    let mut sort = |found: Vec<(usize, String)>, name: &String, yes: &mut Vec<String>, no: &mut Vec<String>| {
+    let sort = |hits: &mut Vec<(usize, String)>, found: Vec<(usize, String)>, name: &String, yes: &mut Vec<String>, no: &mut Vec<String>| {
         if found.is_empty() { no } else { yes }.push(name.clone());
         hits.extend(found);
     };
     for name in &named.references {
         let found = parts(name).into_iter().map(|(at, _, _, uuid)| (at, uuid)).collect();
-        sort(found, name, &mut answer.found.references, &mut answer.lost.references);
+        sort(&mut hits, found, name, &mut answer.found.references, &mut answer.lost.references);
     }
     for name in &named.pins {
         let found = name.rsplit_once('.').into_iter().flat_map(|(part, number)| {
             let on = parts(part).into_iter().filter(move |(at, symbol, unit, _)| has_pin(copies[*at].1, symbol, unit, number));
             on.map(move |(at, _, _, uuid)| (at, format!("{uuid}.{number}")))
         });
-        sort(found.collect(), name, &mut answer.found.pins, &mut answer.lost.pins);
+        sort(&mut hits, found.collect(), name, &mut answer.found.pins, &mut answer.lost.pins);
     }
     for id in &named.ids {
         let on = |sheet: &Sexpr| sheet.items().iter().any(|i| i.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(id)));
         let found = copies.iter().enumerate().filter(|(_, (_, sheet))| on(sheet)).map(|(at, _)| (at, id.clone()));
-        sort(found.collect(), id, &mut answer.found.ids, &mut answer.lost.ids);
+        sort(&mut by_id, found.collect(), id, &mut answer.found.ids, &mut answer.lost.ids);
     }
-    hits
+    [hits, by_id]
 }
 
 /// KiCad's margin about what it zooms to.
@@ -511,7 +518,7 @@ impl KicadBloodPane {
         let copies: Vec<(String, &Sexpr)> = nodes.iter().map(|(n, sheet)| (tree.kicad_instance_path(n), *sheet)).collect();
         let places: Vec<(PathBuf, String)> = nodes.iter().map(|(n, _)| (n.file.clone(), n.instance_path.clone())).collect();
         let mut answer = Answer::default();
-        let hits = look_up(&copies, named, &mut answer);
+        let [hits, by_id] = look_up(&copies, named, &mut answer);
 
         self.show_active_copy()?;
         let all = if named.nets.is_empty() { vec![] } else { self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc.all_nets()? };
@@ -522,13 +529,17 @@ impl KicadBloodPane {
             nets.extend(on.into_iter().cloned());
         }
 
-        let wanted = wanted.trim_end_matches('/');
-        let asked = copies.iter().position(|c| !wanted.is_empty() && c.0 == wanted).or(hits.first().map(|h| h.0));
+        let asked = copy_named(&places, &copies, wanted).or(hits.first().map(|h| h.0));
         let before = self.hierarchy.active_path.clone();
         let here = places.iter().position(|p| p.1 == before);
+        let last = by_id.first().map(|h| h.0).or(here);
         if let Some(at) = asked {
             self.show_copy_at(&places[at], &before)?;
-        } else if !nets.is_empty() {
+        } else if nets.is_empty() {
+            if let Some(at) = last {
+                self.show_copy_at(&places[at], &before)?;
+            }
+        } else {
             // Which sheets have a net is only known of the one shown. Those that can give it its name come first,
             // in their order.
             let mut may: Vec<usize> = (0..copies.len()).filter(|&at| nets.iter().any(|n| may_name(copies[at].1, &copies[at].0, n))).collect();
@@ -543,14 +554,14 @@ impl KicadBloodPane {
                     break;
                 }
             }
-            if !done && let Some(at) = here {
+            if !done && let Some(at) = last {
                 let now = self.hierarchy.active_path.clone();
                 self.show_copy_at(&places[at], &now)?;
             }
         }
         let shown = places.iter().position(|p| p.1 == self.hierarchy.active_path);
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
-        let mut items: Vec<Address> = hits.into_iter().filter(|h| Some(h.0) == shown).map(|h| Address::Name(h.1)).collect();
+        let mut items: Vec<Address> = hits.into_iter().chain(by_id).filter(|h| Some(h.0) == shown).map(|h| Address::Name(h.1)).collect();
         // One that the engine does not know would leave all of them out.
         items.retain(|i| matches!(i, Address::Name(name) if sheet.doc.find(name).is_ok() || sheet.doc.child(name).is_ok()));
         let mut on = vec![];
@@ -608,11 +619,14 @@ mod tests {
         };
         let (hits, answer) = look(&["U1", "U9"], &[], &["W", "none"]);
         // U9 is only what the file says for no copy in particular.
-        assert_eq!(hits, [(0, "s1".into()), (1, "s2".into()), (0, "W".into()), (1, "W".into())]);
+        assert_eq!(hits, [vec![(0, "s1".into()), (1, "s2".into())], vec![(0, "W".into()), (1, "W".into())]]);
         assert_eq!((answer.found.references, answer.lost.references, answer.lost.ids), (list(&["U1"]), list(&["U9"]), list(&["none"])));
         // Pin 5 is on the second unit, and pin 8 on both.
         let (hits, answer) = look(&[], &["U1.5", "U1.8", "U1.77", "U1"], &[]);
-        assert_eq!(hits, [(1, "s2.5".into()), (0, "s1.8".into()), (1, "s2.8".into())]);
+        assert_eq!(hits[0], [(1, "s2.5".into()), (0, "s1.8".into()), (1, "s2.8".into())]);
+        let places = [(PathBuf::new(), "/".to_owned()), (PathBuf::new(), "/b".into())];
+        let at = |path: &str| copy_named(&places, &copies, path);
+        assert_eq!([at("/"), at("/r/a"), at("/r/b/"), at(""), at("/b"), at("/x")], [Some(0), Some(0), Some(1), None, None, None]);
         assert_eq!((answer.found.pins, answer.lost.pins), (list(&["U1.5", "U1.8"]), list(&["U1.77", "U1"])));
     }
 
