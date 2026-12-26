@@ -240,8 +240,15 @@ impl KicadBloodPane {
                 let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
                     if let Ok(Some(read)) = read { give_up(read) }
                     this.outside.remove(&path);
-                    asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
-                    return;
+                    let Some(asked) = asked else { return };
+                    // The watcher was faster, as when a host writes the file and asks at once.
+                    let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.dirty());
+                    return match dirty {
+                        // Changed since it was asked for, so nobody agreed to lose that.
+                        Some(true) => this.answer_reload(asked, &path, Ok(CONFLICT), cx),
+                        Some(false) => this.reload_for(asked, Some(path), None, cx),
+                        None => this.answer_reload(asked, &path, Err((3, NO_FRAME.into())), cx),
+                    };
                 };
                 let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.doing()));
                 // A host may end what was being done when it asked, not what was done since.
