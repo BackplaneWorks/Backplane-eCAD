@@ -1296,6 +1296,468 @@ pub fn solve_galvanic_corrosion(idx_a: usize, idx_b: usize) -> Option<GalvanicRe
     Some(GalvanicResult { delta_v, rating, anode_idx })
 }
 
+// ---- 10. E-Series Standard Values & Parallel/Series Resistor Substitution (KiCad `eseries.cpp` & `resistor_substitution_utils.cpp`)
+
+const ESERIES_E24_TABLE: [u16; 24] = [
+    100, 110, 120, 130, 150, 160, 180, 200, 220, 240, 270, 300,
+    330, 360, 390, 430, 470, 510, 560, 620, 680, 750, 820, 910,
+];
+
+const ESERIES_E192_TABLE: [u16; 192] = [
+    100, 101, 102, 104, 105, 106, 107, 109, 110, 111, 113, 114, 115, 117, 118, 120, 121, 123,
+    124, 126, 127, 129, 130, 132, 133, 135, 137, 138, 140, 142, 143, 145, 147, 149, 150, 152,
+    154, 156, 158, 160, 162, 164, 165, 167, 169, 172, 174, 176, 178, 180, 182, 184, 187, 189,
+    191, 193, 196, 198, 200, 203, 205, 208, 210, 213, 215, 218, 221, 223, 226, 229, 232, 234,
+    237, 240, 243, 246, 249, 252, 255, 258, 261, 264, 267, 271, 274, 277, 280, 284, 287, 291,
+    294, 298, 301, 305, 309, 312, 316, 320, 324, 328, 332, 336, 340, 344, 348, 352, 357, 361,
+    365, 370, 374, 379, 383, 388, 392, 397, 402, 407, 412, 417, 422, 427, 432, 437, 442, 448,
+    453, 459, 464, 470, 475, 481, 487, 493, 499, 505, 511, 517, 523, 530, 536, 542, 549, 556,
+    562, 569, 576, 583, 590, 597, 604, 612, 619, 626, 634, 642, 649, 657, 665, 673, 681, 690,
+    698, 706, 715, 723, 732, 741, 750, 759, 768, 777, 787, 796, 806, 816, 825, 835, 845, 856,
+    866, 876, 887, 898, 909, 920, 931, 942, 953, 965, 976, 988,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EseriesDisplayKind {
+    E1,
+    E3,
+    E6,
+    E12,
+    E24,
+    E48,
+    E96,
+    E192,
+}
+
+impl EseriesDisplayKind {
+    const ALL: [Self; 8] = [
+        Self::E1,
+        Self::E3,
+        Self::E6,
+        Self::E12,
+        Self::E24,
+        Self::E48,
+        Self::E96,
+        Self::E192,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::E1 => "E1",
+            Self::E3 => "E3",
+            Self::E6 => "E6",
+            Self::E12 => "E12",
+            Self::E24 => "E24",
+            Self::E48 => "E48",
+            Self::E96 => "E96",
+            Self::E192 => "E192",
+        }
+    }
+
+    pub fn tolerance_label(self) -> &'static str {
+        match self {
+            Self::E1 => "decade only",
+            Self::E3 => "±40%",
+            Self::E6 => "±20%",
+            Self::E12 => "±10%",
+            Self::E24 => "±5%",
+            Self::E48 => "±2%",
+            Self::E96 => "±1%",
+            Self::E192 => "±0.5% / ±0.25% / ±0.1%",
+        }
+    }
+}
+
+/// Standard 3-digit decade mantissas for IEC 60063 E-series (matching KiCad `ESERIES::ESERIES_VALUES`).
+pub fn eseries_values(series: EseriesDisplayKind) -> Vec<u16> {
+    let (table, step): (&[u16], usize) = match series {
+        EseriesDisplayKind::E1 => (&ESERIES_E24_TABLE, 24),
+        EseriesDisplayKind::E3 => (&ESERIES_E24_TABLE, 8),
+        EseriesDisplayKind::E6 => (&ESERIES_E24_TABLE, 4),
+        EseriesDisplayKind::E12 => (&ESERIES_E24_TABLE, 2),
+        EseriesDisplayKind::E24 => (&ESERIES_E24_TABLE, 1),
+        EseriesDisplayKind::E48 => (&ESERIES_E192_TABLE, 4),
+        EseriesDisplayKind::E96 => (&ESERIES_E192_TABLE, 2),
+        EseriesDisplayKind::E192 => (&ESERIES_E192_TABLE, 1),
+    };
+    table.iter().step_by(step).copied().collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RCalcSeries {
+    E1,
+    E3,
+    E6,
+    E12,
+    E24,
+}
+
+impl RCalcSeries {
+    const ALL: [Self; 5] = [Self::E1, Self::E3, Self::E6, Self::E12, Self::E24];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::E1 => "E1",
+            Self::E3 => "E3",
+            Self::E6 => "E6",
+            Self::E12 => "E12",
+            Self::E24 => "E24",
+        }
+    }
+
+    fn as_display(self) -> EseriesDisplayKind {
+        match self {
+            Self::E1 => EseriesDisplayKind::E1,
+            Self::E3 => EseriesDisplayKind::E3,
+            Self::E6 => EseriesDisplayKind::E6,
+            Self::E12 => EseriesDisplayKind::E12,
+            Self::E24 => EseriesDisplayKind::E24,
+        }
+    }
+}
+
+const RES_CALC_EPSILON: f64 = 1e-12;
+const RES_CALC_FIRST_OHM: f64 = 10.0;
+const RES_CALC_LAST_OHM: f64 = 1e6;
+const RES_CALC_MIN_TARGET_OHM: f64 = RES_CALC_FIRST_OHM / 4.0;
+const RES_CALC_MAX_TARGET_OHM: f64 = RES_CALC_LAST_OHM * 4.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResSolution {
+    pub value_ohm: f64,
+    pub formula: String,
+    pub parts: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResSubResult {
+    pub target_ohm: f64,
+    pub sol_2r: ResSolution,
+    /// `None` means an exact value was already achieved with 2 resistors ("Not worth using").
+    pub sol_3r: Option<ResSolution>,
+    /// `None` means an exact value was already achieved with 2 or 3 resistors ("Not worth using").
+    pub sol_4r: Option<ResSolution>,
+}
+
+pub fn format_res_sub_error(value_ohm: f64, target_ohm: f64) -> String {
+    let error = (value_ohm / target_ohm - 1.0) * 100.0;
+    if error.abs() < RES_CALC_EPSILON {
+        "Exact".into()
+    } else if error.abs() < 0.01 {
+        "<0.01%".into()
+    } else {
+        format!("{error:+.2}%")
+    }
+}
+
+fn str_res_value(value_ohm: f64) -> String {
+    if value_ohm < 1000.0 {
+        format!("{}R", value_ohm.round() as i64)
+    } else {
+        let (div, unit) = if value_ohm >= 1e6 { (1e6, 'M') } else { (1e3, 'K') };
+        let scaled = value_ohm / div;
+        let int_part = scaled.floor() as i64;
+        let mantissa = ((scaled - int_part as f64) * 10.0).round() as i64;
+        if mantissa >= 10 {
+            format!("{}{}", int_part + 1, unit)
+        } else if mantissa > 0 {
+            format!("{int_part}{unit}{mantissa}")
+        } else {
+            format!("{int_part}{unit}")
+        }
+    }
+}
+
+fn maybe_embrace(text: &str, required: char) -> String {
+    let mut paren = 0i32;
+    for ch in text.chars() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            c if c == required && paren == 0 => return format!("({text})"),
+            _ => {}
+        }
+    }
+    text.to_owned()
+}
+
+fn combine_serial(a: &ResSolution, b: &ResSolution) -> ResSolution {
+    let mut parts = Vec::with_capacity(a.parts.len() + b.parts.len());
+    parts.extend_from_slice(&a.parts);
+    parts.extend_from_slice(&b.parts);
+    ResSolution {
+        value_ohm: a.value_ohm + b.value_ohm,
+        formula: format!("{} + {}", maybe_embrace(&a.formula, '|'), maybe_embrace(&b.formula, '|')),
+        parts,
+    }
+}
+
+fn combine_parallel(a: &ResSolution, b: &ResSolution) -> ResSolution {
+    let mut parts = Vec::with_capacity(a.parts.len() + b.parts.len());
+    parts.extend_from_slice(&a.parts);
+    parts.extend_from_slice(&b.parts);
+    ResSolution {
+        value_ohm: a.value_ohm * b.value_ohm / (a.value_ohm + b.value_ohm),
+        formula: format!("{} | {}", maybe_embrace(&a.formula, '+'), maybe_embrace(&b.formula, '+')),
+        parts,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pair2R {
+    value: f64,
+    i1: u16,
+    i2: u16,
+    parallel: bool,
+}
+
+impl Pair2R {
+    fn materialize(self, buf_1r: &[ResSolution]) -> ResSolution {
+        let a = &buf_1r[self.i1 as usize];
+        let b = &buf_1r[self.i2 as usize];
+        let formula = if self.parallel {
+            format!("{} | {}", a.formula, b.formula)
+        } else {
+            format!("{} + {}", a.formula, b.formula)
+        };
+        ResSolution {
+            value_ohm: self.value,
+            formula,
+            parts: vec![a.value_ohm, b.value_ohm],
+        }
+    }
+}
+
+struct ResCollector {
+    target: f64,
+    best_dev: f64,
+    best: Option<ResSolution>,
+}
+
+impl ResCollector {
+    fn new(target: f64) -> Self {
+        Self { target, best_dev: f64::INFINITY, best: None }
+    }
+
+    fn unique_count(parts: &[f64]) -> usize {
+        let mut sorted = parts.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let mut count = 0usize;
+        let mut last = 0.0;
+        for (idx, v) in sorted.into_iter().enumerate() {
+            if idx == 0 || (v - last).abs() > RES_CALC_EPSILON {
+                count += 1;
+                last = v;
+            }
+        }
+        count
+    }
+
+    fn better_candidate(cand: &ResSolution, best: &ResSolution) -> bool {
+        let cu = Self::unique_count(&cand.parts);
+        let bu = Self::unique_count(&best.parts);
+        if cu != bu {
+            return cu < bu;
+        }
+        if cand.parts.len() != best.parts.len() {
+            return cand.parts.len() < best.parts.len();
+        }
+        cand.formula < best.formula
+    }
+
+    #[inline]
+    fn consider(&mut self, value: f64, build: impl FnOnce() -> ResSolution) {
+        if !value.is_finite() {
+            return;
+        }
+        let dev = (value - self.target).abs();
+        if dev + RES_CALC_EPSILON < self.best_dev {
+            self.best_dev = dev;
+            self.best = Some(build());
+        } else if (dev - self.best_dev).abs() < RES_CALC_EPSILON {
+            let cand = build();
+            let take = self.best.as_ref().is_none_or(|b| Self::better_candidate(&cand, b));
+            if take {
+                self.best = Some(cand);
+            }
+        }
+    }
+}
+
+#[inline]
+fn find_in_2r(buf_2r: &[Pair2R], target: f64) -> (Pair2R, Pair2R) {
+    let last = buf_2r.len() - 1;
+    if target.is_nan() {
+        return (buf_2r[0], buf_2r[0]);
+    }
+    if target <= buf_2r[0].value || target >= buf_2r[last].value {
+        return (buf_2r[0], buf_2r[last]);
+    }
+    let idx = buf_2r.partition_point(|p| p.value < target);
+    if idx == 0 {
+        (buf_2r[0], buf_2r[0])
+    } else if idx >= buf_2r.len() {
+        (buf_2r[last], buf_2r[last])
+    } else {
+        (buf_2r[idx - 1], buf_2r[idx])
+    }
+}
+
+/// KiCad `RES_EQUIV_CALC` port (`resistor_substitution_utils.cpp`): finds optimal 2R, 3R, and 4R
+/// series/parallel combinations from `series` (10 Ω .. 1 MΩ) matching `target_kohm`, excluding
+/// `target_kohm` itself (if present in the series) plus up to two optional excluded values.
+pub fn solve_resistor_substitution(
+    target_kohm: f64,
+    exclude1_kohm: Option<f64>,
+    exclude2_kohm: Option<f64>,
+    series: RCalcSeries,
+) -> Option<ResSubResult> {
+    let target_ohm = target_kohm * 1000.0;
+    if !target_ohm.is_finite()
+        || target_ohm < RES_CALC_MIN_TARGET_OHM
+        || target_ohm > RES_CALC_MAX_TARGET_OHM
+    {
+        return None;
+    }
+
+    let list = eseries_values(series.as_display());
+    let base0 = list[0] as f64;
+    let mut excluded = vec![target_ohm];
+    if let Some(e) = exclude1_kohm.filter(|v| v.is_finite()) {
+        excluded.push(e * 1000.0);
+    }
+    if let Some(e) = exclude2_kohm.filter(|v| v.is_finite()) {
+        excluded.push(e * 1000.0);
+    }
+
+    let mut buf_1r = Vec::new();
+    let mut curr_decade = RES_CALC_FIRST_OHM;
+    'decades: loop {
+        let mult = curr_decade / base0;
+        for &entry in &list {
+            let value = mult * entry as f64;
+            if !excluded.iter().any(|&ex| (value - ex).abs() < RES_CALC_EPSILON) {
+                buf_1r.push(ResSolution {
+                    value_ohm: value,
+                    formula: str_res_value(value),
+                    parts: vec![value],
+                });
+            }
+            if value >= RES_CALC_LAST_OHM {
+                break 'decades;
+            }
+        }
+        curr_decade *= 10.0;
+    }
+    if buf_1r.is_empty() {
+        return None;
+    }
+
+    let n1 = buf_1r.len();
+    let mut buf_2r = Vec::with_capacity(n1 * (n1 + 1));
+    for i1 in 0..n1 {
+        let r1 = buf_1r[i1].value_ohm;
+        for i2 in i1..n1 {
+            let r2 = buf_1r[i2].value_ohm;
+            buf_2r.push(Pair2R { value: r1 + r2, i1: i1 as u16, i2: i2 as u16, parallel: false });
+            buf_2r.push(Pair2R {
+                value: r1 * r2 / (r1 + r2),
+                i1: i1 as u16,
+                i2: i2 as u16,
+                parallel: true,
+            });
+        }
+    }
+    buf_2r.sort_by(|a, b| a.value.total_cmp(&b.value));
+
+    // 2R solution
+    let sol_2r = {
+        let mut col = ResCollector::new(target_ohm);
+        let (p0, p1) = find_in_2r(&buf_2r, target_ohm);
+        col.consider(p0.value, || p0.materialize(&buf_1r));
+        col.consider(p1.value, || p1.materialize(&buf_1r));
+        col.best?
+    };
+
+    // 3R solution (only if 2R is not exact)
+    let sol_3r = if (sol_2r.value_ohm - target_ohm).abs() > RES_CALC_EPSILON {
+        let mut col = ResCollector::new(target_ohm);
+        for r in &buf_1r {
+            let (p0, p1) = find_in_2r(&buf_2r, target_ohm - r.value_ohm);
+            col.consider(p0.value + r.value_ohm, || combine_serial(&p0.materialize(&buf_1r), r));
+            col.consider(p1.value + r.value_ohm, || combine_serial(&p1.materialize(&buf_1r), r));
+
+            let (q0, q1) = find_in_2r(&buf_2r, target_ohm * r.value_ohm / (r.value_ohm - target_ohm));
+            col.consider(q0.value * r.value_ohm / (q0.value + r.value_ohm), || {
+                combine_parallel(&q0.materialize(&buf_1r), r)
+            });
+            col.consider(q1.value * r.value_ohm / (q1.value + r.value_ohm), || {
+                combine_parallel(&q1.materialize(&buf_1r), r)
+            });
+        }
+        col.best
+    } else {
+        None
+    };
+
+    // 4R solution (only if 3R exists and is not exact)
+    let sol_4r = if let Some(ref s3) = sol_3r {
+        if (s3.value_ohm - target_ohm).abs() > RES_CALC_EPSILON {
+            let mut col = ResCollector::new(target_ohm);
+            for &rr in &buf_2r {
+                let (p0, p1) = find_in_2r(&buf_2r, target_ohm - rr.value);
+                col.consider(p0.value + rr.value, || {
+                    combine_serial(&p0.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+                col.consider(p1.value + rr.value, || {
+                    combine_serial(&p1.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+
+                let (q0, q1) = find_in_2r(&buf_2r, target_ohm * rr.value / (rr.value - target_ohm));
+                col.consider(q0.value * rr.value / (q0.value + rr.value), || {
+                    combine_parallel(&q0.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+                col.consider(q1.value * rr.value / (q1.value + rr.value), || {
+                    combine_parallel(&q1.materialize(&buf_1r), &rr.materialize(&buf_1r))
+                });
+            }
+            for r1 in &buf_1r {
+                for r2 in &buf_1r {
+                    let t_sp = (target_ohm - r1.value_ohm) * r2.value_ohm
+                        / (r1.value_ohm + r2.value_ohm - target_ohm);
+                    let (p0, p1) = find_in_2r(&buf_2r, t_sp);
+                    let v0 = r1.value_ohm + (r2.value_ohm * p0.value / (r2.value_ohm + p0.value));
+                    col.consider(v0, || {
+                        combine_serial(r1, &combine_parallel(r2, &p0.materialize(&buf_1r)))
+                    });
+                    let v1 = r1.value_ohm + (r2.value_ohm * p1.value / (r2.value_ohm + p1.value));
+                    col.consider(v1, || {
+                        combine_serial(r1, &combine_parallel(r2, &p1.materialize(&buf_1r)))
+                    });
+
+                    let t_ps = target_ohm * r1.value_ohm / (r1.value_ohm - target_ohm) - r2.value_ohm;
+                    let (q0, q1) = find_in_2r(&buf_2r, t_ps);
+                    let s0 = r2.value_ohm + q0.value;
+                    col.consider(r1.value_ohm * s0 / (r1.value_ohm + s0), || {
+                        combine_parallel(r1, &combine_serial(r2, &q0.materialize(&buf_1r)))
+                    });
+                    let s1 = r2.value_ohm + q1.value;
+                    col.consider(r1.value_ohm * s1 / (r1.value_ohm + s1), || {
+                        combine_parallel(r1, &combine_serial(r2, &q1.materialize(&buf_1r)))
+                    });
+                }
+            }
+            col.best
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some(ResSubResult { target_ohm, sol_2r, sol_3r, sol_4r })
+}
+
 // ---- GPUI Interactive PCB Calculator View
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1309,10 +1771,11 @@ pub enum CalcTab {
     BoardClass,
     PthWavelength,
     CableGalvanic,
+    EseriesRCalc,
 }
 
 impl CalcTab {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::TrackWidth,
         Self::Transline,
         Self::ViaSize,
@@ -1322,6 +1785,7 @@ impl CalcTab {
         Self::BoardClass,
         Self::PthWavelength,
         Self::CableGalvanic,
+        Self::EseriesRCalc,
     ];
 
     fn label(self) -> &'static str {
@@ -1335,6 +1799,7 @@ impl CalcTab {
             Self::BoardClass => "Board Class",
             Self::PthWavelength => "PTH / λ",
             Self::CableGalvanic => "Cable / Galvanic",
+            Self::EseriesRCalc => "E-Series",
         }
     }
 }
@@ -1394,6 +1859,10 @@ enum FieldId {
     CableCurrent,
     CableLength,
     CableDensity,
+    // E-Series Resistor Substitution
+    RCalcTarget,
+    RCalcExcl1,
+    RCalcExcl2,
 }
 
 pub struct PcbCalculatorView {
@@ -1488,6 +1957,14 @@ pub struct PcbCalculatorView {
     cable_density: String,
     galv_a: usize,
     galv_b: usize,
+
+    // E-Series & Resistor Substitution inputs
+    rcalc_series: RCalcSeries,
+    rcalc_target: String,
+    rcalc_excl1: String,
+    rcalc_excl2: String,
+    rcalc_cache: Option<((RCalcSeries, String, String, String), Option<ResSubResult>)>,
+    eseries_disp: EseriesDisplayKind,
 }
 
 impl Focusable for PcbCalculatorView {
@@ -1578,6 +2055,13 @@ impl PcbCalculatorView {
             cable_density: "3.0".into(),
             galv_a: 15, // Copper (0.00 V)
             galv_b: 12, // ENIG (-0.15 V)
+
+            rcalc_series: RCalcSeries::E6,
+            rcalc_target: "3.5".into(),
+            rcalc_excl1: String::new(),
+            rcalc_excl2: String::new(),
+            rcalc_cache: None,
+            eseries_disp: EseriesDisplayKind::E24,
         }
     }
 
@@ -1632,6 +2116,9 @@ impl PcbCalculatorView {
             FieldId::CableCurrent => &mut self.cable_current_a,
             FieldId::CableLength => &mut self.cable_length_m,
             FieldId::CableDensity => &mut self.cable_density,
+            FieldId::RCalcTarget => &mut self.rcalc_target,
+            FieldId::RCalcExcl1 => &mut self.rcalc_excl1,
+            FieldId::RCalcExcl2 => &mut self.rcalc_excl2,
         }
     }
 
@@ -2944,6 +3431,152 @@ impl Render for PcbCalculatorView {
                             )
                     })
             }
+            CalcTab::EseriesRCalc => {
+                let cache_key = (
+                    self.rcalc_series,
+                    self.rcalc_target.clone(),
+                    self.rcalc_excl1.clone(),
+                    self.rcalc_excl2.clone(),
+                );
+                let res = if let Some((ref k, ref cached)) = self.rcalc_cache {
+                    if *k == cache_key {
+                        cached.clone()
+                    } else {
+                        let computed = self.rcalc_target.trim().parse::<f64>().ok().and_then(|tgt| {
+                            let e1 = self.rcalc_excl1.trim().parse::<f64>().ok();
+                            let e2 = self.rcalc_excl2.trim().parse::<f64>().ok();
+                            solve_resistor_substitution(tgt, e1, e2, self.rcalc_series)
+                        });
+                        self.rcalc_cache = Some((cache_key, computed.clone()));
+                        computed
+                    }
+                } else {
+                    let computed = self.rcalc_target.trim().parse::<f64>().ok().and_then(|tgt| {
+                        let e1 = self.rcalc_excl1.trim().parse::<f64>().ok();
+                        let e2 = self.rcalc_excl2.trim().parse::<f64>().ok();
+                        solve_resistor_substitution(tgt, e1, e2, self.rcalc_series)
+                    });
+                    self.rcalc_cache = Some((cache_key, computed.clone()));
+                    computed
+                };
+                let disp_values = eseries_values(self.eseries_disp);
+                let r_series = self.rcalc_series;
+                let e_disp = self.eseries_disp;
+
+                let fmt_sol = |sol: Option<&ResSolution>, target: f64| -> String {
+                    match sol {
+                        Some(s) => format!(
+                            "{}  ({} · {})",
+                            s.formula,
+                            fmt_ohm(s.value_ohm),
+                            format_res_sub_error(s.value_ohm, target)
+                        ),
+                        None => "Not worth using".into(),
+                    }
+                };
+                let sec_hdr = |label: &'static str| {
+                    div().pt_1().text_size(px(10.)).text_color(t.faint()).child(label)
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(sec_hdr("PARALLEL / SERIES RESISTOR SUBSTITUTION"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(RCalcSeries::ALL.iter().copied().map(|s| {
+                                let sel = r_series == s;
+                                div()
+                                    .id(("rcalc-ser", s as usize))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(s.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rcalc_series = s;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(input_row("rcalc-target", FieldId::RCalcTarget, "Required R", &self.rcalc_target, "kΩ", cx))
+                    .child(input_row("rcalc-excl1", FieldId::RCalcExcl1, "Exclude 1 (opt)", &self.rcalc_excl1, "kΩ", cx))
+                    .child(input_row("rcalc-excl2", FieldId::RCalcExcl2, "Exclude 2 (opt)", &self.rcalc_excl2, "kΩ", cx))
+                    .when_some(res.as_ref(), |d, r| {
+                        d.child(sec_hdr("COMBINATIONS (10 Ω – 1 MΩ)"))
+                            .child(result_row("2 Resistors", fmt_sol(Some(&r.sol_2r), r.target_ohm)))
+                            .child(result_row("3 Resistors", fmt_sol(r.sol_3r.as_ref(), r.target_ohm)))
+                            .child(result_row("4 Resistors", fmt_sol(r.sol_4r.as_ref(), r.target_ohm)))
+                    })
+                    .when(res.is_none(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(t.warn())
+                                .child("Enter a target resistance between 0.0025 kΩ (2.5 Ω) and 4000 kΩ (4 MΩ)."),
+                        )
+                    })
+                    .child(sec_hdr("E-SERIES STANDARD VALUES (IEC 60063)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(EseriesDisplayKind::ALL.iter().copied().map(|s| {
+                                let sel = e_disp == s;
+                                div()
+                                    .id(("eseries-disp", s as usize))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .cursor_pointer()
+                                    .bg(if sel { t.active() } else { t.raise() })
+                                    .border_1()
+                                    .border_color(if sel { t.accent() } else { t.line() })
+                                    .text_size(px(10.))
+                                    .child(s.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.eseries_disp = s;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(t.dim())
+                            .child(format!(
+                                "{} — {} values/decade ({})",
+                                e_disp.label(),
+                                disp_values.len(),
+                                e_disp.tolerance_label()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .p_2()
+                            .bg(t.bg())
+                            .border_1()
+                            .border_color(t.line())
+                            .children(disp_values.into_iter().map(|v| {
+                                div()
+                                    .w(px(34.))
+                                    .py(px(1.))
+                                    .text_size(px(10.))
+                                    .text_color(t.text())
+                                    .child(format!("{v}"))
+                            })),
+                    )
+            }
         };
         self.order = order.into_inner();
 
@@ -3349,5 +3982,54 @@ mod tests {
         let same = solve_galvanic_corrosion(15, 15).unwrap();
         assert_eq!(same.delta_v, 0.0);
         assert_eq!(same.anode_idx, None);
+    }
+
+    #[test]
+    fn eseries_tables_and_resistor_substitution_match_kicad() {
+        // IEC 60063 E-series value counts and endpoints
+        assert_eq!(eseries_values(EseriesDisplayKind::E1), vec![100]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E3), vec![100, 220, 470]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E6), vec![100, 150, 220, 330, 470, 680]);
+        assert_eq!(eseries_values(EseriesDisplayKind::E12).len(), 12);
+        assert_eq!(eseries_values(EseriesDisplayKind::E24).len(), 24);
+        assert_eq!(eseries_values(EseriesDisplayKind::E48).len(), 48);
+        assert_eq!(eseries_values(EseriesDisplayKind::E96).len(), 96);
+        assert_eq!(eseries_values(EseriesDisplayKind::E192).len(), 192);
+        assert_eq!(*eseries_values(EseriesDisplayKind::E192).last().unwrap(), 988);
+
+        // Exact 2R match: 5 kΩ in E6 -> 10K | 10K, so 3R and 4R are None ("Not worth using")
+        let exact_5k = solve_resistor_substitution(5.0, None, None, RCalcSeries::E6).unwrap();
+        assert!((exact_5k.sol_2r.value_ohm - 5000.0).abs() < 1e-9);
+        assert_eq!(exact_5k.sol_2r.formula, "10K | 10K");
+        assert_eq!(format_res_sub_error(exact_5k.sol_2r.value_ohm, exact_5k.target_ohm), "Exact");
+        assert!(exact_5k.sol_3r.is_none());
+        assert!(exact_5k.sol_4r.is_none());
+
+        // Excluding 10 kΩ forces an alternative combination (10K must not appear in parts)
+        let excl_5k = solve_resistor_substitution(5.0, Some(10.0), None, RCalcSeries::E6).unwrap();
+        assert!(!excl_5k.sol_2r.parts.iter().any(|&p| (p - 10_000.0).abs() < 1e-6));
+
+        // Self-exclusion: 10 kΩ is in E6, so KiCad excludes 10K itself when finding replacements
+        let self_10k = solve_resistor_substitution(10.0, None, None, RCalcSeries::E6).unwrap();
+        assert!(!self_10k.sol_2r.parts.iter().any(|&p| (p - 10_000.0).abs() < 1e-6));
+
+        // Non-exact 3.5 kΩ in E12 & E24: each additional resistor keeps or improves error
+        for series in [RCalcSeries::E6, RCalcSeries::E12, RCalcSeries::E24] {
+            let r = solve_resistor_substitution(3.5, None, None, series).unwrap();
+            let err2 = (r.sol_2r.value_ohm - 3500.0).abs();
+            if let Some(ref s3) = r.sol_3r {
+                let err3 = (s3.value_ohm - 3500.0).abs();
+                assert!(err3 <= err2 + 1e-9);
+                if let Some(ref s4) = r.sol_4r {
+                    let err4 = (s4.value_ohm - 3500.0).abs();
+                    assert!(err4 <= err3 + 1e-9);
+                }
+            }
+        }
+
+        // Range guards: < 2.5 Ω or > 4 MΩ or NaN refused
+        assert!(solve_resistor_substitution(0.002, None, None, RCalcSeries::E6).is_none());
+        assert!(solve_resistor_substitution(4001.0, None, None, RCalcSeries::E6).is_none());
+        assert!(solve_resistor_substitution(f64::NAN, None, None, RCalcSeries::E6).is_none());
     }
 }
