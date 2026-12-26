@@ -197,6 +197,21 @@ fn documents_folder() -> Option<PathBuf> {
     }
 }
 
+fn kicad_plot_settings_dir_from(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let non_empty = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(base) = non_empty("KICAD_CONFIG_HOME") {
+        return Some(base.join("10.99"));
+    }
+    let base = non_empty("XDG_CONFIG_HOME")
+        .or_else(|| non_empty("APPDATA"))
+        .or_else(|| non_empty("HOME").or_else(|| non_empty("USERPROFILE")).map(|h| h.join(".config")))?;
+    Some(base.join("kicad").join("10.99"))
+}
+
+fn kicad_plot_settings_dir() -> Option<PathBuf> {
+    kicad_plot_settings_dir_from(|k| std::env::var_os(k))
+}
+
 fn installed_themes_root(settings: Option<&Path>) -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("KICAD10_3RD_PARTY").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
@@ -584,7 +599,7 @@ impl KicadBloodPane {
             files.push(path.clone());
         }
         let own_scale = TextBox::line("1".into());
-        let themes = themes(crate::engine::kicad_settings().as_deref());
+        let themes = themes(kicad_plot_settings_dir().as_deref());
         if !themes.iter().any(|t| t.key == self.print_choice.theme) {
             self.print_choice.theme.clear();
         }

@@ -140,6 +140,39 @@ fn commented_user_plugin_and_stock_themes_resolve_background() {
     let ocean = themes_in(Some(dir.path()), Some(installed.path()));
     assert_eq!(ocean[0].ground, "rgb(10, 20, 80)");
 }
+
+#[test]
+fn settings_dir_targets_10_99_without_library_tables_and_user_theme_rules_match_cli() {
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(cfg.path().join("10.0")).unwrap();
+    std::fs::write(cfg.path().join("10.0/sym-lib-table"), "(sym_lib_table)").unwrap();
+    std::fs::create_dir_all(cfg.path().join("10.99/colors")).unwrap();
+    std::fs::write(cfg.path().join("10.99/colors/night.json"), r#"{"meta":{"name":"Night"},"board":{"background":"rgb(5, 6, 7)"}}"#).unwrap();
+    std::fs::write(cfg.path().join("10.99/pcbnew.json"), r#"{"appearance":{"color_theme":"night"}}"#).unwrap();
+
+    // Matches plot.blood:744-759: picks 10.99 under KICAD_CONFIG_HOME even without 10.99/sym-lib-table.
+    let settings = kicad_plot_settings_dir_from(|k| (k == "KICAD_CONFIG_HOME").then(|| cfg.path().as_os_str().to_owned())).unwrap();
+    assert_eq!(settings, cfg.path().join("10.99"));
+    let all = themes_in(Some(&settings), None);
+    assert_eq!(all[0].ground, "rgb(5, 6, 7)");
+    assert!(all.iter().any(|t| t.key == "night" && t.name == "Night"));
+
+    // Bright user.json does NOT alter "As in KiCad" when pcbnew.json is absent (defaults to _builtin_default).
+    let no_pro = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(no_pro.path().join("colors")).unwrap();
+    std::fs::write(no_pro.path().join("colors/user.json"), r#"{"meta":{"name":"User"},"board":{"background":"rgb(255, 255, 255)"}}"#).unwrap();
+    std::fs::write(no_pro.path().join("colors/my_dark.json"), r#"{"meta":{"name":"American Embedded Dark"},"board":{"background":"rgb(99, 1, 2)"}}"#).unwrap();
+    let default_only = themes_in(Some(no_pro.path()), None);
+    assert_eq!(default_only[0].ground, GROUND);
+    // Stock American Embedded Dark keeps its leading-slash key distinct from a user theme sharing the display name.
+    let stock = default_only.iter().find(|t| t.key == "/american-embedded-dark.json").unwrap();
+    let user_dark = default_only.iter().find(|t| t.key == "my_dark").unwrap();
+    assert_eq!(stock.ground, "rgb(30, 30, 30)");
+    assert_eq!(user_dark.ground, "rgb(99, 1, 2)");
+    let p = Printing { themes: default_only, ..printing(true, &[("F.Cu", true)]) };
+    let said = words(&p.job(&Choice { colour: true, background: true, theme: "/american-embedded-dark.json".into(), ..Choice::default() }, saved(BOARD)).unwrap());
+    assert!(said.contains("--theme /american-embedded-dark.json") && said.contains("--bg-color rgb(30, 30, 30)"), "{said}");
+}
 #[test]
 fn copies_lie_as_the_files_do() {
     let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
