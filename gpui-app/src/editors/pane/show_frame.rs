@@ -388,19 +388,12 @@ impl KicadBloodPane {
             return request.reply_ok(json!({"status": 0}));
         }
         if kind == 9 {
-            let all = self.em_sims();
-            if all.is_empty() {
+            let Some(first) = self.em_sims().into_iter().next() else {
                 return refuse(request, (3, "no such frame".into()));
-            }
-            let shown: Vec<_> = self
-                .group
-                .guests()
-                .into_iter()
-                .filter_map(|g| g.view().downcast::<super::em_sim::EmSim>().ok())
-                .collect();
-            for view in shown {
-                self.group.park_em_sim(view.clone());
-                self.group.take(view.entity_id(), cx);
+            };
+            if self.group.guests().iter().any(|g| g.id() == first.entity_id()) {
+                self.group.park_em_sim(first.clone());
+                self.group.take(first.entity_id(), cx);
             }
             self.sync_all_frames(cx);
             return request.reply_ok(json!({"status": 0}));
@@ -409,8 +402,13 @@ impl KicadBloodPane {
             return refuse(request, (3, "no such frame".into()));
         }
         let mut found = self.hide_local(kind, cx);
-        for peer in self.other_panes() {
-            found |= peer.update(cx, |p, cx| p.hide_local(kind, cx));
+        if !found {
+            for peer in self.other_panes() {
+                if peer.update(cx, |p, cx| p.hide_local(kind, cx)) {
+                    found = true;
+                    break;
+                }
+            }
         }
         if !found {
             return refuse(request, (3, "no such frame".into()));
