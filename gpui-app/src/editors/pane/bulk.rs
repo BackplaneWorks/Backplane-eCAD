@@ -2,7 +2,7 @@
 //! `arrange` those that put items in place. One form with ticks, lists and lines to type in does
 //! them all, and says what it is about to change before it does.
 use super::*;
-use crate::engine::{Class, DruRule, Line, NetSizes, Spot, parse_dru_rules, resolve_track_width, resolve_via_size};
+use crate::engine::{Class, DruArea, DruRule, Line, NetSizes, Spot, dru_areas_from_lines, parse_dru_rules, resolve_track_width, resolve_via_size};
 use board_setup::{Clip, TextBox};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::editors::tools::Place;
@@ -170,6 +170,7 @@ pub(super) struct Form {
     selected: BTreeSet<u64>,
     classes: HashMap<String, NetSizes>,
     dru_rules: Vec<DruRule>,
+    dru_areas: Vec<DruArea>,
     /// Board design_settings/rules minima: [track_width, via_diameter, through_hole, microvia_diameter, microvia_drill].
     board_mins: [Option<f64>; 5],
     copper_layers: Vec<String>,
@@ -224,6 +225,7 @@ impl Form {
             selected: BTreeSet::new(),
             classes: HashMap::new(),
             dru_rules: vec![],
+            dru_areas: vec![],
             board_mins: [None; 5],
             copper_layers: vec![],
             widths: vec![],
@@ -389,6 +391,7 @@ impl Form {
                     class_name,
                     info.and_then(|c| c.width),
                     self.board_mins[0],
+                    &self.dru_areas,
                 )
             }
             text => self.widths.iter().copied().find(|w| mm(*w) == text),
@@ -405,7 +408,7 @@ impl Form {
                 } else {
                     (info.and_then(|c| c.via), (self.board_mins[1], self.board_mins[2]))
                 };
-                resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers)
+                resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers, &self.dru_areas)
             }
             // A microvia only ever has the size of its class when a fixed via preset is chosen.
             _ if l.class == Class::Micro => class()?.micro,
@@ -718,6 +721,7 @@ impl KicadBloodPane {
         let drops = if kind == Kind::Drops { drops::Drops::read(&mut sheet.doc)? } else { Default::default() };
         let nets: BTreeSet<String> = drops.nets().chain(lines.iter().filter(|l| l.class == Class::Track || l.class.via()).map(|l| l.net.clone())).collect();
         let classes = if matches!(kind, Kind::Tracks | Kind::CleanUp | Kind::Drops) { sheet.doc.net_sizes(nets)? } else { HashMap::new() };
+        let dru_areas = if kind == Kind::Tracks { dru_areas_from_lines(&lines) } else { vec![] };
         let dru_rules = if kind == Kind::Tracks {
             std::fs::read_to_string(path.with_extension("kicad_dru"))
                 .map(|text| parse_dru_rules(&text))
@@ -760,6 +764,7 @@ impl KicadBloodPane {
             selected: sheet.tools.selection.clone(),
             classes,
             dru_rules,
+            dru_areas,
             board_mins,
             copper_layers,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
@@ -1078,7 +1083,7 @@ mod tests {
     use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, TextBox, Value, via_sizes};
 
     fn line(id: u64, class: Class, net: &str, layers: &[&str], size: f64, locked: bool) -> Line {
-        Line { id, class, net: net.into(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked }
+        Line { id, class, net: net.into(), name: String::new(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked, pts: vec![] }
     }
     fn form(kind: Kind) -> Form {
         let lines = vec![

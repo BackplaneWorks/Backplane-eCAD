@@ -33,12 +33,17 @@ pub struct Line {
     pub id: u64,
     pub class: Class,
     pub net: String,
+    /// Rule area / zone name (for `A.insideArea('...')`), empty for other items.
+    pub name: String,
     /// The two that a via joins, or those of a zone. A through via has copper on all.
     pub layers: Vec<String>,
     /// The width of a track, or the size of a via.
     pub size: f64,
     pub drill: f64,
     pub locked: bool,
+    /// Geometry in mm: `[start, end]` for segments, `[start, mid, end]` for arcs, `[at]` for vias,
+    /// polygon vertices for zones / rule areas.
+    pub pts: Vec<[f64; 2]>,
 }
 impl Line {
     fn of(id: u64, n: &Sexpr, net: String) -> Self {
@@ -61,9 +66,26 @@ impl Line {
             k if k.starts_with("gr_") => Class::Shape,
             _ => Class::Other,
         };
+        let name = if class == Class::Zone {
+            n.get("name").map(|s| s.arg(0)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let xy = |k: &str| n.get(k).and_then(|s| Some([s.num(0)?, s.num(1)?]));
+        let pts = match n.key() {
+            "segment" => ["start", "end"].into_iter().filter_map(xy).collect(),
+            "arc" => ["start", "mid", "end"].into_iter().filter_map(xy).collect(),
+            "via" => xy("at").into_iter().collect(),
+            "zone" if class == Class::Zone => n
+                .get("polygon")
+                .and_then(|p| p.get("pts"))
+                .map(|pts| pts.all("xy").filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect())
+                .unwrap_or_default(),
+            _ => vec![],
+        };
         let size = if class == Class::Track { size("width") } else { size("size") };
         let drill = if class.via() { n.get("drill").and_then(|s| s.num(0)).unwrap_or(0.) } else { 0. };
-        Self { id, class, net, layers, size, drill, locked: n.flag("locked") }
+        Self { id, class, net, name, layers, size, drill, locked: n.flag("locked"), pts }
     }
     /// Whether it has anything on the layer.
     pub fn on(&self, layer: &str) -> bool {
@@ -122,6 +144,62 @@ pub struct DruRule {
     pub constraints: Vec<DruConstraint>,
 }
 
+/// A named board zone / rule area for `A.insideArea('...')` DRU predicates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DruArea {
+    pub name: String,
+    pub layers: Vec<String>,
+    pub poly: Vec<[f64; 2]>,
+}
+
+/// Extracts named zones / rule areas with valid polygons from board `Line`s.
+pub fn dru_areas_from_lines(lines: &[Line]) -> Vec<DruArea> {
+    lines
+        .iter()
+        .filter(|l| l.class == Class::Zone && !l.name.is_empty() && l.pts.len() >= 3)
+        .map(|l| DruArea {
+            name: l.name.clone(),
+            layers: l.layers.clone(),
+            poly: l.pts.clone(),
+        })
+        .collect()
+}
+
+/// Strips `# ...` line comments outside double-quoted strings in `.kicad_dru` files.
+fn strip_dru_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    let mut in_quote = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_quote {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_quote = true;
+            out.push(c);
+        } else if c == '#' {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_dru_len_mm(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -144,8 +222,10 @@ fn parse_dru_len_mm(raw: &str) -> Option<f64> {
 
 /// Parses `.kicad_dru` custom rules for `track_width`, `via_diameter`, and `hole_size`.
 pub fn parse_dru_rules(text: &str) -> Vec<DruRule> {
-    // Wrap in a synthetic root list so sexpr::parse handles multiple top-level forms (`(version 1)` + `(rule ...)`).
-    let wrapped = format!("(dru\n{text}\n)");
+    // Strip `#` comments outside double quotes, then wrap in a synthetic root list so sexpr::parse
+    // handles multiple top-level forms (`(version 1)` + `(rule ...)`).
+    let stripped = strip_dru_comments(text);
+    let wrapped = format!("(dru\n{stripped}\n)");
     let Ok(root) = crate::editors::sexpr::parse(&wrapped) else {
         return vec![];
     };
@@ -206,6 +286,104 @@ fn glob_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn glob_match_ci(pat: &str, text: &str) -> bool {
+    glob_match(&pat.to_lowercase(), &text.to_lowercase())
+}
+
+fn area_on_layer(area: &DruArea, layer: &str) -> bool {
+    let copper = layer.ends_with(".Cu");
+    area.layers.iter().any(|l| {
+        l == layer || (l == "*.Cu" && copper) || (l == "F&B.Cu" && matches!(layer, "F.Cu" | "B.Cu"))
+    })
+}
+
+fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-12 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]) <= 1e-6;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let (px, py) = (a[0] + t * dx, a[1] + t * dy);
+    (p[0] - px).hypot(p[1] - py) <= 1e-6
+}
+
+fn point_in_or_on_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[j]);
+        if point_on_segment(p, a, b) {
+            return true;
+        }
+        let cond = (a[1] > p[1]) != (b[1] > p[1]);
+        if cond {
+            let x_int = (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0];
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], u: [f64; 2], v: [f64; 2]| (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    if ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+        && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))
+    {
+        return true;
+    }
+    point_on_segment(c, a, b)
+        || point_on_segment(d, a, b)
+        || point_on_segment(a, c, d)
+        || point_on_segment(b, c, d)
+}
+
+fn line_inside_area(
+    line: &Line,
+    area: &DruArea,
+    active_layer: Option<&str>,
+    copper_layers: &[String],
+) -> bool {
+    if area.poly.len() < 3 || line.pts.is_empty() {
+        return false;
+    }
+    let layer_ok = match active_layer {
+        Some(l) => area_on_layer(area, l),
+        None => spanned_copper_layers(line, copper_layers)
+            .iter()
+            .any(|l| area_on_layer(area, l)),
+    };
+    if !layer_ok {
+        return false;
+    }
+    if line.pts.iter().any(|&p| point_in_or_on_poly(p, &area.poly)) {
+        return true;
+    }
+    if line.pts.len() >= 2 {
+        let n = area.poly.len();
+        for seg in line.pts.windows(2) {
+            for i in 0..n {
+                let (e0, e1) = (area.poly[i], area.poly[(i + 1) % n]);
+                if segments_intersect(seg[0], seg[1], e0, e1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn dru_layer_matches(rule_layer: &str, active_layer: Option<&str>) -> bool {
     match rule_layer {
         "*" | "*.Cu" => true,
@@ -252,64 +430,64 @@ enum DruTok {
 
 fn tokenize_dru_expr(expr: &str) -> Option<Vec<DruTok>> {
     let mut out = Vec::new();
-    let bytes = expr.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'(' => {
-                out.push(DruTok::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(DruTok::RParen);
-                i += 1;
-            }
-            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+    let mut chars = expr.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => {}
+            '(' => out.push(DruTok::LParen),
+            ')' => out.push(DruTok::RParen),
+            '|' if matches!(chars.peek(), Some(&(_, '|'))) => {
+                chars.next();
                 out.push(DruTok::Or);
-                i += 2;
             }
-            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+            '&' if matches!(chars.peek(), Some(&(_, '&'))) => {
+                chars.next();
                 out.push(DruTok::And);
-                i += 2;
             }
-            b'=' if bytes.get(i + 1) == Some(&b'=') => {
+            '=' if matches!(chars.peek(), Some(&(_, '='))) => {
+                chars.next();
                 out.push(DruTok::Eq);
-                i += 2;
             }
-            b'!' if bytes.get(i + 1) == Some(&b'=') => {
+            '!' if matches!(chars.peek(), Some(&(_, '='))) => {
+                chars.next();
                 out.push(DruTok::Ne);
-                i += 2;
             }
-            b'!' => {
-                out.push(DruTok::Not);
-                i += 1;
-            }
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                i += 1;
+            '!' => out.push(DruTok::Not),
+            '\'' | '"' => {
+                let quote = c;
                 let mut s = String::new();
-                while i < bytes.len() && bytes[i] != quote {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
+                let mut closed = false;
+                while let Some((_, ch)) = chars.next() {
+                    if ch == quote {
+                        closed = true;
+                        break;
                     }
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    if ch == '\\' {
+                        if let Some((_, esc)) = chars.next() {
+                            s.push(esc);
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        s.push(ch);
+                    }
                 }
-                if i >= bytes.len() {
+                if !closed {
                     return None;
                 }
-                i += 1;
                 out.push(DruTok::Str(s));
             }
-            c if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
-                {
-                    i += 1;
+            ch if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') => {
+                let mut end = i + ch.len_utf8();
+                while let Some(&(ni, nc)) = chars.peek() {
+                    if nc.is_ascii_alphanumeric() || matches!(nc, '_' | '.') {
+                        end = ni + nc.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
                 }
-                out.push(DruTok::Ident(expr[start..i].to_owned()));
+                out.push(DruTok::Ident(expr[i..end].to_owned()));
             }
             _ => return None,
         }
@@ -323,6 +501,8 @@ struct DruEval<'a> {
     line: &'a Line,
     net_class: &'a str,
     active_layer: Option<&'a str>,
+    areas: &'a [DruArea],
+    copper_layers: &'a [String],
 }
 
 impl<'a> DruEval<'a> {
@@ -390,6 +570,18 @@ impl<'a> DruEval<'a> {
             self.pos += 1;
             return match ident.as_str() {
                 "A.hasNetclass" => Some(glob_match(&arg, self.net_class)),
+                "A.insideArea" => {
+                    let matched = self.areas.iter().any(|area| {
+                        glob_match(&arg, &area.name)
+                            && line_inside_area(
+                                self.line,
+                                area,
+                                self.active_layer,
+                                self.copper_layers,
+                            )
+                    });
+                    Some(matched)
+                }
                 _ => None,
             };
         }
@@ -414,7 +606,7 @@ impl<'a> DruEval<'a> {
         };
         let matched = match ident.as_str() {
             "A.NetName" => glob_match(&rhs, &self.line.net),
-            "A.NetClass" => glob_match(&rhs, self.net_class),
+            "A.NetClass" => glob_match_ci(&rhs, self.net_class),
             "A.Type" => {
                 let kind = if self.line.class == Class::Track { "Track" } else { "Via" };
                 rhs.eq_ignore_ascii_case(kind)
@@ -431,11 +623,13 @@ fn eval_dru_condition(
     line: &Line,
     net_class: &str,
     active_layer: Option<&str>,
+    areas: &[DruArea],
+    copper_layers: &[String],
 ) -> bool {
     let Some(toks) = tokenize_dru_expr(expr) else {
         return false;
     };
-    let mut ev = DruEval { toks: &toks, pos: 0, line, net_class, active_layer };
+    let mut ev = DruEval { toks: &toks, pos: 0, line, net_class, active_layer, areas, copper_layers };
     ev.parse_or().filter(|_| ev.pos == ev.toks.len()).unwrap_or(false)
 }
 
@@ -492,6 +686,8 @@ fn eval_dru_bounds_on_layer(
     active_layer: Option<&str>,
     board_min: Option<f64>,
     class_opt: Option<f64>,
+    areas: &[DruArea],
+    copper_layers: &[String],
 ) -> DruBounds {
     let mut bounds = DruBounds {
         min: board_min.filter(|&v| v > 0.0),
@@ -505,7 +701,7 @@ fn eval_dru_bounds_on_layer(
             }
         }
         if let Some(ref cond) = rule.condition {
-            if !eval_dru_condition(cond, line, net_class, active_layer) {
+            if !eval_dru_condition(cond, line, net_class, active_layer, areas, copper_layers) {
                 continue;
             }
         }
@@ -537,6 +733,7 @@ pub fn resolve_track_width(
     net_class: &str,
     class_width: Option<f64>,
     board_min_width: Option<f64>,
+    areas: &[DruArea],
 ) -> Option<f64> {
     let layer = line.layers.first().map(String::as_str);
     let bounds = eval_dru_bounds_on_layer(
@@ -547,6 +744,8 @@ pub fn resolve_track_width(
         layer,
         board_min_width,
         class_width,
+        areas,
+        &[],
     );
     bounds.resolve()
 }
@@ -563,6 +762,7 @@ pub fn resolve_via_size(
     class_via: Option<(f64, f64)>,
     board_min_via: (Option<f64>, Option<f64>),
     copper_layers: &[String],
+    areas: &[DruArea],
 ) -> Option<(f64, f64)> {
     let spanned = spanned_copper_layers(line, copper_layers);
     let class_dia = class_via.map(|v| v.0);
@@ -577,6 +777,8 @@ pub fn resolve_via_size(
             Some(layer.as_str()),
             board_min_via.0,
             class_dia,
+            areas,
+            copper_layers,
         );
         dia_bounds.merge(b);
     }
@@ -588,6 +790,8 @@ pub fn resolve_via_size(
         None,
         board_min_via.1,
         class_drill,
+        areas,
+        copper_layers,
     );
     let dia = dia_bounds.resolve()?;
     let drill = hole_bounds.resolve()?;
@@ -773,9 +977,12 @@ mod tests {
     fn custom_dru_rules_override_netclass_track_and_via_sizes() {
         let dru = r#"
 (version 1)
-(rule "Low priority power"
+# Disabled rule and unmatched '(' comment must be ignored:
+# (rule "disabled" (constraint track_width (opt 0.99mm)))
+# note: (unmatched paren
+(rule "Low priority #power"
   (priority 1)
-  (condition "A.NetClass == 'Power'")
+  (condition "A.NetClass == 'pow*'")
   (constraint track_width (min 0.4mm) (opt 0.5mm)))
 (rule "High priority F.Cu GND"
   (priority 10)
@@ -789,53 +996,86 @@ mod tests {
 (rule "Power via drill"
   (condition "A.hasNetclass('Pow*')")
   (constraint hole_size (min 0.35mm)))
-(rule "Unsupported area rule"
+(rule "BGA neckdown"
   (priority 99)
   (condition "A.insideArea('BGA')")
-  (constraint track_width (opt 0.1mm)))
+  (constraint track_width (min 0.1mm) (opt 0.1mm)))
 "#;
         let rules = parse_dru_rules(dru);
         assert_eq!(rules.len(), 5);
         let two_cu: Vec<String> = ["F.Cu", "B.Cu"].map(String::from).into();
         let four_cu: Vec<String> = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(String::from).into();
-        let gnd_f = Line { id: 1, class: Class::Track, net: "GND".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
-        let gnd_b = Line { id: 2, class: Class::Track, net: "GND".into(), layers: vec!["B.Cu".into()], size: 0.25, drill: 0.0, locked: false };
-        let sig_f = Line { id: 3, class: Class::Track, net: "SIG".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
-        let via_p = Line { id: 4, class: Class::Through, net: "GND".into(), layers: vec!["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, locked: false };
+        let mk = |id, class, net: &str, layers: &[&str], size, drill, pts: Vec<[f64; 2]>| Line {
+            id,
+            class,
+            net: net.into(),
+            name: String::new(),
+            layers: layers.iter().map(|l| (*l).to_owned()).collect(),
+            size,
+            drill,
+            locked: false,
+            pts,
+        };
+        let bga_zone = line(r#"(zone (name "BGA") (layer "F.Cu") (keepout (tracks allowed)) (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))"#);
+        let areas = dru_areas_from_lines(&[bga_zone]);
+        assert_eq!(areas.len(), 1);
+        let gnd_f = mk(1, Class::Track, "GND", &["F.Cu"], 0.25, 0.0, vec![[20.0, 20.0], [30.0, 20.0]]);
+        let gnd_b = mk(2, Class::Track, "GND", &["B.Cu"], 0.25, 0.0, vec![[5.0, 5.0], [8.0, 5.0]]);
+        let sig_f = mk(3, Class::Track, "SIG", &["F.Cu"], 0.25, 0.0, vec![[20.0, 20.0], [30.0, 20.0]]);
+        let sig_in_bga = mk(9, Class::Track, "SIG", &["F.Cu"], 0.25, 0.0, vec![[2.0, 2.0], [8.0, 8.0]]);
+        let sig_cross_bga = mk(10, Class::Track, "SIG", &["F.Cu"], 0.25, 0.0, vec![[-5.0, 5.0], [15.0, 5.0]]);
+        let via_p = mk(4, Class::Through, "GND", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[20.0, 20.0]]);
         let no_min = (None, None);
-        // High-priority F.Cu GND pins opt=1.2mm to max=1.0mm; unsupported insideArea rule is ignored.
-        assert_eq!(resolve_track_width(&rules, &gnd_f, "Power", Some(0.25), None), Some(1.0));
-        // B.Cu GND falls through to priority-1 Power rule (opt=0.5mm).
-        assert_eq!(resolve_track_width(&rules, &gnd_b, "Power", Some(0.25), None), Some(0.5));
-        // Default net with no matching rule falls back to netclass width (0.25mm).
-        assert_eq!(resolve_track_width(&rules, &sig_f, "Default", Some(0.25), None), Some(0.25));
+        // High-priority F.Cu GND outside BGA pins opt=1.2mm to max=1.0mm.
+        assert_eq!(resolve_track_width(&rules, &gnd_f, "Power", Some(0.25), None, &areas), Some(1.0));
+        // B.Cu GND inside BGA XY but on B.Cu (BGA is F.Cu only) falls through to case-insensitive 'pow*' rule (0.5mm).
+        assert_eq!(resolve_track_width(&rules, &gnd_b, "Power", Some(0.25), None, &areas), Some(0.5));
+        // Default net outside BGA falls back to netclass width (0.25mm); inside or crossing BGA on F.Cu takes 0.1mm.
+        assert_eq!(resolve_track_width(&rules, &sig_f, "Default", Some(0.25), None, &areas), Some(0.25));
+        assert_eq!(resolve_track_width(&rules, &sig_in_bga, "Default", Some(0.25), None, &areas), Some(0.1));
+        assert_eq!(resolve_track_width(&rules, &sig_cross_bga, "Default", Some(0.25), None, &areas), Some(0.1));
         // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
-        let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu).unwrap();
+        let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &areas).unwrap();
         assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);
+
+        // UTF-8 quoted literals (`'+5V_µC'`) and `#` inside quoted strings are preserved verbatim.
+        let utf8_dru = parse_dru_rules(
+            r#"(version 1)
+(rule "Non-uC" (condition "A.NetName != '+5V_µC'") (constraint track_width (opt 0.40mm)))
+(rule "Hash net" (condition "A.NetName == '#CS'") (constraint track_width (opt 0.35mm)))
+(rule "Outside BGA" (condition "!A.insideArea('BGA') && A.NetName == '+5V_µC'") (constraint track_width (opt 0.30mm)))
+"#,
+        );
+        let uc_in = mk(11, Class::Track, "+5V_µC", &["F.Cu"], 0.25, 0.0, vec![[5.0, 5.0], [6.0, 6.0]]);
+        let uc_out = mk(12, Class::Track, "+5V_µC", &["F.Cu"], 0.25, 0.0, vec![[20.0, 20.0], [25.0, 20.0]]);
+        let cs_net = mk(13, Class::Track, "#CS", &["F.Cu"], 0.25, 0.0, vec![[20.0, 20.0], [25.0, 20.0]]);
+        assert_eq!(resolve_track_width(&utf8_dru, &uc_in, "Default", Some(0.20), None, &areas), Some(0.20));
+        assert_eq!(resolve_track_width(&utf8_dru, &uc_out, "Default", Some(0.20), None, &areas), Some(0.30));
+        assert_eq!(resolve_track_width(&utf8_dru, &cs_net, "Default", Some(0.20), None, &areas), Some(0.35));
 
         // Partial rules seed the netclass opt (`drc_engine.cpp:333-336,1128-1149`):
         // (max 0.30mm) caps class 0.50 -> 0.30; (min 0.20mm) keeps class 0.50 -> 0.50.
         let max_only = parse_dru_rules(r#"(version 1) (rule "cap" (constraint track_width (max 0.30mm)))"#);
         let min_only = parse_dru_rules(r#"(version 1) (rule "floor" (constraint track_width (min 0.20mm)))"#);
-        assert_eq!(resolve_track_width(&max_only, &sig_f, "Default", Some(0.50), None), Some(0.30));
-        assert_eq!(resolve_track_width(&min_only, &sig_f, "Default", Some(0.50), None), Some(0.50));
+        assert_eq!(resolve_track_width(&max_only, &sig_f, "Default", Some(0.50), None, &[]), Some(0.30));
+        assert_eq!(resolve_track_width(&min_only, &sig_f, "Default", Some(0.50), None, &[]), Some(0.50));
 
         // Board minima (`drc_engine.cpp:334-335,408-409,426-427`):
         // class 0.20 mm with board min 0.30 mm pins to 0.30 mm, even with an opt-only 0.25 mm DRU;
         // an explicit DRU min overrides the seeded board min.
         let opt_below_min = parse_dru_rules(r#"(version 1) (rule "narrow" (constraint track_width (opt 0.25mm)))"#);
         let min_override = parse_dru_rules(r#"(version 1) (rule "allow" (constraint track_width (min 0.15mm) (opt 0.25mm)))"#);
-        assert_eq!(resolve_track_width(&[], &sig_f, "Default", Some(0.20), Some(0.30)), Some(0.30));
-        assert_eq!(resolve_track_width(&opt_below_min, &sig_f, "Default", Some(0.20), Some(0.30)), Some(0.30));
-        assert_eq!(resolve_track_width(&min_override, &sig_f, "Default", Some(0.20), Some(0.30)), Some(0.25));
+        assert_eq!(resolve_track_width(&[], &sig_f, "Default", Some(0.20), Some(0.30), &[]), Some(0.30));
+        assert_eq!(resolve_track_width(&opt_below_min, &sig_f, "Default", Some(0.20), Some(0.30), &[]), Some(0.30));
+        assert_eq!(resolve_track_width(&min_override, &sig_f, "Default", Some(0.20), Some(0.30), &[]), Some(0.25));
         // Microvia board minima (`min_microvia_diameter`, `min_microvia_drill`) pin independently of normal via minima.
-        let micro = Line { id: 8, class: Class::Micro, net: "SIG".into(), layers: vec!["F.Cu".into(), "In1.Cu".into()], size: 0.2, drill: 0.1, locked: false };
-        assert_eq!(resolve_via_size(&[], &micro, "Default", Some((0.20, 0.10)), (Some(0.25), Some(0.12)), &four_cu), Some((0.25, 0.12)));
+        let micro = mk(8, Class::Micro, "SIG", &["F.Cu", "In1.Cu"], 0.2, 0.1, vec![[20.0, 20.0]]);
+        assert_eq!(resolve_via_size(&[], &micro, "Default", Some((0.20, 0.10)), (Some(0.25), Some(0.12)), &four_cu, &[]), Some((0.25, 0.12)));
 
         // Inner-only via min rule distinguishes 2-layer vs 4-layer boards (`pcb_track.cpp:736`).
         let inner_min = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (min 0.9mm)))"#);
-        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu), Some((0.6, 0.3)));
-        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.9, 0.3)));
+        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &[]), Some((0.6, 0.3)));
+        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.9, 0.3)));
 
         // Class opt is seeded inside each per-layer EvalRules call (`drc_engine.cpp:395-410`)
         // before Merge keeps the FIRST opt (`drc_rule.cpp:121-142`):
@@ -843,11 +1083,11 @@ mod tests {
         //   but applies 0.9 to a buried In1.Cu..In2.Cu via whose first layer is In1.Cu;
         // - B.Cu-only opt 0.9 with F.Cu unconstrained keeps 0.6 on a through via.
         let inner_opt = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (opt 0.9mm)))"#);
-        assert_eq!(resolve_via_size(&inner_opt, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.6, 0.3)));
-        let buried = Line { id: 7, class: Class::Buried, net: "GND".into(), layers: vec!["In1.Cu".into(), "In2.Cu".into()], size: 0.6, drill: 0.3, locked: false };
-        assert_eq!(resolve_via_size(&inner_opt, &buried, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.9, 0.3)));
+        assert_eq!(resolve_via_size(&inner_opt, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.6, 0.3)));
+        let buried = mk(7, Class::Buried, "GND", &["In1.Cu", "In2.Cu"], 0.6, 0.3, vec![[20.0, 20.0]]);
+        assert_eq!(resolve_via_size(&inner_opt, &buried, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.9, 0.3)));
         let back_opt = parse_dru_rules(r#"(version 1) (rule "back" (layer "B.Cu") (constraint via_diameter (opt 0.9mm)))"#);
-        assert_eq!(resolve_via_size(&back_opt, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu), Some((0.6, 0.3)));
+        assert_eq!(resolve_via_size(&back_opt, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &[]), Some((0.6, 0.3)));
 
         // Per-layer span merge (`drc_rule.cpp:121-142`): largest min, smallest max, FIRST opt.
         // F.Cu opt 0.65, inner min 0.75, B.Cu opt 0.90:
@@ -860,11 +1100,11 @@ mod tests {
 (rule "back"  (layer "B.Cu") (constraint via_diameter (opt 0.90mm)))
 "#,
         );
-        assert_eq!(resolve_via_size(&span_dru, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.75, 0.3)));
-        let blind_top = Line { id: 5, class: Class::Blind, net: "GND".into(), layers: vec!["F.Cu".into(), "In1.Cu".into()], size: 0.6, drill: 0.3, locked: false };
-        assert_eq!(resolve_via_size(&span_dru, &blind_top, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.75, 0.3)));
-        let blind_back = Line { id: 6, class: Class::Blind, net: "GND".into(), layers: vec!["In2.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, locked: false };
-        assert_eq!(resolve_via_size(&span_dru, &blind_back, "Power", Some((0.6, 0.3)), no_min, &four_cu), Some((0.75, 0.3)));
+        assert_eq!(resolve_via_size(&span_dru, &via_p, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.75, 0.3)));
+        let blind_top = mk(5, Class::Blind, "GND", &["F.Cu", "In1.Cu"], 0.6, 0.3, vec![[20.0, 20.0]]);
+        assert_eq!(resolve_via_size(&span_dru, &blind_top, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.75, 0.3)));
+        let blind_back = mk(6, Class::Blind, "GND", &["In2.Cu", "B.Cu"], 0.6, 0.3, vec![[20.0, 20.0]]);
+        assert_eq!(resolve_via_size(&span_dru, &blind_back, "Power", Some((0.6, 0.3)), no_min, &four_cu, &[]), Some((0.75, 0.3)));
     }
 
     /// On KICAD_TEST_BOARD: F.Cu and B.Cu change places, tracks are deleted, each undone to the
