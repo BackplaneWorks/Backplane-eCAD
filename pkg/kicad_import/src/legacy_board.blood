@@ -76,15 +76,20 @@ fn Leg.net(g: Leg, code: i64) -> u64 {
 /// Whether KiCad finds a net for a number; at a pad it stops short without one.
 fn Leg.known(g: Leg, code: i64) -> bool { code >= 0 && (code.to_u64() < g.codes.len() || code.to_u64() < g.b.nets.len()) }
 
+/// KiCad's S-expr board reader rejects copper layer counts below 2 or odd; normalize the saved count while keeping `g.copper` for legacy input mapping.
+fn leg_saved_copper(n: i64) -> i64 {
+    if n < 2 { 2 } else if n % 2 != 0 { n + 1 } else { n }
+}
+
 fn leg_cu_layers(n: i64) -> Layers {
-    if n <= 0 { NO_LAYERS } else if n == 1 { layers_of(copper_of(2)) } else { layers_of(copper_of(n)) }
+    layers_of(copper_of(leg_saved_copper(n)))
 }
 
 fn Leg.set_copper(mut g: Leg, n: i64) fails { Broken } {
     if n < 0 || n > 16 { fail broken("") }
     g.copper = n
-    g.b.copper = if n == 1 { 2 } else { n }
-    g.b.enabled = g.b.enabled.less(ALL_COPPER).either(leg_cu_layers(n))
+    g.b.copper = leg_saved_copper(n)
+    g.b.enabled = g.b.enabled.less(ALL_COPPER).either(leg_cu_layers(g.b.copper))
 }
 
 fn Leg.size_nets(mut g: Leg, n: i64) fails { Broken } {
@@ -103,7 +108,7 @@ fn Leg.general(mut g: Leg) fails { Broken } {
         } else if g.t.is("LayerCount") { g.set_copper(g.t.int(10)?.0)?; counted = true }
         else if g.t.is("EnabledLayers") {
             if !counted { fail broken("Missing '$$GENERAL's LayerCount") }
-            g.b.enabled = g.layers(g.t.hex(13)?).less(ALL_COPPER).either(layers_of([F_YARD, B_YARD, EDGE, MARGIN])).either(leg_cu_layers(g.copper))
+            g.b.enabled = g.layers(g.t.hex(13)?).less(ALL_COPPER).either(layers_of([F_YARD, B_YARD, EDGE, MARGIN])).either(leg_cu_layers(g.b.copper))
             g.b.bare = true
         } else if g.t.is("Ly") {
             if counted { continue }
@@ -758,7 +763,9 @@ test "legacy 1-layer, empty poly, drawless, textless, and dimshort" {
     assert b.foots.len() == 1 && b.foots[0].reference.text == "R1"
     assert b.zones.len() == 1 && b.zones[0].priority == -3
     let z0 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 0\n$$EndGENERAL\n$$EndBOARD\n"), "z.brd")?
-    assert z0.copper == 0 && !z0.enabled.has(F_CU) && !z0.enabled.has(B_CU)
+    assert z0.copper == 2 && z0.enabled.has(F_CU) && z0.enabled.has(B_CU)
+    let c3 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 3\nEnabledLayers 1FFF8001\n$$EndGENERAL\n$$EndBOARD\n"), "c3.brd")?
+    assert c3.copper == 4 && c3.enabled.has(F_CU) && c3.enabled.has(B_CU) && c3.enabled.has(IN1_CU) && c3.enabled.has(IN1_CU + 2)
 }
 
 test "legacy PcbPlotParams diagnostics, nan setup size, and long pad name error" {
