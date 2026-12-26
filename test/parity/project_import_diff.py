@@ -263,6 +263,39 @@ def main():
         else:
             print("SAME    easypc_pcb")
 
+        # Existing .kicad_pro merge with Easy-PC board (transfers rules, netclasses, patterns while preserving custom keys)
+        total += 1
+        mdiffs = []
+        with tempfile.TemporaryDirectory(prefix="proj_imp_epc_merge_") as mtd:
+            sch_a = os.path.join(mtd, "a.sch")
+            with open(sch_a, "w") as f:
+                f.write("v 20130925 2\nN 40000 45000 42000 45000 4\n")
+            kd = os.path.join(mtd, "k")
+            bd = os.path.join(mtd, "b")
+            os.makedirs(kd); os.makedirs(bd)
+            for tool, d in [(kicad_cli, kd), (blood_cli, bd)]:
+                env = dict(os.environ)
+                if tool == blood_cli:
+                    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
+                pro = os.path.join(d, "m.kicad_pro")
+                subprocess.run([tool, "import", "-o", pro, sch_a], check=True, capture_output=True, env=env)
+                j = json.load(open(pro))
+                j["text_variables"] = {"CUSTOM": "kept"}
+                with open(pro, "w") as f:
+                    json.dump(j, f, indent=2)
+                subprocess.run([tool, "import", "-o", pro, epc_path], check=True, capture_output=True, env=env)
+            jk = norm_pro(json.load(open(os.path.join(kd, "m.kicad_pro"))))
+            jb = norm_pro(json.load(open(os.path.join(bd, "m.kicad_pro"))))
+            if jk != jb:
+                mdiffs.append(f"m.kicad_pro differs")
+        if mdiffs:
+            failed += 1
+            print("DIFFERS easypc_existing_pro_merge:")
+            for df in mdiffs:
+                print(f"  {df}")
+        else:
+            print("SAME    easypc_existing_pro_merge")
+
     print(f"{total - failed} same, {failed} differ of {total}")
     return 1 if failed else 0
 

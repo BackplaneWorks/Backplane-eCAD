@@ -242,7 +242,7 @@ fn obj_set_sorted(v: std.json.Value, key: str, val: std.json.Value) -> std.json.
 
 fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) -> std.json.Value {
     let obj = if nc.full {
-        obj_set(template.clone(), "name", std.json.Value.Str { value: nc.name.clone() })
+        obj_set(obj_set(template.clone(), "name", std.json.Value.Str { value: nc.name.clone() }), "priority", jint(-1))
     } else {
         jobj([
             ("name", std.json.Value.Str { value: nc.name.clone() }),
@@ -261,10 +261,22 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
     obj
 }
 
-fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings) -> str {
+fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
     if !ps.has_rules && ps.classes.is_empty() && ps.patterns.is_empty() { return pro_txt.clone() }
     let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
     if ps.has_rules {
+        if root.get_view("board") is .Some(brd) {
+            let ds_opt = brd.get_view("design_settings")
+            if ds_opt is .None {
+                let fresh = std.json.Value.parse(render_pro(pro_leaf, [], [], true, false, false)) catch { _ => std.json.Value.Null }
+                if fresh.get_view("board") is .Some(fbrd) {
+                    if fbrd.get_view("design_settings") is .Some(fds) {
+                        let brd_seeded = obj_set_sorted(brd.clone(), "design_settings", fds.clone())
+                        root = obj_set(root, "board", brd_seeded)
+                    }
+                }
+            }
+        }
         if root.get_view("board") is .Some(brd) {
             if brd.get_view("design_settings") is .Some(ds) {
                 if ds.get_view("rules") is .Some(rules) {
@@ -616,7 +628,20 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
             }
         }
         let pro_txt = if !existing_pro.is_empty() {
-            merge_existing_pro(existing_pro, boards, sheets, have_board, have_sch) ?? render_pro(pro_leaf, boards, sheets, have_board, have_sch, board_is_multi)
+            let p = merge_existing_pro(existing_pro, boards, sheets, have_board, have_sch) ?? render_pro(pro_leaf, boards, sheets, have_board, have_sch, board_is_multi)
+            if have_board {
+                if board_is_easy_std {
+                    p = p
+                        .replace("        \"filename\": \"board_design_settings.json\",\n", "")
+                        .replace("        \"clearance\": 0.2,\n", "        \"clearance\": 0.1524,\n")
+                        .replace("        \"track_width\": 0.2,\n", "        \"track_width\": 0.254,\n")
+                        .replace("        \"via_diameter\": 0.6,\n", "        \"via_diameter\": 0.6096,\n")
+                        .replace("        \"via_drill\": 0.3,\n", "        \"via_drill\": 0.3048,\n")
+                } else {
+                    p = apply_pro_settings(p, board_pro, pro_leaf)
+                }
+            }
+            p
         } else {
             let p = render_pro(pro_leaf, boards, sheets, have_board, have_sch, board_is_multi)
             if board_is_easy_std {
