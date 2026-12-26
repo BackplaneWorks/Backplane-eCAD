@@ -1819,6 +1819,15 @@ impl Tools {
         let head = self.route_tail(legs).last().or(legs.last()?.points.last()).copied()?;
         Some((&self.net, *legs.first()?.points.first()?, head))
     }
+    /// The layer that the track being drawn starts on.
+    pub fn began_on(&self) -> Option<&str> {
+        let Phase::Routing { legs, .. } = &self.phase else { return None };
+        legs.first().map(|l| l.layer.as_str())
+    }
+    /// While a track is drawn: the way from its last corner to the cursor.
+    pub fn onward(&self) -> Option<&Lead> {
+        self.lead.as_ref().filter(|_| matches!(self.phase, Phase::Routing { .. }))
+    }
     pub fn swap_posture(&mut self) {
         if !self.keeps_wires {
             self.straight_first = !self.straight_first;
@@ -1980,10 +1989,10 @@ impl Tools {
     /// The net and the length so far, while routing.
     pub fn routed(&self) -> Option<(&str, f64)> {
         let Phase::Routing { legs, .. } = &self.phase else { return None };
-        let run = |p: &[XY]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
+        let run = |p: &[XY]| p.windows(2).map(|w| dist(w[0], w[1])).fold(0., |a, b| a + b);
         let mut tail = vec![*legs.last()?.points.last()?];
         tail.extend(self.route_tail(legs));
-        Some((&self.net, legs.iter().map(|l| run(&l.points)).sum::<f64>() + run(&tail)))
+        Some((&self.net, run(&tail) + legs.iter().map(|l| run(&l.points)).sum::<f64>()))
     }
 
     /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
@@ -2792,6 +2801,28 @@ impl Tools {
         self.running = None;
         self.leave_once();
         done
+    }
+    /// Enter or End. A track ends at the cursor, with the piece on the way there, unless that has no room.
+    pub fn finish_here(&mut self, doc: &mut dyn Picker) -> Vec<Edit> {
+        match &mut self.phase {
+            Phase::Routing { legs, .. } => if let Some(lead) = self.lead.take() {
+                if !lead.clear && self.way != Way::Free {
+                    doc.refuse(BLOCKED);
+                    self.lead = Some(lead);
+                    return vec![];
+                }
+                legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+            },
+            Phase::Pairing { .. } if self.pair_lead.as_ref().is_some_and(|l| !l.traces[0].is_empty()) => {
+                let done = self.pair_down(self.cursor, doc);
+                if !self.busy() || self.pair_lead.as_ref().is_some_and(|l| !l.clear) {
+                    return done;
+                }
+                self.pair_lead = None;
+            }
+            _ => {}
+        }
+        self.finish()
     }
     fn finished(&mut self) -> Vec<Edit> {
         self.leg = NextLegs::default();
@@ -3953,6 +3984,22 @@ mod tests {
         let made = t.down([12., 0.], [12., 0.], 2, NONE, &mut Walled);
         let [Edit::Route { legs, .. }] = &made[..] else { panic!("{made:?}") };
         assert_eq!(legs[0].points, [[0., 0.], [12., 0.]]);
+    }
+
+    #[test]
+    fn enter_ends_a_track_at_the_cursor_where_there_is_room() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::Route);
+        t.down([0.; 2], [0.; 2], 1, NONE, &mut Walled);
+        let mut to = |t: &mut Tools, at: XY| {
+            t.moved(at, 0.1);
+            t.guide(at, &mut Walled);
+            t.finish_here(&mut Walled)
+        };
+        assert!(to(&mut t, [18., 0.]).is_empty() && t.routing());
+        let made = to(&mut t, [12., 0.]);
+        let [Edit::Route { legs, .. }] = &made[..] else { panic!("{made:?}") };
+        assert_eq!((&legs[0].points, t.busy()), (&vec![[0., 0.], [12., 0.]], false));
     }
 
     /// Pads of a pair at the origin and at x = 20. Nothing gets past x = 30.

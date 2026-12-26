@@ -2392,8 +2392,8 @@ impl Session for Doc {
     fn loose(&mut self, ids: &[u64]) -> R<Vec<Loose>> {
         Doc::loose(self, ids)
     }
-    fn targets(&mut self, net: &str, from: XY) -> R<Vec<RouteTarget>> {
-        Doc::targets(self, net, from)
+    fn targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> R<Vec<RouteTarget>> {
+        Doc::targets(self, net, from, layer)
     }
     fn connects(&mut self, at: XY) -> R<bool> {
         for i in self.hits(at, 0.01)? {

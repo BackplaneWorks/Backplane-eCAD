@@ -25,6 +25,11 @@ impl KicadBloodPane {
     /// The person's edits. What was turned, flipped or swapped in the hand is put down so in one step.
     pub(super) fn apply(&mut self, edits: &[Edit]) -> Result<Vec<u64>, String> {
         let [first, then @ ..] = edits else { return Ok(vec![]) };
+        if let [Edit::Route { .. }] = edits {
+            // Its other end may be there already.
+            let joins = self.joins();
+            return crate::engine::steps::onto(joins, || self.apply_counted(edits));
+        }
         if then.is_empty() || !then.iter().all(|e| matches!(e, Edit::Rotate { .. } | Edit::Flip { .. } | Edit::SwapPlaces { .. })) {
             return self.apply_counted(edits);
         }

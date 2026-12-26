@@ -205,8 +205,10 @@ impl Doc {
         Ok(nets.into_iter().filter(|(_, l)| !l.there.is_empty()).map(|(net, l)| Loose { net: net.into(), ..l }).collect())
     }
 
-    /// The ends of `net` that nothing connects to the copper at `from` yet.
-    pub(super) fn targets(&self, net: &str, from: XY) -> R<Vec<RouteTarget>> {
+    /// The ends of `net` that nothing connects to the copper at `from` yet: to that on `layer` when there is some,
+    /// as what lies on another face there need not be joined to it.
+    pub(super) fn targets(&self, net: &str, from: XY, layer: Option<&str>) -> R<Vec<RouteTarget>> {
+        let on = layer.and_then(|l| self.layers.iter().find(|i| i.name == l)).map(|l| l.id);
         let mut copper = vec![];
         let mut owners = vec![];
         let mut faces = HashMap::<u32, u64>::new();
@@ -219,8 +221,10 @@ impl Doc {
                 }
             }
         })?;
-        let (joined, apart): (Vec<_>, Vec<_>) =
-            pieces(&copper).into_iter().partition(|(members, _)| members.iter().any(|&i| copper[i].holds(from, 0., None)));
+        let under: Vec<usize> = (0..copper.len()).filter(|&i| copper[i].holds(from, 0., None)).collect();
+        let same = |i: &usize| on == Some(copper[*i].layer);
+        let under: HashSet<usize> = if under.iter().any(same) { under.into_iter().filter(same).collect() } else { under.into_iter().collect() };
+        let (joined, apart): (Vec<_>, Vec<_>) = pieces(&copper).into_iter().partition(|(members, _)| members.iter().any(|i| under.contains(i)));
         if joined.is_empty() || apart.is_empty() {
             return Ok(vec![]);
         }

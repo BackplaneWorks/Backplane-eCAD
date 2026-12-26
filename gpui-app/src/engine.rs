@@ -663,7 +663,7 @@ trait Session {
     fn unrouted(&mut self) -> Result<Vec<Unrouted>, String>;
     fn net_rows(&mut self, path: &Path) -> Result<Vec<NetRow>, String>;
     fn loose(&mut self, ids: &[u64]) -> Result<Vec<Loose>, String>;
-    fn targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String>;
+    fn targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> Result<Vec<RouteTarget>, String>;
     fn connects(&mut self, at: XY) -> Result<bool, String>;
     fn kind(&mut self, id: u64) -> Result<(String, bool), String>;
     fn nets(&mut self) -> Result<Vec<(String, usize)>, String>;
@@ -1785,10 +1785,11 @@ impl Document {
         self.engine.loose(ids)
     }
     pub fn targets(&mut self, net: &str, from: XY) -> Result<Vec<XY>, String> {
-        Ok(self.route_targets(net, from)?.into_iter().map(|p| p.at).collect())
+        Ok(self.route_targets(net, from, None)?.into_iter().map(|p| p.at).collect())
     }
-    pub(crate) fn route_targets(&mut self, net: &str, from: XY) -> Result<Vec<RouteTarget>, String> {
-        self.engine.targets(net, from)
+    /// What a track of `net` that starts at `from` on `layer` can end on.
+    pub(crate) fn route_targets(&mut self, net: &str, from: XY, layer: Option<&str>) -> Result<Vec<RouteTarget>, String> {
+        self.engine.targets(net, from, layer)
     }
     /// Only electrical anchors and admissible copper terminate a route.
     pub fn connects(&mut self, at: XY) -> Result<bool, String> {

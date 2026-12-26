@@ -101,6 +101,8 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/finish_route.rs"]
+pub(crate) mod finish_route;
 #[path = "pane/history.rs"]
 mod history;
 #[path = "pane/reshape.rs"]
@@ -192,6 +194,9 @@ struct Sheet {
     hidden_nets: std::collections::BTreeSet<String>,
     /// The layer pair last chosen by hand, which stays among the presets of `Shift+V`.
     manual_pair: Option<[String; 2]>,
+    /// The step that the track in hand goes on with, and what Route Selected has left.
+    joins: Option<crate::engine::steps::Joinable>,
+    queue: Option<finish_route::Queue>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -697,7 +702,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1094,12 +1099,12 @@ impl Sheet {
         match self.tools.heading() {
             Some((net, from, head)) => {
                 if !self.aim.as_ref().is_some_and(|a| a.0 == revision && a.1 == net && a.2 == from) {
-                    self.aim = Some((revision, net.into(), from, self.doc.route_targets(net, from)?));
+                    self.aim = Some((revision, net.into(), from, self.doc.route_targets(net, from, self.tools.began_on())?));
                 }
                 let nearest = self.aim.as_ref().and_then(|a| nearest_target(a, head));
                 self.scene.guides.extend(nearest.map(|p| [head, p.at]));
             }
-            None => self.aim = None,
+            None => (self.aim, self.joins) = (None, None),
         }
         Ok(())
     }
@@ -5645,7 +5650,15 @@ impl KicadBloodPane {
         let kind = if self.mode() == EditorMode::Schematic { Kind::Schematic } else { Kind::Pcb };
         // The other pages have keys of their own.
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
-        let command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        let mut command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
+        if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.routing()) {
+            // These mean something else while a track is drawn.
+            command = command.map(|c| match c {
+                Command::Flip => Command::AttemptFinish,
+                Command::Export => Command::RouteFromEnd,
+                c => c,
+            });
+        }
         // Esc first ends what the person is doing, then the review.
         if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.drop_origin()) {
             return cx.notify();
@@ -5769,8 +5782,10 @@ impl KicadBloodPane {
         if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
             sheet.tools.cancel();
         }
+        let drawn = self.sheet().is_ok_and(|s| s.tools.routing());
         let result = self.run_inner(command, window, cx);
-        self.say(result);
+        let on = self.keep_routing(command, drawn);
+        self.say(result.and(on));
         self.sync();
         cx.notify();
     }
@@ -5925,6 +5940,9 @@ impl KicadBloodPane {
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
             NextLayerPair => self.next_pair()?,
+            AttemptFinish => _ = self.attempt_finish()?,
+            RouteFromEnd => self.route_from_end()?,
+            RouteSelected(how) => self.route_selected(how)?,
             NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
             PackToMove => self.pack_to_move()?,
@@ -6334,7 +6352,7 @@ impl KicadBloodPane {
         match command {
             Cancel if tools.bending() => edits = tools.finish(),
             Cancel => tools.cancel(),
-            Finish => edits = tools.finish(),
+            Finish => edits = tools.finish_here(&mut pick),
             StepBack => tools.step_back(),
             Skip => _ = tools.skip(),
             Delete => edits = tools.delete(&mut pick),
@@ -6872,6 +6890,8 @@ impl KicadBloodPane {
         };
         self.message = error;
         self.commit(edits);
+        let on = self.go_on_routing();
+        self.say(on);
         self.sync();
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -8146,6 +8166,11 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "route.attempt_finish" => Command::AttemptFinish,
+        "route.from_end" => Command::RouteFromEnd,
+        "route.selected" => Command::RouteSelected(finish_route::Taking::Near),
+        "route.selected_from_end" => Command::RouteSelected(finish_route::Taking::Far),
+        "route.selected_alone" => Command::RouteSelected(finish_route::Taking::Alone),
         "tool.posture" => Command::Posture,
         "tool.lines_next" => Command::LineMode(None),
         "tool.lines_free" => Command::LineMode(Some(Lines::Free)),

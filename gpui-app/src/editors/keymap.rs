@@ -2,6 +2,7 @@
 //! schematic and fills zones on a board).
 //! One departure: Ctrl+Shift+Z is redo in both editors, so a board's zone tool is on Shift+Z.
 use crate::ui::EditorMode;
+use super::pane::finish_route::Taking;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -171,6 +172,10 @@ pub enum Command {
     LayerToggle,
     /// The next preset of the two layers that `LayerToggle` goes between.
     NextLayerPair,
+    /// Of the track being drawn: on to the nearest open end, or go on from there.
+    AttemptFinish,
+    RouteFromEnd,
+    RouteSelected(super::pane::finish_route::Taking),
     BlindVia,
     MicroVia,
     ViaTo(super::pane::ViaSort),
@@ -320,6 +325,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
         (false, true, false, "v") if kind == Pcb => NextLayerPair,
+        (false, true, false, "x") if kind == Pcb => RouteSelected(Taking::Near),
+        (false, true, false, "e") if kind == Pcb => RouteSelected(Taking::Far),
+        (false, true, false, "f") if kind == Pcb => RouteSelected(Taking::Alone),
         (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
