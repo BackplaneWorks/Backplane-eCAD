@@ -318,7 +318,12 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
         std.sys.Stdio.eprintln("Failed to load board: Wrong file format")
         return 3
     }
-    let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { .. } => return 254 }
+    let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { what } => {
+        if what.is_empty() { return 254 }
+        say("Importing '${a.file}' using $kind format...\n")
+        std.sys.Stdio.eprintln("Failed to load board: $what")
+        return 3
+    } }
     let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file) }
     let start = "Importing '${a.file}' using $kind format...\n"
     let b = kicad_import.read_altium(file, maker, mut pens, map) catch { kicad_import.Broken { what } => {

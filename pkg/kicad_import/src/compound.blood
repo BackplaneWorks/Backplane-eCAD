@@ -13,6 +13,7 @@ pub struct Compound {
     small: Vec<u8>
     sector: u64
     small_sector: u64
+    mini_start: u64
     limit: u64
     places: Map<str, (u64, u64)>
     /// The paths of its folders.
@@ -37,10 +38,12 @@ pub fn is_compound_head(d: [u8]) -> bool { d.len() >= 8 && little(d, 0, 8) == 0x
 /// Opens the file held in `data`.
 pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {
     if !is_compound(data) { fail Broken { what: "Invalid file format" } }
-    let shift = little(data, 30, 2)
+    let major = little(data, 26, 2)
+    let sector: u64 = if major == 3 { 512 } else { 4096 }
+    if data.len() < sector * 3 { fail Broken { what: "File corrupted" } }
     let small_shift = little(data, 32, 2)
-    if shift < 7 || shift > 16 || small_shift > shift { fail Broken { what: "File corrupted" } }
-    let sector = 1u64 << shift
+    if small_shift > 16 { fail Broken { what: "File corrupted" } }
+    let small_sector: u64 = 64
     let per = sector / 4
     // Where the table of sectors is itself.
     let tables: Vec<u64> = []
@@ -49,36 +52,51 @@ pub fn open_compound(move data: Vec<u8>) -> Compound fails { Broken } {
     let guard = data.len() / sector + 2
     while next < LAST && guard > 0 {
         let at = (next + 1) * sector
+        if at + sector > data.len() { break }
         for k in 0..per - 1 { let s = little(data, at + 4 * k, 4); if s < LAST { tables.push(s) } }
         next = little(data, at + 4 * (per - 1), 4)
         guard -= 1
     }
     let fat: Vec<u64> = Vec.with_capacity(tables.len() * per)
     for t in tables { for k in 0..per { fat.push(little(data, (t + 1) * sector + 4 * k, 4)) } }
-    let c = Compound { data, fat, small_fat: [], small: [], sector, small_sector: 1u64 << small_shift, limit: little(data, 56, 4), places: Map.new() }
-    let names = c.big(little(c.data, 48, 4), 0xFFFFFFFFFFFF)
+    let c = Compound { data, fat, small_fat: [], small: [], sector, small_sector, mini_start: NO_ENTRY, limit: little(data, 56, 4), places: Map.new() }
+    let first_dir = little(c.data, 48, 4)
+    if first_dir >= LAST || (first_dir + 1) * sector + 128 > c.data.len() { fail Broken { what: "File corrupted" } }
+    let names = c.big(first_dir, 0xFFFFFFFFFFFF)
     if names.len() < 128 { fail Broken { what: "File corrupted" } }
     let links = c.big(little(c.data, 60, 4), 0xFFFFFFFFFFFF)
     for k in 0..links.len() / 4 { c.small_fat.push(little(links, 4 * k, 4)) }
-    c.small = c.big(little(names, 116, 4), little(names, 120, 8))
+    let root_size = little(names, 120, 8)
+    if major == 3 { root_size &= 0xFFFFFFFF }
+    c.mini_start = little(names, 116, 4)
+    c.small = c.big(c.mini_start, root_size)
     let count = names.len() / 128
+    let max_entries = c.data.len() / 128
     let seen: Vec<bool> = Vec.filled(count, false)
     let todo: Vec<(u64, str)> = [(little(names, 76, 4), "")]
     while true {
         let (id, folder) = todo.pop() catch { _ => break }
-        if id >= count || seen[id] { continue }
+        if id == NO_ENTRY { continue }
+        if id >= max_entries { fail Broken { what: "" } }
+        if id >= count { fail Broken { what: "File corrupted" } }
+        if seen[id] { continue }
         seen[id] = true
         let at = 128 * id
+        let name_len = little(names, at + 64, 2)
+        if name_len < 2 || name_len > 64 || (name_len % 2) != 0 || little(names, at + name_len - 2, 2) != 0 {
+            fail Broken { what: "File corrupted" }
+        }
         let units: Vec<u8> = []
-        let long = std.num.min(little(names, at + 64, 2), 64)
-        for k in 0..long { units.push(names[at + k]) }
-        let name = wide_text(units, 0, long)
+        for k in 0..name_len { units.push(names[at + k]) }
+        let name = wide_text(units, 0, name_len)
         let path = if folder.is_empty() { name.clone() } else { "$folder\\$name" }
         todo.push((little(names, at + 72, 4), folder.clone()))
         todo.push((little(names, at + 68, 4), folder.clone()))
         let kind = little(names, at + 66, 1)
+        let sz = little(names, at + 120, 8)
+        if major == 3 { sz &= 0xFFFFFFFF }
         if kind == 1 { c.folders.push(path.clone()); todo.push((little(names, at + 76, 4), move path)) }
-        else if kind == 2 { c.places.insert(move path, (little(names, at + 116, 4), little(names, at + 120, 8))) }
+        else if kind == 2 { c.places.insert(move path, (little(names, at + 116, 4), sz)) }
     }
     c
 }
@@ -115,6 +133,89 @@ pub fn Compound.stream(c: Compound, path: str) -> Option<Vec<u8>> {
         out.push_bytes(c.small[at..at + n])
         s = if s < c.small_fat.len() { c.small_fat[s] } else { NO_ENTRY }
         guard -= 1
+    }
+    .Some(out.into_vec())
+}
+
+fn Compound.sector_addr(c: Compound, sector: u64, offset: u64, width: u64) -> u64 fails { Broken } {
+    if sector >= LAST || offset >= c.sector { fail Broken { what: "File corrupted" } }
+    if sector > c.data.len() / c.sector { fail Broken { what: "File corrupted" } }
+    let addr = (sector + 1) * c.sector + offset
+    if addr + width > c.data.len() { fail Broken { what: "File corrupted" } }
+    addr
+}
+
+fn Compound.fat_sector_loc(c: Compound, fat_num: u64) -> u64 fails { Broken } {
+    if fat_num < 109 { return little(c.data, 76 + 4 * fat_num, 4) }
+    let idx = fat_num - 109
+    let per = c.sector / 4 - 1
+    let difat = little(c.data, 68, 4)
+    while idx >= per {
+        idx -= per
+        let addr = c.sector_addr(difat, c.sector - 4, 4)?
+        difat = little(c.data, addr, 4)
+    }
+    let addr = c.sector_addr(difat, idx * 4, 4)?
+    little(c.data, addr, 4)
+}
+
+fn Compound.next_sector(c: Compound, sector: u64) -> u64 fails { Broken } {
+    let per = c.sector / 4
+    let fat_loc = c.fat_sector_loc(sector / per)?
+    let addr = c.sector_addr(fat_loc, (sector % per) * 4, 4)?
+    little(c.data, addr, 4)
+}
+
+fn Compound.locate_final_sector(c: Compound, sector: u64, offset: u64) -> (u64, u64) fails { Broken } {
+    let s = sector
+    let off = offset
+    while off >= c.sector {
+        off -= c.sector
+        s = c.next_sector(s)?
+    }
+    (s, off)
+}
+
+fn Compound.next_mini_sector(c: Compound, mini_sector: u64) -> u64 fails { Broken } {
+    let (s, off) = c.locate_final_sector(little(c.data, 60, 4), mini_sector * 4)?
+    let addr = c.sector_addr(s, off, 4)?
+    little(c.data, addr, 4)
+}
+
+fn Compound.mini_addr(c: Compound, mini_sector: u64) -> u64 fails { Broken } {
+    if mini_sector >= LAST || mini_sector > c.data.len() / c.small_sector || c.data.len() <= mini_sector * c.small_sector {
+        fail Broken { what: "File corrupted" }
+    }
+    let (s, off) = c.locate_final_sector(c.mini_start, mini_sector * c.small_sector)?
+    c.sector_addr(s, off, 1)?
+}
+
+/// Like `Compound.stream`, but propagates KiCad's `File corrupted` on broken FAT/miniFAT/sector chains.
+pub fn Compound.stream_strict(c: Compound, path: str) -> Option<Vec<u8>> fails { Broken } {
+    let .Some(place) = c.places.lookup(path) else { return .None }
+    let (first, size) = place
+    if size > 128 * 1024 * 1024 { fail Broken { what: "" } }
+    let out = std.bytes.Bytes.with_capacity(size)
+    let rem = size
+    let s = first
+    if size >= c.limit {
+        while rem > 0 {
+            let addr = c.sector_addr(s, 0, 1)?
+            let n = std.num.min(rem, c.sector)
+            if addr + n > c.data.len() { fail Broken { what: "File corrupted" } }
+            out.push_bytes(c.data[addr..addr + n])
+            rem -= n
+            s = c.next_sector(s)?
+        }
+    } else {
+        while rem > 0 {
+            let addr = c.mini_addr(s)?
+            let n = std.num.min(rem, c.small_sector)
+            if addr + n > c.data.len() { fail Broken { what: "File corrupted" } }
+            out.push_bytes(c.data[addr..addr + n])
+            rem -= n
+            s = c.next_mini_sector(s)?
+        }
     }
     .Some(out.into_vec())
 }
@@ -169,4 +270,91 @@ fn lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
     out.into_str_lossy()
+}
+
+fn test_put32(mut d: Vec<u8>, at: u64, v: u64) {
+    for k in 0..4u64 { d[at + k] = ((v >> (8 * k)) & 0xFF).to_u8() }
+}
+
+fn test_put16(mut d: Vec<u8>, at: u64, v: u64) {
+    d[at] = (v & 0xFF).to_u8()
+    d[at + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+fn make_minimal_compound() -> Vec<u8> {
+    // 4 sectors: header + FAT(0) + dir(1) + stream(2) = 2048 bytes
+    let d: Vec<u8> = Vec.filled(2048, 0)
+    let sig: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+    for i in 0..8u64 { d[i] = sig[i] }
+    test_put16(mut d, 26, 3)         // major version 3 (512B sectors)
+    test_put16(mut d, 30, 9)         // sector shift
+    test_put16(mut d, 32, 6)         // mini sector shift
+    test_put32(mut d, 48, 1)         // first dir sector = 1
+    test_put32(mut d, 56, 4)         // mini stream cutoff = 4 (so 8-byte stream uses regular FAT)
+    test_put32(mut d, 60, 0xFFFFFFFE) // first miniFAT = ENDOFCHAIN
+    test_put32(mut d, 68, 0xFFFFFFFE) // first DIFAT = ENDOFCHAIN
+    for k in 0..109u64 { test_put32(mut d, 76 + 4 * k, 0xFFFFFFFF) }
+    test_put32(mut d, 76, 0)         // DIFAT[0] = sector 0
+    // Sector 0 (FAT): [0]=FATSECT, [1]=ENDOFCHAIN, [2]=ENDOFCHAIN
+    for k in 0..128u64 { test_put32(mut d, 512 + 4 * k, 0xFFFFFFFF) }
+    test_put32(mut d, 512 + 0, 0xFFFFFFFD)
+    test_put32(mut d, 512 + 4, 0xFFFFFFFE)
+    test_put32(mut d, 512 + 8, 0xFFFFFFFE)
+    // Sector 1 (Dir): entry 0 = Root, entry 1 = "A" (stream, sector 2, size 8)
+    let root = 1024u64
+    let rname = "Root"
+    for i in 0..rname.len() { test_put16(mut d, root + 2 * i, rname.byte(i).to_u64()) }
+    test_put16(mut d, root + 64, 10) // 4 chars + NUL = 10 bytes
+    d[root + 66] = 5                 // Root storage
+    test_put32(mut d, root + 68, NO_ENTRY)
+    test_put32(mut d, root + 72, NO_ENTRY)
+    test_put32(mut d, root + 76, 1)  // childID = 1
+    test_put32(mut d, root + 116, 0xFFFFFFFE)
+    let e1 = 1024u64 + 128
+    test_put16(mut d, e1, 65)        // 'A'
+    test_put16(mut d, e1 + 64, 4)    // 'A' + NUL = 4 bytes
+    d[e1 + 66] = 2                   // Stream
+    test_put32(mut d, e1 + 68, NO_ENTRY)
+    test_put32(mut d, e1 + 72, NO_ENTRY)
+    test_put32(mut d, e1 + 76, NO_ENTRY)
+    test_put32(mut d, e1 + 116, 2)   // start sector = 2
+    test_put32(mut d, e1 + 120, 8)   // size = 8
+    // Sector 2 (stream data)
+    for i in 0..8u64 { d[1536 + i] = (0x30 + i).to_u8() }
+    d
+}
+
+test "compound rejects v4 header shorter than 3*4096 as File corrupted" {
+    let d = make_minimal_compound()
+    test_put16(mut d, 26, 4)
+    let got = ""
+    let _ = open_compound(move d) catch { e => { got = e.what; Compound { data: [], fat: [], small_fat: [], small: [], sector: 512, small_sector: 64, mini_start: NO_ENTRY, limit: 4096, places: Map.new() } } }
+    assert(got == "File corrupted")
+}
+
+test "compound rejects invalid directory name length as File corrupted" {
+    let d = make_minimal_compound()
+    test_put16(mut d, 1024 + 128 + 64, 3) // odd nameLen
+    let got = ""
+    let _ = open_compound(move d) catch { e => { got = e.what; Compound { data: [], fat: [], small_fat: [], small: [], sector: 512, small_sector: 64, mini_start: NO_ENTRY, limit: 4096, places: Map.new() } } }
+    assert(got == "File corrupted")
+}
+
+test "compound stream_strict reads valid stream and reports File corrupted on broken FAT" {
+    let empty = Compound { data: [], fat: [], small_fat: [], small: [], sector: 512, small_sector: 64, mini_start: NO_ENTRY, limit: 4096, places: Map.new() }
+    let ok_open = true
+    let ok_c = open_compound(make_minimal_compound()) catch { _ => { ok_open = false; empty } }
+    assert(ok_open)
+    let ok_stream = true
+    let bytes = (ok_c.stream_strict("A") catch { _ => { ok_stream = false; .None } }) ?? []
+    assert(ok_stream && bytes.len() == 8 && bytes[0] == 0x30 && bytes[7] == 0x37)
+    // Now require 2 sectors (size = 600) while FAT[2] = ENDOFCHAIN -> File corrupted
+    let bad = make_minimal_compound()
+    test_put32(mut bad, 1024 + 128 + 120, 600)
+    let bad_open = true
+    let bad_c = open_compound(move bad) catch { _ => { bad_open = false; Compound { data: [], fat: [], small_fat: [], small: [], sector: 512, small_sector: 64, mini_start: NO_ENTRY, limit: 4096, places: Map.new() } } }
+    assert(bad_open)
+    let got = ""
+    let _ = bad_c.stream_strict("A") catch { e => { got = e.what; .None } }
+    assert(got == "File corrupted")
 }
