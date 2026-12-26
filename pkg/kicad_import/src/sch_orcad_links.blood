@@ -78,11 +78,23 @@ struct OraKnot {
     nets: Vec<(OraTie, u64)> = [], buses: Vec<(OraTie, u64)> = []
 }
 
-struct OraLinks { knots: Vec<OraKnot> = [], names: Map<str, Vec<u64>> = Map.new(), codes: Map<str, u64> = Map.new(), depth: Vec<u64> = [], up: Vec<u64> = [] }
+priv const FAR_OFF: u64 = 0xffffffffffff
+
+struct OraLinks {
+    knots: Vec<OraKnot> = []
+    /// The knot of each island of the model.
+    at: Vec<u64> = []
+    /// The knots that count, in the order in which KiCad goes through them.
+    order: Vec<u64> = []
+    names: Map<str, Vec<u64>> = Map.new(), codes: Map<str, u64> = Map.new(), depth: Vec<u64> = [], up: Vec<u64> = []
+}
 
 fn OraKnot.priority(k: OraKnot) -> u64 { if k.named && !k.claims.is_empty() { k.claims[0].priority } else { 0 } }
 
 fn OraLinks.root(g: OraLinks, i: u64) -> u64 { let k = i; while g.knots[k].absorbed is .Some(o) { k = o }; k }
+
+/// The knot that an island is in at last.
+fn OraLinks.knot(g: OraLinks, island: u64) -> u64 { g.root(g.at[island]) }
 
 /// KiCad's ResolveDrivers.
 fn OraKnot.resolve(mut k: OraKnot, m: eeschema.erc.Model) {
@@ -142,7 +154,8 @@ fn ora_dotted(m: eeschema.erc.Model) -> Vec<u64> {
     up
 }
 
-fn ora_links(m: eeschema.erc.Model) -> OraLinks {
+/// `turn` has the place of each fact among all that KiCad goes through.
+fn ora_links(m: eeschema.erc.Model, turn: [u64]) -> OraLinks {
     let g = OraLinks {}
     let below: Map<(u64, str), u64> = Map.new()
     for i in 0..m.sheets.len() { g.depth.push(m.sheets[i].depth); g.up.push(m.sheets[i].parent); below.insert((m.sheets[i].parent, m.sheets[i].id.clone()), i) }
@@ -150,9 +163,16 @@ fn ora_links(m: eeschema.erc.Model) -> OraLinks {
     let all: Vec<Vec<u64>> = []
     for i in m.islands { all.push([]) }
     for i in 0..m.islands.len() { all[to[i]].push(i) }
-    for i in 0..m.islands.len() {
+    // KiCad makes a piece where it comes to the first item of it.
+    let first: Vec<u64> = Vec.filled(m.islands.len(), FAR_OFF)
+    for f in 0..m.facts.len() { let i = m.facts[f].island; if i != eeschema.erc.NONE { first[to[i]] = std.num.min(first[to[i]], turn[f]) } }
+    let row: Vec<(u64, u64)> = []
+    for i in 0..m.islands.len() { if to[i] == i { row.push((first[i], i)) } }
+    row.sort()
+    g.at = Vec.filled(m.islands.len(), 0)
+    for n in 0..row.len() { for o in all[row[n].1] { g.at[o] = n } }
+    for (_, i) in row {
         let k = OraKnot { sheet: m.islands[i].sheet, claims: [] }
-        if to[i] != i { k.absorbed = .Some(to[i]); k.dirty = false; g.knots.push(move k); continue }
         for o in all[i] {
             for c in m.islands[o].claims {
                 // A part placed with a # is in no netlist. Its pins name nothing.
@@ -187,9 +207,9 @@ fn ora_links(m: eeschema.erc.Model) -> OraLinks {
     }
     // The pin of a sheet is a bus where the label behind it is.
     let deep: Vec<u64> = []
-    for i in 0..g.knots.len() {
+    for i in g.order {
         let k = g.knots[i]
-        if !k.named || k.absorbed.is_some() || k.tie.kind != ORA_TIE_NET { continue }
+        if k.tie.kind != ORA_TIE_NET { continue }
         let f = m.facts[k.claims[0].fact]
         if f.kind != eeschema.erc.Kind.SheetPin { continue }
         let .Some(s) = below.lookup((f.sheet, f.owner.clone())) else { continue }
@@ -209,7 +229,7 @@ fn ora_links(m: eeschema.erc.Model) -> OraLinks {
 fn OraLinks.worn(g: OraLinks, m: eeschema.erc.Model, f: u64) -> Option<view OraTie> {
     let x = m.facts[f]
     if x.island == eeschema.erc.NONE { return .None }
-    let i = g.root(x.island)
+    let i = g.root(g.at[x.island])
     let k = g.knots[i]
     if !k.named { return .None }
     let (first, last) = (k.early.kind == ORA_TIE_NET, k.tie.kind == ORA_TIE_NET)
@@ -268,6 +288,7 @@ fn OraLinks.join_on_sheets(mut g: OraLinks, m: eeschema.erc.Model) {
         rows.sort()
         for i in 0..l.len() { order[l[i]] = rows[i].2 }
     }
+    g.order = order.clone()
     let sheets: Map<u64, Vec<u64>> = Map.new()
     for i in order { Map.push_entry(mut sheets, g.knots[i].sheet, i) }
     let grown: Vec<u64> = []
@@ -389,7 +410,8 @@ fn OraLinks.rename(mut g: OraLinks, i: u64, old: str) {
 
 fn OraLinks.spread_all(mut g: OraLinks, m: eeschema.erc.Model) {
     let live: Vec<u64> = []
-    for i in 0..g.knots.len() { if g.knots[i].named && g.knots[i].absorbed.is_none() { live.push(i) } }
+    for i in g.order { if g.knots[i].absorbed.is_none() { live.push(i) } }
+    g.order = live.clone()
     for i in live {
         if !g.knots[i].dirty { continue }
         if g.knots[i].wide && g.knots[i].many {

@@ -215,7 +215,7 @@ test "orcad wires that end in the middle of a bus are one piece with it where a 
 test "orcad wires on a bus do not take its name, and its label does" {
     let (d, laid) = ora_test_bus("Q", true)?
     let none: Set<str> = Set.new()
-    let g = d.ora_base("S")?.graph(laid, "S", d, none, [])
+    let g = d.ora_base("S")?.graph(laid, "S", d, none, [], Map.new())
     let (wire, label) = (g.at.lookup("0 22222221-0000-0000-0000-000000000000") ?? 99, g.at.lookup("0 33333330-0000-0000-0000-000000000000") ?? 99)
     assert g.tie(wire) is .Some(_)
     assert g.net(wire).is_none() && g.worn(wire).is_none()

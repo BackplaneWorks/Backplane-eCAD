@@ -669,15 +669,97 @@ const ORA_SHELF_TAG: u64 = 0x200000000
 const ORA_SHELF_FAR: u64 = 0x300000000
 const ORA_SHELF_MORE: u64 = 0x400000000
 
+/// The trees of all sheets with wires, by their row, while the nets are worked out.
+struct OraShelves { k: OraShelf, trees: Vec<kicad_plot.ItemOrder> = [], ids: Vec<Map<u64, str>> = [], more: Vec<u64> = [] }
+
+fn OraShelves.new(move m: SchMeasure) -> OraShelves { OraShelves { k: OraShelf { o: kicad_plot.ItemOrder.new(), m: move m } } }
+
+/// Fills the trees as KiCad does up to where it looks at the nets.
+fn OraState.shelve(st: OraState, d: SchDesign, joined: Map<str, kicad_sexpr.Tree>, laid: [OraLaid], before: [u64], move m: SchMeasure) -> OraShelves fails { Broken } {
+    let out = OraShelves.new(move m)
+    for row in 0..laid.len() { st.shelve_sheet(d, joined, laid[row], before[row], mut out)? }
+    out
+}
+
+fn OraState.shelve_sheet(st: OraState, d: SchDesign, joined: Map<str, kicad_sexpr.Tree>, l: OraLaid, before: u64, mut out: OraShelves) fails { Broken } {
+    let s = l.w.sheet
+    let page = d.sheets[s].order
+    let ids: Map<u64, str> = Map.new()
+    let parts: Vec<u64> = []
+    for i in 0..before {
+        let t = d.sheets[s].items[i]
+        if t.is("symbol") { ids.insert(i, ora_id(st.source_id, "page:$page:item:$ORA_SYMBOL:${parts.len()}")); parts.push(i) }
+        else { ids.insert(i, if t.find("uuid").is_some() { t.value("uuid", 0) } else { "item $i" }) }
+    }
+    out.k.o = kicad_plot.ItemOrder.new()
+    for i in 0..l.w.first_note { out.k.settle(d, st, joined, s, i) }
+    for q in l.w.steps {
+        let n = q.1
+        if q.0 == 0 { let p = l.w.pieces[n].clone(); p.a = ora_grown(p.a); p.b = ora_grown(p.b); out.k.put(ora_tree(l.w.draw_piece(p))?, ORA_SHELF_PIECE + n) }
+        else if q.0 == 1 { out.k.put(ora_tree(l.tags[n].draw(l.w.tags[n].at))?, ORA_SHELF_TAG + n) }
+        else { out.k.settle(d, st, joined, s, l.w.first_note + n) }
+    }
+    for i in 0..l.w.pieces.len() { ids.insert(ORA_SHELF_PIECE + i, l.pieces[i].id.clone()) }
+    for i in 0..l.tags.len() { ids.insert(ORA_SHELF_TAG + i, l.tags[i].id.clone()) }
+    let far = l.far_ids(st.source_id, page)
+    for i in 0..l.far.len() { ids.insert(ORA_SHELF_FAR + i, far[i].clone()); out.k.put(ora_tree(l.w.far[i].draw(l.first_far[i]))?, ORA_SHELF_FAR + i) }
+    for i in l.w.first_note + l.w.notes.len()..before { out.k.settle(d, st, joined, s, i) }
+    // Joined symbols come off and go back with their new unit.
+    for spot in st.put_back {
+        for i in parts {
+            if spot != "$s/$i" { continue }
+            let _ = out.k.o.remove(i)
+            out.k.symbol(d, d.sheets[s].items[i], i)
+        }
+    }
+    // Then labels move to where they stay, and wires are cut at the junctions that were left out.
+    for i in 0..l.tags.len() { if l.w.tags[i].net != 0 { out.k.again(ora_tree(l.tags[i].draw(l.tags[i].at))?, ORA_SHELF_TAG + i) } }
+    for i in 0..l.far.len() { out.k.again(ora_tree(l.w.far[i].draw(l.far[i]))?, ORA_SHELF_FAR + i) }
+    let more = ORA_SHELF_MORE
+    for n in 0..l.joins.len() {
+        let j = l.joins[n]
+        ids.insert(more, d.sheets[s].items[before + n].value("uuid", 0))
+        out.k.put(ora_tree("(junction (at ${ora_iu_mm(j.0.x)} ${ora_iu_mm(j.0.y)}))")?, more)
+        more += 1
+        for p in j.1 { ids.insert(more, p.id.clone()); out.k.put(ora_tree(l.w.draw_piece(p))?, more); more += 1 }
+    }
+    out.trees.push(std.mem.replace(mut out.k.o, kicad_plot.ItemOrder.new()))
+    out.ids.push(move ids)
+    out.more.push(more)
+}
+
+/// The place of each item on its sheet, by sheet of the design and id.
+fn OraShelves.turns(o: OraShelves, laid: [OraLaid]) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for row in 0..o.trees.len() {
+        let n: u64 = 0
+        for i in o.trees[row].items() { if o.ids[row].lookup(i) is .Some(id) { out.insert("${laid[row].w.sheet} $id", n) }; n += 1 }
+    }
+    out
+}
+
+/// The labels that KiCad only tried go.
+fn OraShelves.drop_tags(mut o: OraShelves, laid: [OraLaid], gone: Set<str>) {
+    for row in 0..o.trees.len() { for i in 0..laid[row].tags.len() { if gone.contains(laid[row].tags[i].id) { let _ = o.trees[row].remove(ORA_SHELF_TAG + i) } } }
+}
+
+/// And those that a net lacks come.
+fn OraShelves.put_repairs(mut o: OraShelves, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
+    if o.trees.is_empty() { return }
+    for r in repairs {
+        o.k.o = std.mem.replace(mut o.trees[r.0], kicad_plot.ItemOrder.new())
+        o.k.put(ora_tree(ora_draw_repair(r))?, o.more[r.0])
+        o.trees[r.0] = std.mem.replace(mut o.k.o, kicad_plot.ItemOrder.new())
+        o.ids[r.0].insert(o.more[r.0], r.3.clone())
+        o.more[r.0] += 1
+    }
+}
+
 /// Where a sheet has different looks of one library symbol, the library keeps that of the symbol KiCad comes to first. It
 /// goes by the tree of the sheet's items, so by the order they were put there and taken off again.
-fn OraState.order_symbols(st: OraState, mut d: SchDesign, before: Map<str, kicad_sexpr.Tree>, passing: OraPassing, move pens: OraPens) fails { Broken } {
-    let ruler = SchMeasure.new()
-    ruler.font = move pens.font
-    let k = OraShelf { o: kicad_plot.ItemOrder.new(), m: move ruler }
-    for row in 0..passing.laid.len() {
-        let l = passing.laid[row]
-        let s = l.w.sheet
+fn OraShelves.order_symbols(o: OraShelves, mut d: SchDesign, passing: OraPassing) {
+    for row in 0..o.trees.len() {
+        let s = passing.laid[row].w.sheet
         let met: Map<str, str> = Map.new()
         let number: Map<u64, u64> = Map.new()
         let mixed = false
@@ -690,38 +772,8 @@ fn OraState.order_symbols(st: OraState, mut d: SchDesign, before: Map<str, kicad
             met.insert(move id, move key)
         }
         if !mixed { continue }
-        k.o = kicad_plot.ItemOrder.new()
-        for i in 0..l.w.first_note { k.settle(d, st, before, s, i) }
-        for q in l.w.steps {
-            let n = q.1
-            if q.0 == 0 { let p = l.w.pieces[n].clone(); p.a = ora_grown(p.a); p.b = ora_grown(p.b); k.put(ora_tree(l.w.draw_piece(p))?, ORA_SHELF_PIECE + n) }
-            else if q.0 == 1 { k.put(ora_tree(l.tags[n].draw(l.w.tags[n].at))?, ORA_SHELF_TAG + n) }
-            else { k.settle(d, st, before, s, l.w.first_note + n) }
-        }
-        for i in 0..l.far.len() { k.put(ora_tree(l.w.far[i].draw(l.first_far[i]))?, ORA_SHELF_FAR + i) }
-        for i in l.w.first_note + l.w.notes.len()..passing.before[row] { k.settle(d, st, before, s, i) }
-        // Joined symbols come off and go back with their new unit.
-        for spot in st.put_back {
-            for i in number.keys() {
-                if spot != "$s/$i" { continue }
-                let _ = k.o.remove(i)
-                k.symbol(d, d.sheets[s].items[i], i)
-            }
-        }
-        // Then labels move to where they stay, and wires are cut at the junctions that were left out.
-        for i in 0..l.tags.len() { if l.w.tags[i].net != 0 { k.again(ora_tree(l.tags[i].draw(l.tags[i].at))?, ORA_SHELF_TAG + i) } }
-        for i in 0..l.far.len() { k.again(ora_tree(l.w.far[i].draw(l.far[i]))?, ORA_SHELF_FAR + i) }
-        let more = ORA_SHELF_MORE
-        for j in l.joins {
-            k.put(ora_tree("(junction (at ${ora_iu_mm(j.0.x)} ${ora_iu_mm(j.0.y)}))")?, more)
-            more += 1
-            for p in j.1 { k.put(ora_tree(l.w.draw_piece(p))?, more); more += 1 }
-        }
-        // The labels that no net needs go, and those that one lacks come.
-        for i in 0..l.tags.len() { if l.tags[i].look.is_empty() && !passing.kept.contains(l.tags[i].id) { let _ = k.o.remove(ORA_SHELF_TAG + i) } }
-        for r in passing.repairs { if r.0 == row { k.put(ora_tree(ora_draw_repair(r))?, more); more += 1 } }
         let out: Vec<u64> = []
-        for i in k.o.items() { if number.lookup(i) is .Some(n) { out.push(n) } }
+        for i in o.trees[row].items() { if number.lookup(i) is .Some(n) { out.push(n) } }
         d.sheets[s].library_order = move out
     }
 }

@@ -1,5 +1,7 @@
 namespace kicad_import
 
+priv const NOWHERE: u64 = 0xffffffffffffffff
+
 // The nets of an OrCAD design as KiCad's connection graph sees them, worked out three times: with every name of the
 // source written on its wire, without those, and with the few labels that give each net of the source one name again.
 
@@ -39,7 +41,8 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
         let known: Set<str> = Set.new()
         let drawn = ""
         let n: u64 = 0
-        for t in h.items {
+        for k in 0..h.items.len() {
+            let t = h.items[k]
             if t.is("symbol") {
                 let role = "page:${h.order}:item:$ORA_SYMBOL:$n"
                 let own = t.without(["uuid", "pin"]).items()
@@ -57,7 +60,10 @@ fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
                 own.push(kicad_sexpr.strings("uuid", [ora_id(source, role)]))
                 let placed: kicad_sexpr.Tree = .List(move own)
                 drawn.push(" ${placed.pretty()}")
-            } else if t.is("sheet") || t.is("junction") || t.is("no_connect") || t.is("bus_entry") || t.is("label") || t.is("global_label") || t.is("hierarchical_label") { drawn.push(" ${t.pretty()}") }
+            } else if t.is("junction") || t.is("no_connect") || t.is("bus_entry") {
+                let named = if t.find("uuid").is_some() { t.clone() } else { t.with("uuid", kicad_sexpr.strings("uuid", ["item $k"])) }
+                drawn.push(" ${named.pretty()}")
+            } else if t.is("sheet") || t.is("label") || t.is("global_label") || t.is("hierarchical_label") { drawn.push(" ${t.pretty()}") }
         }
         let screen = eeschema.erc.Screen.parse(file, "(kicad_sch (version 20261130) (uuid ${quoted(id)}) (lib_symbols$looks)$drawn)") catch { _ => fail broken("The nets of the design could not be read.") }
         for i in 0..screen.symbols.len() {
@@ -98,27 +104,43 @@ fn ora_priority(f: eeschema.erc.Fact) -> u64 {
     }
 }
 
-fn OraBase.graph(b: OraBase, laid: [OraLaid], source: str, d: SchDesign, less: Set<str>, more: [(u64, str, kicad_plot.P, str)]) -> OraGraph {
+/// `turns` has the place of each item on its sheet, by sheet of the design and id.
+fn OraBase.graph(b: OraBase, laid: [OraLaid], source: str, d: SchDesign, less: Set<str>, more: [(u64, str, kicad_plot.P, str)], turns: Map<str, u64>) -> OraGraph {
     let screens = b.screens.clone()
     for i in 0..laid.len() {
         let l = laid[i]
         let s = l.w.sheet
         for p in l.pieces { if !p.note { screens[s].lines.push(eeschema.erc.RawLine { id: p.id.clone(), bus: l.w.lines[p.wire].0, a: ora_big(p.a), b: ora_big(p.b), stroke: "" }) } }
         for t in l.tags { if !less.contains(t.id) { screens[s].labels.push(ora_raw_label(t.id, .Label, t.text, t.at)) } }
-        let counts: [u64; 2] = [0, 0]
-        for k in 0..l.far.len() {
-            let wide: u64 = if l.w.far[k].kind == "global_label" { 1 } else { 2 }
-            let id = ora_id(source, "page:${d.sheets[s].order}:item:${ORA_LABEL + wide}:${counts[wide - 1]}")
-            counts[wide - 1] += 1
-            screens[s].labels.push(ora_raw_label(id, if wide == 1 { .GlobalLabel } else { .HierLabel }, l.w.far[k].text, l.far[k]))
-        }
+        let ids = l.far_ids(source, d.sheets[s].order)
+        for k in 0..l.far.len() { screens[s].labels.push(ora_raw_label(ids[k], if l.w.far[k].kind == "global_label" { .GlobalLabel } else { .HierLabel }, l.w.far[k].text, l.far[k])) }
         for r in more { if r.0 == i { screens[s].labels.push(ora_raw_label(r.3, .Label, r.1, r.2)) } }
     }
     let g = OraGraph { m: eeschema.erc.Model.build(move screens, b.settings, "") }
-    g.links = ora_links(g.m)
     for h in g.m.sheets { g.own.push(b.paths.lookup(h.uuid_path) ?? 0) }
+    let keyed: Vec<(u64, u64, u64)> = []
+    for i in 0..g.m.facts.len() {
+        let f = g.m.facts[i]
+        keyed.push((f.sheet, turns.lookup("${g.own[f.sheet]} ${if f.owner.is_empty() { f.id } else { f.owner }}") ?? NOWHERE, i))
+    }
+    keyed.sort()
+    let turn: Vec<u64> = Vec.filled(keyed.len(), 0)
+    for n in 0..keyed.len() { turn[keyed[n].2] = n }
+    g.links = ora_links(g.m, turn)
     for i in 0..g.m.facts.len() { let f = g.m.facts[i]; g.at.insert("${g.own[f.sheet]} ${ora_fact_key(f)}", i) }
     g
+}
+
+/// The ids of the labels of ports and off-page connectors.
+fn OraLaid.far_ids(l: OraLaid, source: str, page: u64) -> Vec<str> {
+    let counts: [u64; 2] = [0, 0]
+    let out: Vec<str> = []
+    for f in l.w.far {
+        let wide: u64 = if f.kind == "global_label" { 1 } else { 2 }
+        out.push(ora_id(source, "page:$page:item:${ORA_LABEL + wide}:${counts[wide - 1]}"))
+        counts[wide - 1] += 1
+    }
+    out
 }
 
 fn ora_raw_label(id: str, kind: eeschema.erc.Kind, text: str, at: kicad_plot.P) -> eeschema.erc.RawLabel {
@@ -128,7 +150,7 @@ fn ora_raw_label(id: str, kind: eeschema.erc.Kind, text: str, at: kicad_plot.P) 
 /// What KiCad's subgraph an item is in calls it; `.None` where nothing does.
 fn OraGraph.tie(g: OraGraph, f: u64) -> Option<view OraTie> {
     if g.m.facts[f].island == eeschema.erc.NONE { return .None }
-    let k = g.links.root(g.m.facts[f].island)
+    let k = g.links.knot(g.m.facts[f].island)
     if g.links.knots[k].named { .Some(g.links.knots[k].tie) } else { .None }
 }
 
@@ -141,7 +163,7 @@ fn OraGraph.worn(g: OraGraph, f: u64) -> Option<view OraTie> { g.links.worn(g.m,
 /// What tells the nets apart: KiCad's number of the net, and without one the piece that hangs together.
 fn OraGraph.piece(g: OraGraph, f: u64) -> str {
     if g.worn(f) is .Some(t) { if t.kind == ORA_TIE_NET { return "net ${t.code}" } }
-    "piece ${if g.m.facts[f].island == eeschema.erc.NONE { eeschema.erc.NONE } else { g.links.root(g.m.facts[f].island) }}"
+    "piece ${if g.m.facts[f].island == eeschema.erc.NONE { eeschema.erc.NONE } else { g.links.knot(g.m.facts[f].island) }}"
 }
 
 /// The names of the source that KiCad only tries, and those it keeps because they belong to a bus or lead into one.
@@ -160,7 +182,7 @@ fn OraGraph.tried(g: OraGraph, laid: [OraLaid]) -> (Set<str>, Map<str, bool>) {
     let best: Map<(u64, str), str> = Map.new()
     for f in g.m.facts {
         if !f.kind.is_label() || f.island == eeschema.erc.NONE { continue }
-        let k = g.links.root(f.island)
+        let k = g.links.knot(f.island)
         if g.links.knots[k].tie.kind != ORA_TIE_NET || !g.links.knots[k].buses.any({ b => b.0.short() == f.raw_text }) { continue }
         let key = (k, f.raw_text.clone())
         let id = if given.contains(f.id) { f.id.clone() } else { "" }
@@ -170,27 +192,42 @@ fn OraGraph.tried(g: OraGraph, laid: [OraLaid]) -> (Set<str>, Map<str, bool>) {
     (kept, given)
 }
 
-/// The nets of the source.
+/// The nets of the source, in the order in which KiCad's table has them.
 fn OraGraph.shares(g: OraGraph, given: Map<str, bool>, order: [(u64, str, u64)]) -> Vec<OraShare> {
     let place: Map<u64, u64> = Map.new()
     for i in 0..order.len() { place.insert(order[i].2, i) }
-    let by: Map<str, u64> = Map.new()
-    let out: Vec<OraShare> = []
-    for i in 0..g.m.facts.len() {
-        let f = g.m.facts[i]
-        let .Some(name) = g.net(i) else { continue }
-        let key = "${if g.tie(i) is .Some(t) { t.code } else { 0 }} $name"
-        let k = by.lookup(key) ?? out.len()
-        if k == out.len() { by.insert(key, k); out.push(OraShare { name: name.clone() }) }
-        if given.lookup(f.id) is .Some(own) { if own { ora_put(mut out[k].given, f.raw_text) } }
-        else if f.kind is .Pin | .SheetPin | .Wire | .Label | .GlobalLabel | .HierLabel {
-            let s = g.own[f.sheet]
-            let key = ora_fact_key(f)
-            out[k].rows.push((place.lookup(s) ?? 0, key.clone(), "$s $key"))
+    let on: Vec<Vec<u64>> = []
+    for _ in g.links.knots { on.push([]) }
+    for i in 0..g.m.facts.len() { if g.m.facts[i].island != eeschema.erc.NONE { on[g.links.knot(g.m.facts[i].island)].push(i) } }
+    let by: Map<(str, u64), u64> = Map.new()
+    let hashes: Vec<u64> = []
+    let all: Vec<Option<OraShare>> = []
+    for n in g.links.order {
+        let t = g.links.knots[n].tie
+        let name = t.full()
+        let key = (name.clone(), t.code)
+        let k = by.lookup(key) ?? all.len()
+        if k == all.len() {
+            by.insert(key, k)
+            hashes.push(kicad_geom.wide_hash(name) ^ (t.code.wrapping_mul(19937)))
+            all.push(.Some(OraShare { name }))
         }
+        // A bus is no net, nor is what goes by its name.
+        if t.kind != ORA_TIE_NET { all[k] = .None }
+        let .Some(o) = all[k].clone() else { continue }
+        for i in on[n] {
+            let f = g.m.facts[i]
+            if given.lookup(f.id) is .Some(own) { if own { ora_put(mut o.given, f.raw_text) } }
+            else if f.kind is .Pin | .SheetPin | .Wire | .Label | .GlobalLabel | .HierLabel {
+                let s = g.own[f.sheet]
+                let key = ora_fact_key(f)
+                o.rows.push((place.lookup(s) ?? 0, key.clone(), "$s $key"))
+            }
+        }
+        all[k] = .Some(move o)
     }
     let full: Vec<OraShare> = []
-    for i in 0..out.len() { if !out[i].rows.is_empty() { let o = out[i].clone(); o.rows.sort(); o.given.sort(); full.push(move o) } }
+    for k in kicad_geom.hash_order(hashes) { if all[k] is .Some(o) { if !o.rows.is_empty() { let one = o.clone(); one.rows.sort(); one.given.sort(); full.push(move one) } } }
     full
 }
 
@@ -220,16 +257,22 @@ fn ora_claim_name(mut names: Map<str, Vec<u64>>, sheet: str, name: str, i: u64) 
 }
 fn ora_others(names: Map<str, Vec<u64>>, sheet: str, name: str, i: u64) -> bool { (names.lookup("$sheet $name") ?? []).any({ k => k != i }) }
 
-/// KiCad's minimizeNetLabels: the names to keep, the labels to add as row of `laid`, text, place and id, and the nets then.
 fn SchDesign.ora_minimize(d: SchDesign, laid: [OraLaid], source: str) -> (Set<str>, Vec<(u64, str, kicad_plot.P, str)>, OraGraph) fails { Broken } {
+    let shelves = OraShelves.new(SchMeasure.new())
+    d.ora_minimize_on(mut shelves, laid, source)?
+}
+
+/// KiCad's minimizeNetLabels: the names to keep, the labels to add as row of `laid`, text, place and id, and the nets then.
+fn SchDesign.ora_minimize_on(d: SchDesign, mut shelves: OraShelves, laid: [OraLaid], source: str) -> (Set<str>, Vec<(u64, str, kicad_plot.P, str)>, OraGraph) fails { Broken } {
     let base = d.ora_base(source)?
     let none: Set<str> = Set.new()
-    let whole = base.graph(laid, source, d, none, [])
+    let whole = base.graph(laid, source, d, none, [], shelves.turns(laid))
     let (kept, given) = whole.tried(laid)
     let shares = whole.shares(given, base.order)
     let gone: Set<str> = Set.new()
     for id in given.keys() { gone.insert(id.clone()) }
-    let bare = base.graph(laid, source, d, gone, [])
+    shelves.drop_tags(laid, gone)
+    let bare = base.graph(laid, source, d, gone, [], shelves.turns(laid))
 
     let row: Map<u64, u64> = Map.new()
     for i in 0..laid.len() { row.insert(laid[i].w.sheet, i) }
@@ -299,7 +342,8 @@ fn SchDesign.ora_minimize(d: SchDesign, laid: [OraLaid], source: str) -> (Set<st
     }
 
     // Whether that kept apart what the source keeps apart, and no more.
-    let after = base.graph(laid, source, d, gone, repairs)
+    shelves.put_repairs(repairs)?
+    let after = base.graph(laid, source, d, gone, repairs, shelves.turns(laid))
     let last: Map<str, u64> = Map.new()
     for i in 0..shares.len() {
         let seen: Set<str> = Set.new()

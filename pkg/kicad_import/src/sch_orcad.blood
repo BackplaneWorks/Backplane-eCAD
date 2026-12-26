@@ -1215,11 +1215,13 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
     let names: Vec<str> = []
     for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
-    let passing = design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
     let before: Map<str, kicad_sexpr.Tree> = Map.new()
     for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(mut pens, st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
+    let ruler = SchMeasure.new()
+    ruler.font = std.mem.replace(mut pens.font, kicad_plot.Font.new())
+    let (passing, shelves) = design.ora_wire_sheets(st, names, before, move ruler)?
     design.ora_name_items(st.source_id, before)
     pens.strange(mut design)
-    st.order_symbols(mut design, before, passing, move pens)?
+    shelves.order_symbols(mut design, passing)
     move design
 }

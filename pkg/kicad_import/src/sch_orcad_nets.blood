@@ -1223,19 +1223,22 @@ fn OraFar.draw(f: OraFar, at: kicad_plot.P) -> str { "(${f.kind} ${quoted(f.text
 fn ora_draw_repair(r: (u64, str, kicad_plot.P, str)) -> str { "(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))" }
 
 /// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
-fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) -> OraPassing fails { Broken } {
+/// `joined` has the looks of joined symbols before.
+fn SchDesign.ora_wire_sheets(mut d: SchDesign, st: OraState, files: [str], joined: Map<str, kicad_sexpr.Tree>, move m: SchMeasure) -> (OraPassing, OraShelves) fails { Broken } {
+    let source = st.source_id.clone()
     let laid: Vec<OraLaid> = []
-    for i in 0..wirings.len() { let one = d.ora_lay_sheet(wirings[i], source)?; laid.push(move one) }
+    for i in 0..st.wirings.len() { let one = d.ora_lay_sheet(st.wirings[i], source)?; laid.push(move one) }
     let spots: Vec<Vec<eeschema.erc.Point>> = []
     for i in 0..laid.len() { let own: Vec<eeschema.erc.Point> = []; d.ora_lay_tags(mut laid[i], source, mut own)?; spots.push(move own) }
     for i in 0..laid.len() { laid[i].settle()? }
     let before: Vec<u64> = []
     for l in laid { before.push(d.sheets[l.w.sheet].items.len()) }
     for i in 0..laid.len() { d.ora_join(mut laid[i], spots[i], source, files[i])? }
-    let (kept, repairs, nets) = d.ora_minimize(laid, source)?
-    d.ora_count_renames(laid, nets, done, lost)
+    let shelves = st.shelve(d, joined, laid, before, move m)?
+    let (kept, repairs, nets) = d.ora_minimize_on(mut shelves, laid, source)?
+    d.ora_count_renames(laid, nets, st.done, st.lost)
     for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs)? }
-    OraPassing { laid, kept, repairs, before }
+    (OraPassing { laid, kept, repairs, before }, shelves)
 }
 
 fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
