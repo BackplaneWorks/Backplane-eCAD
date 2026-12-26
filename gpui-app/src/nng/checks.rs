@@ -6,6 +6,7 @@ use std::time::Duration;
 pub(super) const RUN: &str = "kiapi.backplane.embed.RunChecks";
 pub(super) const MARKERS: &str = "kiapi.backplane.embed.GetMarkers";
 pub(super) const SET_HOST_MARKERS: &str = "kiapi.backplane.embed.SetHostMarkers";
+pub(super) const CLICK_MARKER: &str = "kiapi.backplane.embed.ClickMarker";
 
 /// `(frame_kind, include_host)`.
 fn parse_markers(request: &[u8]) -> Option<(u64, bool)> {
@@ -250,6 +251,87 @@ pub(super) fn set_host_markers(request: &[u8], probe: Vec<u8>, client: &IpcClien
             Some(0) => {
                 let count = answer["count"].as_u64().unwrap_or(0);
                 plan::response(&probe, "kiapi.backplane.embed.SetHostMarkersResponse", &events::count(1, count))
+            }
+            Some(status) => action::refusal(&probe, status as u8, answer["error"].as_str().unwrap_or_default()),
+            None => action::refusal(&probe, 9, "No answer from the editor"),
+        },
+        Err(why) => action::refusal(&probe, 9, &why),
+    }
+}
+
+/// `(frame_kind, marker_id, zoom, has_host, host_set, host_id)`.
+fn parse_click_marker(request: &[u8]) -> Option<(u64, String, bool, bool, String, String)> {
+    let raw = part(part(request, 2)?, 2).unwrap_or_default();
+    let (mut kind, mut zoom, mut has_host) = (0u64, false, false);
+    let (mut marker, mut host_set, mut host_id) = (String::new(), String::new(), String::new());
+    let mut ok = true;
+    plan::fields(raw, |key, value, data| match key {
+        8 => kind = value,
+        18 => {
+            if plan::fields(data, |uk, _, ud| {
+                if uk == 10 {
+                    match std::str::from_utf8(ud) {
+                        Ok(s) => marker = s.to_owned(),
+                        Err(_) => ok = false,
+                    }
+                }
+            })
+            .is_none()
+            {
+                ok = false;
+            }
+        }
+        24 => zoom = value != 0,
+        34 => {
+            has_host = true;
+            if plan::fields(data, |hk, _, hd| match hk {
+                10 => match std::str::from_utf8(hd) {
+                    Ok(s) => host_set = s.to_owned(),
+                    Err(_) => ok = false,
+                },
+                18 => match std::str::from_utf8(hd) {
+                    Ok(s) => host_id = s.to_owned(),
+                    Err(_) => ok = false,
+                },
+                _ => {}
+            })
+            .is_none()
+            {
+                ok = false;
+            }
+        }
+        _ => {}
+    })?;
+    ok.then_some((kind, marker, zoom, has_host, host_set, host_id))
+}
+
+/// `kiapi.backplane.embed.ClickMarker`. `probe` is the engine's auth check: its refusal stands.
+pub(super) fn click_marker(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u8> {
+    if plan::documents(&probe).is_none() {
+        return probe;
+    }
+    let Some((kind, marker, zoom, has_host, host_set, host_id)) = parse_click_marker(request) else {
+        return action::refusal(&probe, 3, "Malformed ClickMarker");
+    };
+    if kind != 1 && kind != 2 {
+        return action::refusal(&probe, 5, "");
+    }
+    let raw = IpcCommand::Raw {
+        cmd: "checks.click_marker".into(),
+        params: json!({
+            "kind": kind,
+            "marker": marker,
+            "zoom": zoom,
+            "has_host": has_host,
+            "host_set": host_set,
+            "host_id": host_id,
+        }),
+    };
+    match client.call_with(raw, IpcContext::default(), Duration::from_secs(10)) {
+        Ok(answer) => match answer["status"].as_u64() {
+            Some(0) => {
+                let seq = answer["event_seq"].as_u64().unwrap_or(0);
+                plan::response(&probe, "kiapi.backplane.embed.ClickMarkerResponse", &events::count(1, seq))
             }
             Some(status) => action::refusal(&probe, status as u8, answer["error"].as_str().unwrap_or_default()),
             None => action::refusal(&probe, 9, "No answer from the editor"),
@@ -535,6 +617,77 @@ mod tests {
             let env = bridge.drain_requests().pop().unwrap();
             let IpcCommand::Raw { cmd, params } = &env.command else { panic!() };
             assert_eq!((cmd.as_str(), params), ("checks.set_host_markers", &expected));
+            env.reply_ok(reply);
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn click_marker_decodes_host_and_drc_refs_and_forwards_refusals() {
+        let bridge = crate::ipc::IpcBridge::in_process();
+        let client = bridge.in_process_client();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bridge.set_waker(std::sync::Arc::new(move || tx.send(()).unwrap()));
+        let probe = plan::response(&field(2, &[8, 1]), "kiapi.backplane.v2.ListDocumentsResponse", &field(1, b"{}"));
+        let ask = |data: &[u8]| field(2, &[field(1, CLICK_MARKER.as_bytes()), field(2, data)].concat());
+        let status = |reply: &[u8]| part(reply, 2).unwrap()[1];
+
+        let denied = field(2, &[8, 6]);
+        assert_eq!(click_marker(&ask(&[8, 1]), denied.clone(), &client), denied);
+        assert_eq!(status(&click_marker(&ask(&[8]), probe.clone(), &client)), 3);
+        assert_eq!(status(&click_marker(&ask(&[]), probe.clone(), &client)), 5);
+        assert_eq!(status(&click_marker(&ask(&[8, 3]), probe.clone(), &client)), 5);
+
+        let req_host = [
+            events::count(1, 1),
+            events::count(3, 1),
+            field(4, &[events::text(1, "review"), events::text(2, "f-7")].concat()),
+        ]
+        .concat();
+        let req_drc = [
+            events::count(1, 2),
+            field(2, &events::text(1, "11111111-2222-3333-4444-555555555555")),
+        ]
+        .concat();
+
+        let worker = std::thread::spawn(move || {
+            let ok = click_marker(&ask(&req_host), probe.clone(), &client);
+            let any = part(&ok, 3).unwrap();
+            assert!(part(any, 1).unwrap().ends_with(b"embed.ClickMarkerResponse"));
+            assert_eq!(crate::engine::agents::number(part(any, 2).unwrap(), 1), 42);
+
+            let miss = click_marker(&ask(&req_drc), probe.clone(), &client);
+            assert_eq!(status(&miss), 3);
+        });
+
+        for (expected, reply) in [
+            (
+                json!({
+                    "kind": 1,
+                    "marker": "",
+                    "zoom": true,
+                    "has_host": true,
+                    "host_set": "review",
+                    "host_id": "f-7",
+                }),
+                json!({"status": 0, "event_seq": 42}),
+            ),
+            (
+                json!({
+                    "kind": 2,
+                    "marker": "11111111-2222-3333-4444-555555555555",
+                    "zoom": false,
+                    "has_host": false,
+                    "host_set": "",
+                    "host_id": "",
+                }),
+                json!({"status": 3, "error": "ClickMarker: no marker 11111111-2222-3333-4444-555555555555 in the schematic editor"}),
+            ),
+        ] {
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let env = bridge.drain_requests().pop().unwrap();
+            let IpcCommand::Raw { cmd, params } = &env.command else { panic!() };
+            assert_eq!((cmd.as_str(), params), ("checks.click_marker", &expected));
             env.reply_ok(reply);
         }
         worker.join().unwrap();

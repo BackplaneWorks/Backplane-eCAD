@@ -1294,6 +1294,84 @@ fn hit_drc_marker<'a>(
     best.map(|(m, _)| m)
 }
 
+/// Assign deterministic UUIDv5-format `id` strings to cached DRC/ERC markers that lack one,
+/// so `GetMarkers` populates field 9 (`Marker.id`) and `ClickMarker{marker: id}` round-trips.
+fn stamp_marker_ids(markers: &mut [Value]) {
+    use std::hash::{Hash as _, Hasher as _};
+    for (idx, m) in markers.iter_mut().enumerate() {
+        if m["id"].as_str().is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        idx.hash(&mut h1);
+        m["type"].as_str().unwrap_or_default().hash(&mut h1);
+        m["severity"].as_str().unwrap_or_default().hash(&mut h1);
+        m["group"].as_str().unwrap_or_default().hash(&mut h1);
+        m["x_nm"].as_i64().unwrap_or(0).hash(&mut h1);
+        m["y_nm"].as_i64().unwrap_or(0).hash(&mut h1);
+        let hi = h1.finish();
+
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        0x9e37_79b9_7f4a_7c15u64.hash(&mut h2);
+        idx.hash(&mut h2);
+        m["sheet_path"].as_str().unwrap_or_default().hash(&mut h2);
+        m["message"].as_str().unwrap_or_default().hash(&mut h2);
+        m["layer"].as_str().unwrap_or_default().hash(&mut h2);
+        let lo = h2.finish();
+
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&hi.to_be_bytes());
+        bytes[8..].copy_from_slice(&lo.to_be_bytes());
+        bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+        let uuid = format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15],
+        );
+        m["id"] = Value::String(uuid);
+    }
+}
+
+/// Find a host review marker by `(set, id)` across all sets.
+fn find_host_marker<'a>(
+    sets: &'a std::collections::BTreeMap<String, Vec<HostMarkerEntry>>,
+    set: &str,
+    id: &str,
+) -> Option<&'a HostMarkerEntry> {
+    sets.get(set)?.iter().find(|m| m.id == id)
+}
+
+/// Find a DRC/ERC marker by `id` (case-insensitive), preferring the currently displayed schematic
+/// sheet instance first on shared screens (matching KiCad `api_handler_sch.cpp:3617–3637`).
+fn find_drc_marker<'a>(
+    markers: &'a [Value],
+    mode: EditorMode,
+    active_kicad_path: &str,
+    root_uuid: &str,
+    id: &str,
+) -> Option<&'a Value> {
+    if id.is_empty() {
+        return None;
+    }
+    let matches_id = |m: &&Value| m["id"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(id));
+    if mode == EditorMode::Schematic {
+        if let Some(m) = markers.iter().find(|m| {
+            matches_id(m)
+                && host_sheet_matches(
+                    m["sheet_path"].as_str().unwrap_or_default(),
+                    active_kicad_path,
+                    root_uuid,
+                )
+        }) {
+            return Some(m);
+        }
+    }
+    markers.iter().find(matches_id)
+}
+
 pub struct KicadBloodPane {
     options: Options,
     me: WeakEntity<KicadBloodPane>,
@@ -3263,7 +3341,8 @@ impl KicadBloodPane {
             .collect();
         self.ui.show_erc_drc = true;
         if let Some(key) = self.marker_key(mode) {
-            let stored = report.embed_markers();
+            let mut stored = report.embed_markers();
+            stamp_marker_ids(&mut stored);
             if self.group.main.entity_id() == self.id() {
                 self.last_markers.insert(key, stored);
             } else {
@@ -3539,6 +3618,145 @@ impl KicadBloodPane {
                 request.reply_ok(json!({"status": 0, "markers": markers}));
             });
         }
+    }
+
+    fn route_click_marker(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 5, "error": ""})),
+        };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 5, "error": ""})),
+            Some(None) => self.click_marker_local(request, mode, cx),
+            Some(Some(peer)) => {
+                window.defer(cx, move |_, cx| {
+                    peer.update(cx, |p, cx| p.click_marker_local(request, mode, cx));
+                });
+            }
+        }
+    }
+
+    fn click_marker_local(&mut self, request: IpcEnvelope, mode: EditorMode, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let simulator = std::mem::take(&mut self.spice_sim.is_open);
+        let modal = self.overlaid();
+        self.spice_sim.is_open = simulator;
+        let at_work = self.plan_hand.is_some() && mode == EditorMode::Pcb
+            || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
+        if modal || at_work {
+            return request.reply_ok(json!({"status": 7, "error": actions::OCCUPIED}));
+        }
+        let editor_name = if mode == EditorMode::Pcb {
+            "the PCB editor"
+        } else {
+            "the schematic editor"
+        };
+        let zoom = params["zoom"].as_bool().unwrap_or(false);
+        let has_host = params["has_host"].as_bool().unwrap_or(false);
+        let host_set = params["host_set"].as_str().unwrap_or_default().to_owned();
+        let host_id = params["host_id"].as_str().unwrap_or_default().to_owned();
+        let marker_id = params["marker"].as_str().unwrap_or_default().to_owned();
+
+        let main = (self.group.main.entity_id() != self.id())
+            .then(|| self.group.main.upgrade())
+            .flatten();
+
+        // Nonempty `host.id` always takes precedence over `marker` with no fallback
+        // (matching KiCad `api_handler_pcb.cpp:3821` / `api_handler_sch.cpp:3589`).
+        if has_host && !host_id.is_empty() {
+            let found = {
+                let host_key = self.host_marker_key(mode);
+                let host_map = main.as_ref().map_or(&self.host_markers, |m| &m.read(cx).host_markers);
+                host_key
+                    .as_ref()
+                    .and_then(|k| host_map.get(k))
+                    .and_then(|sets| find_host_marker(sets, &host_set, &host_id))
+                    .cloned()
+            };
+            let Some(found) = found else {
+                return request.reply_ok(json!({
+                    "status": 3,
+                    "error": format!("ClickMarker: no marker {host_set}/{host_id} in {editor_name}"),
+                }));
+            };
+            if zoom && let Some(sheet) = self.sheets.get_mut(&mode) {
+                let scale = sheet.view.camera().1;
+                sheet.view.set_camera(found.at_mm, scale);
+            }
+            let path = self.sheets.get(&mode).map(|s| s.doc.path().to_path_buf());
+            let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+            let seq = self.events.marker_clicked(frame.as_ref(), &host_set, &host_id, None);
+            cx.notify();
+            return request.reply_ok(json!({"status": 0, "event_seq": seq}));
+        }
+
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let found = {
+            let marker_key = self.marker_key(mode);
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            marker_key
+                .as_ref()
+                .and_then(|k| drc_map.get(k))
+                .and_then(|ms| find_drc_marker(ms, mode, &active_kicad, &root_uuid, &marker_id))
+                .cloned()
+        };
+        let Some(found) = found else {
+            return request.reply_ok(json!({
+                "status": 3,
+                "error": format!("ClickMarker: no marker {marker_id} in {editor_name}"),
+            }));
+        };
+
+        // For ERC markers on another sheet, switch to that sheet even when `zoom == false`,
+        // without bringing a hidden frame to the front (`api_handler_sch.cpp:3645`).
+        if mode == EditorMode::Schematic {
+            let target_sp = found["sheet_path"].as_str().unwrap_or_default();
+            if !target_sp.is_empty() && !host_sheet_matches(target_sp, &active_kicad, &root_uuid) {
+                let target_node = self.hierarchy.tree.as_ref().and_then(|tree| {
+                    tree.nodes.iter().find(|n| {
+                        host_sheet_matches(target_sp, &tree.kicad_instance_path(n), &tree.root_uuid)
+                    })
+                    .map(|n| (n.file.clone(), n.instance_path.clone()))
+                });
+                if let Some((file, inst)) = target_node {
+                    let _ = self.activate_schematic_sync(&file, Some(&inst));
+                }
+            }
+        }
+
+        // Clear item selection (as KiCad's selection tool does when clicking a marker) and highlight
+        // the matching violation row in the DRC/ERC panel if present.
+        if let Some(sheet) = self.sheets.get_mut(&mode) {
+            sheet.tools.choose(&[]);
+            sheet.scene.selected.clear();
+            sheet.children.clear();
+            if zoom {
+                let at_mm = [
+                    found["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6,
+                    found["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6,
+                ];
+                let scale = sheet.view.camera().1;
+                sheet.view.set_camera(at_mm, scale);
+            }
+        }
+        let msg = found["message"].as_str().unwrap_or_default();
+        let fx = found["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        let fy = found["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
+        if let Some(v) = self.ui.erc_drc.violations.iter().find(|v| {
+            v.message == msg && (v.x_mm - fx).abs() < 1e-4 && (v.y_mm - fy).abs() < 1e-4
+        }) {
+            self.ui.erc_drc.selected_id = Some(v.id);
+        }
+
+        let path = self.sheets.get(&mode).map(|s| s.doc.path().to_path_buf());
+        let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+        let encoded = crate::nng::checks::encode_marker(&found);
+        let seq = self.events.marker_clicked(frame.as_ref(), "", "", Some(&encoded));
+        cx.notify();
+        request.reply_ok(json!({"status": 0, "event_seq": seq}));
     }
 
     fn route_checks(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
@@ -5544,6 +5762,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.set_host_markers") {
             return self.route_set_host_markers(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.click_marker") {
+            return self.route_click_marker(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
             return self.route_show(request, window, cx);
@@ -8658,5 +8879,30 @@ mod run_checks_idle_tests {
         super::prune_host_markers(&mut store, &live);
         assert!(!store.contains_key(&k_a));
         assert!(store.contains_key(&k_b));
+
+        // stamp_marker_ids produces deterministic UUIDv5-format IDs, and find_drc_marker
+        // prefers the currently active schematic sheet instance on reused screens.
+        let mut stamped = vec![
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1000, "y_nm": 2000, "sheet_path": format!("/{root}/inst-a"), "message": "Pin unconnected"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1000, "y_nm": 2000, "sheet_path": format!("/{root}/inst-b"), "message": "Pin unconnected"}),
+        ];
+        super::stamp_marker_ids(&mut stamped);
+        let id0 = stamped[0]["id"].as_str().unwrap().to_owned();
+        let id1 = stamped[1]["id"].as_str().unwrap().to_owned();
+        assert_eq!(id0.len(), 36);
+        assert_ne!(id0, id1);
+        // Simulate a shared-screen marker having the same UUID on both instances: active sheet wins.
+        let shared_id = id0.clone();
+        stamped[1]["id"] = serde_json::Value::String(shared_id.clone());
+        let hit_b = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{root}/inst-b"), root, &shared_id).unwrap();
+        assert_eq!(hit_b["sheet_path"].as_str().unwrap(), format!("/{root}/inst-b"));
+        let hit_fallback = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{root}"), root, &shared_id).unwrap();
+        assert_eq!(hit_fallback["sheet_path"].as_str().unwrap(), format!("/{root}/inst-a"));
+        assert!(super::find_drc_marker(&stamped, EditorMode::Pcb, "", "", "").is_none());
+
+        // find_host_marker looks up exact (set, id).
+        assert_eq!(super::find_host_marker(&sets, "review", "m-child").map(|m| m.id.as_str()), Some("m-child"));
+        assert!(super::find_host_marker(&sets, "review", "missing").is_none());
+        assert!(super::find_host_marker(&sets, "other", "m-child").is_none());
     }
 }
