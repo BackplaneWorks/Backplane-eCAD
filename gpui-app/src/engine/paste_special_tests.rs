@@ -28,6 +28,20 @@ fn footprints_count_on_only_where_a_reference_is_taken() {
     assert!(!clear.contains("GND") && !clear.contains("(net") && !clear.contains("render_cache"));
 }
 #[test]
+fn every_kind_of_item_loses_its_net_only_when_asked() {
+    for kind in ["segment", "arc", "via", "zone", "gr_line", "gr_arc", "gr_circle", "gr_rect", "gr_poly", "gr_curve", "gr_text_box"] {
+        let clip = format!(r#"(kicad_pcb ({kind} (start 0 0) (layer "F.Cu") (net "SIG")))"#);
+        let read = |no_nets| for_board(&clip, References::Keep, no_nets, vec![]).unwrap();
+        assert!(read(false).contains(r#"(net "SIG")"#), "{kind}");
+        let clear = read(true);
+        assert!(!clear.contains("SIG") && clear.contains(kind) && clear.contains("F.Cu"), "{kind}: {clear}");
+    }
+    // A drawing in a footprint.
+    let clip = r#"(footprint "L:F" (fp_line (start 0 0) (layer "F.Cu") (net "SIG")))"#;
+    assert!(!for_board(clip, References::Keep, true, vec![]).unwrap().contains("SIG"));
+    assert!(for_board(clip, References::Keep, false, vec![]).unwrap().contains("SIG"));
+}
+#[test]
 fn two_alike_go_from_the_bottom_up() {
     let clip = format!("(kicad_pcb {} {})", footprint("R1", "0 0"), footprint("R1", "0 5"));
     assert_eq!(names(&for_board(&clip, References::Unique, false, vec!["R1".into()]).unwrap()), ["R3", "R2"]);

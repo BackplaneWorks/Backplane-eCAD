@@ -94,7 +94,9 @@ fn make_unique(footprints: &mut [&mut Sexpr], taken: impl IntoIterator<Item = St
 fn for_board(clip: &str, how: References, no_nets: bool, taken: Vec<String>) -> R<String> {
     let mut whole = sexpr::parse(&format!("(clip {clip}\n)")).map_err(|e| e.to_string())?;
     if no_nets {
-        for n in parts(&mut whole).filter(|n| matches!(n.key(), "segment" | "arc" | "via" | "zone" | "footprint")) {
+        // Drawings on copper have nets too.
+        let has_net = |n: &Sexpr| matches!(n.key(), "segment" | "arc" | "via" | "zone" | "footprint") || n.key().starts_with("gr_");
+        for n in parts(&mut whole).filter(|n| has_net(n)) {
             every(n, &mut |n| {
                 if let Sexpr::List(children) = n {
                     children.retain(|c| !matches!(c.key(), "net" | "net_name"));
