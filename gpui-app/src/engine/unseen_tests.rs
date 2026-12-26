@@ -41,7 +41,7 @@ fn hidden_things_of_real_sheets_are_drawn() {
     for file in fs::read_dir(std::env::var("KICAD_TEST_UNSEEN").unwrap()).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "kicad_sch")) {
         let mut doc = Document::open(&file).unwrap();
         let start = std::time::Instant::now();
-        let (pins, fields) = (doc.unseen(true, false).unwrap(), doc.unseen(false, true).unwrap());
+        let (pins, fields) = (doc.unseen(true, true, false).unwrap(), doc.unseen(false, true, true).unwrap());
         let took = start.elapsed();
         let mut said: Vec<String> = pins.iter().chain(&fields).filter_map(|i| match &i.shape {
             Shape::Text(_, s, ..) | Shape::Strokes(_, _, _, s) => Some(s.clone()),

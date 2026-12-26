@@ -5,9 +5,16 @@ use std::f64::consts::FRAC_PI_2;
 
 /// The placed pins with alternates, by UUID, and whether their name is inside the body.
 pub(super) fn read(tree: &Sexpr) -> HashMap<(u64, u64), bool> {
-    let library: HashMap<String, (bool, Vec<String>)> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter_map(|n| {
-        let pins = n.all("symbol").flat_map(|part| part.all("pin")).filter(|p| p.get("alternate").is_some());
-        let numbers: Vec<String> = pins.filter_map(|p| Some(p.get("number")?.arg(0))).collect();
+    // Each number with the unit and the body style it is in, where 0 is all of them.
+    type Pins = Vec<(String, [u32; 2])>;
+    let library: HashMap<String, (bool, Pins)> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).filter_map(|n| {
+        let numbers: Pins = n.all("symbol").flat_map(|part| {
+            let name = part.arg(0);
+            let mut ends = name.rsplit('_').map(|w| w.parse().unwrap_or(0));
+            let (style, unit) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
+            let pins = part.all("pin").filter(|p| p.get("alternate").is_some());
+            pins.filter_map(|p| Some((p.get("number")?.arg(0), [unit, style]))).collect::<Vec<_>>()
+        }).collect();
         // A definition that names no distance has the usual one.
         let inside = n.at(&["pin_names", "offset"]).and_then(|o| o.num(0)).is_none_or(|o| o > 0.);
         (!numbers.is_empty()).then(|| (n.arg(0), (inside, numbers)))
@@ -15,7 +22,10 @@ pub(super) fn read(tree: &Sexpr) -> HashMap<(u64, u64), bool> {
     let mut out = HashMap::new();
     for n in tree.all("symbol").filter(|_| !library.is_empty()) {
         let Some((inside, numbers)) = n.get("lib_name").or_else(|| n.get("lib_id")).and_then(|l| library.get(&l.arg(0))) else { continue };
-        let pins = n.all("pin").filter(|p| numbers.contains(&p.arg(0)));
+        let one = |k: &str| n.get(k).and_then(|v| v.arg(0).parse().ok()).filter(|v| *v > 0);
+        let own = [one("unit").unwrap_or(1), one("body_style").or_else(|| one("convert")).unwrap_or(1)];
+        let drawn = |at: &[u32; 2]| at.iter().zip(own).all(|(a, b)| *a == 0 || *a == b);
+        let pins = n.all("pin").filter(|p| numbers.iter().any(|(number, at)| *number == p.arg(0) && drawn(at)));
         out.extend(pins.filter_map(|p| Some((uuid_words(&p.get("uuid")?.arg(0))?, *inside))));
     }
     out
@@ -89,6 +99,21 @@ mod tests {
         assert_eq!(read(&sexpr::parse(sheet).unwrap()), HashMap::from([((0, 1), false), ((0, 4), true)]));
     }
     #[test]
+    fn only_the_unit_and_the_body_style_that_are_drawn_count() {
+        let part = |own: &str, id: u32| format!(r#"(symbol (lib_id "L:A") {own} (pin "1" (uuid "00000000-0000-0000-0000-{id:012}")))"#);
+        let placed: String = ["", "(body_style 2)", "(convert 2)", "(unit 2) (body_style 2)"].iter().zip(1..).map(|(own, id)| part(own, id)).collect();
+        let found = |name: &str| {
+            let sheet = format!(r#"(kicad_sch (lib_symbols (symbol "L:A" (symbol "{name}" (pin input line (name "X") (number "1") (alternate "Y" input line))))) {placed})"#);
+            let mut ids: Vec<u64> = read(&sexpr::parse(&sheet).unwrap()).into_keys().map(|k| k.1).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(found("A_1_2"), [2, 3]);
+        assert_eq!(found("A_0_2"), [2, 3, 4]);
+        assert_eq!(found("A_1_0"), [1, 2, 3]);
+        assert_eq!(found("A_0_0"), [1, 2, 3, 4]);
+    }
+    #[test]
     fn the_arrows_point_the_way_the_name_reads() {
         let ends = |upright| match arrows([10., 20.], 1., upright)[0] {
             Shape::Line(a, b, w) => (a, b, w),
@@ -112,5 +137,30 @@ mod tests {
         let icons = doc.pin_icons().unwrap();
         eprintln!("{} lines", icons.len());
         assert!(!icons.is_empty() && icons.len() % 12 == 0);
+    }
+    /// The same sheet, with the pins that have alternates hidden.
+    #[test]
+    #[ignore = "requires KICAD_TEST_NETS and the real Blood library"]
+    fn a_hidden_pin_has_its_icon_when_it_is_revealed() {
+        let file = PathBuf::from(std::env::var("KICAD_TEST_NETS").unwrap()).join("jetson-agx-thor-baseboard/usb_debug_pd.kicad_sch");
+        let mut whole = sexpr::parse(&fs::read_to_string(&file).unwrap()).unwrap();
+        for part in whole.get_mut("lib_symbols").unwrap().items_mut().iter_mut().filter(|n| n.key() == "symbol").flat_map(|d| d.items_mut()).filter(|n| n.key() == "symbol") {
+            for pin in part.items_mut().iter_mut().filter(|n| n.key() == "pin" && n.get("alternate").is_some()) {
+                pin.set(sexpr::list("hide", [sexpr::atom("yes")]));
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pin-icons-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let hidden = dir.join("hidden.kicad_sch");
+        fs::write(&hidden, whole.to_file()).unwrap();
+        let mut before = Document::open(&file).unwrap();
+        let mut doc = Document::open(&hidden).unwrap();
+        before.scene().unwrap();
+        doc.scene().unwrap();
+        assert!(doc.pin_icons().unwrap().is_empty());
+        let (plain, marked) = (doc.unseen(true, false, false).unwrap().len(), doc.unseen(true, true, false).unwrap().len());
+        assert_eq!(marked - plain, before.pin_icons().unwrap().len());
+        assert!(marked > plain && doc.unseen(false, true, false).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

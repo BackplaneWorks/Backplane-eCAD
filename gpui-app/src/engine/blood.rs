@@ -1531,8 +1531,8 @@ impl Session for Doc {
     fn special_clip(&mut self, clip: &str, how: paste_special::References, no_nets: bool) -> R<String> {
         Doc::special_clip(self, clip, how, no_nets)
     }
-    fn unseen(&mut self, pins: bool, fields: bool) -> R<Vec<Item>> {
-        Doc::unseen(self, pins, fields)
+    fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> R<Vec<Item>> {
+        Doc::unseen(self, pins, icons, fields)
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)

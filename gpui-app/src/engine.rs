@@ -550,7 +550,7 @@ trait Session {
     fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String>;
-    fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String>;
+    fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> Result<Vec<Item>, String>;
     fn pin_icons(&self) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
@@ -1176,9 +1176,9 @@ impl Document {
         self.engine.special_clip(clip, how, no_nets)
     }
     /// The shapes of the hidden pins and the hidden fields of a sheet.
-    pub fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String> {
+    pub fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> Result<Vec<Item>, String> {
         let _turn = agents::person();
-        self.engine.unseen(pins, fields)
+        self.engine.unseen(pins, icons, fields)
     }
     /// The marks beside the names of pins that have alternates, on a sheet.
     pub fn pin_icons(&self) -> Result<Vec<Item>, String> {

@@ -30,7 +30,7 @@ impl Sheet {
             vec![]
         });
         let mut all = if icons { read(self.doc.pin_icons()) } else { vec![] };
-        all.extend(read(self.doc.unseen(pins, fields)));
+        all.extend(read(self.doc.unseen(pins, icons, fields)));
         // Most sheets have none of these.
         if !all.is_empty() || !self.scene.unseen.is_empty() {
             self.scene.unseen = all.into();

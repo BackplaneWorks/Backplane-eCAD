@@ -91,8 +91,8 @@ fn left(whole: &Sexpr, pins: bool, fields: bool) -> Sexpr {
 }
 
 impl Doc {
-    /// The shapes of the hidden pins and of the hidden fields of this sheet.
-    pub(super) fn unseen(&mut self, pins: bool, fields: bool) -> R<Vec<Item>> {
+    /// The shapes of the hidden pins, with the icons of those that have alternates, and of the hidden fields of this sheet.
+    pub(super) fn unseen(&mut self, pins: bool, icons: bool, fields: bool) -> R<Vec<Item>> {
         if self.kind != KB_DOC_SCHEMATIC || !(pins || fields) {
             return Ok(vec![]);
         }
@@ -102,7 +102,8 @@ impl Doc {
         status("read the hidden items", unsafe { api().kb_doc_open_bytes(text.as_ptr(), text.len(), &mut doc.h) })?;
         doc.refresh()?;
         let scene = doc.scene.take().ok_or("The hidden items cannot be drawn")?;
-        Ok(scene.items().iter().map(|i| Item { id: 0, color: HIDDEN, ..i.clone() }).collect())
+        let icons = if pins && icons { doc.pin_icons()? } else { vec![] };
+        Ok(scene.items().iter().cloned().chain(icons).map(|i| Item { id: 0, color: HIDDEN, ..i }).collect())
     }
 
     /// What `canvas::class` calls each item of a sheet: only what goes away with its directive labels.
