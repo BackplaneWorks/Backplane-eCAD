@@ -161,6 +161,8 @@ struct Sheet {
     shared: Shared,
     /// Which items are zones, as they are asked about.
     zones: HashMap<u64, bool>,
+    /// Currently entered group for individual member editing (`common.Interactive.groupEnter`).
+    entered_group: Option<u64>,
     /// The selection last published, and its area, so a mouse move does not measure it again.
     held: (bool, Vec<u64>, Option<Rect>),
     /// Changed since the panels last read it.
@@ -491,7 +493,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), held: Default::default(), stale: true, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -2788,6 +2790,64 @@ impl KicadBloodPane {
         self.commit(edits);
         Ok(())
     }
+    fn run_group_op(&mut self, which: u8) -> Result<(), String> {
+        let mode = self.mode();
+        if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
+            return Err("Group commands are available on boards and schematics".into());
+        }
+        let sheet = self.sheet()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let ids = sheet.tools.ordered();
+        let entered = sheet.entered_group;
+        let op = match which {
+            0 => crate::engine::GroupOp::Group(ids.clone()),
+            1 => crate::engine::GroupOp::Ungroup(ids.clone(), entered),
+            2 => crate::engine::GroupOp::Add(ids.clone(), entered),
+            _ => crate::engine::GroupOp::Remove(ids.clone()),
+        };
+        sheet.doc.group_op(op)?;
+        if which == 3 {
+            sheet.tools.selection.clear();
+        }
+        sheet.refresh()?;
+        self.sync();
+        self.message = Some(match which {
+            0 => "Grouped selected items".into(),
+            1 => "Ungrouped selection".into(),
+            2 => "Added items to group".into(),
+            _ => "Removed items from group".into(),
+        });
+        Ok(())
+    }
+
+    fn enter_group(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let ids = sheet.tools.ordered();
+        let Some((gid, _)) = sheet.doc.parent_group(&ids, false)? else {
+            return Err("Enter Group: select a single group".into());
+        };
+        sheet.entered_group = Some(gid);
+        sheet.tools.selection.clear();
+        self.sync();
+        self.message = Some("Entered group".into());
+        Ok(())
+    }
+
+    fn leave_group(&mut self) -> Result<(), String> {
+        let sheet = self.sheet()?;
+        let Some(gid) = sheet.entered_group.take() else {
+            self.message = Some("Not inside a group".into());
+            return Ok(());
+        };
+        let leaves = sheet.doc.group_leaves(&[gid])?;
+        sheet.tools.selection = leaves.into_iter().collect();
+        self.sync();
+        self.message = Some("Left group".into());
+        Ok(())
+    }
+
     fn align_selection(&mut self, op: AlignOp) {
         let mode = self.mode();
         if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
@@ -5090,6 +5150,13 @@ impl KicadBloodPane {
             Comment => self.comment_key(cx)?,
             Find => self.open_find()?,
             FindNext => self.find_next(cx)?,
+            FindPrevious => self.find_prev(cx)?,
+            GroupItems => self.run_group_op(0)?,
+            UngroupItems => self.run_group_op(1)?,
+            AddToGroup => self.run_group_op(2)?,
+            RemoveFromGroup => self.run_group_op(3)?,
+            EnterGroup => self.enter_group()?,
+            LeaveGroup => self.leave_group()?,
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
             UpdateSymbols => self.open_symbols(None)?,
@@ -6641,6 +6708,13 @@ fn palette(id: &str) -> Option<Entry> {
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,
+        "edit.find_prev" => Command::FindPrevious,
+        "group.create" => Command::GroupItems,
+        "group.ungroup" => Command::UngroupItems,
+        "group.add" => Command::AddToGroup,
+        "group.remove" => Command::RemoveFromGroup,
+        "group.enter" => Command::EnterGroup,
+        "group.leave" => Command::LeaveGroup,
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,

@@ -1,5 +1,7 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
+pub(crate) use blood::GroupOp;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
     pub id: i32,
@@ -669,6 +671,12 @@ trait Session {
     fn said(&mut self, ids: &[u64]) -> Result<String, String>;
     fn group_member_at(&self, at: XY, tolerance: f64, scene: &Scene) -> Result<Option<u64>, String>;
     fn parent_group(&self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String>;
+    fn group_leaves(&self, _ids: &[u64]) -> Vec<u64> {
+        vec![]
+    }
+    fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
+        Err("Group operations are not supported by this engine".into())
+    }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
     fn numbered(&mut self) -> Result<Vec<reannotate::Numbered>, String>;
@@ -1923,6 +1931,16 @@ impl Document {
     pub fn parent_group(&mut self, ids: &[u64], expand: bool) -> Result<Option<(u64, Vec<u64>)>, String> {
         let _turn = self.turn()?;
         self.engine.parent_group(ids, expand)
+    }
+    pub fn group_leaves(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.group_leaves(ids))
+    }
+    pub fn group_op(&mut self, op: GroupOp) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.group_op(actor, &op)
+        })
     }
     /// The tracks and vias joined to these items: up to the next junction, pad or whatever adds
     /// something, or exactly `reach` far.

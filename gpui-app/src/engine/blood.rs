@@ -111,6 +111,11 @@ pub(crate) mod zone_shapes;
 pub(crate) mod connection;
 #[path = "groups.rs"]
 mod groups;
+#[path = "group_edits.rs"]
+mod group_edits;
+#[path = "select_tools.rs"]
+pub(crate) mod select_tools;
+pub(crate) use group_edits::GroupOp;
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
 #[path = "clipboard.rs"]
@@ -2151,6 +2156,18 @@ impl Session for Doc {
     }
     fn parent_group(&self, ids: &[u64], expand: bool) -> R<Option<(u64, Vec<u64>)>> {
         self.groups.enclosing(ids, expand)
+    }
+    fn group_leaves(&self, ids: &[u64]) -> Vec<u64> {
+        self.groups.leaves(ids)
+    }
+    fn group_op(&mut self, actor: &str, op: &GroupOp) -> R<Vec<u64>> {
+        let (label, batch) = match op {
+            GroupOp::Group(ids) => ("Group items", self.group_items(ids)?),
+            GroupOp::Ungroup(ids, entered) => ("Ungroup items", self.ungroup_items(ids, *entered)?),
+            GroupOp::Add(ids, entered) => ("Add items to group", self.add_to_group(ids, *entered)?),
+            GroupOp::Remove(ids) => ("Remove items from group", self.remove_from_group(ids)?),
+        };
+        self.commit_batch(actor, label, batch)
     }
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> R<Vec<u64>> {
         Doc::connection(self, ids, reach)

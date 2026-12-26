@@ -31,8 +31,6 @@ enum Does {
     /// Sets an object class visible (`true`) or hidden (`false`) in the panel.
     SetObject(&'static str, bool),
     Panel(ui::PanelId),
-    /// Opens the ERC/DRC panel and switches to a violation filter.
-    CheckFilter(ui::ViolationFilter),
     /// Saves every open modified document in this pane.
     SaveAll,
     /// Unroutes the selected track segment.
@@ -122,8 +120,14 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.unselectAll", Unselect),
         ("InteractiveSelection.clear", Unselect),
         ("Interactive.find", Run(Find)),
-        ("Interactive.search", Run(Find)),
         ("Interactive.findNext", Run(FindNext)),
+        ("Interactive.findPrevious", Run(FindPrevious)),
+        ("Interactive.group", Run(GroupItems)),
+        ("Interactive.ungroup", Run(UngroupItems)),
+        ("Interactive.addToGroup", Run(AddToGroup)),
+        ("Interactive.removeFromGroup", Run(RemoveFromGroup)),
+        ("Interactive.groupEnter", Run(EnterGroup)),
+        ("Interactive.groupLeave", Run(LeaveGroup)),
         ("Interactive.findAndReplace", Run(Replace)),
         ("Interactive.measureTool", Run(Measure)),
         ("InteractiveSelection.selectionTool", Run(Cancel)),
@@ -260,11 +264,6 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.selectOnPCB", Id("view.cross_probe")),
         ("EditorControl.highlightNetTool", Run(Highlight)),
         ("EditorControl.generateBOMLegacy", Id("tools.bom")),
-        ("EditorControl.generateBOMExternal", Id("tools.bom")),
-        ("EditorControl.showERCErrors", CheckFilter(ui::ViolationFilter::Errors)),
-        ("EditorControl.showERCWarnings", CheckFilter(ui::ViolationFilter::Warnings)),
-        ("EditorControl.showERCExclusions", CheckFilter(ui::ViolationFilter::Excluded)),
-        ("InteractiveDrawing.drawSheetFromFile", Run(Sheet)),
         ("EditorControl.importFPAssignments", Id("tools.assign_footprints")),
         ("EditorControl.ddImportGraphics", Run(ImportGraphics)),
         ("EditorControl.ddAddImage", Run(Picture)),
@@ -452,14 +451,8 @@ const BOARD: &[(&str, Does)] = {
         ("Control.zoneDisplayToggle", Object("Zones")),
         ("Control.zoneDisplayEnable", SetObject("Zones", true)),
         ("Control.zoneDisplayDisable", SetObject("Zones", false)),
-        ("EditorControl.generateBOM", Run(Export)),
-        ("EditorControl.generateODBPPFile", Run(Export)),
-        ("EditorControl.toggleLastNetHighlight", Run(Highlight)),
         ("GraphicEdit.extend", Id("shape.extend")),
-        ("PointEditor.chamferCorner", Id("shape.chamfer")),
         ("InteractiveSelection.unrouteSegment", UnrouteSegment),
-        ("InteractiveRouter.DiffPairDialog", Id("file.board_setup")),
-        ("InteractiveRouter.SettingsDialog", Id("file.editing_options")),
         ("Plan.edit", Run(PlanView)),
     ]
 };
@@ -585,12 +578,6 @@ impl KicadBloodPane {
                 }
             }
             Does::Panel(panel) => self.act(UiAction::TogglePanel(panel), window, cx),
-            Does::CheckFilter(filter) => {
-                if let Some(kind) = check_kind(mode) {
-                    self.ui.show_check(kind);
-                    self.act(UiAction::SetViolationFilter(filter), window, cx);
-                }
-            }
             Does::SaveAll => {
                 let saved = self.save_all(cx);
                 self.say(saved);
@@ -833,16 +820,17 @@ mod tests {
         assert_eq!(refused("common.Control.gridSetOrigin", 2, BOTH).0, 3);
         assert_eq!(find("eeschema.AlignToGrid"), Ok(Does::Id("align.grid")));
         assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
-        assert_eq!(find("common.Interactive.search"), Ok(Does::Run(Command::Find)));
         assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
-        assert_eq!(find("eeschema.EditorControl.showERCErrors"), Ok(Does::CheckFilter(ui::ViolationFilter::Errors)));
-        assert_eq!(find("eeschema.EditorControl.showERCWarnings"), Ok(Does::CheckFilter(ui::ViolationFilter::Warnings)));
-        assert_eq!(find("eeschema.EditorControl.showERCExclusions"), Ok(Does::CheckFilter(ui::ViolationFilter::Excluded)));
-        assert_eq!(find("eeschema.InteractiveDrawing.drawSheetFromFile"), Ok(Does::Run(Command::Sheet)));
+        assert_eq!(find("common.Interactive.findPrevious"), Ok(Does::Run(Command::FindPrevious)));
+        assert_eq!(find("common.Interactive.group"), Ok(Does::Run(Command::GroupItems)));
+        assert_eq!(find("common.Interactive.ungroup"), Ok(Does::Run(Command::UngroupItems)));
+        assert_eq!(find("common.Interactive.addToGroup"), Ok(Does::Run(Command::AddToGroup)));
+        assert_eq!(find("common.Interactive.removeFromGroup"), Ok(Does::Run(Command::RemoveFromGroup)));
+        assert_eq!(find("common.Interactive.groupEnter"), Ok(Does::Run(Command::EnterGroup)));
+        assert_eq!(find("common.Interactive.groupLeave"), Ok(Does::Run(Command::LeaveGroup)));
         assert_eq!(find("pcbnew.Control.zoneDisplayEnable"), Ok(Does::SetObject("Zones", true)));
         assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::SetObject("Zones", false)));
         assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));
-        assert_eq!(find("pcbnew.PointEditor.chamferCorner"), Ok(Does::Id("shape.chamfer")));
         assert_eq!(find("pcbnew.InteractiveSelection.unrouteSegment"), Ok(Does::UnrouteSegment));
         assert_eq!(find("pcbnew.Plan.edit"), Ok(Does::Run(Command::PlanView)));
     }
