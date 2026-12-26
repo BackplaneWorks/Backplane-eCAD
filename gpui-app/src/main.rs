@@ -50,29 +50,7 @@ fn main() {
             pane.update(cx, |p, _| p.enable_standalone_exit());
             let editor = pane.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
-                let Some(pane) = editor.upgrade() else { return true };
-                let unsaved = pane.update(cx, |p, cx| p.unsaved(cx));
-                if unsaved.is_empty() {
-                    return true;
-                }
-                let names: Vec<_> = unsaved.iter().map(|p| p.display().to_string()).collect();
-                let answer = window.prompt(
-                    PromptLevel::Warning,
-                    "Save changes before closing?",
-                    Some(&names.join("\n")),
-                    &["Save", "Discard", "Cancel"],
-                    cx,
-                );
-                cx.spawn(async move |cx| {
-                    let choice = answer.await.unwrap_or(2);
-                    let _ = cx.update(|cx| match choice {
-                        0 if pane.update(cx, |p, cx| p.save_all(cx)).is_ok() => cx.quit(),
-                        1 => cx.quit(),
-                        _ => {}
-                    });
-                })
-                .detach();
-                false
+                editor.upgrade().is_none_or(|pane| may_close(&pane, window, cx))
             });
             pane
         });
@@ -89,4 +67,36 @@ fn main() {
             .detach();
         }
     });
+}
+
+/// Whether the window may close at once. If not the person is asked, and it closes with their answer.
+fn may_close(pane: &gpui::Entity<KicadBloodPane>, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
+    let unsaved = pane.update(cx, |p, cx| p.unsaved(cx));
+    if unsaved.is_empty() {
+        return true;
+    }
+    let names: Vec<_> = unsaved.iter().map(|p| p.display().to_string()).collect();
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        "Save changes before closing?",
+        Some(&names.join("\n")),
+        &["Save", "Discard", "Cancel"],
+        cx,
+    );
+    let pane = pane.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let choice = answer.await.unwrap_or(2);
+            let _ = cx.update(|window, cx| {
+                if choice > 1 {
+                    return;
+                }
+                // After Discard something may have changed that they were not told of: they are asked again.
+                if pane.update(cx, |p, cx| p.may_close(&unsaved, choice == 0, cx)) || choice == 1 && may_close(&pane, window, cx) {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
+    false
 }

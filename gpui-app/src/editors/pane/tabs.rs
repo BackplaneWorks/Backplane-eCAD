@@ -82,6 +82,13 @@ pub enum Beside {
     File(PathBuf, Option<String>),
 }
 
+fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
+    is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
+}
+fn all_saved(left: &[PathBuf]) -> Result<(), String> {
+    if left.is_empty() { Ok(()) } else { Err(format!("Not closed, there are still unsaved changes: {}", left.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))) }
+}
+
 impl KicadBloodPane {
     /// For the embedder after the last container has left. On true, remove
     /// the cached editor in the same GPUI update. On false retain it for
@@ -298,19 +305,21 @@ impl KicadBloodPane {
         (!kept).then_some(&tab.path)
     }
     pub(super) fn close_tab(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.goes_with(at).cloned() else {
-            return self.drop_tab(at, window, cx);
-        };
-        let lost = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.unsaved_now())
-            || self.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
-        let mut unsaved = self.apart_with(std::slice::from_ref(&path), cx);
-        if lost {
-            unsaved.insert(0, path);
-        }
-        let id = self.tabs.all[at].clone();
-        self.before_closing(unsaved, window, cx, move |this, window, cx| {
-            if let Some(at) = this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref())) {
+        let Some(id) = self.tabs.all.get(at).cloned() else { return };
+        let of = id.clone();
+        let at_now = |this: &Self, id: &Tab| this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref()));
+        self.before_closing(move |this, cx| {
+            let Some(path) = at_now(this, &of).and_then(|at| this.goes_with(at)).cloned() else { return vec![] };
+            let lost = this.sheets.values_mut().chain(this.parked_schematics.values_mut())
+                .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.unsaved_now())
+                || this.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
+            let mut unsaved = this.apart_with(std::slice::from_ref(&path), cx);
+            if lost {
+                unsaved.insert(0, path);
+            }
+            unsaved
+        }, window, cx, move |this, window, cx| {
+            if let Some(at) = at_now(this, &id) {
                 this.drop_tab(at, window, cx);
             }
         });
@@ -400,8 +409,10 @@ impl KicadBloodPane {
         }
         cx.notify();
     }
-    /// Asks about unsaved files, and goes on unless the person stays.
-    fn before_closing(&mut self, unsaved: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+    /// Asks about the files `look` finds unsaved, and goes on unless the person stays. `look` is asked again once
+    /// they have answered: agents work on meanwhile, and the engine may have been too busy to say the first time.
+    fn before_closing(&mut self, look: impl Fn(&mut Self, &App) -> Vec<PathBuf> + 'static, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        let unsaved = look(self, cx);
         if unsaved.is_empty() {
             return then(self, window, cx);
         }
@@ -410,19 +421,59 @@ impl KicadBloodPane {
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.await.unwrap_or(2);
             let _ = this.update_in(cx, |this, window, cx| {
-                if choice == 0 {
-                    let saved = this.save_these(&unsaved, cx);
-                    if saved.is_err() {
-                        this.say(saved);
-                        return cx.notify();
+                // Nothing may come in between the last look and the closing.
+                let _turn = crate::engine::person_turn();
+                let now = look(this, cx);
+                match choice {
+                    0 => {
+                        let saved = this.save_these(&now, cx).and_then(|()| all_saved(&look(this, cx)));
+                        if saved.is_err() {
+                            this.say(saved);
+                            return cx.notify();
+                        }
                     }
+                    1 if now.iter().any(|f| !unsaved.contains(f)) => return this.before_closing(look, window, cx, then),
+                    1 => this.drop_apart(&now),
+                    _ => return,
                 }
-                if choice < 2 {
-                    then(this, window, cx);
-                }
+                then(this, window, cx);
             });
         })
         .detach();
+    }
+    /// The person's answer when the whole window closes and they were asked about these files. Whether it may
+    /// close now: not when something could not be saved, nor when Discard would lose what they were not told of.
+    pub fn may_close(&mut self, asked: &[PathBuf], save: bool, cx: &mut Context<Self>) -> bool {
+        let turn = crate::engine::person_turn();
+        if save {
+            let saved = self.save_all(cx).and_then(|()| all_saved(&self.unsaved(cx)));
+            if saved.is_err() {
+                self.say(saved);
+                cx.notify();
+                return false;
+            }
+        } else if self.unsaved(cx).iter().any(|f| !asked.contains(f)) {
+            return false;
+        }
+        if self.standalone_exit {
+            // The process ends now. An agent's edit would still be answered OK, and be lost.
+            std::mem::forget(turn);
+        }
+        true
+    }
+    /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
+    /// open, and bring them back with the next one who opens or saves them.
+    fn drop_apart(&mut self, given_up: &[PathBuf]) {
+        let Ok(apart) = crate::engine::unsaved_apart() else { return };
+        for tree in self.hierarchy.trees().filter(|t| given_up.iter().any(|f| in_tree(t, f))) {
+            // The engine drops all that this root brought in. Not when one of them is still wanted elsewhere.
+            if apart.iter().any(|f| in_tree(tree, f) && !given_up.contains(f)) {
+                continue;
+            }
+            if apart.iter().any(|f| in_tree(tree, f)) && let Err(why) = crate::engine::agents::discard_lazy_children(&tree.root_file) {
+                self.message = Some(format!("The discarded changes may come back: {why}"));
+            }
+        }
     }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {
         self.make_sheets()?;
@@ -441,13 +492,15 @@ impl KicadBloodPane {
     /// Whether a sheet that is not open belongs to this open one: by the hierarchy as it was read, or else by
     /// its folder. In doubt it does, for the person is asked then and nothing is lost unseen.
     fn belongs(&self, sheet: &Path, to: &Path) -> bool {
-        self.hierarchy.trees().any(|t| {
-            let has = |f: &Path| is_file(&t.root_file, f) || t.nodes.iter().any(|n| is_file(&n.file, f));
-            has(to) && has(sheet)
-        }) || {
+        self.hierarchy.trees().any(|t| in_tree(t, to) && in_tree(t, sheet)) || {
             let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
             real(to).parent().is_some_and(|dir| real(sheet).starts_with(dir))
         }
+    }
+    /// Whether the root of a hierarchy that has this sheet stays open here. Being in the same folder is no
+    /// proof of that.
+    fn keeps(&self, sheet: &Path, closing: &[PathBuf]) -> bool {
+        self.hierarchy.trees().any(|t| in_tree(t, sheet) && self.schematic_files().iter().any(|f| !closing.contains(f) && is_file(f, &t.root_file)))
     }
     /// Sheets that agents changed and nobody has open, of the schematics open here. When the engine cannot say
     /// now, the first of these stands for them, so nothing that asks this takes it for saved.
@@ -467,11 +520,7 @@ impl KicadBloodPane {
     fn apart_with(&self, closing: &[PathBuf], cx: &App) -> Vec<PathBuf> {
         let mine: Vec<_> = self.schematic_files().into_iter().filter(|f| closing.contains(f)).collect();
         let mut apart = self.apart_of(&mine);
-        if !apart.is_empty() {
-            let mut rest: Vec<_> = self.schematic_files().into_iter().filter(|f| !closing.contains(f)).collect();
-            rest.extend(self.other_panes().iter().flat_map(|p| p.read(cx).schematic_files()));
-            apart.retain(|f| !rest.iter().any(|to| self.belongs(f, to)));
-        }
+        apart.retain(|f| !self.keeps(f, closing) && !self.other_panes().iter().any(|p| p.read(cx).keeps(f, &[])));
         apart
     }
     pub(super) fn save_apart(&self) -> Result<(), String> {
@@ -513,8 +562,7 @@ impl KicadBloodPane {
         if id == self.id() {
             // The main pane only leaves the screen: it holds the others, and answers for the host.
             let main = self.group.main.entity_id() == id;
-            let lost = if main { vec![] } else { self.only_here(cx) };
-            return self.before_closing(lost, window, cx, move |this, window, cx| {
+            return self.before_closing(move |this, cx| if main { vec![] } else { this.only_here(cx) }, window, cx, move |this, window, cx| {
                 if let Some(viewer) = &this.viewer {
                     viewer.update(cx, |v, _| v.hide());
                 }
