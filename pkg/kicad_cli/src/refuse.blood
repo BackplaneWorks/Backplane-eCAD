@@ -119,10 +119,26 @@ fn unmade(folder: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if is_folder(at) { .Some("Error: Directory '$below' couldn't be created (error 13: Permission denied)") } else { .Some("Error: Directory '$at' couldn't be created (error 17: File exists)") }
 }
 
+const NAMELESS: [str; 6] = [
+    "fp export svg|3|Footprint library does not exist or is not accessible"
+    "sym export svg|3|Symbol file does not exist or is not accessible"
+    "fp upgrade|4|Output path must be specified to convert legacy and non-KiCad libraries"
+    "sym upgrade|3|Symbol library does not exist or is not accessible"
+    "pcb upgrade|3|Board file does not exist or is not accessible"
+    "sch upgrade|3|Schematic file does not exist or is not accessible"
+]
+
 /// Ends an export of a board or a schematic that can't start, with KiCad's message and exit code. `args` are `spelled`.
 pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let (cmd, n) = command_of(args)
     let pcb = cmd.starts_with("pcb export ") || cmd == "pcb drc"
+    // A file with no name is one that isn't there.
+    for row in NAMELESS {
+        let r = row.split("|")
+        if r[0] != cmd || (file_of(parser_of(cmd), args[n..args.len()]) ?? "-") != "" { continue }
+        std.sys.Stdio.eprintln(r[2])
+        return .Some(if r[1] == "4" { 4 } else { 3 })
+    }
     if !pcb && !cmd.starts_with("sch export ") && cmd != "sch erc" { return .None }
     // These say more before they come to it, or have checks of their own.
     if cmd == "pcb export drill" || cmd == "pcb export vrml" { return .None }
@@ -214,6 +230,7 @@ test "what is wrong before an export starts is said in KiCad's order" {
         assert refused(["pcb", "export", "pos", "--side", "zz", "/s.kicad_pcb"]) == .Some(1)
         assert refused(["pcb", "export", "pos", "/s.kicad_pcb"]) == .Some(3) && refused(["pcb", "export", "pos", "/a.txt"]) == .Some(3)
         assert refused(["pcb", "export", "step", "--fold-percent", "300", "/gone.kicad_pcb"]) == .Some(1)
+        assert refused(["fp", "export", "svg", ""]) == .Some(3) && refused(["fp", "upgrade", ""]) == .Some(4) && refused(["fp", "export", "svg"]) is .None
         assert refused(["pcb", "render", "/gone.kicad_pcb"]) is .None && refused(["pcb", "export", "pos"]) is .None
     }
 }
