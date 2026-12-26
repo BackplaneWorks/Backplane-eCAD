@@ -605,6 +605,11 @@ fn opened_at<T>(path: &Path, f: impl FnOnce(&Opened) -> Option<T>) -> Option<T> 
 pub(crate) fn try_idle_turn() -> Option<agents::Turn> {
     agents::person_now()
 }
+/// Blocking turn for user/host lifecycle operations (like `Close`) that must wait for any
+/// active agent call to finish rather than failing transiently.
+pub(crate) fn person_turn() -> agents::Turn {
+    agents::person()
+}
 
 /// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
 /// undone may still be among them.

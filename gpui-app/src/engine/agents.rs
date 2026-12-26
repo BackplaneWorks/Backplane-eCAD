@@ -111,14 +111,123 @@ struct Entry {
     pending_review: Option<Value>,
 }
 
+struct OpenCommit {
+    id: String,
+    doc_type: u64,
+    filename: String,
+    project_path: String,
+}
+
 struct Desk {
     server: u64,
     /// The client name that means the person. No one else can know it.
     person: String,
     docs: Vec<Entry>,
     closed: Vec<u64>,
+    open_commits: Vec<OpenCommit>,
 }
-static DESK: Mutex<Desk> = Mutex::new(Desk { server: 0, person: String::new(), docs: Vec::new(), closed: Vec::new() });
+static DESK: Mutex<Desk> = Mutex::new(Desk {
+    server: 0,
+    person: String::new(),
+    docs: Vec::new(),
+    closed: Vec::new(),
+    open_commits: Vec::new(),
+});
+
+/// True when any agent holds an open `BeginCommit` on the engine.
+pub(crate) fn has_any_open_commit() -> bool {
+    !lock(&DESK).open_commits.is_empty()
+}
+
+/// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
+pub(crate) fn has_open_commit(path: &Path) -> bool {
+    let want = match path.extension().and_then(|e| e.to_str()) {
+        Some("kicad_pcb") => 3,
+        Some("kicad_sch") => 2,
+        _ => return false,
+    };
+    let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    lock(&DESK).open_commits.iter().any(|c| {
+        if c.doc_type != 0 && c.doc_type != want {
+            return false;
+        }
+        if c.filename.is_empty() {
+            return true;
+        }
+        let p = Path::new(&c.filename);
+        let direct = if p.is_absolute() {
+            canonical_path(p).unwrap_or_else(|_| p.to_path_buf()) == canon
+        } else if !c.project_path.is_empty() {
+            let full = Path::new(&c.project_path).join(p);
+            canonical_path(&full).unwrap_or(full) == canon
+        } else {
+            canon.file_name() == p.file_name()
+        };
+        if direct {
+            return true;
+        }
+        if want == 2 {
+            let dir = if !c.project_path.is_empty() {
+                Some(PathBuf::from(&c.project_path))
+            } else {
+                p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
+            };
+            if let Some(d) = dir {
+                let cd = canonical_path(&d).unwrap_or(d);
+                return canon.starts_with(&cd);
+            }
+        }
+        false
+    })
+}
+
+fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
+    let status = part(reply, 2).map(|s| number(s, 1)).unwrap_or(0);
+    match kind(request) {
+        Some("kiapi.common.commands.BeginCommit") if status == 1 => {
+            let Some(id) = part(reply, 3)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .and_then(|cid| part(cid, 1))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let spec = part(request, 2)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .unwrap_or_default();
+            let doc_type = number(spec, 1);
+            let filename = part(spec, 4)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default()
+                .to_owned();
+            let project_path = part(spec, 5)
+                .and_then(|p| part(p, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or_default()
+                .to_owned();
+            lock(&DESK).open_commits.push(OpenCommit {
+                id: id.to_owned(),
+                doc_type,
+                filename,
+                project_path,
+            });
+        }
+        Some("kiapi.common.commands.EndCommit") if status == 1 || status == 7 => {
+            if let Some(id) = part(request, 2)
+                .and_then(|any| part(any, 2))
+                .and_then(|body| part(body, 1))
+                .and_then(|cid| part(cid, 1))
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                lock(&DESK).open_commits.retain(|c| c.id != id);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\s\x` -> `\\s\x`)
 /// so paths passed to Blood FFI/IPC and serialized as `doc_id` never trigger `/?/C:/...` read errors.
@@ -393,6 +502,9 @@ pub(crate) fn answer_from(
         };
         if let Some(answer) = done {
             if !apart {
+                if let Answer::Reply(bytes) = &answer {
+                    record_commit_lifecycle(request, bytes);
+                }
                 if kind(request) == Some("kiapi.common.commands.SaveDocument")
                     && matches!(answer, Answer::Reply(_))
                 {
@@ -1008,6 +1120,48 @@ mod takeover_tests {
         assert!(claim(&mut trusted, &who, true).is_none());
         assert!(claim(&mut trusted, &who, false).is_none());
         assert_eq!(doc.text().unwrap(), original);
+    }
+
+    #[test]
+    fn open_commit_lifecycle_tracks_begin_and_end_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        let other = dir.path().join("other.kicad_pcb");
+        std::fs::write(&board, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+
+        let spec = [
+            vec![8, 3],
+            field(4, b"board.kicad_pcb"),
+            field(5, &field(2, dir.path().to_str().unwrap().as_bytes())),
+        ]
+        .concat();
+        let begin_req = call("agent:tx", "kiapi.common.commands.BeginCommit", &field(1, &spec));
+        let ok_reply = |ty: &str, body: &[u8]| {
+            [
+                field(2, &[8, 1]),
+                field(3, &[field(1, ty.as_bytes()), field(2, body)].concat()),
+            ]
+            .concat()
+        };
+        let commit_id = field(1, b"tx-commit-test-1");
+        let begin_ok = ok_reply("kiapi.common.commands.BeginCommitResponse", &field(1, &commit_id));
+        record_commit_lifecycle(&begin_req, &begin_ok);
+        assert!(has_any_open_commit());
+        assert!(has_open_commit(&board));
+        assert!(!has_open_commit(&other));
+
+        let end_req = call(
+            "agent:tx",
+            "kiapi.common.commands.EndCommit",
+            &[field(1, &commit_id), vec![16, 1]].concat(),
+        );
+        // BAD_REQUEST keeps the commit open.
+        record_commit_lifecycle(&end_req, &field(2, &[8, 3]));
+        assert!(has_open_commit(&board));
+        // AS_OK removes the commit.
+        record_commit_lifecycle(&end_req, &ok_reply("kiapi.common.commands.EndCommitResponse", &[]));
+        assert!(!has_open_commit(&board));
     }
 }
 

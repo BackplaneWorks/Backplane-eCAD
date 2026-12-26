@@ -177,7 +177,17 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<u
         }
         Some(0) if closing => {
             let mut body = Vec::new();
-            if let Some(list) = answer["modified"].as_array() {
+            if let Some(raw_list) = answer["modified_raw"].as_array() {
+                for item in raw_list {
+                    if let Some(bytes) = item.as_array() {
+                        let encoded: Vec<u8> = bytes
+                            .iter()
+                            .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                            .collect();
+                        body.extend(field(1, &encoded));
+                    }
+                }
+            } else if let Some(list) = answer["modified"].as_array() {
                 for item in list {
                     if let Ok(frame) = serde_json::from_value::<events::Frame>(item.clone()) {
                         body.extend(field(1, &frame.encode()));
@@ -259,6 +269,7 @@ mod tests {
         let untouched_pcb = events::Frame { kind: 1, document: "/a.kicad_pcb".into(), title: "a — PCB Editor".into(), modified: false, shown: true, ..Default::default() };
         let teller = events::Teller::new(bridge.events().clone());
         teller.frames(vec![untouched_pcb.clone(), hidden.clone()]);
+        let untouched_pcb_raw = teller.encode_frame(&untouched_pcb);
         let sent = frame.clone();
         let worker = std::thread::spawn(move || {
             let reply = serve(&ask(SHOW, &[8, 5]), probe.clone(), &client);
@@ -289,6 +300,9 @@ mod tests {
                 _ => {}
             }).unwrap();
             assert_eq!(modified_frames.len(), 1);
+            let mut close_idle = None;
+            plan::fields(&modified_frames[0], |key, value, _| if key == (14 << 3) { close_idle = Some(value); }).unwrap();
+            assert_eq!(close_idle, Some(u64::MAX));
             assert_eq!(exiting, 1);
             assert_eq!(status(&serve(&ask(CLOSE, &[8, 0, 16, 1]), probe.clone(), &client)), 3);
             let reply = serve(&ask(SELECT, &[8, 2]), probe.clone(), &client);
@@ -302,7 +316,7 @@ mod tests {
             ("frame.show", json!({"status": 7, "error": "busy"})),
             ("frame.hide", json!({"status": 0})),
             ("frame.hide", json!({"status": 3, "error": "no such frame"})),
-            ("frame.close", json!({"status": 0, "modified": [untouched_pcb], "exiting": true})),
+            ("frame.close", json!({"status": 0, "modified_raw": [untouched_pcb_raw], "exiting": true})),
             ("frame.close", json!({"status": 3, "error": "unsaved changes in 'a — PCB Editor'"})),
             ("items.select", json!({"status": 0, "kind": 2, "found": {"references": ["R1"], "pins": ["U1.2"]}, "not_found": {"nets": ["X"]}, "ids_not_found": ["id"]})),
         ] {

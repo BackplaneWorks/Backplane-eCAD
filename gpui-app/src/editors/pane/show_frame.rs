@@ -448,6 +448,18 @@ impl KicadBloodPane {
         if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
             return false;
         }
+        let engine_commit = self
+            .sheets
+            .get(&mode)
+            .is_some_and(|s| crate::engine::agents::has_open_commit(s.doc.path()))
+            || (mode == EditorMode::Schematic
+                && self
+                    .parked_schematics
+                    .values()
+                    .any(|s| crate::engine::agents::has_open_commit(s.doc.path())));
+        if engine_commit {
+            return true;
+        }
         tx_targets.iter().any(|(tx_mode, tx_on, tx_path)| {
             *tx_mode == mode
                 && (self.sheets.get(&mode).is_some_and(|s| s.doc.handle() == *tx_on || is_file(s.doc.path(), tx_path))
@@ -469,7 +481,7 @@ impl KicadBloodPane {
         tx_targets: &[(EditorMode, u64, PathBuf)],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Result<Vec<Frame>, Refused>> {
+    ) -> Option<Result<Vec<Vec<u8>>, Refused>> {
         let mode = page(kind)?;
         if kind == 8 {
             if !self.spice_sim.is_open && self.spice_sim_hidden.is_none() {
@@ -489,10 +501,18 @@ impl KicadBloodPane {
             if !open {
                 return None;
             }
+            // If the PCB tab was closed leaving only the 3D tab for the board's path, restore the PCB
+            // tab first so dropping the 3D tab never withdraws a live/dirty board document.
+            let was_mode = self.mode();
             self.viewer = None;
             self.viewer_3d_opened = None;
+            if self.sheets.contains_key(&EditorMode::Pcb) {
+                self.enter(EditorMode::Pcb, cx);
+            }
             self.drop_tabs_of_mode(EditorMode::Viewer3D, window, cx);
-            if self.mode() == EditorMode::Viewer3D {
+            if was_mode != EditorMode::Viewer3D && was_mode != EditorMode::Pcb {
+                self.enter(was_mode, cx);
+            } else if self.mode() == EditorMode::Viewer3D {
                 let target = if self.sheets.contains_key(&EditorMode::Pcb) {
                     EditorMode::Pcb
                 } else {
@@ -598,6 +618,16 @@ impl KicadBloodPane {
                 }
             }
         }
+        // Capture pre-close FrameInfo encodings (including fields 14–16) before dropping tabs.
+        let modified_raw: Vec<Vec<u8>> = modified_frames
+            .iter()
+            .map(|f| self.events.encode_frame(f))
+            .collect();
+        if mode == EditorMode::Pcb {
+            self.viewer = None;
+            self.viewer_3d_opened = None;
+            self.drop_tabs_of_mode(EditorMode::Viewer3D, window, cx);
+        }
         self.drop_tabs_of_mode(mode, window, cx);
         if mode == EditorMode::Schematic {
             self.spice_sim.is_open = false;
@@ -624,10 +654,10 @@ impl KicadBloodPane {
             self.enter(EditorMode::Project, cx);
         }
         cx.notify();
-        Some(Ok(modified_frames))
+        Some(Ok(modified_raw))
     }
 
-    fn collect_modified_frames(&mut self, cx: &App) -> Vec<Frame> {
+    fn collect_modified_frames(&mut self, cx: &App) -> Vec<(Frame, Vec<u8>)> {
         self.refresh_saved_state();
         let mut out: Vec<Frame> = self.frames(cx).into_iter().filter(|f| f.modified).collect();
         for lib in &self.parked_libraries {
@@ -649,7 +679,12 @@ impl KicadBloodPane {
                 }
             }
         }
-        out
+        out.into_iter()
+            .map(|f| {
+                let raw = self.events.encode_frame(&f);
+                (f, raw)
+            })
+            .collect()
     }
 
     pub(super) fn route_close(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,17 +706,13 @@ impl KicadBloodPane {
             };
             // Hold the agents' turn from before preflight until the app exits so no direct NNG
             // edit can succeed between save and shutdown and then be lost.
-            let Some(turn) = crate::engine::try_idle_turn() else {
-                return refuse(
-                    request,
-                    (3, "KiCad did not close (a save failed or a frame is busy)".into()),
-                );
-            };
+            let turn = crate::engine::person_turn();
             // Close everything and exit after replying.
             let mut modified = self.collect_modified_frames(cx);
             let mut busy = self.at_work(EditorMode::Pcb)
                 || self.at_work(EditorMode::Schematic)
                 || !self.transactions.is_empty()
+                || crate::engine::agents::has_any_open_commit()
                 || self.open_libraries().any(|l| l.read(cx).busy());
             for peer in self.other_panes() {
                 let (peer_mod, peer_busy) = peer.update(cx, |p, cx| {
@@ -712,15 +743,17 @@ impl KicadBloodPane {
                             .unwrap_or_else(|| doc.clone());
                         (0u8, format!("*{name}"))
                     };
-                    if !modified.iter().any(|f| f.kind == gkind && f.document == doc) {
-                        modified.push(Frame {
+                    if !modified.iter().any(|(f, _)| f.kind == gkind && f.document == doc) {
+                        let f = Frame {
                             kind: gkind,
                             document: doc,
                             title,
                             modified: true,
                             shown,
                             ..Default::default()
-                        });
+                        };
+                        let raw = self.events.encode_frame(&f);
+                        modified.push((f, raw));
                     }
                 }
             }
@@ -728,7 +761,7 @@ impl KicadBloodPane {
             if mode_code == 0 && has_unsaved {
                 let list = modified
                     .iter()
-                    .map(|f| format!("'{}'", f.title))
+                    .map(|(f, _)| format!("'{}'", f.title))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return refuse(request, (3, format!("unsaved changes in {list}")));
@@ -750,8 +783,9 @@ impl KicadBloodPane {
             for (em, _) in self.group.em_sims() {
                 em.read(cx).stop();
             }
+            let modified_raw: Vec<Vec<u8>> = modified.into_iter().map(|(_, raw)| raw).collect();
             self.group.exiting.set(true);
-            request.reply_ok(json!({"status": 0, "modified": modified, "exiting": true}));
+            request.reply_ok(json!({"status": 0, "modified_raw": modified_raw, "exiting": true}));
             // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting,
             // while continuing to hold the agents' turn so no direct NNG edit can land during shutdown.
             cx.spawn_in(window, async move |this, cx| {
@@ -817,16 +851,11 @@ impl KicadBloodPane {
         }
         // Hold the agents' turn across single-frame preflight, save, and drop so no direct NNG
         // edit can land between the modified check/save and the document withdrawal.
-        let Some(_turn) = crate::engine::try_idle_turn() else {
-            return refuse(
-                request,
-                (3, "KiCad did not close (a save failed or a frame is busy)".into()),
-            );
-        };
+        let turn = crate::engine::person_turn();
         // Snapshot open transaction targets before entering any peer.update() to avoid reentrant GPUI leases.
         let tx_targets = self.transaction_targets(cx);
         // Close the first matching registration in `GetFrames` order.
-        let mut outcome: Option<Result<Vec<Frame>, Refused>> = None;
+        let mut outcome: Option<Result<Vec<Vec<u8>>, Refused>> = None;
         if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
             if self.events.pane_id() == first_pane {
                 outcome = self.close_local(kind, mode_code, &tx_targets, window, cx);
@@ -852,9 +881,10 @@ impl KicadBloodPane {
         match outcome {
             None => refuse(request, (3, "no such frame".into())),
             Some(Err(err)) => refuse(request, err),
-            Some(Ok(modified)) => {
+            Some(Ok(modified_raw)) => {
                 self.sync_all_frames(cx);
-                request.reply_ok(json!({"status": 0, "modified": modified, "exiting": false}));
+                App::defer(cx, move |_| drop(turn));
+                request.reply_ok(json!({"status": 0, "modified_raw": modified_raw, "exiting": false}));
             }
         }
     }

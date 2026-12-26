@@ -445,6 +445,10 @@ impl Teller {
     pub fn pane_id(&self) -> u64 {
         self.pane
     }
+    /// Encode `frame` with this pane's live fields 14–16 (`canvas_input_ago_ms`, `tool_busy`, `tool_name`).
+    pub fn encode_frame(&self, frame: &Frame) -> Vec<u8> {
+        self.queue.state().encode_frame(Some(self.pane), frame, Instant::now())
+    }
     /// First pane ID in `GetFrames` registration order that has an open frame of `kind`.
     pub fn first_pane_for(&self, kind: u8) -> Option<u64> {
         self.queue.state().frames.iter().find(|(_, f)| f.kind == kind).map(|(p, _)| *p)
