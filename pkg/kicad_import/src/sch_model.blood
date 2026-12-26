@@ -88,8 +88,8 @@ pub struct SchDesign {
     pub numbered_once: bool = false
     /// Placed symbols look as they do in the libraries that KiCad knows, where those have them.
     pub from_libraries: bool = false
-    /// The wires by id in the order in which KiCad comes to them when it joins those in one line, where the reader knows.
-    pub line_order: Map<str, u64> = Map.new()
+    /// The items of sheets by number in the order in which KiCad comes to them when it joins wires, where the reader knows.
+    pub trees: Map<u64, SchItemTree> = Map.new()
     /// Lines for stderr that are in no report.
     pub said: Vec<str> = []
     /// Lines for stdout that are in no report.

@@ -234,14 +234,13 @@ fn settle(mut d: kicad_import.SchDesign, out_leaf: str, stem: str, seed: str) {
 fn spot_text(x: i64, y: i64) -> kicad_sexpr.Tree { kicad_sexpr.atoms("xy", [kicad_sexpr.unfixed(x, 6), kicad_sexpr.unfixed(y, 6)]) }
 
 /// `text` of a sheet file without junctions that join nothing, and with one wire for those that lie in one line.
-/// `order` says which of two wires in one line comes first, where the reader knows.
-fn tidied(text: str, order: Map<str, u64>) -> str {
+/// `order` has the sheet's items as KiCad comes to them then, where the reader knows.
+fn tidied(text: str, order: Option<kicad_import.SchItemTree>) -> str {
     let s = eeschema.erc.Screen.parse("", text) catch { _ => return text.clone() }
-    if !order.is_empty() { s.lines.sort_by { a, b => let (i, k) = (order.lookup(a.id) ?? 0, order.lookup(b.id) ?? 0); if i < k { Ordering.Less } else if i > k { Ordering.Greater } else { Ordering.Equal } } }
     let count = s.lines.len() + s.marks.len()
     let before: Map<str, (i64, i64, i64, i64)> = Map.new()
     for l in s.lines { before.insert(l.id.clone(), (l.a.x, l.a.y, l.b.x, l.b.y)) }
-    s.repair(false)
+    if order is .Some(t) { t.join(mut s) } else { s.repair(false) }
     let ends: Map<str, (i64, i64, i64, i64)> = Map.new()
     for l in s.lines { ends.insert(l.id.clone(), (l.a.x, l.a.y, l.b.x, l.b.y)) }
     if s.lines.len() + s.marks.len() == count { return text.clone() }
@@ -285,7 +284,7 @@ pub fn written(d: kicad_import.SchDesign, stem: str, seed: str) -> (Vec<str>, u6
     for s in 0..d.sheets.len() {
         let times = times_in(d, s, 0)
         for x in d.sheets[s].items { if x.is("symbol") { symbols += times } }
-        let text = tidied(kicad_cli.upgrade.fresh_sheet(d.sheets[s].items, stem, "$seed\n$s/")?, d.line_order)
+        let text = tidied(kicad_cli.upgrade.fresh_sheet(d.sheets[s].items, stem, "$seed\n$s/")?, d.trees.lookup(s))
         if s == 0 {
             let end = text.len()
             while end > 0 && text.byte(end - 1) != ')' { end -= 1 }

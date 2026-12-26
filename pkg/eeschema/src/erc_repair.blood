@@ -52,9 +52,9 @@ priv fn on_line(l: RawLine, p: Point) -> bool {
 }
 
 /// Lines by the row or column they run along, so a point asks only the lines that can hold it.
-priv struct Lines {
-    all: Vec<RawLine>
-    alive: Vec<bool>
+pub struct Lines {
+    pub all: Vec<RawLine>
+    pub alive: Vec<bool>
     rows: Map<i64, Vec<u64>>
     columns: Map<i64, Vec<u64>>
     slanted: Vec<u64>
@@ -249,6 +249,7 @@ priv fn line_key(l: RawLine) -> str {
 /// SCHEMATIC::CleanUp for lines: from left to right through all of them, again and again until nothing changes. Whether two
 /// that touch become one can depend on what has become one before.
 priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
+    let none: Vec<(bool, u64)> = []
     let numbers: Map<str, u64> = Map.new()
     let sort: Vec<u64> = []
     // Lines of a sort that has only one never change.
@@ -268,27 +269,75 @@ priv fn clean(mut t: Lines, spots: Map<Point, Spot>) {
         let live: Vec<(i64, i64, u64)> = []
         for i in 0..t.all.len() { if t.alive[i] && many[sort[i]] > 1 { live.push((std.num.min(t.all[i].a.x, t.all[i].b.x), std.num.max(t.all[i].a.x, t.all[i].b.x), i)) } }
         live.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { num_cmp(a.2, b.2) } }
-        for i in 0..live.len() {
-            let a = live[i].2
-            if !t.alive[a] { continue }
-            for j in (i + 1)..live.len() {
-                if live[j].0 > live[i].1 { break }
-                let b = live[j].2
-                if sort[a] != sort[b] || !t.alive[b] { continue }
-                let x = t.all[a].clone()
-                let y = t.all[b].clone()
-                if (y.a == x.a && y.b == x.b) || (y.a == x.b && y.b == x.a) { t.alive[b] = false; changed = true; continue }
-                if merge(t, spots, x, y) is .Some(l) {
-                    t.alive[a] = false
-                    t.alive[b] = false
-                    sort.push(sort[a])
-                    t.add(l)
-                    changed = true
-                    break
-                }
+        changed = t.once(spots, mut sort, live, mut none)
+    }
+}
+
+/// Once through the lines of `live`, which has where each begins and ends in x. `steps` gets the lines that went (false)
+/// and came (true). Tells whether anything changed.
+priv fn Lines.once(mut t: Lines, spots: Map<Point, Spot>, mut sort: Vec<u64>, live: [(i64, i64, u64)], mut steps: Vec<(bool, u64)>) -> bool {
+    let changed = false
+    for i in 0..live.len() {
+        let a = live[i].2
+        if !t.alive[a] { continue }
+        for j in (i + 1)..live.len() {
+            if live[j].0 > live[i].1 { break }
+            let b = live[j].2
+            if sort[a] != sort[b] || !t.alive[b] { continue }
+            let x = t.all[a].clone()
+            let y = t.all[b].clone()
+            if (y.a == x.a && y.b == x.b) || (y.a == x.b && y.b == x.a) { t.alive[b] = false; steps.push((false, b)); changed = true; continue }
+            if merge(t, spots, x, y) is .Some(l) {
+                t.alive[a] = false
+                t.alive[b] = false
+                steps.push((false, a))
+                steps.push((false, b))
+                sort.push(sort[a])
+                steps.push((true, t.all.len()))
+                t.add(l)
+                changed = true
+                break
             }
         }
     }
+    changed
+}
+
+/// A sheet whose lines are being joined in an order that comes from outside.
+pub struct Joining { pub lines: Lines, pub marks: Vec<RawMark>, spots: Map<Point, Spot>, sort: Vec<u64> }
+
+/// The start of `repair` for a sheet that needs no more junctions, without joining any lines.
+pub fn Screen.joining(s: Screen) -> Joining {
+    let own = s.clone()
+    let (t, spots, marks) = own.repairing(false)
+    let numbers: Map<str, u64> = Map.new()
+    let sort: Vec<u64> = []
+    for i in 0..t.all.len() {
+        if t.all[i].a == t.all[i].b { t.alive[i] = false }
+        let key = line_key(t.all[i])
+        let k = numbers.lookup(key) ?? numbers.len()
+        numbers.insert(key, k)
+        sort.push(k)
+    }
+    Joining { lines: move t, marks: move marks, spots: move spots, sort }
+}
+
+/// Goes through the lines once in the order of `turn`, which has to be from left to right. Gives the lines that went
+/// (false) and came (true); none when all is done.
+pub fn Joining.pass(mut j: Joining, turn: [u64]) -> Vec<(bool, u64)> {
+    let live: Vec<(i64, i64, u64)> = []
+    for i in turn { let l = j.lines.all[i]; if j.lines.alive[i] { live.push((std.num.min(l.a.x, l.b.x), std.num.max(l.a.x, l.b.x), i)) } }
+    let steps: Vec<(bool, u64)> = []
+    let _ = j.lines.once(j.spots, mut j.sort, live, mut steps)
+    steps
+}
+
+/// Takes over what was joined.
+pub fn Screen.joined(mut s: Screen, j: Joining) {
+    let lines: Vec<RawLine> = []
+    for i in 0..j.lines.all.len() { if j.lines.alive[i] { lines.push(j.lines.all[i].clone()) } }
+    s.lines = lines
+    s.marks = j.marks.clone()
 }
 
 /// Whether a hidden pin lies outside the plain box of its unit, so that it takes a closer look to say if KiCad finds it.
@@ -340,6 +389,16 @@ priv const ENTRY_REACH: i64 = 228700
 /// Adds the junctions a file from before `CURRENT_VERSION` only implies (`old`) and splits the wires under them,
 /// then drops the junctions that join nothing and merges collinear wires.
 pub fn Screen.repair(mut s: Screen, old: bool) {
+    let (t, spots, kept) = s.repairing(old)
+    clean(mut t, spots)
+    let lines: Vec<RawLine> = []
+    for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
+    s.lines = lines
+    s.marks = kept
+}
+
+/// All of that but the last: the lines, what is where, and the marks that stay.
+priv fn Screen.repairing(mut s: Screen, old: bool) -> (Lines, Map<Point, Spot>, Vec<RawMark>) {
     let t = Lines { all: [], alive: [], rows: Map.new(), columns: Map.new(), slanted: [] }
     for l in s.lines { t.add(l) }
     let spots: Map<Point, Spot> = Map.new()
@@ -435,11 +494,7 @@ pub fn Screen.repair(mut s: Screen, old: bool) {
         x.dots = 0
         spots.insert(p, x)
     }
-    clean(mut t, spots)
-    let lines: Vec<RawLine> = []
-    for i in 0..t.all.len() { if t.alive[i] { lines.push(t.all[i].clone()) } }
-    s.lines = lines
-    s.marks = kept
+    (move t, move spots, move kept)
 }
 
 /// Files from before editable power symbols: the hidden pin's name is the net, whatever the value says.

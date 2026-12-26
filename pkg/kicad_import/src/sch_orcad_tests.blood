@@ -412,3 +412,12 @@ test "OrCAD places begin again behind 32 bits and curves stop there, as in KiCad
     assert !ora_beside(pt(-2147483648, -2147483648), pt(2147483647, 2147483647), pt(5, 100))
     assert ora_beside(pt(0, 0), pt(100, 0), pt(50, 1)) && !ora_beside(pt(0, 0), pt(100, 0), pt(50, 3))
 }
+
+test "sch orcad: KiCad measures a symbol on a further sheet with the reference of its library" {
+    let look = kicad_sexpr.tree("(symbol \"L:R\" (property \"Reference\" \"R\" (at 0 0 0)))") catch { _ => fail broken("") }
+    let t = kicad_sexpr.tree("(symbol (lib_id \"L:R\") (property \"Reference\" \"R50091\" (at 1 2 0)))") catch { _ => fail broken("") }
+    for (s, want) in [(0u64, "R50091"), (1u64, "R")] {
+        let p = ora_as_measured(t, look, s).find("property") ?? .List([])
+        assert p.arg(1) == want && p.value("at", 1) == "2"
+    }
+}

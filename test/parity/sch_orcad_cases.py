@@ -8,8 +8,6 @@ nets, places of wires, turned graphics, how parts lie, their pins, symbols and p
 how shapes are filled, shapes turned into texts, or (`cache`, `sheet`, `order`, `tree`, `folders`, `stock`) single bytes
 of a stream that then cannot be read in full. SEED and N pick the cases, ONLY one kind of change (or several, as `word+place`), KEEP a folder for them.
 Counts as different: exit status, messages, report, library, table and sheets, with ids and their order.
-Counted by themselves: sheets that only differ in which id a wire has that KiCad joined of two. That hangs on the
-shape of its item tree, which any change elsewhere on the sheet can turn around.
 """
 import concurrent.futures, difflib, os, random, re, struct, subprocess, sys, tempfile
 from collections import Counter
@@ -222,14 +220,6 @@ def change(data, rng, only):
     return bytes(out), done
 
 
-def without_joined_ids(a, b):
-    """Both sheets with the same id for wires that lie alike, in one order."""
-    def parts(t):
-        out = re.split(r"\n(?=\t\()", t)
-        return sorted(re.sub(r'\(uuid "[^"]*"\)', "", p).rstrip(") \n") if p.startswith(("\t(wire", "\t(bus\n")) else p.rstrip(") \n") for p in out)
-    return tuple(parts(a)), tuple(parts(b))
-
-
 def in_order(text):
     """The report with the pins it cannot find sorted: KiCad goes through the parts as its item tree has them."""
     lines = text.splitlines()
@@ -250,7 +240,7 @@ def run(cli, source, out):
 
 def compare(kicad, ours, done):
     """How the two results compare, what was changed, and where they differ."""
-    bad, ids = "", False
+    bad = ""
     for word, a, b in zip(("status", "stdout", "stderr"), kicad, ours):
         if a != b:
             bad += f"{word}: {a} / {b}\n"
@@ -258,11 +248,9 @@ def compare(kicad, ours, done):
         a, b = kicad[3].get(name, ""), ours[3].get(name, "")
         if name == "report.json":
             a, b = in_order(a), in_order(b)
-        if a != b and name.endswith(".kicad_sch") and len(set(without_joined_ids(a, b))) == 1:
-            ids = True
-        elif a != b:
+        if a != b:
             bad += f"{name}:\n" + "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), "KiCad", "ours", "", "", 1, ""))[:1500] + "\n"
-    return "differ" if bad else "same but for a joined wire's id" if ids else "same", done, bad
+    return "differ" if bad else "same", done, bad
 
 
 def one(cli, data, seed, only, keep):

@@ -1114,11 +1114,6 @@ struct OraLaid { w: OraWiring, g: OraGround, pieces: Vec<OraPiece>, tags: Vec<Or
 fn ora_big(p: kicad_plot.P) -> eeschema.erc.Point { eeschema.erc.Point { x: p.x * 100, y: p.y * 100 } }
 
 /// Where a piece lies and how it looks, whichever way it runs.
-fn OraWiring.lie_of(w: OraWiring, p: OraPiece) -> str {
-    let (a, b) = if p.a.x < p.b.x || (p.a.x == p.b.x && p.a.y < p.b.y) { (p.a, p.b) } else { (p.b, p.a) }
-    "${w.lines[p.wire].0} ${w.lines[p.wire].1.replace("solid", "default")} ${a.x} ${a.y} ${b.x} ${b.y}"
-}
-
 /// Finds the places of the wires of a page and, as KiCad does while it draws the page, those of its ports.
 fn SchDesign.ora_lay_sheet(d: SchDesign, w: OraWiring, source: str) -> OraLaid fails { Broken } {
     let s = w.sheet
@@ -1243,15 +1238,7 @@ fn SchDesign.ora_wire_sheets(mut d: SchDesign, st: OraState, files: [str], joine
 
 fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
     let s = l.w.sheet
-    // Of wires that lie on each other KiCad keeps the last.
-    let last: Map<str, u64> = Map.new()
-    for i in 0..l.pieces.len() { if !l.pieces[i].note { last.insert(l.w.lie_of(l.pieces[i]), i) } }
-    for i in 0..l.pieces.len() {
-        let p = l.pieces[i]
-        d.line_order.insert(p.id.clone(), l.pieces.len() - i)
-        if !p.note && last.lookup(l.w.lie_of(p)) != .Some(i) { continue }
-        d.sheets[s].ora_add(l.w.draw_piece(p))?
-    }
+    for p in l.pieces { d.sheets[s].ora_add(l.w.draw_piece(p))? }
     for t in l.tags { if !t.look.is_empty() || kept.contains(t.id) { d.sheets[s].ora_add(t.draw(t.at))? } }
     for r in repairs { if r.0 == row { d.sheets[s].ora_add(ora_draw_repair(r))? } }
     for i in 0..l.far.len() { d.sheets[s].ora_add(l.w.far[i].draw(l.far[i]))? }

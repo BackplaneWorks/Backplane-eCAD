@@ -1,0 +1,84 @@
+namespace kicad_import
+
+// KiCad joins wires that lie in one line in the order of the sheet's item tree, and each joined wire goes back into it.
+// Which of two wires gives the joined one its id hangs on that order.
+
+/// The tree of a sheet's items when KiCad comes to join the wires, with their ids and the pens of the wires.
+pub struct SchItemTree { order: kicad_plot.ItemOrder, ids: Map<u64, str>, pens: Map<str, i64> = Map.new() }
+
+fn SchItemTree.remember(mut t: SchItemTree, items: [kicad_sexpr.Tree]) {
+    for x in items {
+        if !x.is("wire") && !x.is("bus") { continue }
+        let pen = if x.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 }
+        t.pens.insert(x.value("uuid", 0), if pen > 0 { pen } else if x.is("bus") { 3048 } else { 1524 })
+    }
+}
+
+/// SCHEMATIC::CleanUp of a sheet.
+pub fn SchItemTree.join(t: SchItemTree, mut s: eeschema.erc.Screen) {
+    let order = t.order.clone()
+    let number: Map<str, u64> = Map.new()
+    let last: u64 = 0
+    for k in t.ids.keys() { number.insert(t.ids.lookup(k) ?? "", k); last = std.num.max(last, k) }
+    let j = s.joining()
+    let marks: Set<str> = Set.new()
+    for m in j.marks { marks.insert(m.id.clone()) }
+    let loose: Set<u64> = Set.new()
+    for m in s.marks { if !marks.contains(m.id) { if number.lookup(m.id) is .Some(k) { loose.insert(k) } } }
+    for k in order.items() { if loose.contains(k) { let _ = order.remove(k) } }
+    let line: Map<u64, u64> = Map.new()
+    let rest: Vec<u64> = []
+    for i in 0..j.lines.all.len() { if number.lookup(j.lines.all[i].id) is .Some(k) { line.insert(k, i) } else { rest.push(i) } }
+    let place: Map<u64, u64> = Map.new()
+    for k in line.keys() { place.insert(line.lookup(k) ?? 0, k) }
+    loop {
+        let turn: Vec<u64> = []
+        for k in order.items() { if line.lookup(k) is .Some(i) { turn.push(i) } }
+        for i in rest { if j.lines.alive[i] { turn.push(i) } }
+        let rows: Vec<[i64; 3]> = []
+        for i in turn { let l = j.lines.all[i]; rows.push([std.num.min(l.a.x, l.b.x), 0, 0]) }
+        let sorted: Vec<u64> = []
+        for n in kicad_plot.std_sorted(turn.len(), kicad_plot.SortBy.Rows { rows }) { sorted.push(turn[n]) }
+        let steps = j.pass(sorted)
+        if steps.is_empty() { break }
+        for (came, i) in steps {
+            if !came { if place.lookup(i) is .Some(k) { let _ = order.remove(k) }; continue }
+            let l = j.lines.all[i]
+            let pen = t.pens.lookup(l.id) ?? 1524
+            let (a, b) = (ora_small(l.a), ora_small(l.b))
+            let e = SchBox {}
+            e.add(a.x, a.y)
+            e.add(b.x, b.y)
+            e = e.grown(pen / 2)
+            e.x1 += 1
+            e.y1 += 1
+            e = e.grown(pen)
+            last += 1
+            order.add(11, pt(e.x0, e.y0), pt(e.x1, e.y1), last)
+            line.insert(last, i)
+            place.insert(i, last)
+        }
+    }
+    s.joined(j)
+}
+
+/// The id of what two standing wires, one on top of the other, become where the tree has them in the order `first`, `second`.
+fn joined_id(first: str, second: str) -> str fails { eeschema.erc.BadSheet } {
+    let wires = "(wire (pts (xy 0 0) (xy 0 5.08)) (stroke (width 0) (type default)) (uuid \"up\")) (wire (pts (xy 0 5.08) (xy 0 10.16)) (stroke (width 0) (type default)) (uuid \"down\"))"
+    let s = eeschema.erc.Screen.parse("a.kicad_sch", "(kicad_sch (version 20250114) (generator \"t\") (uuid \"a0\") (paper \"A4\") (lib_symbols) $wires)")?
+    let t = SchItemTree { order: kicad_plot.ItemOrder.new(), ids: Map.new() }
+    let n: u64 = 0
+    for id in [first.clone(), second.clone()] {
+        let y: i64 = if id == "up" { 0 } else { 50800 }
+        t.ids.insert(n, id.clone())
+        t.order.add(11, pt(-2286, y - 2286), pt(2287, y + 50800 + 2287), n)
+        n += 1
+    }
+    t.join(mut s)
+    if s.lines.len() == 1 { s.lines[0].id.clone() } else { "${s.lines.len()} wires" }
+}
+
+test "sch join: of two wires in one line the one KiCad's tree has first gives the id" {
+    assert joined_id("up", "down")? == "up"
+    assert joined_id("down", "up")? == "down"
+}

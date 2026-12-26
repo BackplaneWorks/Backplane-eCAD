@@ -717,7 +717,7 @@ fn OraState.shelve_sheet(st: OraState, d: SchDesign, joined: Map<str, kicad_sexp
         for i in parts {
             if spot != "$s/$i" { continue }
             let _ = out.k.o.remove(i)
-            out.k.symbol(d, d.sheets[s].items[i], i)
+            out.k.symbol(d, d.sheets[s].items[i], s, i)
         }
     }
     // Then labels move to where they stay, and wires are cut at the junctions that were left out.
@@ -763,30 +763,39 @@ fn OraShelves.put_repairs(mut o: OraShelves, repairs: [(u64, str, kicad_plot.P, 
     }
 }
 
-/// Where a sheet has different looks of one library symbol, the library keeps that of the symbol KiCad comes to first. It
-/// goes by the tree of the sheet's items, so by the order they were put there and taken off again.
+/// KiCad takes the symbols of the first sheet off and puts them back, makes the library, and then does so on every sheet.
+/// Where a sheet has different looks of one library symbol, the library keeps that of the symbol it comes to first. Wires
+/// are joined last.
 fn OraShelves.order_symbols(mut o: OraShelves, mut d: SchDesign, passing: OraPassing) {
     for row in 0..o.trees.len() {
         let s = passing.laid[row].w.sheet
-        let met: Map<str, str> = Map.new()
         let number: Map<u64, u64> = Map.new()
-        let mixed = false
+        let rooms: Map<u64, (i64, SchBox)> = Map.new()
         for i in 0..passing.before[row] {
             let t = d.sheets[s].items[i]
             if !t.is("symbol") { continue }
             number.insert(i, number.len())
-            let (id, key) = (t.value("lib_id", 0), ora_look_key(t))
-            if (met.lookup(id) ?? key.clone()) != key { mixed = true }
-            met.insert(move id, move key)
+            let key = ora_look_key(t)
+            let look = d.looks.lookup(key) ?? .List([])
+            rooms.insert(i, o.k.m.leaf(ora_as_measured(t, look, s), look, key))
         }
-        if !mixed { continue }
-        // It takes each symbol off and puts it back before it comes to the library.
         o.k.o = std.mem.replace(mut o.trees[row], kicad_plot.ItemOrder.new())
-        for i in o.k.o.items() { if number.contains(i) { let _ = o.k.o.remove(i); o.k.symbol(d, d.sheets[s].items[i], i) } }
+        if s == 0 { o.k.put_again(rooms) }
         let out: Vec<u64> = []
         for i in o.k.o.items() { if number.lookup(i) is .Some(n) { out.push(n) } }
         d.sheets[s].library_order = move out
+        o.k.put_again(rooms)
+        let tree = SchItemTree { order: std.mem.replace(mut o.k.o, kicad_plot.ItemOrder.new()), ids: o.ids[row].clone() }
+        // Junctions and bus entries had no ids when they came in.
+        for i in 0..passing.before[row] { let id = d.sheets[s].items[i].value("uuid", 0); if !id.is_empty() { tree.ids.insert(i, id) } }
+        tree.remember(d.sheets[s].items)
+        d.trees.insert(s, move tree)
     }
+}
+
+/// Takes each symbol out of the tree and puts it back before the next.
+fn OraShelf.put_again(mut k: OraShelf, rooms: Map<u64, (i64, SchBox)>) {
+    for i in k.o.items() { if rooms.lookup(i) is .Some((kind, e)) { let _ = k.o.remove(i); k.place(kind, e, i) } }
 }
 
 /// Puts item `i` of a sheet in the tree as KiCad has it there first: a symbol that is joined later is that of its unit alone.
@@ -803,11 +812,11 @@ fn OraShelf.settle(mut k: OraShelf, d: SchDesign, st: OraState, before: Map<str,
         let spot = "$s/$i"
         if st.joined.contains(spot) {
             if before.lookup(spot) is .Some(look) {
-                let (kind, own) = k.m.leaf(t.with("unit", kicad_sexpr.atoms("unit", [st.first_unit.lookup(spot) ?? "1"])), look, "before $spot")
+                let (kind, own) = k.m.leaf(ora_as_measured(t, look, s).with("unit", kicad_sexpr.atoms("unit", [st.first_unit.lookup(spot) ?? "1"])), look, "before $spot")
                 if own.set { k.place(kind, own, i); return }
             }
         }
-        k.symbol(d, t, i)
+        k.symbol(d, t, s, i)
         return
     }
     if t.is("polyline") {
@@ -819,9 +828,28 @@ fn OraShelf.settle(mut k: OraShelf, d: SchDesign, st: OraState, before: Map<str,
     k.put(t, i)
 }
 
-fn OraShelf.symbol(mut k: OraShelf, d: SchDesign, t: kicad_sexpr.Tree, i: u64) {
+/// Symbol `t` of sheet `s` with the texts KiCad measures. It has the first sheet open, so elsewhere a symbol still shows the
+/// reference of its library symbol `look`.
+fn ora_as_measured(t: kicad_sexpr.Tree, look: kicad_sexpr.Tree, s: u64) -> kicad_sexpr.Tree {
+    if s == 0 { return t.clone() }
+    let shown: Option<kicad_sexpr.Tree> = .None
+    for p in look.parts() { if p.is("property") && p.arg(0) == "Reference" { let own = p.items(); if own.len() > 2 { shown = .Some(own[2].clone()) } } }
+    let .Some(text) = shown else { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for p in t.items() {
+        if p.is("property") && p.arg(0) == "Reference" {
+            let own = p.items()
+            if own.len() > 2 { own[2] = text.clone() }
+            out.push(.List(move own))
+        } else { out.push(p.clone()) }
+    }
+    .List(move out)
+}
+
+fn OraShelf.symbol(mut k: OraShelf, d: SchDesign, t: kicad_sexpr.Tree, s: u64, i: u64) {
     let key = ora_look_key(t)
-    let (kind, e) = k.m.leaf(t, d.looks.lookup(key) ?? .List([]), key)
+    let look = d.looks.lookup(key) ?? .List([])
+    let (kind, e) = k.m.leaf(ora_as_measured(t, look, s), look, key)
     k.place(kind, e, i)
 }
 
