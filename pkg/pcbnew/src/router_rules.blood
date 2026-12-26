@@ -7,6 +7,8 @@ priv struct RuleBoard {
     index: BoardIndex,
     project: str,
     rules: str,
+    /// The last via drag, for its next place of the mouse. Gone once the board changes.
+    trail: Vec<Trail> = [],
 }
 
 priv fn configure(source: pcbnew.board.Board, q: BoardQuery) -> Option<RuleBoard> {

@@ -79,5 +79,5 @@ pub fn preview_via_follow(mut snap: Snapshot, seed: u64, mouse: [Point], project
 }
 
 priv fn follow_configured(mut state: RuleBoard, seed: u64, mouse: [Point], shove: bool, bend: bool) -> Option<ShoveChanges> {
-    follow_via(mut state.board,mut state.index,seed,mouse,shove,bend)
+    follow_on(mut state.board,mut state.index,mut state.trail,seed,mouse,shove,bend)
 }

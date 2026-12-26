@@ -697,6 +697,7 @@ pub fn translate_snapshot(mut snap: Snapshot,i: u64,uuid: str,d: pcbnew.geom.P) 
 }
 
 priv fn slide_configured(mut state: RuleBoard,i: u64,d: pcbnew.geom.P) {
+    state.trail.clear()
     slide_conductor(mut state.board,i,d)
     let _ = update_slots(mut state.index,state.board,[i],[])
 }

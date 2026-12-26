@@ -19,7 +19,71 @@ priv fn followed_as(copper: str,mouse: [Point],shove: bool,want: str,bend: bool 
         if now != lines { let _ = dbg(now); return false }
         if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()] != sizes { return false }
     }
+    let steps: Vec<Point> = []
+    for p in mouse { steps.push(p) }
+    goes_on_alike(mut b,mut idx,k,steps,shove,bend)
+}
+
+// Place by place, each asked for twice as by a preview and its commit: the
+// same as the whole way at once.
+priv fn goes_on_alike(mut b: pcbnew.board.Board,mut idx: BoardIndex,k: u64,mouse: Vec<Point>,shove: bool,bend: bool) -> bool {
+    let trail: Vec<Trail> = []
+    let sizes = [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),idx.entries.len()]
+    let way: Vec<Point> = []
+    for p in mouse {
+        way.push(p)
+        let whole = after_drag(b,follow_via(mut b,mut idx,k,way,shove,bend))
+        for _ in 0..2u64 {
+            if after_drag(b,follow_on(mut b,mut idx,mut trail,k,way,shove,bend)) != whole { let _ = dbg((way.len(),whole.clone())); return false }
+            if !trail.is_empty() && trail[0].mouse.len() != way.len() { return false }
+            if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),idx.entries.len()] != sizes { return false }
+        }
+    }
     true
+}
+
+priv fn after_drag(b: pcbnew.board.Board,s: Option<ShoveChanges>) -> Vec<str> {
+    let .Some(c) = s else { return ["refused"] }
+    let out = copper_after(b,c)
+    for id in c.tracks.removed { out.push("less $id") }
+    out
+}
+
+// A via that pushes a track towards a pad until neither has room, comes back,
+// and goes past the start. In walk-around mode it stops on the way.
+test "a drag goes on from the last place as along the whole way" {
+    let copper = r#"(via (at 4 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4 4.5) (end 4.71716 5.21716) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (arc (start 4.71716 5.21716) (mid 5.03045 5.42649) (end 5.4 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 5.4 5.5) (end 6.8 5.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "67"))
+        (segment (start 6 1) (end 6 9) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 7.4 4.5) (pad "1" smd rect (at 0 0) (size 1 6) (layers "F.Cu") (net 3 "b")))
+        (via (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6a"))"#
+    let way = [spot(4000000,4500000),spot(5000000,4500000),spot(5600000,4500000),spot(6100000,4500000),spot(6600000,4400000),
+        spot(7400000,4500000),spot(7400000,4500000),spot(5600000,4600000),spot(4000000,4500000),spot(3100000,3100000),spot(2500000,4500000)]
+    let refused: u64 = 0
+    for shove in [false,true] {
+        for bend in [false,true] {
+            let b = pcbnew.board.parse(board_of(copper))?
+            let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+            let steps: Vec<Point> = []
+            for p in way { steps.push(p) }
+            assert goes_on_alike(mut b,mut idx,0,steps,shove,bend)
+            // From a place that has no room, KiCad only marks what is in the way.
+            steps[0] = spot(7400000,4500000)
+            assert goes_on_alike(mut b,mut idx,0,steps,shove,bend)
+            // Anything else starts anew: another mode, the way back, another first place.
+            let trail: Vec<Trail> = []
+            for n in [6u64,3,11,1,4] {
+                for m in [shove,!shove] {
+                    let whole = after_drag(b,follow_via(mut b,mut idx,0,way[0..n],m,bend))
+                    assert after_drag(b,follow_on(mut b,mut idx,mut trail,0,way[0..n],m,bend)) == whole
+                    if whole == ["refused"] { refused += 1 }
+                }
+            }
+        }
+    }
+    assert refused > 0 && refused < 40
 }
 
 test "a dragged via pushes a track and a via aside" {

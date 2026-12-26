@@ -327,26 +327,62 @@ priv fn via_shove(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,v: V
     via_walk(mut p,mut b,mut idx,ViaDragged { via,from:center(b,via),first:v.first,leads:move leads,boxes:v.boxes.clone(),bend:v.bend },at,at)
 }
 
+/// A via drag after the last place of the mouse, for the next one to go on
+/// from. Only the RuleBoard it was made with can take it up.
+priv struct Trail {
+    seed: u64, shove: bool, bend: bool,
+    mouse: Vec<Point>,
+    // DRAGGER::Drag, with the last place that worked.
+    last: Point, good: bool = false, marking: bool = false,
+    v: ViaDragged,
+    p: Push,
+    /// How much the board has of its own, and what the drag added to it. The items in `p` go by their number.
+    sizes: [u64; 5],
+    prims: Vec<pcbnew.geom.Prim> = [],
+    pts: Vec<pcbnew.geom.P> = [],
+    grids: Vec<pcbnew.geom.Grid> = [],
+    items: Vec<pcbnew.board.Item> = [],
+    vias: Vec<pcbnew.board.Via> = [],
+}
+
+priv fn sizes_of(b: pcbnew.board.Board) -> [u64; 5] {
+    [b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),b.items.len(),b.vias.len()]
+}
+
 /// Drag a via as the editor does, along the way of the mouse, in its mode
 /// "Shove" or "Walk around". The board and the index are as before afterwards.
 /// With `bend` it cuts the rounded corners of the via's own tracks as KiCad
 /// does, see `arcs` of the result; without, they stay whole.
 pub fn follow_via(mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool = false) -> Option<ShoveChanges> {
-    let sizes = (b.geo.prims.len(),b.geo.pts.len(),b.geo.grids.len(),b.items.len(),b.vias.len())
-    let tail: Vec<Obstacle> = []
-    for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
-    let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone() }
-    let out = following(mut p,mut b,mut idx,seed,mouse,shove,bend)
-    go_to(mut p,mut idx,b,[],[])
-    b.geo.prims.truncate(sizes.0)
-    b.geo.pts.truncate(sizes.1)
-    b.geo.grids.truncate(sizes.2)
-    b.items.truncate(sizes.3)
-    b.vias.truncate(sizes.4)
+    let trail: Vec<Trail> = []
+    follow_on(mut b,mut idx,mut trail,seed,mouse,shove,bend)
+}
+
+/// The same, from where `trail` was left if the mouse only went on since. At
+/// most one drag is kept. The result is that of the whole way.
+priv fn follow_on(mut b: pcbnew.board.Board,mut idx: BoardIndex,mut trail: Vec<Trail>,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<ShoveChanges> {
+    let sizes = sizes_of(b)
+    if !trail.is_empty() && !goes_on(trail[0],sizes,seed,mouse,shove,bend) { trail.clear() }
+    if trail.is_empty() {
+        let .Some(t) = trail_of(b,idx,seed,mouse,shove,bend) else { return .None }
+        trail.push(move t)
+    }
+    let out = following(mut trail[0],mut b,mut idx,mouse)
+    b.geo.prims.truncate(sizes[0])
+    b.geo.pts.truncate(sizes[1])
+    b.geo.grids.truncate(sizes[2])
+    b.items.truncate(sizes[3])
+    b.vias.truncate(sizes[4])
     move out
 }
 
-priv fn following(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool = false) -> Option<ShoveChanges> {
+priv fn goes_on(t: Trail,sizes: [u64; 5],seed: u64,mouse: [Point],shove: bool,bend: bool) -> bool {
+    if t.seed != seed || t.shove != shove || t.bend != bend || t.sizes != sizes || t.mouse.len() > mouse.len() { return false }
+    for n in 0..t.mouse.len() { if t.mouse[n] != mouse[n] { return false } }
+    true
+}
+
+priv fn trail_of(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,mouse: [Point],shove: bool,bend: bool) -> Option<Trail> {
     if seed >= b.items.len() || mouse.is_empty() { return .None }
     let it = b.items[seed].clone()
     if it.kind != .Via || it.locked || it.uuid.is_empty() || !route_member_allowed(b,it.uuid) { return .None }
@@ -354,37 +390,58 @@ priv fn following(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,seed
     let .Some(leads) = leads_at(b,idx,seed,bend) else { return .None }
     let v = ViaDragged { via:seed,from,first:mouse[0],leads:move leads,boxes:[],bend }
     for i in 0..64u64 { if pcbnew.board.has(it.layers & pcbnew.board.ALL_CU,i) { v.boxes.push((i,layer_box(b,idx,i))) } }
+    let tail: Vec<Obstacle> = []
+    for i in idx.base..idx.entries.len() { tail.push(idx.entries[i]) }
+    let p = Push { first:b.items.len(),base:idx.base,tail:move tail,shadowed:idx.shadowed.clone() }
     if bend { p.bent = it.net }
-    // DRAGGER::Drag, with the last place that worked.
-    let last = mouse[0]
-    let good = false
-    let marking = false
-    for n in 0..mouse.len() {
-        let at = mouse[n]
-        good = if marking { via_mark(mut p,mut b,mut idx,v,at) } else if shove { via_shove(mut p,mut b,mut idx,v,at) } else { via_round(mut p,mut b,mut idx,v,at,at) }
-        if good { last = at; continue }
-        if marking { continue }
-        if n == 0 {
-            marking = true
-            good = via_mark(mut p,mut b,mut idx,v,at)
-            if good { last = at }
-            continue
-        }
-        if shove { continue }
-        // DRAGGER::dragWalkaroundNearest
-        let blocked = at
-        for _ in 0..8u64 {
-            let mid = spot(last.x+cut_half(blocked.x-last.x),last.y+cut_half(blocked.y-last.y))
-            if mid == last { break }
-            good = via_round(mut p,mut b,mut idx,v,mid,at)
-            if good { last = mid } else { blocked = mid }
-        }
-        if !good { good = via_round(mut p,mut b,mut idx,v,last,at) }
+    .Some(Trail { seed,shove,bend,mouse:[],last:mouse[0],v:move v,p:move p,sizes:sizes_of(b) })
+}
+
+// Leaves the index as it was, but not what was added to the board.
+priv fn following(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,mouse: [Point]) -> Option<ShoveChanges> {
+    for x in t.prims { b.geo.prims.push(x.clone()) }
+    for x in t.pts { b.geo.pts.push(x) }
+    for x in t.grids { b.geo.grids.push(x.clone()) }
+    for x in t.items { b.items.push(x.clone()) }
+    for x in t.vias { b.vias.push(x.clone()) }
+    reindex(t.p,mut idx,b)
+    for n in t.mouse.len()..mouse.len() { drag_on(mut t,mut b,mut idx,mouse[n]) }
+    for i in t.sizes[0]+t.prims.len()..b.geo.prims.len() { t.prims.push(b.geo.prims[i].clone()) }
+    for i in t.sizes[1]+t.pts.len()..b.geo.pts.len() { t.pts.push(b.geo.pts[i]) }
+    for i in t.sizes[2]+t.grids.len()..b.geo.grids.len() { t.grids.push(b.geo.grids[i].clone()) }
+    for i in t.sizes[3]+t.items.len()..b.items.len() { t.items.push(b.items[i].clone()) }
+    for i in t.sizes[4]+t.vias.len()..b.vias.len() { t.vias.push(b.vias[i].clone()) }
+    // DRAGGER::FixRoute, which a mouse that goes on does not see.
+    let p = t.p.clone()
+    let good = t.good
+    if !good && !t.marking { good = if t.shove { via_shove(mut p,mut b,mut idx,t.v,t.last) } else { via_round(mut p,mut b,mut idx,t.v,t.last,t.last) } }
+    let out: Option<ShoveChanges> = if good { result_of(p,mut b,idx,OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 },[]) } else { .None }
+    go_to(mut p,mut idx,b,[],[])
+    move out
+}
+
+// DRAGGER::Drag for one place of the mouse.
+priv fn drag_on(mut t: Trail,mut b: pcbnew.board.Board,mut idx: BoardIndex,at: Point) {
+    let first = t.mouse.is_empty()
+    t.mouse.push(at)
+    t.good = if t.marking { via_mark(mut t.p,mut b,mut idx,t.v,at) } else if t.shove { via_shove(mut t.p,mut b,mut idx,t.v,at) } else { via_round(mut t.p,mut b,mut idx,t.v,at,at) }
+    if t.good { t.last = at; return }
+    if t.marking { return }
+    if first {
+        t.marking = true
+        t.good = via_mark(mut t.p,mut b,mut idx,t.v,at)
+        return
     }
-    // DRAGGER::FixRoute
-    if !good && !marking { good = if shove { via_shove(mut p,mut b,mut idx,v,last) } else { via_round(mut p,mut b,mut idx,v,last,last) } }
-    if !good { return .None }
-    result_of(p,mut b,idx,OwnLine { chain:[],was:[],parts:[],old:[],own:Bends {},holds:Holds {},at:0 },[])
+    if t.shove { return }
+    // DRAGGER::dragWalkaroundNearest
+    let blocked = at
+    for _ in 0..8u64 {
+        let mid = spot(t.last.x+cut_half(blocked.x-t.last.x),t.last.y+cut_half(blocked.y-t.last.y))
+        if mid == t.last { break }
+        t.good = via_round(mut t.p,mut b,mut idx,t.v,mid,at)
+        if t.good { t.last = mid } else { blocked = mid }
+    }
+    if !t.good { t.good = via_round(mut t.p,mut b,mut idx,t.v,t.last,at) }
 }
 
 // VECTOR2I rounds what it divides.
