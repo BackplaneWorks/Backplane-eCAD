@@ -5782,6 +5782,38 @@ impl KicadBloodPane {
                     if sheet.scene.curved_ratsnest { "Ratsnest lines: curved" } else { "Ratsnest lines: straight" }.into(),
                 );
             }
+            RatsnestModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Ratsnest mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let next = if sheet.scene.veiled & canvas::class::RATSNEST != 0 {
+                    canvas::RatsnestMode::All
+                } else {
+                    sheet.scene.ratsnest_mode.cycle()
+                };
+                sheet.scene.ratsnest_mode = next;
+                let show_global = next != canvas::RatsnestMode::None;
+                if show_global {
+                    sheet.scene.veiled &= !canvas::class::RATSNEST;
+                } else {
+                    sheet.scene.veiled |= canvas::class::RATSNEST;
+                }
+                if let Some(obj) = self.ui.layers.objects.iter_mut().find(|o| o.name == "Ratsnest") {
+                    obj.visible = show_global;
+                }
+                self.message = Some(format!("Ratsnest: {}", next.label()));
+            }
+            LocalRatsnestTool => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Local ratsnest is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.local_ratsnest = !sheet.scene.local_ratsnest;
+                self.message = Some(
+                    if sheet.scene.local_ratsnest { "Local ratsnest: on" } else { "Local ratsnest: off" }.into(),
+                );
+            }
             ToggleCursor => {
                 let sheet = self.sheet()?;
                 sheet.view.force_cursor = !sheet.view.force_cursor;
@@ -7455,6 +7487,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.layer_alpha_inc" => Command::LayerAlphaInc,
         "view.layer_alpha_dec" => Command::LayerAlphaDec,
         "view.ratsnest_curved" => Command::RatsnestLineMode,
+        "view.ratsnest_mode_cycle" => Command::RatsnestModeCycle,
+        "view.local_ratsnest" => Command::LocalRatsnestTool,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

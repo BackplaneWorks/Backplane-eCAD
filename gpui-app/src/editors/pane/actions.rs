@@ -330,6 +330,8 @@ const BOARD: &[(&str, Does)] = {
         ("Control.layerAlphaInc", Run(LayerAlphaInc)),
         ("Control.layerAlphaDec", Run(LayerAlphaDec)),
         ("Control.ratsnestLineMode", Run(RatsnestLineMode)),
+        ("Control.ratsnestModeCycle", Run(RatsnestModeCycle)),
+        ("Control.localRatsnestTool", Run(LocalRatsnestTool)),
         ("Control.showNetInspector", Id("view.nets")),
         ("Convert.convertToArc", Id("shape.to_arc")),
         ("Convert.convertToKeepout", Id("shape.to_rule_area")),
@@ -924,6 +926,8 @@ mod tests {
         assert_eq!(find("pcbnew.Control.layerAlphaInc"), Ok(Does::Run(Command::LayerAlphaInc)));
         assert_eq!(find("pcbnew.Control.layerAlphaDec"), Ok(Does::Run(Command::LayerAlphaDec)));
         assert_eq!(find("pcbnew.Control.ratsnestLineMode"), Ok(Does::Run(Command::RatsnestLineMode)));
+        assert_eq!(find("pcbnew.Control.ratsnestModeCycle"), Ok(Does::Run(Command::RatsnestModeCycle)));
+        assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
     }
 
     #[test]

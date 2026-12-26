@@ -865,28 +865,76 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             }
         }
     }
-    if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
-        let across = width;
-        let mut wire = |[a, b]: [XY; 2], color, width, curved| {
-            if curved {
-                let (p0, pc, p3) = curved_airwire_control(a, b, t);
-                let min_x = p0[0].min(pc[0]).min(p3[0]);
-                let max_x = p0[0].max(pc[0]).max(p3[0]);
-                let min_y = p0[1].min(pc[1]).min(p3[1]);
-                let max_y = p0[1].max(pc[1]).max(p3[1]);
-                if max_x >= x && min_x <= x + across && max_y >= y && min_y <= y + height {
-                    let pts = (0..=8).map(|i| cubic_point(p0, pc, pc, p3, i as f64 / 8.));
-                    batch.strokes(color, pts, width);
+    if scene.review.is_none() {
+        let show_local = scene.local_ratsnest && !scene.selected.is_empty();
+        let show_global = scene.veiled & super::class::RATSNEST == 0 && scene.ratsnest_mode != super::RatsnestMode::None;
+        let show_guides = scene.veiled & super::class::RATSNEST == 0 && !scene.guides.is_empty();
+        if show_local || show_global || show_guides {
+            let across = width;
+            let mut wire = |[a, b]: [XY; 2], color, width, curved| {
+                if curved {
+                    let (p0, pc, p3) = curved_airwire_control(a, b, t);
+                    let min_x = p0[0].min(pc[0]).min(p3[0]);
+                    let max_x = p0[0].max(pc[0]).max(p3[0]);
+                    let min_y = p0[1].min(pc[1]).min(p3[1]);
+                    let max_y = p0[1].max(pc[1]).max(p3[1]);
+                    if max_x >= x && min_x <= x + across && max_y >= y && min_y <= y + height {
+                        let pts = (0..=8).map(|i| cubic_point(p0, pc, pc, p3, i as f64 / 8.));
+                        batch.strokes(color, pts, width);
+                    }
+                } else {
+                    let ([a, b], [c, d]) = (t.project(a), t.project(b));
+                    if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
+                        batch.line(color, [a, b], [c, d], width);
+                    }
                 }
-            } else {
-                let ([a, b], [c, d]) = (t.project(a), t.project(b));
-                if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
-                    batch.line(color, [a, b], [c, d], width);
+            };
+            if show_local {
+                let sel_boxes: Vec<Rect> = scene
+                    .items
+                    .iter()
+                    .zip(scene.boxes.iter())
+                    .filter(|(item, _)| scene.selected.contains(&item.id))
+                    .map(|(_, b)| *b)
+                    .collect();
+                let touches_sel = |p: XY| {
+                    sel_boxes
+                        .iter()
+                        .any(|&[l, u, r, d]| p[0] >= l - 0.05 && p[0] <= r + 0.05 && p[1] >= u - 0.05 && p[1] <= d + 0.05)
+                };
+                for &w in scene.airwires.iter() {
+                    if touches_sel(w[0]) || touches_sel(w[1]) {
+                        wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
+                    }
+                }
+            } else if show_global {
+                let filter_visible = scene.ratsnest_mode == super::RatsnestMode::Visible && !scene.hidden.is_empty();
+                if filter_visible {
+                    let vis_boxes: Vec<Rect> = scene
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, item)| item.layer >= 0 && scene.shows(*i))
+                        .map(|(i, _)| scene.boxes[i])
+                        .collect();
+                    let touches_vis = |p: XY| {
+                        vis_boxes
+                            .iter()
+                            .any(|&[l, u, r, d]| p[0] >= l - 0.05 && p[0] <= r + 0.05 && p[1] >= u - 0.05 && p[1] <= d + 0.05)
+                    };
+                    for &w in scene.airwires.iter() {
+                        if touches_vis(w[0]) || touches_vis(w[1]) {
+                            wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
+                        }
+                    }
+                } else {
+                    scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2, scene.curved_ratsnest));
                 }
             }
-        };
-        scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2, scene.curved_ratsnest));
-        scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2., false));
+            if show_guides {
+                scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2., false));
+            }
+        }
     }
     geometry(
         batch,
@@ -1253,16 +1301,17 @@ fn shapes<'a>(
             continue;
         } else {
             let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
+                // KiCad default m_hiContrastFactor = 0.2 (80% dimmed); never brighten above input alpha.
+                let a = base & 0xff;
+                let dimmed = (a / 5).max(0x18.min(a));
+                base = (base & 0xffffff00) | dimmed;
+            }
             if let Some(&mult) = scene.layer_alpha.get(&item.layer) {
                 let scaled = ((base & 0xff) * u32::from(mult) + 127) / 255;
                 base = (base & 0xffffff00) | scaled;
             }
-            if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
-                // KiCad default m_hiContrastFactor = 0.2 (80% dimmed).
-                (base & 0xffffff00) | ((base & 0xff) / 5).max(0x18)
-            } else {
-                base
-            }
+            base
         };
         let sketched = item_sketched(scene, item);
         match &item.shape {
@@ -2067,6 +2116,53 @@ fn sketch_modes_and_layer_alpha_stepping() {
     }
     assert_eq!(zone.layer_alpha.get(&0).copied(), Some(51));
     assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 64);
+    // Regression control (p1798296718): in Dimmed mode, inactive alpha must never exceed active alpha
+    // for any multiplier in [51, 255], including 0x52 fills at 51..=73.
+    zone.high_contrast = super::HighContrastMode::Dimmed;
+    for mult in 51u8..=255 {
+        zone.layer_alpha.insert(0, mult);
+        zone.active_layer = Some(0);
+        let active_a = painted_alpha(&zone);
+        zone.active_layer = Some(2);
+        let inactive_a = painted_alpha(&zone);
+        assert!(inactive_a <= active_a, "mult={mult}: inactive {inactive_a} > active {active_a}");
+    }
+}
+
+#[test]
+fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
+    use super::{Item, RatsnestMode};
+    assert_eq!(RatsnestMode::All.cycle(), RatsnestMode::Visible);
+    assert_eq!(RatsnestMode::Visible.cycle(), RatsnestMode::None);
+    assert_eq!(RatsnestMode::None.cycle(), RatsnestMode::All);
+
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Circle([10., 10.], 1., 0.) },
+        Item { id: 2, layer: 2, color: 0x3464c8ff, shape: Shape::Circle([30., 10.], 1., 0.) },
+    ]);
+    scene.airwires = std::sync::Arc::from([[[10., 10.], [20., 10.]], [[30., 10.], [40., 10.]]]);
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let count_wires = |s: &Scene| {
+        let mut batch = Batch::default();
+        overlays(&mut batch, s, t, [0., 0., 100., 50.], false, false);
+        batch.flush();
+        batch.paths.iter().filter(|(_, c)| *c == 0xe6fbffd8).count()
+    };
+    assert!(count_wires(&scene) > 0);
+    // RatsnestMode::None hides global ratsnest.
+    scene.ratsnest_mode = RatsnestMode::None;
+    assert_eq!(count_wires(&scene), 0);
+    // Local ratsnest shows airwires touching selected item even when global ratsnest is None.
+    scene.local_ratsnest = true;
+    scene.selected.insert(1);
+    assert_eq!(count_wires(&scene), 1);
+    // RatsnestMode::Visible filters out airwires on hidden layers.
+    scene.local_ratsnest = false;
+    scene.selected.clear();
+    scene.ratsnest_mode = RatsnestMode::Visible;
+    scene.hidden.insert(0);
+    scene.hidden.insert(2);
+    assert_eq!(count_wires(&scene), 0);
 }
 
 #[test]

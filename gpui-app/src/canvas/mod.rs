@@ -18,6 +18,31 @@ mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
 
+/// Ratsnest visibility mode (`pcbnew.Control.ratsnestModeCycle`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RatsnestMode {
+    #[default]
+    All,
+    Visible,
+    None,
+}
+impl RatsnestMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Visible,
+            Self::Visible => Self::None,
+            Self::None => Self::All,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All layers",
+            Self::Visible => "Visible layers",
+            Self::None => "Off",
+        }
+    }
+}
+
 /// High-contrast inactive-layer display mode (`common.Control.highContrastMode*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HighContrastMode {
@@ -289,6 +314,10 @@ pub struct Scene {
     pub layer_alpha: HashMap<i32, u8>,
     /// Draw PCB ratsnest airwires as curved lines (`pcbnew.Control.ratsnestLineMode`).
     pub curved_ratsnest: bool,
+    /// Three-state ratsnest display mode (`pcbnew.Control.ratsnestModeCycle`).
+    pub ratsnest_mode: RatsnestMode,
+    /// Show ratsnest only for selected items (`pcbnew.Control.localRatsnestTool`).
+    pub local_ratsnest: bool,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]

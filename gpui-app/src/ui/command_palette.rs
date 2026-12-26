@@ -160,6 +160,8 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.layer_alpha_inc", "Increase Active Layer Opacity", "View", "}"),
         CommandEntry::new("view.layer_alpha_dec", "Decrease Active Layer Opacity", "View", "{"),
         CommandEntry::new("view.ratsnest_curved", "Toggle Curved Ratsnest Lines", "View", ""),
+        CommandEntry::new("view.ratsnest_mode_cycle", "Cycle Ratsnest Mode (All / Visible / Off)", "View", ""),
+        CommandEntry::new("view.local_ratsnest", "Toggle Local Ratsnest (Selected Items)", "View", ""),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
         CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
         CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
@@ -495,7 +497,9 @@ fn command_icon(id: &str) -> Icon {
         | "view.sketch_pads"
         | "view.sketch_graphics"
         | "view.sketch_text"
-        | "view.ratsnest_curved" => Icon::Layers,
+        | "view.ratsnest_curved"
+        | "view.ratsnest_mode_cycle"
+        | "view.local_ratsnest" => Icon::Layers,
         "view.flip_board" => Icon::FlipBoard,
         "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,
         "mode.project" => Icon::Project,

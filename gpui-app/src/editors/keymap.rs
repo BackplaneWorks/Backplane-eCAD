@@ -211,6 +211,8 @@ pub enum Command {
     LayerAlphaInc,
     LayerAlphaDec,
     RatsnestLineMode,
+    RatsnestModeCycle,
+    LocalRatsnestTool,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
