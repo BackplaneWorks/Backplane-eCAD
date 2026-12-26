@@ -224,13 +224,13 @@ impl Focusable for OlderVersion {
 }
 
 /// The folder of a person's documents. A copy inside the project would be a project in a project.
-fn documents() -> PathBuf {
+pub(super) fn documents() -> PathBuf {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
     let inner = home.join("Documents");
     if inner.is_dir() { inner } else { home }
 }
 /// What was typed as a folder: `~` and variables stand for what they do elsewhere.
-fn folder(text: &str, picked: Option<&Path>, project: &Path, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+pub(super) fn folder(text: &str, picked: Option<&Path>, project: &Path, var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
     // The chooser returns a literal path. Only interpret variables in typed input.
     if let Some(p) = picked.filter(|p| p.is_absolute() && p.to_string_lossy() == text) {
         return Ok(p.to_owned());
@@ -685,7 +685,7 @@ impl Render for OlderVersion {
 }
 
 /// Only ever makes a new file: the chooser also offers the designs in the folder.
-fn write_report(path: &Path, text: &str) -> Result<(), String> {
+pub(super) fn write_report(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     let shown = path.display();
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
@@ -695,7 +695,7 @@ fn write_report(path: &Path, text: &str) -> Result<(), String> {
     file.write_all(text.as_bytes()).map_err(|e| format!("Cannot write {shown}: {e}"))
 }
 
-fn apply_ime_commit(
+pub(super) fn apply_ime_commit(
     field: &mut TextBox,
     range_utf16: Option<std::ops::Range<usize>>,
     raw: &str,

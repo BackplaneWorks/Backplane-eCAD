@@ -1,0 +1,727 @@
+//! Import Non-KiCad Project: the files of another program, then what is in them and which layer goes
+//! where, then a new KiCad project in a folder of its own. `blood-kicad-cli` reads and writes all of
+//! it, by itself; what it cannot read yet is refused.
+use super::{board_setup::{Clip, TextBox}, multiboard::find_blood_cli, multiboard_view::typed, older_version::{apply_ime_commit, documents, folder, write_report}};
+use crate::{nng::progress::{Job, Stop, output}, theme::Theme, ui::icons::{Icon, icon, icon_button}};
+use gpui::{
+    App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString, Stateful,
+    Window, div, prelude::*, px,
+};
+use serde_json::Value;
+use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, rc::Rc};
+
+const NO_CLI: &str = "blood-kicad-cli is not beside the editor (or set KICAD_BLOOD_CLI)";
+/// A board's file and the schematic's that belongs to it, by extension.
+const PAIRS: [(&str, &str); 7] = [("brd", "sch"), ("pcb", "sch"), ("cpa", "csa"), ("dip", "dch"), ("pcbdoc", "schdoc"), ("cspcbdoc", "schdoc"), ("cmpcbdoc", "schdoc")];
+
+fn extension(path: &Path) -> String {
+    path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+fn name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+/// The file at `path`, however its name is capitalised.
+fn as_written(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_owned());
+    }
+    let wanted = name(path).to_lowercase();
+    std::fs::read_dir(path.parent()?).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && name(p).to_lowercase() == wanted)
+}
+/// What is imported when the person chooses `file`: an Altium project stands for its board and its top
+/// sheets, and a board brings the schematic of the same name along, as in KiCad.
+fn with_companions(file: &Path) -> Vec<PathBuf> {
+    let ext = extension(file);
+    if ext == "prjpcb" {
+        let listed = altium_documents(file);
+        // One that lists nothing goes by its name.
+        let same = || ["PcbDoc", "SchDoc"].iter().filter_map(|e| as_written(&file.with_extension(e))).collect::<Vec<_>>();
+        let found = if listed.is_empty() { same() } else { listed };
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    let other = PAIRS.iter().filter_map(|(b, s)| if ext == *b { Some(*s) } else if ext == *s { Some(*b) } else { None });
+    let other = other.filter_map(|e| as_written(&file.with_extension(e))).next();
+    let mut all = vec![file.to_owned()];
+    all.extend(other);
+    all
+}
+/// The boards and the schematics of an Altium project that no other sheet contains.
+fn altium_documents(project: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read(project) else { return vec![] };
+    let base = project.parent().unwrap_or(Path::new(""));
+    let listed = String::from_utf8_lossy(&text).lines().filter_map(|l| l.trim().strip_prefix("DocumentPath=").map(|p| base.join(p.replace('\\', "/")))).collect::<Vec<_>>();
+    let mut found: Vec<PathBuf> = vec![];
+    for file in listed.iter().filter_map(|p| as_written(p)) {
+        if !found.contains(&file) { found.push(file) }
+    }
+    let is = |p: &PathBuf, what: &str| extension(p).ends_with(what);
+    let sheets: Vec<_> = found.iter().filter(|p| is(p, "schdoc")).cloned().collect();
+    let bodies: Vec<_> = sheets.iter().map(|p| std::fs::read(p).unwrap_or_default().to_ascii_lowercase()).collect();
+    let inside = |sheet: &PathBuf| {
+        // A sheet symbol names its file, with or without the extension's capitals.
+        let wanted = name(sheet).to_ascii_lowercase().into_bytes();
+        sheets.iter().zip(&bodies).any(|(other, body)| other != sheet && body.windows(wanted.len()).any(|w| w == wanted))
+    };
+    let tops: Vec<_> = sheets.iter().filter(|s| !inside(s)).cloned().collect();
+    // Sheets that contain each other have no top.
+    let sheets = if tops.is_empty() { sheets.clone() } else { tops };
+    found.into_iter().filter(|p| is(p, "pcbdoc")).chain(sheets).collect()
+}
+
+/// What a file turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+struct Found {
+    file: PathBuf,
+    board: bool,
+    /// The program, and what there is of everything.
+    about: String,
+}
+/// A layer of the board, where it goes by itself, and where the person wants it.
+#[derive(Clone, Debug, PartialEq)]
+struct Layer {
+    name: String,
+    own: Option<String>,
+    to: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Look {
+    found: Vec<Found>,
+    layers: Vec<Layer>,
+    notes: Vec<String>,
+}
+impl Look {
+    /// Reads KiCad's import report.
+    fn add(&mut self, file: &Path, board: bool, report: &Value) {
+        let kinds: &[(&str, &str, &str)] = if board {
+            &[("footprints", "footprint", "footprints"), ("tracks", "track", "tracks"), ("vias", "via", "vias"), ("zones", "zone", "zones")]
+        } else {
+            &[("sheets", "sheet", "sheets"), ("symbols", "symbol", "symbols")]
+        };
+        let counts = kinds.iter().filter_map(|(key, one, many)| report["statistics"][key].as_u64().map(|n| format!("{n} {}", if n == 1 { one } else { many })));
+        let counts = counts.collect::<Vec<_>>().join(", ");
+        let about = format!("{} {}: {counts}", report["source_format"].as_str().unwrap_or("Unknown"), if board { "board" } else { "schematic" });
+        self.found.push(Found { file: file.to_owned(), board, about });
+        for key in ["errors", "warnings"] {
+            self.notes.extend(report[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        }
+        for (layer, at) in report["layer_mapping"].as_object().into_iter().flatten() {
+            if !self.layers.iter().any(|l| l.name == *layer) {
+                let own = at["kicad_layer"].as_str().filter(|l| *l != "UNDEFINED").map(str::to_owned);
+                self.layers.push(Layer { name: layer.clone(), own, to: None });
+            }
+        }
+        // The ones that go somewhere first.
+        self.layers.sort_by_key(|l| l.own.is_none());
+    }
+    /// KiCad takes one schematic at a time; the sheets in it come along.
+    fn fits(&self) -> Result<(), String> {
+        let count = |board| self.found.iter().filter(|f| f.board == board).count();
+        let one_too_many = |what: &str| Err(format!("A project gets one {what} here. Go back and leave only one"));
+        match (count(true), count(false)) {
+            (2.., _) => one_too_many("board"),
+            (_, 2..) => Err("Only one of these schematics can be imported so far, with the sheets in it. Go back and leave out the others".into()),
+            _ => Ok(()),
+        }
+    }
+    /// The file for `--layer-map`.
+    fn map(&self) -> Option<Value> {
+        let map: serde_json::Map<_, _> = self.layers.iter().filter_map(|l| Some((l.name.clone(), l.to.clone()?.into()))).collect();
+        (!map.is_empty()).then(|| map.into())
+    }
+}
+
+/// The program's own lines, without what every import says.
+fn remarks(said: &str) -> Vec<String> {
+    let usual = ["Importing '", "Successfully saved", "Created project", "Setting schematic symbol", "No PCB importer recognizes", "No schematic importer recognizes"];
+    let mut all: Vec<String> = vec![];
+    for line in said.lines().map(str::trim).filter(|l| !l.is_empty() && !usual.iter().any(|u| l.starts_with(u))) {
+        if !all.iter().any(|a| a == line) { all.push(line.to_owned()) }
+    }
+    all
+}
+fn why(said: &str, files: &str) -> String {
+    match remarks(said).pop() {
+        Some(l) if l.contains("unsupported command or options") => format!("{files} has something in it that cannot be imported here yet"),
+        Some(l) if l.starts_with("No board or schematic importer") => format!("{files} is of no program that can be imported"),
+        Some(l) => l.trim_start_matches("error: ").to_owned(),
+        None => format!("{files} is of no program that can be imported"),
+    }
+}
+/// The layers that cannot go where the person put them; the import puts them elsewhere then. Which
+/// can go where is each format's own matter, so it only shows here.
+fn refused(said: &str) -> Option<String> {
+    let entries = said.lines().filter_map(|l| l.trim().strip_prefix("Layer map entry ")?.split_once(" is not ").map(|(entry, _)| entry.replacen(" -> ", " to ", 1)));
+    let mut entries: Vec<_> = entries.collect();
+    entries.dedup();
+    (!entries.is_empty()).then(|| format!("Not possible in this format: {}. Choose another layer, or as proposed", entries.join(", ")))
+}
+/// What it said, and whether it went well. It never hands the work to another KiCad.
+fn run(cli: &Path, args: Vec<OsString>, stop: &Stop) -> Result<(bool, String), String> {
+    let mut run = Command::new(cli);
+    run.args(args).env("BLOOD_KICAD_NO_BRIDGE", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        run.creation_flags(0x0800_0000);
+    }
+    let out = output(&mut run, stop)?;
+    Ok((out.status.success(), [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).join("\n")))
+}
+/// Imports each file to a place that goes away again, to see what is in it.
+fn look(cli: &Path, files: &[PathBuf], job: &Job) -> Result<Look, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut all = Look::default();
+    for (i, file) in files.iter().enumerate() {
+        job.update(i as f64 / files.len() as f64, &name(file));
+        let (mut known, mut said) = (false, String::new());
+        for (board, kind) in [(true, "pcb"), (false, "sch")] {
+            let (report, to) = (dir.path().join(format!("{i}{kind}.json")), dir.path().join(format!("{i}{kind}")).join(format!("a.kicad_{kind}")));
+            std::fs::create_dir_all(to.parent().unwrap_or(dir.path())).map_err(|e| e.to_string())?;
+            let args = [kind.into(), "import".into(), "--report-format".into(), "json".into(), "--report-file".into(), report.clone().into(), "-o".into(), to.into(), file.clone().into()];
+            let (good, words) = run(cli, args.into(), &job.stop())?;
+            if good {
+                let text = std::fs::read(&report).map_err(|e| format!("Cannot read the report: {e}"))?;
+                all.add(file, board, &serde_json::from_slice(&text).map_err(|e| format!("Cannot read the report: {e}"))?);
+                all.notes.extend(remarks(&words));
+                known = true;
+            }
+            said.push_str(&words);
+        }
+        if !known {
+            return Err(why(&said, &name(file)));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    // About places that are gone, or that the import of the whole project does better.
+    all.notes.retain(|n| !n.contains("Use 'kicad-cli import'") && seen.insert(n.clone()));
+    Ok(all)
+}
+/// Nothing that is there already is written into.
+fn free(to: &Path) -> Result<(), String> {
+    match to.symlink_metadata() {
+        Err(_) => Ok(()),
+        Ok(m) if m.is_dir() && std::fs::read_dir(to).is_ok_and(|mut d| d.next().is_none()) => Ok(()),
+        Ok(_) => Err(format!("{} is there already. Choose another folder", to.display())),
+    }
+}
+/// Makes the project beside `to` first, so that it is there as a whole or not at all.
+fn import(cli: &Path, files: &[PathBuf], look: &Look, to: &Path, job: &Job) -> Result<(PathBuf, Vec<String>), String> {
+    free(to)?;
+    let (parent, stem) = (to.parent().ok_or("Choose a folder")?, name(to));
+    std::fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display()))?;
+    let dir = tempfile::Builder::new().prefix(".import-").tempdir_in(parent).map_err(|e| format!("Cannot write into {}: {e}", parent.display()))?;
+    let made = dir.path().join("made");
+    std::fs::create_dir(&made).map_err(|e| e.to_string())?;
+    let mut args: Vec<OsString> = vec!["import".into(), "-o".into(), made.join(&stem).into()];
+    if let Some(map) = look.map() {
+        let file = dir.path().join("layers.json");
+        std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
+        args.extend(["--layer-map".into(), file.into()]);
+    }
+    args.extend(files.iter().map(|f| f.clone().into()));
+    job.update(-1., &stem);
+    let (good, said) = run(cli, args, &job.stop())?;
+    let project = format!("{stem}.kicad_pro");
+    if !good || !made.join(&project).is_file() {
+        return Err(why(&said, "The project"));
+    }
+    if let Some(no) = refused(&said) {
+        return Err(no);
+    }
+    if !job.keep() {
+        return Err(crate::nng::progress::STOPPED.into());
+    }
+    free(to)?;
+    // An empty folder is in the way of the new one on Windows.
+    let _ = std::fs::remove_dir(to);
+    std::fs::rename(&made, to).map_err(|e| format!("Cannot write {}: {e}", to.display()))?;
+    Ok((to.join(project), remarks(&said)))
+}
+
+/// Where a layer can go.
+fn kicad_layers() -> Vec<String> {
+    let inner = (1..=30).map(|n| format!("In{n}.Cu"));
+    let drawn = ["F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.Adhes", "B.Adhes", "F.CrtYd", "B.CrtYd", "F.Fab", "B.Fab", "Edge.Cuts", "Margin", "Dwgs.User", "Cmts.User", "Eco1.User", "Eco2.User"];
+    let user = (1..=9).map(|n| format!("User.{n}"));
+    ["F.Cu", "B.Cu"].map(str::to_owned).into_iter().chain(drawn.map(str::to_owned)).chain(user).chain(inner).collect()
+}
+
+enum Step {
+    Choose,
+    Look(Look),
+    Done(PathBuf, Vec<String>),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    File,
+    Folder,
+}
+
+pub enum Event {
+    Close,
+    /// The project is there and wanted.
+    Open(PathBuf),
+}
+
+pub struct ImportProject {
+    files: Vec<PathBuf>,
+    file: TextBox,
+    folder: TextBox,
+    picked: Option<PathBuf>,
+    field: Field,
+    step: Step,
+    /// The layer whose place is being chosen.
+    layer: usize,
+    scroll: gpui::ScrollHandle,
+    /// Counts what is being worked out, so that an answer for an earlier question is let go.
+    turn: usize,
+    stop: Option<Stop>,
+    begin: Rc<dyn Fn(&str, &mut App) -> Option<Job>>,
+    message: Option<(bool, String)>,
+    theme: Theme,
+    focus: FocusHandle,
+    ime_marked_utf16: usize,
+}
+impl EventEmitter<Event> for ImportProject {}
+impl Focusable for ImportProject {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+/// Closed in whatever way, it goes on with nothing.
+impl Drop for ImportProject {
+    fn drop(&mut self) {
+        self.stop.iter().for_each(Stop::ask);
+    }
+}
+
+impl ImportProject {
+    /// `begin` tells the hosts of a job.
+    pub fn new(theme: Theme, begin: Rc<dyn Fn(&str, &mut App) -> Option<Job>>, cx: &mut Context<Self>) -> Self {
+        Self {
+            files: vec![], file: TextBox::default(), folder: TextBox::line(documents().to_string_lossy().into_owned()), picked: None, field: Field::File, step: Step::Choose, layer: 0, scroll: gpui::ScrollHandle::new(),
+            turn: 0, stop: None, begin, message: find_blood_cli().is_none().then(|| (true, NO_CLI.into())), theme, focus: cx.focus_handle(), ime_marked_utf16: 0,
+        }
+    }
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+    fn busy(&self) -> bool {
+        self.stop.is_some()
+    }
+    fn typing(&self) -> bool {
+        matches!(self.step, Step::Choose) && !self.busy()
+    }
+    fn text(&mut self) -> &mut TextBox {
+        if self.field == Field::File { &mut self.file } else { &mut self.folder }
+    }
+    fn add(&mut self, files: Vec<PathBuf>) {
+        for file in files.iter().flat_map(|f| with_companions(f)) {
+            if !self.files.contains(&file) { self.files.push(file) }
+        }
+        self.message = None;
+    }
+    /// The typed file joins the others.
+    fn add_typed(&mut self) -> Result<(), String> {
+        if self.file.text.trim().is_empty() {
+            return Ok(());
+        }
+        let file = folder(&self.file.text, None, Path::new(""), |v| std::env::var(v).ok()).map_err(|_| "Give the whole path of the file")?;
+        if !file.is_file() {
+            return Err(format!("{} is no file", file.display()));
+        }
+        self.add(vec![file]);
+        self.file = TextBox::default();
+        Ok(())
+    }
+    fn place(&self) -> Result<PathBuf, String> {
+        let stem = self.files.first().and_then(|f| f.file_stem()).ok_or("Add the files of the other program")?;
+        Ok(folder(&self.folder.text, self.picked.as_deref(), Path::new(""), |v| std::env::var(v).ok())?.join(stem))
+    }
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(stop) = self.stop.take() {
+            stop.ask();
+            self.turn += 1;
+            self.message = Some((false, crate::nng::progress::STOPPED.into()));
+        }
+        cx.notify();
+    }
+    /// Continue, Import, Open.
+    fn go(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        cx.notify();
+        if let Step::Done(project, _) = &self.step {
+            return cx.emit(Event::Open(project.clone()));
+        }
+        if let Err(e) = if matches!(self.step, Step::Choose) { self.add_typed() } else { Ok(()) } {
+            return self.message = Some((true, e));
+        }
+        let ready = self.place().and_then(|to| free(&to).map(|_| to)).and_then(|to| Ok((to, find_blood_cli().ok_or(NO_CLI)?)));
+        let (to, cli) = match ready {
+            Ok(r) => r,
+            Err(e) => return self.message = Some((true, e)),
+        };
+        let agreed = match &self.step {
+            Step::Look(l) if l.fits().is_err() => return,
+            Step::Look(l) => Some(l.clone()),
+            _ => None,
+        };
+        let begin = self.begin.clone();
+        let Some(job) = begin("Import Non-KiCad Project", cx) else { return };
+        self.message = None;
+        self.stop = Some(job.stop());
+        self.turn += 1;
+        let (turn, files) = (self.turn, self.files.clone());
+        let work = cx.background_executor().spawn(async move {
+            Ok::<_, String>(match agreed {
+                None => {
+                    let look = look(&cli, &files, &job)?;
+                    Step::Look(look)
+                }
+                Some(l) => {
+                    let (project, said) = import(&cli, &files, &l, &to, &job)?;
+                    Step::Done(project, said)
+                }
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.turn != turn {
+                    return;
+                }
+                this.stop = None;
+                match done {
+                    Err(e) => this.message = Some((e != crate::nng::progress::STOPPED, e)),
+                    // Nothing to tell of.
+                    Ok(Step::Done(project, said)) if said.is_empty() => return cx.emit(Event::Open(project)),
+                    Ok(step) => {
+                        this.layer = 0;
+                        this.message = if let Step::Look(l) = &step { l.fits().err().map(|e| (true, e)) } else { None };
+                        this.step = step;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.message = None;
+        self.step = Step::Choose;
+        cx.notify();
+    }
+    fn browse(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        let files = field == Field::File;
+        self.field = field;
+        let answer = cx.prompt_for_paths(PathPromptOptions { files, directories: !files, multiple: files, prompt: Some(if files { "Add" } else { "Choose folder" }.into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                match answer {
+                    _ if !this.typing() => {}
+                    Ok(Ok(Some(paths))) if files => this.add(paths),
+                    Ok(Ok(Some(paths))) => if let Some(p) = paths.first() {
+                        this.folder = TextBox::line(p.to_string_lossy().into_owned());
+                        this.picked = Some(p.clone());
+                        this.message = None;
+                    },
+                    Ok(Ok(None)) => {}
+                    _ => this.message = Some((true, "No file chooser is available. Type the path".into())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn save_report(&mut self, cx: &mut Context<Self>) {
+        let Step::Done(project, said) = &self.step else { return };
+        let text = format!("Imported to {}\nfrom {}\n\n{}\n", project.display(), self.files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n     "), said.join("\n"));
+        let answer = cx.prompt_for_new_path(project.parent().unwrap_or(Path::new("")), Some("import-report.txt"));
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.message = match answer {
+                    Ok(Ok(Some(p))) => Some(match write_report(&p, &text) {
+                        Ok(()) => (false, format!("Report saved to {}", p.display())),
+                        Err(e) => (true, e),
+                    }),
+                    Ok(Ok(None)) => return,
+                    _ => Some((true, "No file chooser is available".into())),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn send(&mut self, to: Option<String>, cx: &mut Context<Self>) {
+        let at = self.layer;
+        if let Step::Look(look) = &mut self.step && let Some(layer) = look.layers.get_mut(at) {
+            layer.to = to.filter(|to| layer.own.as_ref() != Some(to));
+        }
+        cx.notify();
+    }
+    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        cx.notify();
+        let k = &e.keystroke;
+        let cmd = k.modifiers.secondary();
+        let layers = if let Step::Look(l) = &self.step { l.layers.len() } else { 0 };
+        match k.key.as_str() {
+            "escape" if self.busy() => self.cancel(cx),
+            "escape" if matches!(self.step, Step::Look(_)) => self.back(cx),
+            "escape" => cx.emit(Event::Close),
+            "up" if layers > 0 => { self.layer = self.layer.saturating_sub(1); self.scroll.scroll_to_item(self.layer) }
+            "down" if layers > 0 => { self.layer = (self.layer + 1).min(layers - 1); self.scroll.scroll_to_item(self.layer) }
+            "tab" if self.typing() => self.field = if self.field == Field::File { Field::Folder } else { Field::File },
+            // A typed file is added first, so that another can follow.
+            "enter" if self.typing() && self.field == Field::File && !self.file.text.trim().is_empty() => {
+                if let Err(e) = self.add_typed() { self.message = Some((true, e)) }
+            }
+            "enter" => self.go(cx),
+            key if self.typing() => {
+                match self.text().key(key, cmd, k.modifiers.shift, k.key_char.as_deref().filter(|_| !cmd)) {
+                    Some(Clip::Copy(t)) => cx.write_to_clipboard(ClipboardItem::new_string(t)),
+                    Some(Clip::Paste) => if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { self.text().insert(&t) },
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn button(&self, id: impl Into<gpui::ElementId>, glyph: Icon, label: &'static str, first: bool, able: bool) -> Stateful<Div> {
+        let t = self.theme;
+        let ink = if !able { t.faint() } else if first { t.on_accent() } else { t.text() };
+        div().id(id).h(px(26.)).px_2().gap_1().flex().flex_none().items_center().whitespace_nowrap().border_1().text_color(ink)
+            .border_color(if first && able { t.accent() } else { t.line() })
+            .bg(if first && able { t.accent() } else { t.raise() })
+            .when(able, |d| d.cursor_pointer().when(!first, |d| d.hover(move |s| s.bg(t.hover()))))
+            .child(icon(glyph).size(px(13.)).text_color(ink))
+            .child(label)
+    }
+    fn line(&self, label: &'static str, value: impl IntoElement) -> Div {
+        div().flex().flex_none().items_center().gap_2().min_h(px(26.)).child(div().w(px(80.)).flex_none().text_color(self.theme.dim()).child(label)).child(value)
+    }
+    fn entry(&self, id: &'static str, field: Field, empty: &'static str, cx: &Context<Self>) -> Div {
+        let t = self.theme;
+        let (text, on) = (if field == Field::File { &self.file } else { &self.folder }, self.field == field);
+        div().flex_1().min_w_0().flex().gap_2()
+            .child(div().id(id).flex_1().min_w_0().h(px(26.)).px_2().flex().items_center().bg(t.bg()).border_1().border_color(if on { t.accent() } else { t.line() }).cursor_text()
+                .map(|d| if on { d.child(typed(text, &t)) } else if text.text.is_empty() { d.text_color(t.faint()).child(empty) } else { d.child(div().truncate().child(text.text.clone())) })
+                .on_click(cx.listener(move |this, _, _, cx| { this.field = field; cx.notify() })))
+            .child(self.button((id, 1usize), Icon::Folder, "Browse", false, !self.busy()).on_click(cx.listener(move |this, _, window, cx| if !this.busy() { this.browse(field, window, cx) })))
+    }
+    fn render_choice(&self, cx: &Context<Self>) -> Div {
+        let t = self.theme;
+        let row = |(i, f): (usize, &PathBuf)| {
+            div().h(px(24.)).px_2().gap_2().flex().flex_none().items_center().when(i > 0, |d| d.border_t_1().border_color(t.line()))
+                .child(div().flex_none().child(name(f)))
+                .child(div().flex_1().min_w_0().truncate().text_color(t.faint()).child(f.parent().unwrap_or(Path::new("")).display().to_string()))
+                .child(icon_button(("import-drop", i), Icon::Close, "Leave Out", "", false, &t).on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.busy() && i < this.files.len() { this.files.remove(i); this.message = None; cx.notify() }
+                })))
+        };
+        div().p_3().gap_2().flex().flex_col()
+            .child(self.line("Files", self.entry("import-file", Field::File, "A board, a schematic or a project of another program", cx)))
+            .when(!self.files.is_empty(), |d| d.child(self.line("", div().id("import-files").flex_1().min_w_0().max_h(px(150.)).overflow_y_scroll().border_1().border_color(t.line())
+                .children(self.files.iter().enumerate().map(row)))))
+            .child(self.line("Folder", self.entry("import-folder", Field::Folder, "", cx)))
+            .child(self.line("", div().min_w_0().truncate().text_color(t.dim()).child(self.place().map_or_else(|e| e, |p| format!("Written as {}", p.display())))))
+            .child(self.line("", div().min_w_0().text_color(t.faint()).child(
+                "Altium, Eagle, EasyEDA, PADS, Allegro, CADSTAR, DipTrace, Easy-PC, OrCAD, LTspice, P-CAD, Fabmaster, gEDA, Sprint Layout, Autotrax, TARGET 3001! and SolidWorks PCB")))
+    }
+    fn render_look(&self, look: &Look, cx: &Context<Self>) -> Div {
+        let t = self.theme;
+        let chosen = look.layers.get(self.layer);
+        let row = |id: (&'static str, usize), on: bool| div().id(id).h(px(22.)).px_2().gap_2().flex().flex_none().items_center().cursor_pointer().whitespace_nowrap()
+            .when(on, |d| d.bg(t.active())).hover(move |s| s.bg(t.hover()));
+        let head = |a: &'static str| div().h(px(22.)).px_2().flex().flex_none().items_center().bg(t.raise()).text_color(t.dim()).child(a);
+        let from = look.layers.iter().enumerate().map(|(i, l)| {
+            let (to, ink) = match (&l.to, &l.own) {
+                (Some(to), _) => (to.as_str(), t.accent()),
+                (_, Some(own)) => (own.as_str(), t.text()),
+                _ => ("Left out", t.faint()),
+            };
+            row(("import-layer", i), i == self.layer).child(div().flex_1().min_w_0().truncate().child(l.name.clone())).child(div().w(px(90.)).flex_none().text_color(ink).child(to.to_owned()))
+                .on_click(cx.listener(move |this, _, _, cx| { this.layer = i; cx.notify() }))
+        });
+        let own = chosen.map_or(String::new(), |l| l.own.as_ref().map_or("As proposed: left out".into(), |o| format!("As proposed: {o}")));
+        let to = kicad_layers().into_iter().enumerate().map(|(i, l)| {
+            let on = chosen.is_some_and(|c| c.to.as_ref().or(c.own.as_ref()) == Some(&l));
+            row(("import-to", i), on).child(l.clone()).on_click(cx.listener(move |this, _, _, cx| if !this.busy() { this.send(Some(l.clone()), cx) }))
+        });
+        div().p_3().gap_2().flex().flex_col().flex_1().min_h_0()
+            .children(look.found.iter().map(|f| div().flex().flex_none().gap_2().items_center()
+                .child(icon(if f.board { Icon::Pcb } else { Icon::Schematic }).size(px(13.)).flex_none().text_color(t.accent()))
+                .child(div().flex_none().max_w(px(240.)).truncate().child(name(&f.file)))
+                .child(div().min_w_0().truncate().text_color(t.dim()).child(f.about.clone()))))
+            .when(!look.layers.is_empty(), |d| d.child(div().flex_1().min_h_0().flex().gap_2()
+                .child(div().flex_1().min_w_0().flex().flex_col().border_1().border_color(t.line())
+                    .child(head("Layer").justify_between().child(div().w(px(90.)).child("KiCad layer")))
+                    .child(div().id("import-layers").track_scroll(&self.scroll).flex_1().min_h_0().overflow_y_scroll().children(from)))
+                .child(div().w(px(180.)).flex_none().flex().flex_col().border_1().border_color(t.line())
+                    .child(head("Put it on"))
+                    .child(row(("import-own", 0), false).text_color(t.dim()).child(own).on_click(cx.listener(|this, _, _, cx| if !this.busy() { this.send(None, cx) })))
+                    .child(div().id("import-places").flex_1().min_h_0().overflow_y_scroll().children(to)))))
+            .children(self.render_notes(&look.notes, px(110.)))
+    }
+    fn render_notes(&self, notes: &[String], most: gpui::Pixels) -> Option<Stateful<Div>> {
+        let t = self.theme;
+        (!notes.is_empty()).then(|| div().id("import-notes").flex_none().max_h(most).overflow_y_scroll().border_1().border_color(t.line())
+            .children(notes.iter().enumerate().map(|(i, n)| div().px_2().py_1().when(i > 0, |d| d.border_t_1().border_color(t.line())).child(n.clone()))))
+    }
+}
+
+impl gpui::EntityInputHandler for ImportProject {
+    fn text_for_range(&mut self, range: std::ops::Range<usize>, adjusted: &mut Option<std::ops::Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        if !self.typing() {
+            return None;
+        }
+        let (text, adj) = self.text().text_for_utf16_range(range);
+        *adjusted = Some(adj);
+        Some(text)
+    }
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<gpui::UTF16Selection> {
+        self.typing().then(|| self.text().utf16_selection())
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
+        (self.typing() && self.ime_marked_utf16 > 0).then_some(0..self.ime_marked_utf16)
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.ime_marked_utf16) > 0 { cx.notify() }
+    }
+    fn replace_text_in_range(&mut self, range: Option<std::ops::Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked_utf16 = 0;
+        if self.typing() { apply_ime_commit(self.text(), range, text); }
+        cx.notify();
+    }
+    fn replace_and_mark_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, text: &str, _: Option<std::ops::Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+        self.ime_marked_utf16 = if self.typing() { text.encode_utf16().count() } else { 0 };
+        cx.notify();
+    }
+    fn bounds_for_range(&mut self, _: std::ops::Range<usize>, bounds: gpui::Bounds<gpui::Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(bounds.origin, gpui::size(px(1.), px(18.))))
+    }
+    fn character_index_for_point(&mut self, _: gpui::Point<gpui::Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for ImportProject {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let (body, next, able) = match &self.step {
+            Step::Choose => (self.render_choice(cx), ("Continue", Icon::Check), !self.files.is_empty() || !self.file.text.is_empty()),
+            Step::Look(look) => (self.render_look(look, cx), ("Import", Icon::Import), look.fits().is_ok()),
+            Step::Done(project, said) => (div().p_3().gap_2().flex().flex_col().min_h_0()
+                .child(div().flex().gap_2().items_center().child(icon(Icon::Check).flex_none().text_color(t.accent())).child(div().min_w_0().child(format!("Imported to {}", project.display()))))
+                .children(self.render_notes(said, px(300.))), ("Open project", Icon::Project), true),
+        };
+        let (looking, done) = (matches!(&self.step, Step::Look(_)), matches!(&self.step, Step::Done(..)));
+        let tall = matches!(&self.step, Step::Look(l) if !l.layers.is_empty());
+        let message = self.message.clone().map(|(wrong, text)| {
+            div().flex_none().px_3().py_1().flex().items_center().gap_2().border_t_1().border_color(t.line())
+                .child(icon(if wrong { Icon::Warning } else { Icon::Info }).flex_none().text_color(if wrong { t.danger() } else { t.info() }))
+                .child(div().min_w_0().child(text))
+        });
+        let foot = div().h(px(44.)).flex_none().px_2().gap_2().flex().items_center().border_t_1().border_color(t.line())
+            .when(done, |d| d.child(self.button("import-report", Icon::Save, "Save report", false, true).on_click(cx.listener(|this, _, _, cx| this.save_report(cx)))))
+            .child(div().flex_1().text_color(t.dim()).child(if self.busy() { if looking { "Importing…" } else { "Reading the files…" } } else { "" }))
+            .when(self.busy(), |d| d.child(self.button("import-stop", Icon::Close, "Cancel", false, true).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))))
+            .when(looking && !self.busy(), |d| d.child(self.button("import-back", Icon::ChevronLeft, "Back", false, true).on_click(cx.listener(|this, _, _, cx| this.back(cx)))))
+            .child(self.button("import-go", next.1, next.0, true, able && !self.busy()).on_click(cx.listener(|this, _, _, cx| this.go(cx))));
+        let (ime_focus, ime_entity) = (self.focus.clone(), cx.entity());
+        let ime_hook = gpui::canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&ime_focus, gpui::ElementInputHandler::new(bounds, ime_entity.clone()), cx)).absolute().size_full();
+        div().absolute().inset_0().p(px(24.)).flex().items_center().justify_center().occlude().bg(t.overlay_backdrop())
+            .track_focus(&self.focus)
+            .child(ime_hook)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| { this.focus.focus(window); cx.stop_propagation() }))
+            .child(
+                div().w(px(680.)).max_w_full().max_h_full().when(tall, |d| d.h(px(560.))).flex().flex_col().overflow_hidden().bg(t.panel()).border_1().border_color(t.rule())
+                    .text_size(px(11.)).text_color(t.text())
+                    .child(div().h(px(34.)).flex_none().pl_3().pr_1().gap_2().flex().items_center().border_b_1().border_color(t.line())
+                        .child(icon(Icon::Import).text_color(t.accent()))
+                        .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::BOLD).child(SharedString::from("Import Non-KiCad Project")))
+                        .child(icon_button("import-close", Icon::Close, "Close", "Esc", false, &t).on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Close)))))
+                    .child(body)
+                    .children(message)
+                    .child(foot),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use serde_json::json;
+
+    fn names(files: &[PathBuf]) -> Vec<String> {
+        files.iter().map(|f| name(f)).collect()
+    }
+
+    #[test]
+    fn a_file_brings_along_what_belongs_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |n: &str, text: &str| { std::fs::write(dir.path().join(n), text).unwrap(); dir.path().join(n) };
+        let board = write("a.brd", "");
+        assert_eq!(names(&with_companions(&board)), ["a.brd"]);
+        let sheet = write("a.SCH", "");
+        assert_eq!(names(&with_companions(&board)), ["a.brd", "a.SCH"]);
+        assert_eq!(names(&with_companions(&sheet)), ["a.SCH", "a.brd"]);
+        // An Altium project: the sheets inside others come with those, and what is gone is left out.
+        write("B.PcbDoc", "");
+        write("top.SchDoc", "|FILENAME=Power.schdoc|");
+        write("power.SchDoc", "");
+        let project = write("p.PrjPcb", "[Document1]\r\nDocumentPath=power.SchDoc\r\n[Document2]\r\nDocumentPath=.\\top.SchDoc\r\nDocumentPath=gone.SchDoc\r\nDocumentPath=b.PCBDOC\r\nDocumentPath=notes.txt\r\n");
+        assert_eq!(names(&with_companions(&project)), ["B.PcbDoc", "top.SchDoc"]);
+        assert_eq!(names(&with_companions(&write("b.PrjPcb", "[Design]\r\n"))), ["B.PcbDoc"]);
+        assert_eq!(names(&with_companions(&write("none.PrjPcb", ""))), ["none.PrjPcb"]);
+    }
+
+    #[test]
+    fn a_report_tells_what_is_there_and_where_the_layers_go() {
+        let mut look = Look::default();
+        look.add(Path::new("/a/a.brd"), true, &json!({"source_format": "Eagle", "statistics": {"footprints": 1, "tracks": 2, "vias": 0, "zones": 3}, "errors": [], "warnings": ["Odd"],
+            "layer_mapping": {"200bmp": {"kicad_layer": "UNDEFINED"}, "Top": {"kicad_layer": "F.Cu"}, "tDocu": {"kicad_layer": "F.Fab"}}}));
+        look.add(Path::new("/a/a.sch"), false, &json!({"source_format": "EAGLE", "statistics": {"sheets": 2, "symbols": 24, "renamed_board_nets": 0}}));
+        assert_eq!(look.found.iter().map(|f| f.about.as_str()).collect::<Vec<_>>(), ["Eagle board: 1 footprint, 2 tracks, 0 vias, 3 zones", "EAGLE schematic: 2 sheets, 24 symbols"]);
+        assert_eq!(look.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Top", "tDocu", "200bmp"]);
+        assert_eq!((look.notes.clone(), look.map()), (vec!["Odd".to_owned()], None));
+        look.layers[1].to = Some("User.1".into());
+        assert_eq!(look.map(), Some(json!({"tDocu": "User.1"})));
+        assert!(look.fits().is_ok());
+        look.add(Path::new("/a/b.sch"), false, &json!({}));
+        assert!(look.fits().unwrap_err().contains("one of these schematics"));
+    }
+
+    #[test]
+    fn what_the_importer_says_is_told_in_plain_words() {
+        let said = "Importing 'a' using Eagle format...\nFont 'X' not found; substituting 'Y'.\nFont 'X' not found; substituting 'Y'.\n\nSetting schematic symbol 'R1' library\nCreated project 'x'\n";
+        assert_eq!(remarks(said), ["Font 'X' not found; substituting 'Y'."]);
+        assert_eq!(why("error: import: unsupported command or options\n", "a.brd"), "a.brd has something in it that cannot be imported here yet");
+        assert_eq!(why("No PCB importer recognizes the file format of 'a.txt'\nNo schematic importer recognizes the file format of 'a.txt'\n", "a.txt"), "a.txt is of no program that can be imported");
+        assert_eq!(refused(said), None);
+        let no = "Layer map entry 'Dimension' -> 'F.SilkS' is not a permitted target for this layer; using automatic mapping instead\n";
+        assert_eq!(refused(no).unwrap(), "Not possible in this format: 'Dimension' to 'F.SilkS'. Choose another layer, or as proposed");
+        assert_eq!(why("error: Input file is odd\n", "a.txt"), "Input file is odd");
+    }
+
+    #[test]
+    fn a_project_never_goes_over_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("p");
+        assert!(free(&to).is_ok());
+        std::fs::create_dir(&to).unwrap();
+        assert!(free(&to).is_ok());
+        std::fs::write(to.join("a"), "").unwrap();
+        assert!(free(&to).is_err() && free(&to.join("a")).is_err());
+    }
+}

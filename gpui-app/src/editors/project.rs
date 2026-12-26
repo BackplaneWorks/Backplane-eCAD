@@ -471,6 +471,8 @@ fn blank_board() -> Sexpr {
 pub struct Open(pub PathBuf);
 /// The project is wanted as a copy for an older KiCad.
 pub struct ExportOlder;
+/// The files of another program are wanted as a new project.
+pub struct ImportForeign;
 /// There is no file dialog, so a path is typed on this page.
 pub struct Typing;
 
@@ -507,6 +509,7 @@ pub struct ProjectManager {
 
 impl EventEmitter<Open> for ProjectManager {}
 impl EventEmitter<ExportOlder> for ProjectManager {}
+impl EventEmitter<ImportForeign> for ProjectManager {}
 impl EventEmitter<Typing> for ProjectManager {}
 
 impl Focusable for ProjectManager {
@@ -1189,6 +1192,10 @@ impl Render for ProjectManager {
                                 this.focus.focus(window);
                                 this.ask_file(cx);
                             })),
+                    )
+                    .child(
+                        button("import-foreign", Icon::Import, "Import", "Import a Project, Board or Schematic of Another Program", None)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ImportForeign))),
                     )
                     .child(
                         button("new-system", Icon::Hierarchy, "New multi-board", "Create a Schematic that Joins Several Boards", None)
