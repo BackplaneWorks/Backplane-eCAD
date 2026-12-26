@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from downgrade_diff import barcode_polygons, board_order, settled
 
 ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-CLOCK = re.compile(r"\d\d:\d\d:\d\d [AP]M:")
+CLOCK = re.compile(r"\d\d:\d\d:\d\d( [AP]M)?:")
 HEAVY = ("*.step", "*.STEP", "*.stp", "*.wrl", "*.pdf")
 
 

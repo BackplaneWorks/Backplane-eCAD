@@ -301,7 +301,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         let board = read_file("$dir/$pcb")?
         let message = board_choice(mut board, a.variant)?
         if !message.is_empty() && message != BASE_BOARD { out.said = "Could not read the board to check compatibility.\n\n$message"; return out }
-        out.fills = kicad_cli.upgrade.fill_warning(board)
+        out.fills = kicad_cli.upgrade.read_warning(board, "$dir/$pcb")
         let done = downgrade_board(board, project, target, a.omit, a.dry, here)?
         if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
         merge_losses(mut out.losses, done.losses)
@@ -430,8 +430,8 @@ pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     if lossy(plan.losses) && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     let wrong = save_project(dir, to, plan.files, plan.late)
     if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
-    // KiCad reads the board twice more to check what it saved.
-    kicad_cli.upgrade.say_fills(plan.fills.clone(), 2)
+    // KiCad converts the copy in place: it reads that, and once more what it saved.
+    if plan.fills is .Some(said) { kicad_cli.upgrade.say_fills(.Some(said.replace("\nfile: $dir/", "\nfile: $to/")), 2) }
     say("Exported to '$to'\n")
     0
 }

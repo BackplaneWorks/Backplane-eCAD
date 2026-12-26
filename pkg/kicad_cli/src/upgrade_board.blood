@@ -518,34 +518,110 @@ priv fn old_stack(p: kicad_sexpr.Tree, copper: [str]) -> kicad_sexpr.Tree fails 
     .List(move out)
 }
 
-/// KiCad reports the closing parenthesis of the pad, even for an inner land.
-priv fn warn_lands(src: str, file: str) needs { std.sys.Stdio } {
-    let nodes = kicad_sexpr.parse(src) catch { _ => return }
+/// Whether a `(size ...)` in `src` may be zero or negative, so that its pads need a look.
+priv fn may_be_bad(src: str) -> bool {
+    if src.contains("(size 0") || src.contains("(size -") { return true }
+    let i: u64 = 0
+    while i + 8 < src.len() {
+        if !(src.byte(i) == '(' && src.byte(i + 1) == 's' && src.byte(i + 2) == 'i' && src.byte(i + 3) == 'z' && src.byte(i + 4) == 'e' && src.byte(i + 5) == ' ') { i += 1; continue }
+        i += 6
+        while i < src.len() && !(src.byte(i) is ' ' | ')') { i += 1 }
+        if i + 1 < src.len() && src.byte(i) == ' ' && (src.byte(i + 1) is '0' | '-') { return true }
+    }
+    false
+}
+
+/// What KiCad says of pads without a size on reading the board named `file`, with an empty line between.
+/// It gives the place of the closing parenthesis of the pad, even for an inner land.
+pub fn land_warning(src: str, file: str) -> Option<str> {
+    if !may_be_bad(src) { return .None }
+    let nodes = kicad_sexpr.parse(src) catch { _ => return .None }
+    let said = ""
     let line: u64 = 1
     let start: u64 = 0
     let pos: u64 = 0
-    let v = kicad_sexpr.child(src, nodes, 0, "version") ?? return
-    if v+2 >= nodes[v].after || src[nodes[v+2].start..nodes[v+2].end] >= KICAD_9 { return }
     for i in 0..nodes.len() {
         let n = nodes[i]
         if !n.list || i + 1 >= n.after || src[nodes[i+1].start..nodes[i+1].end] != "pad" { continue }
-        let k = kicad_sexpr.child(src, nodes, i, "padstack") ?? continue
-        let stack = kicad_sexpr.tree(src[nodes[k].start..nodes[k].end]) catch { _ => continue }
-        for layer in stack.parts() {
-            if !layer.is("layer") || !bad_land(layer) { continue }
-            while pos < n.end {
-                if src.byte(pos) == '\n' { line += 1; start = pos + 1 }
-                pos += 1
+        let t = kicad_sexpr.build(src, nodes, i)
+        let bad: u64 = 0
+        // Early stacks name the front land again.
+        let fronted = false
+        if t.find("padstack") is .Some(stack) {
+            for layer in stack.parts() {
+                if !layer.is("layer") { continue }
+                if layer.arg(0) == "F.Cu" { fronted = true }
+                if layer.find("size").is_some() && bad_land(layer) { bad += 1 }
             }
-            std.sys.Stdio.eprintln("Warning: Invalid zero-sized pad pinned to 1µm in\nfile: $file\nline: $line\noffset: ${n.end - start}")
+        }
+        if !fronted && t.find("size").is_some() && bad_land(t) { bad += 1 }
+        if bad == 0 { continue }
+        while pos < n.end {
+            if src.byte(pos) == '\n' { line += 1; start = pos + 1 }
+            pos += 1
+        }
+        for _ in 0..bad {
+            if !said.is_empty() { said.push("\n\n") }
+            said.push("Warning: Invalid zero-sized pad pinned to 1µm in\nfile: $file\nline: $line\noffset: ${n.end - start}")
         }
     }
+    if said.is_empty() { .None } else { .Some(move said) }
+}
+
+/// The least land KiCad gives a pad.
+priv fn least_land(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find("size").is_none() || !bad_land(t) { t.clone() } else { t.with("size", kicad_sexpr.atoms("size", ["0.001", "0.001"])) }
+}
+
+/// The drill as KiCad keeps it: none in a flat pad, and without a size the one its reader starts from.
+priv fn drilled(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let kind = t.arg(1)
+    let flat = kind != "thru_hole" && kind != "np_thru_hole"
+    let usual = if kind == "thru_hole" { "0.000001" } else { "0.762" }
+    let .Some(old) = t.find("drill") else { return if flat { t.clone() } else { after(t, ["at", "size", "rect_delta"], [node("drill", usual)]) } }
+    let oval = false
+    let sizes: Vec<str> = []
+    let offset: Option<kicad_sexpr.Tree> = .None
+    for x in old.parts()[1..old.parts().len()] {
+        if x is .List(_) { if x.is("offset") { offset = .Some(x.clone()) }; continue }
+        if x.raw() == "oval" { oval = true } else { sizes.push(x.raw()) }
+    }
+    if offset is .Some(o) { if number(o.arg(0)) == 0.0 && number(o.arg(1)) == 0.0 && t.find("padstack").is_none() { offset = .None } }
+    let across = if flat { "0" } else if sizes.is_empty() { usual } else { sizes[0].clone() }
+    let down = if flat || sizes.len() < 2 { across.clone() } else { sizes[1].clone() }
+    let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("drill")]
+    if oval { row.push(kicad_sexpr.atom("oval")) }
+    if number(across) > 0.0 { row.push(kicad_sexpr.atom(across.clone())) }
+    if number(down) > 0.0 && number(down) != number(across) { row.push(kicad_sexpr.atom(down.clone())) }
+    let bare = number(across) <= 0.0 && number(down) <= 0.0
+    if offset is .Some(o) { row.push(o) } else if bare { return t.without(["drill"]) }
+    t.with("drill", .List(move row))
+}
+
+/// A pad with a land, drill and number that KiCad keeps. Only pads with copper and a plated or no hole have a number.
+priv fn sound_pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out = drilled(least_land(t))
+    if out.find("padstack") is .Some(stack) {
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for x in stack.parts() { rows.push(if x.is("layer") { least_land(x) } else { x.clone() }) }
+        out = out.with("padstack", .List(move rows))
+    }
+    let copper = t.arg(1) != "np_thru_hole"
+    if copper && t.find("layers") is .Some(ls) {
+        copper = false
+        for x in ls.parts()[1..ls.parts().len()] { if x.text().ends_with(".Cu") { copper = true } }
+    }
+    if copper || out.arg(0).is_empty() { return out }
+    let rows = opened(move out)
+    rows[1] = kicad_sexpr.quoted("")
+    .List(move rows)
 }
 
 priv fn pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    let out = if t.arg(1) == "thru_hole" && t.find("remove_unused_layers") is .None {
-        after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
-    } else { t.clone() }
+    let out = sound_pad(t)
+    if out.arg(1) == "thru_hole" && out.find("remove_unused_layers") is .None {
+        out = after(out, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
+    }
     // Unknown pad layers map to "Rescue" (ordered last); SMD/connect pads with no copper layer cannot hold a number.
     if out.find("layers") is .Some(ls) {
         let has_rescue = false
@@ -973,6 +1049,9 @@ priv fn table_size(t: kicad_sexpr.Tree) -> str {
     out
 }
 
+/// Where KiCad puts a pad by its shape.
+priv fn land_rank(t: kicad_sexpr.Tree) -> u64 { match t.arg(2) { "circle" => 0, "rect" => 1, "oval" => 2, "trapezoid" => 3, "roundrect" => if t.find("chamfer").is_some() { 5 } else { 4 }, _ => 6 } }
+
 priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     let head = t.head()
     if head == "footprint" { return "${layer_place(t)}${t.value("uuid", 0)}" }
@@ -993,7 +1072,7 @@ priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
     if head == "image" { return "0~" }
     if head == "table" { return "3${table_size(t)}" }
     if head == "barcode" || head == "target" || head == "point" { return "4" }
-    if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}${point(t, "size")}" }
+    if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}${point(t, "size")}${land_rank(t)}${layers_place(t)} ${t.value("uuid", 0)}" }
     drawing_place(t, head.starts_with("fp_"))
 }
 
@@ -1325,7 +1404,6 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
     } else { .None }
     let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
     let text = tree.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
-    if src.contains("(padstack") { warn_lands(src, path) }
     if !src.contains("(render_cache") || is_current(src, true) { return text }
     // Refresh board text as one batch. Keep the original outlines when a
     // font cannot be resolved or a string has no replacement polygons.

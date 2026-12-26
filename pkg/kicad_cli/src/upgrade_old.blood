@@ -345,6 +345,13 @@ pub fn fill_warning(src: str) -> Option<str> {
     if said.is_empty() { .None } else { .Some(move said) }
 }
 
+/// All that KiCad says on reading the board named `file`.
+pub fn read_warning(src: str, file: str) -> Option<str> {
+    let (lands, fills) = (land_warning(src, file), fill_warning(src))
+    if lands is .Some(a) { if fills is .Some(b) { return .Some("$a\n\n$b") }; return .Some(a) }
+    fills
+}
+
 /// Says so, with the time of day as KiCad does.
 pub fn say_fills(warning: Option<str>, times: u64) needs { std.sys.Clock, std.sys.Stdio } {
     let said = warning ?? return

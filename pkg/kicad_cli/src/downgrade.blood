@@ -170,7 +170,7 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     let done = downgrade_board(src, project, target, a.omit, a.dry, at)?
     losses = done.losses.clone()
     beside.lower(false, target, a, mut losses, at)?
-    let warning = kicad_cli.upgrade.fill_warning(src)
+    let warning = kicad_cli.upgrade.read_warning(src, input)
     kicad_cli.upgrade.say_fills(warning.clone(), 1)
     let blocked = false
     for l in losses {
