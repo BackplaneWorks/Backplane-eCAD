@@ -170,6 +170,8 @@ pub(super) struct Form {
     selected: BTreeSet<u64>,
     classes: HashMap<String, NetSizes>,
     dru_rules: Vec<DruRule>,
+    /// Board design_settings/rules minima: [track_width, via_diameter, through_hole, microvia_diameter, microvia_drill].
+    board_mins: [Option<f64>; 5],
     copper_layers: Vec<String>,
     /// The sizes from Board Setup.
     widths: Vec<f64>,
@@ -222,6 +224,7 @@ impl Form {
             selected: BTreeSet::new(),
             classes: HashMap::new(),
             dru_rules: vec![],
+            board_mins: [None; 5],
             copper_layers: vec![],
             widths: vec![],
             vias: vec![],
@@ -385,6 +388,7 @@ impl Form {
                     l,
                     class_name,
                     info.and_then(|c| c.width),
+                    self.board_mins[0],
                 )
             }
             text => self.widths.iter().copied().find(|w| mm(*w) == text),
@@ -396,12 +400,12 @@ impl Form {
             CLASS => {
                 let info = class();
                 let class_name = info.map_or("Default", |c| c.class.as_str());
-                let base = if l.class == Class::Micro {
-                    info.and_then(|c| c.micro)
+                let (base, mins) = if l.class == Class::Micro {
+                    (info.and_then(|c| c.micro), (self.board_mins[3], self.board_mins[4]))
                 } else {
-                    info.and_then(|c| c.via)
+                    (info.and_then(|c| c.via), (self.board_mins[1], self.board_mins[2]))
                 };
-                resolve_via_size(&self.dru_rules, l, class_name, base, &self.copper_layers)
+                resolve_via_size(&self.dru_rules, l, class_name, base, mins, &self.copper_layers)
             }
             // A microvia only ever has the size of its class when a fixed via preset is chosen.
             _ if l.class == Class::Micro => class()?.micro,
@@ -721,6 +725,28 @@ impl KicadBloodPane {
         } else {
             vec![]
         };
+        let board_mins = if kind == Kind::Tracks {
+            std::fs::read(&path.with_extension("kicad_pro"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .map(|pro| {
+                    let rule = |k: &str| {
+                        pro.pointer(&format!("/board/design_settings/rules/{k}"))
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|&v| v > 0.0)
+                    };
+                    [
+                        rule("min_track_width"),
+                        rule("min_via_diameter"),
+                        rule("min_through_hole_diameter"),
+                        rule("min_microvia_diameter"),
+                        rule("min_microvia_drill"),
+                    ]
+                })
+                .unwrap_or([None; 5])
+        } else {
+            [None; 5]
+        };
         // Front to back, as the layers panel has them.
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
@@ -734,6 +760,7 @@ impl KicadBloodPane {
             selected: sheet.tools.selection.clone(),
             classes,
             dru_rules,
+            board_mins,
             copper_layers,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
