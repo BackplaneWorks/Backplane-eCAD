@@ -767,7 +767,7 @@ pub fn read_pcad(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Br
         fail broken(what)
     } }
     let b = o.b.clone()
-    b.enabled = if b.copper > 0 { b.enabled.either(layers_of(copper_of(b.copper))) } else { b.enabled.less(ALL_COPPER) }
+    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
     b.name_layers()
     b
 }
@@ -777,7 +777,6 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     if o.t.find(0, "asciiHeader") is .Some(h) { if o.t.find(h, "fileUnits") is .Some(u) { o.unit = trimmed(lower(o.t.all[u].text)) } }
     let usual: [i64; 11] = [F_CU, B_CU, EDGE, F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, F_FAB, B_FAB]
     for i in 0..11u64 { o.layers.insert(i.to_i64() + 1, PcadLayer { id: usual[i], kind: if i < 2 { 0 } else { 1 } }) }
-    o.b.copper = 0
     let design = o.t.find(0, "pcbDesign") ?? return
     o.read_stack(design)?
     let kids = o.t.all[design].kids.clone()
@@ -819,8 +818,8 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     for q in o.things { if q.at.y < y { y = q.at.y }; if q.at.x < x && q.at.x > 0 { x = q.at.x } }
     for i in 0..o.things.len() { o.things[i].shift(pt(10000 - x, 10000 - y)) }
     o.b.copper = o.stack.len().to_i64()
-    // KiCad's SetCopperLayerCount(0) leaves zero copper layers; 1 becomes 2.
-    if o.b.copper == 1 { o.b.copper = 2 }
+    // KiCad always has a front and a back (17.4 cannot reopen its own 0-copper output).
+    if o.b.copper < 2 { o.b.copper = 2 }
     let all = std.mem.take(mut o.things)
     for q in all { o.make(q)? }
 }
@@ -843,15 +842,15 @@ test "a small P-CAD board" {
     read_pcad(lost, "a.PCB", mut told) catch { e => { what = e.what.clone(); Board.new() } }
     assert what == "Unable to find padStyleDef Q"
 
-    // Zero-copper board (bare) and missing pcbDesign both leave copper == 0 with F.Cu/B.Cu disabled.
+    // Layerless board (bare) and missing pcbDesign keep F.Cu/B.Cu (copper == 2) so KiCad 17.4 can reopen the output.
     let bare = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(pcbDesign \"a\")\n"), "bare.PCB", mut told) catch { _ => Board.new() }
-    assert bare.copper == 0 && !bare.enabled.has(F_CU) && !bare.enabled.has(B_CU)
+    assert bare.copper == 2 && bare.enabled.has(F_CU) && bare.enabled.has(B_CU)
     let no_design = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(library \"l\")\n"), "nod.PCB", mut told) catch { _ => Board.new() }
-    assert no_design.copper == 0 && !no_design.enabled.has(F_CU) && !no_design.enabled.has(B_CU)
+    assert no_design.copper == 2 && no_design.enabled.has(F_CU) && no_design.enabled.has(B_CU)
     // FileMatchesFormat checks (pcbDesign before (schematicDesign within the same 64 KiB chunk.
     assert is_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(schematicDesign \"a\")\n(pcbDesign \"b\")\n"))
     assert !is_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(schematicDesign \"a\")\n"))
     // Missing/invalid layerType defaults to Signal (0); invalid layerNum defaults to 0 in map_layer and -1 in read_stack.
     let bad_layer = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(pcbDesign \"a\" (layerDef \"Top\" (layerNum 1)) (layerDef \"Bottom\" (layerNum 22.5mm) (layerType Signal)))\n"), "bl.PCB", mut told) catch { _ => Board.new() }
-    assert bad_layer.copper == 0
+    assert bad_layer.copper == 2
 }
