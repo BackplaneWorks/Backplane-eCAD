@@ -310,6 +310,15 @@ fn lt_find_asy(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+fn lt_window_field(field: str, value: str, pos: kicad_plot.P, rot: str,
+                   window: Option<LtRow>, hidden: bool) -> str fails { Broken } {
+    let .Some(w) = window else { return lt_field(field,value,pos,"1.27","",hidden,0) }
+    let where = lt_add(pos,lt_turn(w.pos(2)?,rot))
+    let align = w.get(4)
+    return lt_field(field,value,where,lt_font(w.get(5)),lt_justify(align),
+                    hidden || called(align,"NONE"),if align.starts_with("V") { 90 } else { 0 })
+}
+
 fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, src_name: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
@@ -388,11 +397,7 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let mirror = if rot == "M180" || rot == "M90" || rot == "M270" { "(mirror x)" } else if rot.starts_with("M") { "(mirror y)" } else { "" }
     let s = "(symbol (lib_id ${quoted(id)}) (at ${mm2(pos)} $angle) $mirror (unit 1) (body_style 0)"
     for (slot,field,v) in [("0","Reference",reference),("3","Value",value.clone())] {
-        if windows.lookup(slot) is .Some(w) {
-            let where = lt_add(pos,lt_turn(w.pos(2)?,rot))
-            let align = w.get(4)
-            s.push(lt_field(field,v,where,lt_font(w.get(5)),lt_justify(align),called(align,"NONE"),if align.starts_with("V") { 90 } else { 0 }))
-        } else { s.push(lt_field(field,v,pos,"1.27","",false,0)) }
+        s.push(lt_window_field(field,v,pos,rot,windows.lookup(slot),false)?)
     }
     s.push(lt_properties(pos))
     let sym_upper = upper(key)
@@ -400,40 +405,40 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let spice_line = attrs.lookup("spiceline") ?? ""
     if prefix == "R" || prefix == "C" || prefix == "L" {
         s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
-        s.push(lt_field("Sim.Params","$prefix=$${VALUE}",pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params","$prefix=$${VALUE}",pos,rot,windows.lookup("39"),true)?)
     } else if prefix == "E" || prefix == "F" || prefix == "G" || prefix == "H" {
         s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
-        s.push(lt_field("Sim.Params","gain=$${VALUE}",pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params","gain=$${VALUE}",pos,rot,windows.lookup("39"),true)?)
     } else if prefix == "B" {
         if sym_upper.starts_with("BV") {
             s.push(lt_field("Sim.Device","V",pos,"1.27","",true,0))
             s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
-            s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
         } else if sym_upper.starts_with("BI") {
             s.push(lt_field("Sim.Device","I",pos,"1.27","",true,0))
             s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
-            s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
         }
     } else if prefix == "T" {
         s.push(lt_field("Sim.Device","TLINE",pos,"1.27","",true,0))
-        s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params",value.clone(),pos,rot,windows.lookup("39"),true)?)
     } else if prefix == "V" || sym_upper == "I" {
         if upper(value).starts_with("PWL ") && upper(value).contains("FILE=") { fail broken("") }
         s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
         let p = if value2.is_empty() { "type=\"$prefix\" model=\"$${VALUE}\" " } else { "type=\"$prefix\" model=\"$${VALUE} $${VALUE2}\" " }
-        s.push(lt_field("Sim.Params",p,pos,"1.27","",true,0))
+        s.push(lt_window_field("Sim.Params",p,pos,rot,windows.lookup("39"),true)?)
     } else {
         if !lib_file.is_empty() {
             s.push(lt_field("Sim.Library",lib_file,pos,"1.27","",true,0))
-            s.push(lt_field("Sim.Name",sym_upper,pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Name",sym_upper,pos,rot,windows.lookup("38"),true)?)
         }
         if prefix == "X" {
             s.push(lt_field("Sim.Device","SUBCKT",pos,"1.27","",true,0))
-            if !spice_line.is_empty() { s.push(lt_field("Sim.Params",spice_line,pos,"1.27","",true,0)) }
+            if !spice_line.is_empty() { s.push(lt_window_field("Sim.Params",spice_line,pos,rot,windows.lookup("39"),true)?) }
         } else {
             s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
             let p = if !spice_line.is_empty() { spice_line } else { "model=\"$value\"" }
-            s.push(lt_field("Sim.Params",p,pos,"1.27","",true,0))
+            s.push(lt_window_field("Sim.Params",p,pos,rot,windows.lookup("39"),true)?)
         }
     }
     if !value2.is_empty() {
@@ -456,7 +461,8 @@ fn lt_preamble() -> str {
 pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let d = SchDesign.new()
     d.shared = true
-    let ctx = LtContext { active:Set.new(), seen:Set.new(), missing:Set.new(), files:Map.new() }
+    let ctx = LtContext { active:Set.new(), seen:Set.new(), missing:Set.new(), files:Map.new(), reserved:Set.new() }
+    ctx.reserved.insert(pcad_small(if output.is_empty() { stem } else { output }))
     ctx.active.insert(pcad_small(stem))
     if !output.is_empty() { ctx.active.insert(pcad_small(output)) }
     if !(std.sys.Fs.exists("$folder/lib") ?? false) {
@@ -467,7 +473,7 @@ pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> Sch
     move d
 }
 
-struct LtContext { active: Set<str>, seen: Set<str>, missing: Set<str>, files: Map<str,str> }
+struct LtContext { active: Set<str>, seen: Set<str>, missing: Set<str>, files: Map<str,str>, reserved: Set<str> }
 
 fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
     let slot = d.sheets.len()
@@ -606,12 +612,19 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     if ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
     let leaf_parts = name.split("/")
     let leaf_name = leaf_parts[leaf_parts.len()-1].clone()
-    let short_key = pcad_small(leaf_name)
-    let file = if ctx.files.lookup(short_key) is .Some(prev) && prev != key {
-        "${name.replace("/", "_")}.kicad_sch"
-    } else {
-        ctx.files.insert(short_key, key.clone())
-        "$leaf_name.kicad_sch"
+    // Allocate once per source, including when the flattened name is taken.
+    let file = if ctx.files.lookup(key) is .Some(prev) { prev } else {
+        let base = name.replace("/", "_")
+        let candidate = leaf_name.clone()
+        if ctx.reserved.contains(pcad_small(candidate)) { candidate = base.clone() }
+        let n:u64 = 2
+        while !ctx.reserved.insert(pcad_small(candidate)) {
+            candidate = "${base}_$n"
+            n += 1
+        }
+        let chosen = "$candidate.kicad_sch"
+        ctx.files.insert(key.clone(),chosen.clone())
+        chosen
     }
     let inst = "_"
     for i in index+1..rows.len() {

@@ -153,3 +153,50 @@ test "LTspice imports X/B/T/Value2 sim attrs, missing asy dummy symbol, and subf
         assert has_subckt && has_bv && has_tline && has_val2
     }
 }
+
+test "LTspice reserves root and flattened block names across repeated placements" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lib/sym/sub")?
+        std.sys.Fs.make_dir_all("/lib/sub/sub")?
+        let block = "Version 4\nSymbolType BLOCK\nRECTANGLE Normal 64 64 0 0\n"
+        let child = "Version 4\nWIRE 0 0 64 0\n"
+        std.sys.Fs.write("/lib/sym/sub/blk.asy",std.bytes.of_str(block))?
+        std.sys.Fs.write("/lib/sub/sub/blk.asc",std.bytes.of_str(child))?
+        std.sys.Fs.write("/sub_blk.asy",std.bytes.of_str(block))?
+        std.sys.Fs.write("/sub_blk.asc",std.bytes.of_str(child))?
+        let root = "Version 4\nSYMBOL sub_blk 0 0 R0\nSYMATTR InstName X1\nSYMBOL sub\\blk 128 0 R0\nSYMATTR InstName X2\nSYMBOL sub\\blk 256 0 R0\nSYMATTR InstName X3\n"
+        let d = read_ltspice(std.bytes.of_str(root),"","root","BLK")?
+        assert d.sheets.len()==3
+        assert d.sheets[1].file=="sub_blk.kicad_sch"
+        assert d.sheets[2].file=="sub_blk_2.kicad_sch"
+        let used:u64=0
+        for t in d.sheets[0].items {
+            if t.is("sheet") && lt_prop(t,"Sheetfile")==d.sheets[2].file { used+=1 }
+        }
+        assert used==2
+    }
+}
+
+test "LTspice simulation windows retain hidden field formatting and instance overrides" {
+    provide { std.sys.MemFs() } {
+        let part = "Version 4\nSymbolType CELL\nRECTANGLE Normal 32 32 0 0\nWINDOW 38 16 16 Left 4\nWINDOW 39 0 0 Left 1\nSYMATTR Prefix X\nSYMATTR ModelFile amp.sub\nSYMATTR SpiceLine gain=2\n"
+        std.sys.Fs.write("/amp.asy",std.bytes.of_str(part))?
+        let root = "Version 4\nSYMBOL amp 0 0 R0\nWINDOW 39 16 16 VRight 5\nSYMATTR InstName X1\n"
+        let d=read_ltspice(std.bytes.of_str(root),"","root")?
+        let t=d.sheets[0].items[2]
+        let found:u64=0
+        for x in t.parts() {
+            if !x.is("property") { continue }
+            if x.arg(0)=="Sim.Name" || x.arg(0)=="Sim.Params" {
+                let a=x.find("at") ?? fail broken("")
+                let b=t.find("at") ?? fail broken("")
+                assert a.arg(0)!=b.arg(0) && a.arg(1)!=b.arg(1)
+                assert x.pretty().contains("(hide yes)")
+                if x.arg(0)=="Sim.Name" { assert x.pretty().contains("(size 1.524 1.524)") && x.pretty().contains("(justify left)") }
+                else { assert a.arg(2)=="90" && x.pretty().contains("(size 1.8288 1.8288)") && x.pretty().contains("(justify right)") }
+                found+=1
+            }
+        }
+        assert found==2
+    }
+}
