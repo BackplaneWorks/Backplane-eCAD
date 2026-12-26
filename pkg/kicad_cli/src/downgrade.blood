@@ -25,6 +25,8 @@ pub struct Ask {
     pub variant: str = ""
     /// Leaves the files of Backplane's beside the drawings aside.
     pub alone: bool = false
+    /// Takes a damaged project file for an empty one.
+    pub torn: bool = false
     /// Where the libraries of the installation are, for the alternate symbols of a variant.
     pub home: Option<eeschema.erc.LibraryHome> = .None
     pub libraries: str = ""

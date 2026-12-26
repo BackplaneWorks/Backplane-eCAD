@@ -8,9 +8,9 @@ namespace kicad_cli.downgrade;
 struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> }
 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
-struct Spot { ids: str, page: str, leaf: u64 }
+struct Spot { ids: str, page: str, leaf: u64, file: str = "" }
 
-struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false }
+struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, wrong: str = "", closed: Vec<str> = [], newer: bool = false, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str, table: bool = false }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -314,10 +314,14 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
     done.pretty()
 }
 
-/// Reads the sheet file `path` and all below it.
-priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases: Map<str, Vec<str>>, v9: bool) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+/// Reads the sheet file `path` and all below it. `above` are the files that lead to it, `file` how the last of them names it.
+priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases: Map<str, Vec<str>>, v9: bool, above: Vec<str> = [], file: str = "") needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let ids = up.clone()
-    if ids.len() > 37 * 40 { fail refuse("a sheet inside itself") }
+    for a in above {
+        if a != path { continue }
+        for said in ["Could not load sheet '$path' because it already appears as a direct ancestor in the schematic hierarchy.", "Unable to open  for reading."] { if !h.lost.contains(said) { h.lost.push(said.clone()) } }
+        return
+    }
     let at = h.leaves.len()
     for i in 0..h.leaves.len() { if h.leaves[i].path == path { at = i } }
     if at == h.leaves.len() {
@@ -326,7 +330,13 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
             if !h.lost.contains(said) { h.lost.push(said) }
             return
         }
-        let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
+        let opened = open_drawing(path, path)?
+        if opened.closed { h.closed.push(path.clone()); return }
+        if !opened.wrong.is_empty() {
+            if above.is_empty() { h.wrong = opened.wrong.clone() } else if !h.lost.contains(opened.wrong) { h.lost.push(opened.wrong.clone()) }
+            return
+        }
+        let src = opened.text.clone()
         if newer_text(src, v9) { h.newer = true }
         let whole = h.given.lookup(path) ?? own_sheet(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") })
         for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
@@ -338,7 +348,7 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
     }
     // A root sheet has the id of its file unless the project gives it another.
     if ids.is_empty() { ids = "/${h.leaves[at].tree.value("uuid", 0)}" }
-    h.spots.push(Spot { ids: ids.clone(), page: page.clone(), leaf: at })
+    h.spots.push(Spot { ids: ids.clone(), page: page.clone(), leaf: at, file: file.clone() })
     let below: Vec<(str, str, str)> = []
     for x in h.leaves[at].tree.items() {
         if !is(x, "sheet") { continue }
@@ -349,12 +359,24 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         }
         let number = ""
         if x.find("instances") is .Some(all) { for p in all.parts() { if is(p, "project") { for q in p.parts() { if is(q, "path") && q.arg(0) == ids { number = q.value("page", 0) } } } } }
-        if file.is_empty() || file.contains("$${") { fail refuse("a sheet without a file") }
+        if file.contains("$${") { fail refuse("a sheet file with a variable") }
         below.push((file, "$ids/${x.value("uuid", 0)}", number))
     }
     let folder = kicad_cli.paths.parent(path)
-    for b in below { h.load(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, b.0)), b.1, b.2, aliases, v9)? }
+    let chain = above.clone()
+    chain.push(path.clone())
+    for b in below {
+        if b.0.is_empty() {
+            let said = "Expecting ''('' in '$folder/', line 1, offset 1."
+            if !h.lost.contains(said) { h.lost.push(said) }
+            continue
+        }
+        h.load(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, b.0)), b.1, b.2, aliases, v9, chain, b.0)?
+    }
 }
+
+/// The answer when a root sheet did not open, or any sheet is closed.
+priv fn Hierarchy.unread(h: Hierarchy) -> Sheets { Sheets { code: BAD_INPUT, said: ["Error loading schematic: ${h.wrong}"], closed: h.closed.clone() } }
 
 /// A root sheet says its page number itself.
 priv fn Hierarchy.own_page(mut h: Hierarchy, spot: u64) {
@@ -428,13 +450,13 @@ priv fn words_of(v: std.json.Value) -> str { if v is .Str { value } { value.clon
 /// The parts of the project file a schematic uses.
 struct Project { json: std.json.Value, defined: bool, aliases: Map<str, Vec<str>>, tops: Vec<(str, str, str)>, variants: Map<str, bool> }
 
-priv fn read_project(path: str, stem: str) -> Project needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+/// With `torn`, one that is damaged counts as empty.
+priv fn read_project(path: str, stem: str, torn: bool) -> Project needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let none: std.json.Value = std.json.Value.parse("{}") catch { _ => .Null }
     let p = Project { json: none, defined: false, aliases: Map.new(), tops: [], variants: Map.new() }
     if !(std.sys.Fs.exists(path) ?? false) { return p }
-    let text = std.sys.Fs.read_text(path) catch { _ => fail refuse("a project file that cannot be read") }
-    p.json = std.json.Value.parse(text) catch { _ => fail refuse("a project file that cannot be read") }
-    if p.json is .Object { .. } {} else { fail refuse("a project file that cannot be read") }
+    let json = std.json.Value.parse(read_loose(path) ?? "") catch { _ => .Null }
+    if json is .Object { .. } { p.json = json } else if torn { return p } else { fail refuse("a project file that cannot be read") }
     let nil = "00000000-0000-0000-0000-000000000000"
     if member(p.json, "schematic") is .Some(s) {
         p.defined = eeschema.schematic.has_bus_table(p.json)
@@ -533,8 +555,9 @@ priv fn alias_order(path: str, original: Vec<str>, aliases: Map<str, Vec<str>>) 
 }
 
 /// The files of a schematic for an older version, by their names in its folder, or a code and why there are none.
-/// `counted` once `losses` are complete. `aliases` are those KiCad reads, `project` what it would write.
-priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<str> = [], sheets: Vec<(str, str)> = [], realiased: bool = false, joined: bool = false }
+/// `counted` once `losses` are complete. `roots` and `sheets` are files, each with the name it is given; a sheet has the
+/// one it stands in between. `closed` are files that may not be read. `aliases` are those KiCad reads, `project` what it would write.
+priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<(str, str)> = [], sheets: Vec<(str, str, str)> = [], closed: Vec<str> = [], realiased: bool = false, joined: bool = false }
 
 /// The schematic `input` and all sheets below it.
 priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) -> Sheets needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
@@ -545,7 +568,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let folder = "${kicad_cli.paths.parent(path)}/"
     let leaf = kicad_cli.paths.leaf(path)
     let stem = leaf[0..leaf.len() - 10].clone()
-    let project = read_project("$folder$stem.kicad_pro", stem)?
+    let project = read_project("$folder$stem.kicad_pro", stem, a.torn)?
     // The file asked for comes first, then the other root sheets in the order of the project.
     let own = ""
     let listed = project.tops.is_empty()
@@ -557,7 +580,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
             out.code = BAD_INPUT
             return out
         }
-        out.roots.push(file.clone())
+        out.roots.push((file.clone(), t.2.clone()))
+        // KiCad opens it in the folder of the project, whatever folder the name has.
+        file = "$folder${kicad_cli.paths.leaf(kicad_cli.paths.portable(t.2))}"
         let id = if t.0.starts_with("00000000-0000-0000-0000-") { "" } else { "/${t.0}" }
         if file == path { own = id; listed = true } else { others.push((file, id)) }
     }
@@ -579,7 +604,9 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if !(std.sys.Fs.exists(file) ?? false) { continue }
         let beside = if a.alone { Companion {} } else { read_beside(file) }
         if !beside.said.is_empty() { out.said.push("Error loading schematic: ${beside.said}"); out.code = BAD_INPUT; return out }
-        let src = std.sys.Fs.read_text(file) catch { _ => fail refuse("a sheet file that cannot be read") }
+        // One that is damaged is told of when it is opened.
+        let src = std.sys.Fs.read_text(file) catch { _ => continue }
+        if kicad_cli.kicad_text.closed_at(src) is .None { continue }
         if !(beside.items is .Null) { joins.push((file.clone(), beside.items.clone())) }
         if !project.defined { sheet_aliases(src, mut aliases, mut names)? }
         let below: Vec<str> = []
@@ -614,13 +641,16 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
     h.table = project.defined
     h.load(path, "", "1", aliases, v9)?
+    if h.spots.is_empty() || !h.closed.is_empty() { return h.unread() }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
     h.own_page(0)
     // Once a sheet is missing the other root sheets are not read any more.
     for o in others {
         if !h.lost.is_empty() { break }
         let at = h.spots.len()
+        if !(std.sys.Fs.exists(o.0) ?? false) { h.wrong = "Unable to open ${o.0} for reading."; return h.unread() }
         h.load(o.0, o.1, "", aliases, v9)?
+        if h.spots.len() == at || !h.closed.is_empty() { return h.unread() }
         h.own_page(at)
         roots.push(h.spots[at].ids.clone())
     }
@@ -690,7 +720,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     for s in h.spots {
         let up = ""
         for t in h.spots { if s.ids.len() == t.ids.len() + 37 && s.ids.starts_with(t.ids) { up = h.leaves[t.leaf].path.clone() } }
-        out.sheets.push((h.leaves[s.leaf].path.clone(), up))
+        out.sheets.push((h.leaves[s.leaf].path.clone(), up, s.file.clone()))
     }
     if a.dry || fated(losses, "block") || (lossy(losses) && !a.force) { return out }
     for l in h.leaves { if l.rel.is_empty() { out.said.push("Cannot export: sheet '${l.path}' lies outside the project folder."); out.code = REFUSED; return out } }
@@ -739,6 +769,7 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { from_root(output) })
     if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
     let done = lower_sheets(a, input, target, mut losses)?
+    if !done.closed.is_empty() { fail refuse("a sheet file that cannot be read") }
     if done.counted { beside.lower(true, target, a, mut losses, a.at)? }
     if done.counted { say_losses(losses) }
     for s in done.said { std.sys.Stdio.eprintln(s) }
