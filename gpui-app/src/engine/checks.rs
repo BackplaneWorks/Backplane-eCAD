@@ -313,16 +313,6 @@ fn normalize_sheet_ref(raw: &str) -> String {
     raw.trim().replace('\\', "/")
 }
 
-fn sheet_file_prop(sheet: &crate::editors::sexpr::Sexpr) -> Option<String> {
-    let field = sheet.all("property").find(|f| {
-        matches!(
-            f.arg(0).trim().to_ascii_lowercase().as_str(),
-            "sheetfile" | "sheet file"
-        )
-    })?;
-    Some(normalize_sheet_ref(&field.arg(1)))
-}
-
 fn sheets(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
@@ -333,7 +323,7 @@ fn sheets(
 ) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
-        let name = sheet_file_prop(sheet).ok_or("Missing sheet filename")?;
+        let name = sheet.sheet_file().ok_or("Missing sheet filename")?;
         snapshot_sheet(live, open_sheets, state, src, scratch, &name)?;
     }
     Ok(())
@@ -476,7 +466,7 @@ fn collect_sheet_paths(
 ) -> Result<(), String> {
     let Ok(tree) = parse(text) else { return Ok(()) };
     for sheet in tree.all("sheet") {
-        let Some(name_str) = sheet_file_prop(sheet) else {
+        let Some(name_str) = sheet.sheet_file() else {
             continue;
         };
         let name = Path::new(&name_str);
@@ -2025,6 +2015,13 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
     let mut win_walk = WalkState::default();
     collect_hierarchy_paths(&root_path, win_root_text, &HashMap::new(), &mut win_walk).unwrap();
     assert!(win_walk.seen.contains(&normalize_sheet_path(&sub_child)));
+
+    // Padded property key `" Sheetfile "` is not a sheet file property (matching Sexpr::sheet_file).
+    let padded_root = r#"(kicad_sch (sheet (property " Sheetfile " "note.kicad_sch") (property "Sheetfile" "sub\\win_child.kicad_sch")))"#;
+    let mut padded_walk = WalkState::default();
+    collect_hierarchy_paths(&root_path, padded_root, &HashMap::new(), &mut padded_walk).unwrap();
+    assert!(padded_walk.seen.contains(&normalize_sheet_path(&sub_child)));
+    assert!(!padded_walk.seen.contains(&normalize_sheet_path(&base.join("note.kicad_sch"))));
 }
 
 #[test]
