@@ -457,6 +457,242 @@ fn AlgSeen.first(mut s: AlgSeen, d: Drawn) -> bool {
 
 fn AlgSeen.first_words(mut s: AlgSeen, w: Words) -> bool { s.words.insert("${w.layer} ${w.at.x} ${w.at.y} ${turned(w.angle)} ${w.wide} ${w.high} ${w.pen} ${w.mirror} ${w.across} ${w.text}") }
 
+/// The header list for physical constraint sets (`m_LL_0x1D_0x1E_0x1F`).
+const L_CONSTRAINTS: u64 = 12
+
+fn alg_cs_name_from_field(g: Alg, field_key: u64) -> str {
+    let .Some(k) = g.block(field_key) else { return "" }
+    if k.kind != 0x03 { return "" }
+    let what = g.w(k, 3 + g.a)
+    if (what & 0xff) != 0x68 { return "" }
+    let s = g.text_at(k.at + 4 * (4 + 2 * g.a), what >> 16)
+    let sep: Option<u64> = .None
+    if s.len() >= 2 {
+        for i in 0..(s.len() - 1) {
+            if s.byte(i) == ':' && s.byte(i + 1) == '\\' { sep = .Some(i); break }
+        }
+    }
+    let .Some(idx) = sep else { return "" }
+    let end = s.len()
+    if end > idx + 2 && s.byte(end - 1) == '\\' { end -= 1 }
+    s[idx + 2..end].clone()
+}
+
+fn alg_decode_escaped(name: str) -> str {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == ':' { parts.push(name[start..i].clone()); start = i + 1 }
+    }
+    parts.push(name[start..name.len()].clone())
+    let out = ""
+    for pi in 0..parts.len() {
+        if pi > 0 { out.push(":") }
+        let c = parts[pi]
+        let unwrap = c.len() > 2 && c.byte(0) == '\\' && c.byte(c.len() - 1) == '\\'
+        if unwrap {
+            for j in 1..(c.len() - 1) {
+                if c.byte(j) == '\\' { unwrap = false; break }
+            }
+        }
+        out.push(if unwrap { c[1..c.len() - 1] } else { c })
+    }
+    out
+}
+
+fn AlgBoard.match_group_table(o: AlgBoard, net: AlgBlock) -> Option<AlgBlock> {
+    let mg_ptr = o.g.w(net, 9 + o.g.a)
+    if mg_ptr == 0 { return .None }
+    let blk = o.g.block(mg_ptr) ?? return .None
+    let tbl_key: u64 = 0
+    if blk.kind == 0x26 {
+        tbl_key = o.g.w(blk, 3 + o.g.a)
+        if tbl_key != 0 {
+            if o.g.block(tbl_key) is .Some(nxt) && nxt.kind == 0x26 { tbl_key = o.g.w(nxt, 3 + o.g.a) }
+        }
+    } else if blk.kind == 0x2c {
+        tbl_key = mg_ptr
+    } else {
+        return .None
+    }
+    if tbl_key == 0 { return .None }
+    let tbl = o.g.block(tbl_key) ?? return .None
+    if tbl.kind != 0x2c { return .None }
+    .Some(tbl)
+}
+
+fn alg_push_pat(mut patterns: Vec<(str, str)>, mut seen: Set<str>, pat: str, nc: str) {
+    let k = "$pat\x00$nc"
+    if seen.insert(k) { patterns.push((pat.clone(), nc.clone())) }
+}
+
+/// Ports KiCad's `applyConstraintSets`, `applyNetConstraints`, and `applyMatchGroups`
+/// into `o.b.pro.classes` and `o.b.pro.patterns`.
+fn AlgBoard.read_constraints(mut o: AlgBoard) fails { Broken } {
+    let classes: Map<str, ProNetClass> = Map.new()
+    let class_names: Vec<str> = []
+    let net_class: Map<u64, str> = Map.new()
+    let patterns: Vec<(str, str)> = []
+    let pat_seen: Set<str> = Set.new()
+
+    // 1. applyConstraintSets()
+    let cs_defs: Map<str, (i64, i64, i64)> = Map.new()
+    let cs_names: Vec<str> = []
+    let key_to_cs: Map<u64, str> = Map.new()
+    let cs_idx: u64 = 0
+    for k in o.g.list(L_CONSTRAINTS)? {
+        if k.kind != 0x1d { continue }
+        let name_key = o.g.w(k, 3)
+        let field_ptr = o.g.w(k, 4)
+        let set_name = o.g.word(name_key)
+        if set_name.is_empty() && field_ptr != 0 { set_name = alg_cs_name_from_field(o.g, field_ptr) }
+        if set_name.is_empty() && o.g.a == 0 && (name_key >> 24) == 0x03 {
+            let idx = name_key & 0x00ffffff
+            for t in o.g.list(L_DEFS)? {
+                if t.kind != 0x36 || o.g.half(t, 0, true) != 0x03 || idx >= o.g.w(t, 4 + o.g.a) { continue }
+                set_name = o.g.text_at(t.at + 4 * (7 + o.g.a + o.g.b) + idx * 32, 32)
+                break
+            }
+        }
+        if set_name.is_empty() { set_name = "CS_$cs_idx" }
+        cs_idx += 1
+        if o.g.half(k, 5, true) == 0 { continue }
+        let lw = o.long(o.g.s(k, 6 + (if o.g.a == 1 { 1 } else { 0 })))
+        let cl = o.long(o.g.s(k, 6 + (if o.g.a == 1 { 4 } else { 1 })))
+        let dp = o.long(o.g.s(k, 6 + 7))
+        if cs_defs.lookup(set_name) is .None { cs_names.push(set_name.clone()) }
+        cs_defs.insert(set_name.clone(), (lw, cl, dp))
+        key_to_cs.insert(name_key, set_name)
+    }
+    if !cs_defs.is_empty() {
+        cs_names.sort_by() { a, b => a.cmp(b) }
+        let default_set = ""
+        for name in cs_names {
+            if default_set.is_empty() && lower(name) == "default" { default_set = name.clone() }
+            let nc_name = if lower(name) == "default" { "Allegro_Default" } else { name.clone() }
+            if classes.lookup(nc_name) is .Some(_) { continue }
+            let (lw, cl, dp) = cs_defs.lookup(name) ?? (0, 0, 0)
+            let nc = ProNetClass { name: nc_name.clone(), full: true }
+            if lw > 0 { nc.track_width = lw }
+            if cl > 0 { nc.clearance = cl }
+            if dp > 0 {
+                nc.diff_pair_gap = dp
+                if lw > 0 { nc.diff_pair_width = lw }
+            }
+            class_names.push(nc_name.clone())
+            classes.insert(nc_name, nc)
+        }
+        for k in o.g.list(L_NETS)? {
+            if k.kind != 0x1b { continue }
+            let assigned = ""
+            match o.g.field(o.g.w(k, 8 + o.g.a), o.g.key(k), 0x1a0)? {
+                .Some(.Number(v)) => { assigned = key_to_cs.lookup(v) ?? "" }
+                .Some(.Text(s)) => { if cs_defs.lookup(s) is .Some(_) { assigned = s } }
+                .None => {}
+            }
+            if assigned.is_empty() {
+                if o.match_group_table(k) is .Some(tbl) {
+                    match o.g.field(o.g.w(tbl, 6 + 2 * o.g.a), o.g.key(tbl), 0x1a0)? {
+                        .Some(.Number(v)) => { assigned = key_to_cs.lookup(v) ?? "" }
+                        .Some(.Text(s)) => { if cs_defs.lookup(s) is .Some(_) { assigned = s } }
+                        .None => {}
+                    }
+                }
+            }
+            if assigned.is_empty() && !default_set.is_empty() { assigned = default_set.clone() }
+            if assigned.is_empty() { continue }
+            let nc_name = if lower(assigned) == "default" { "Allegro_Default" } else { assigned }
+            if classes.lookup(nc_name) is .None { continue }
+            let net_idx = o.nets.lookup(o.g.key(k)) ?? continue
+            alg_push_pat(mut patterns, mut pat_seen, o.b.nets[net_idx], nc_name)
+            net_class.insert(o.g.key(k), nc_name)
+        }
+    }
+
+    // 2. applyNetConstraints()
+    let width_to_nets: Map<i64, Vec<u64>> = Map.new()
+    let widths: Vec<i64> = []
+    for k in o.g.list(L_NETS)? {
+        if k.kind != 0x1b { continue }
+        if o.g.field(o.g.w(k, 8 + o.g.a), o.g.key(k), 0x55)? is .Some(.Number(v)) {
+            let iv = if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+            if iv <= 0 { continue }
+            let w_nm = o.long(iv)
+            let list = width_to_nets.remove(w_nm) ?? { widths.push(w_nm); [] }
+            list.push(o.g.key(k))
+            width_to_nets.insert(w_nm, move list)
+        }
+    }
+    if !widths.is_empty() {
+        widths.sort_by() { a, b => a.cmp(b) }
+        for w_nm in widths {
+            let w_mils = (w_nm + 12700) / 25400
+            let nc_name = "W${w_mils}mil"
+            if classes.lookup(nc_name) is .Some(_) { continue }
+            let nc = ProNetClass { name: nc_name.clone(), full: true, track_width: w_nm }
+            class_names.push(nc_name.clone())
+            classes.insert(nc_name.clone(), nc)
+            let nks = width_to_nets.lookup(w_nm) ?? continue
+            for nk in nks {
+                let net_idx = o.nets.lookup(nk) ?? continue
+                alg_push_pat(mut patterns, mut pat_seen, o.b.nets[net_idx], nc_name)
+                net_class.insert(nk, nc_name.clone())
+            }
+        }
+    }
+
+    // 3. applyMatchGroups()
+    let group_to_nets: Map<str, Vec<u64>> = Map.new()
+    let groups: Vec<str> = []
+    for k in o.g.list(L_NETS)? {
+        if k.kind != 0x1b { continue }
+        let .Some(tbl) = o.match_group_table(k) else { continue }
+        let str_ptr = o.g.w(tbl, 3 + 3 * o.g.a)
+        if str_ptr == 0 { continue }
+        let gname = alg_decode_escaped(o.g.word(str_ptr))
+        if gname.is_empty() { continue }
+        let list = group_to_nets.remove(gname) ?? { groups.push(gname.clone()); [] }
+        list.push(o.g.key(k))
+        group_to_nets.insert(gname, move list)
+    }
+    if !groups.is_empty() {
+        groups.sort_by() { a, b => a.cmp(b) }
+        for gname in groups {
+            let nks = group_to_nets.lookup(gname) ?? continue
+            let nc_name = "${if nks.len() == 2 { "DP_" } else { "MG_" }}$gname"
+            if classes.lookup(nc_name) is .Some(_) { continue }
+            let nc = ProNetClass { name: nc_name.clone(), full: true }
+            for nk in nks {
+                if net_class.lookup(nk) is .Some(ex_name) && ex_name != "Default" {
+                    if classes.lookup(ex_name) is .Some(ex) {
+                        if ex.clearance >= 0 { nc.clearance = ex.clearance }
+                        if ex.track_width >= 0 { nc.track_width = ex.track_width }
+                        if ex.diff_pair_gap >= 0 { nc.diff_pair_gap = ex.diff_pair_gap }
+                        if ex.diff_pair_width >= 0 { nc.diff_pair_width = ex.diff_pair_width }
+                    }
+                    break
+                }
+            }
+            class_names.push(nc_name.clone())
+            classes.insert(nc_name.clone(), nc)
+            for nk in nks {
+                let net_idx = o.nets.lookup(nk) ?? continue
+                alg_push_pat(mut patterns, mut pat_seen, o.b.nets[net_idx], nc_name)
+                net_class.insert(nk, nc_name.clone())
+            }
+        }
+    }
+
+    if !class_names.is_empty() {
+        class_names.sort_by() { a, b => a.cmp(b) }
+        o.b.pro.classes.push(ProNetClass { name: "Default", full: true })
+        for name in class_names {
+            if classes.lookup(name) is .Some(nc) { o.b.pro.classes.push(nc) }
+        }
+    }
+    o.b.pro.patterns = patterns
+}
+
 /// A board of Allegro's. `map` says where layers are to go.
 pub fn read_allegro(move data: Vec<u8>, map: Vec<(str, str)>) -> Board fails { Broken } {
     let g = read_alg(move data)?
@@ -473,6 +709,7 @@ pub fn read_allegro(move data: Vec<u8>, map: Vec<(str, str)>) -> Board fails { B
     o.read_zones()?
     o.read_tables()?
     o.lay_fills()?
+    o.read_constraints()?
     o.read_parts()?
     o.lay_voids()
     o.mark_tears()
