@@ -626,7 +626,11 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             layers_arg = args[i + 1].clone()
             i = i + 2
         } else if a == "--format" && i + 1 < args.len() {
-            if fmt == "drill" && (args[i+1] == "excellon" || args[i+1] == "gerber") {
+            if fmt == "drill" {
+                if args[i+1] != "excellon" && args[i+1] != "gerber" {
+                    std.sys.Stdio.eprintln("Invalid drill format")
+                    return 1
+                }
                 drill_opts.gerber = args[i+1] == "gerber"
                 i += 2
                 continue
@@ -730,7 +734,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             drill_opts.tenting = true
             i += 1
         } else if fmt == "drill" && a == "--gerber-precision" && i+1 < args.len() {
-            drill_opts.precision = match args[i+1] { "5" => 5, "6" => 6, _ => return 2 }
+            drill_opts.precision = match args[i+1] {
+                "5" => 5, "6" => 6,
+                _ => { std.sys.Stdio.eprintln("Gerber coordinate precision should be either 5 or 6"); return 1 }
+            }
             i += 2
         } else if fmt == "drill" && a == "--generate-map" {
             generate_map = true
@@ -753,15 +760,21 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         } else if fmt == "drill" && i+1 < args.len() && (a == "--drill-origin" || a == "--excellon-oval-format" || a == "--excellon-zeros-format") {
             let value = args[i+1]
             if a == "--drill-origin" {
-                if value != "plot" && value != "absolute" { return 2 }
+                if value != "plot" && value != "absolute" {
+                    std.sys.Stdio.eprintln("Invalid origin mode specified")
+                    return 1
+                }
                 drill_opts.plot_origin = value == "plot"
             } else if a == "--excellon-oval-format" {
-                if value != "route" && value != "alternate" { return 2 }
+                if value != "route" && value != "alternate" {
+                    std.sys.Stdio.eprintln("Invalid oval drill format specified")
+                    return 1
+                }
                 drill_opts.route = value == "route"
             } else {
                 drill_opts.zeros = match value {
                     "decimal" => 0, "suppressleading" => 1, "suppresstrailing" => 2, "keep" => 3,
-                    _ => return 2
+                    _ => { std.sys.Stdio.eprintln("Invalid zeros format specified"); return 1 }
                 }
             }
             i += 2
@@ -794,6 +807,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         std.sys.Fs.read_text(input_path)?
     } catch {
         std.sys.IoError { .. } => {
+            if fmt == "drill" {
+                std.sys.Stdio.eprintln("Failed to load board")
+                return 3
+            }
             std.sys.Stdio.eprintln("error: failed to read ${input_path}")
             return 1
         },
@@ -996,8 +1013,14 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         }
 
         if fmt == "drill" {
-            if units_arg != "mm" && !inches { return 2 }
-            if generate_map && map_format != "svg" && map_format != "pdf" && map_format != "gerberx2" && map_format != "dxf" && map_format != "ps" { return bridge(args) }
+            if units_arg != "mm" && units_arg != "in" {
+                std.sys.Stdio.eprintln("Invalid units specified")
+                return 1
+            }
+            if generate_map && map_format != "svg" && map_format != "pdf" && map_format != "gerberx2" && map_format != "dxf" && map_format != "ps" {
+                std.sys.Stdio.eprintln("Invalid map format specified")
+                return 1
+            }
             for via in board.vias {
                 let span = kicad_cli.model.via_span(via, board.copper_layers)
                 if span.0 < 1 || span.1 > board.copper_layers || span.0 > span.1 { return bridge(args) }
