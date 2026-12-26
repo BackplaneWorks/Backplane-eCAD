@@ -60,7 +60,9 @@ def manifests():
 
 
 def run(cli, folder, args):
-    r = subprocess.run([cli, "pcb", "assembly", *args], cwd=folder, capture_output=True, text=True, env=ENV, timeout=100)
+    # Its own temporary folder: KiCad names files there after the clock only, and runs started together can share a name.
+    with tempfile.TemporaryDirectory(prefix="asm-") as own:
+        r = subprocess.run([cli, "pcb", "assembly", *args], cwd=folder, capture_output=True, text=True, env=dict(ENV, TMPDIR=own), timeout=100)
     # OpenCASCADE prints its own statistics, in green, when no board was loaded before it writes. They are not KiCad's.
     return re.sub(r"\x1b\[32;1m.*?\x1b\[0m\n", "", r.stdout, flags=re.S), r.stderr, r.returncode
 

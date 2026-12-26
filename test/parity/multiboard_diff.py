@@ -58,8 +58,11 @@ def run(cli, name, project, commands, top):
     (root / "empty.kicad_mbsch").write_bytes(b"")
     (root / "bytes.kicad_mbsch").write_bytes(b"\xff\x00(")
     said = []
+    # KiCad names its temporary files after the clock only, and runs started together can share a name.
+    own = Path(top, name + "-tmp")
+    own.mkdir()
     for c in commands:
-        r = subprocess.run([cli, "multiboard", *[x.replace("ABS", str(root)) for x in c]], cwd=root, capture_output=True, env=ENV, timeout=60)
+        r = subprocess.run([cli, "multiboard", *[x.replace("ABS", str(root)) for x in c]], cwd=root, capture_output=True, env=dict(ENV, TMPDIR=str(own)), timeout=60)
         said.append([x.replace(str(root).encode(), b"ROOT") for x in (r.stdout, r.stderr)] + [r.returncode])
     return said, {k: v.replace(str(root).encode(), b"ROOT") for k, v in files(root).items()}
 

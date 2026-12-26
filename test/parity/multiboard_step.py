@@ -58,7 +58,9 @@ def make(project, root):
 
 
 def run(cli, folder, args, out=None):
-    r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=LEFT_SHOWS, timeout=100)
+    # KiCad names its temporary files after the clock only: runs started together can get the same name and each other's boards.
+    with tempfile.TemporaryDirectory(prefix="tmp-", dir=folder) as own:
+        r = subprocess.run([cli, "multiboard", "export-step", *args, *(["-o", out] if out else []), "system.kicad_mbasm"], cwd=folder, capture_output=True, text=True, env=dict(LEFT_SHOWS, TMPDIR=own), timeout=100)
     return settled(r.stdout), r.stderr, r.returncode
 
 
