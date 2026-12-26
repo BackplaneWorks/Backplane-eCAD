@@ -455,11 +455,16 @@ impl Teller {
             return;
         }
         let same = |a: &Frame, b: &Frame| a.kind == b.kind && (a.kind != GERBVIEW || a.document == b.document);
-        // Preserve this pane's slot in `GetFrames` order across visibility/title updates.
-        let insert_at = state.frames.iter().position(|(pane, _)| *pane == self.pane);
-        state.frames.retain(|(pane, _)| *pane != self.pane);
-        let at = insert_at.unwrap_or(state.frames.len()).min(state.frames.len());
-        state.frames.splice(at..at, now.iter().map(|f| (self.pane, f.clone())));
+        // Update existing frames in place, drop closed ones, and append only newly opened frames
+        // so registration order matches KiCad's `backplane_embed.cpp:803`.
+        state.frames.retain(|(pane, f)| *pane != self.pane || now.iter().any(|n| same(n, f)));
+        for frame in &now {
+            if let Some((_, slot)) = state.frames.iter_mut().find(|(pane, f)| *pane == self.pane && same(f, frame)) {
+                *slot = frame.clone();
+            } else {
+                state.frames.push((self.pane, frame.clone()));
+            }
+        }
         for old in had.iter().filter(|old| !now.iter().any(|f| same(f, old))) {
             state.push_for(Some(self.pane), Kind::Closed, Some(old), "", &[]);
             state.frame_input.remove(&(self.pane, old.kind));
@@ -952,9 +957,10 @@ mod tests {
         let queue = Arc::new(Queue::default());
         let pane_a = Teller::new(queue.clone());
         let pane_b = Teller::new(queue.clone());
-        // Register B's PCB before A's PCB even though A was created first.
+        // Register A's SCH, then B's PCB, then add A's PCB: B's PCB stays ahead of A's PCB.
+        pane_a.frames(vec![frame(2, "sch_a", true)]);
         pane_b.frames(vec![frame(1, "board_b", true)]);
-        pane_a.frames(vec![frame(1, "board_a", true)]);
+        pane_a.frames(vec![frame(1, "board_a", true), frame(2, "sch_a", true)]);
         assert_eq!(pane_a.first_pane_for(1), Some(pane_b.pane_id()));
 
         let titles = || {
@@ -967,11 +973,11 @@ mod tests {
             .unwrap();
             out
         };
-        assert_eq!(titles(), ["board_b", "board_a"]);
+        assert_eq!(titles(), ["sch_a", "board_b", "board_a"]);
 
         // Hiding B updates B's frame in place without moving A ahead of B.
         pane_b.frames(vec![frame(1, "board_b", false)]);
-        assert_eq!(titles(), ["board_b", "board_a"]);
+        assert_eq!(titles(), ["sch_a", "board_b", "board_a"]);
         assert_eq!(pane_a.first_pane_for(1), Some(pane_b.pane_id()));
     }
 }
