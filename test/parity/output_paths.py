@@ -11,14 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True).stdout.strip()
 DEMO = os.environ.get("KICAD_DEMOS", os.path.join(os.path.dirname(os.path.abspath(ROOT)), ".ref/Backplane_KiCad/demos")) + "/ecc83/"
 KICAD = os.environ.get("KICAD_CLI", os.path.expanduser("~/.backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
-PCB, SCH = "ecc83-pp.kicad_pcb", "ecc83-pp.kicad_sch"
+PCB, SCH, LIB = "ecc83-pp.kicad_pcb", "ecc83-pp.kicad_sch", "own.pretty"
+PART = '(footprint "R" (version 20240108) (generator "x") (layer "F.Cu") (fp_line (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (layer "F.SilkS")))'
 PLOT = ["-l", "F.Cu", "--mode-single"]
 BOARD = {"vrml": [], "gencad": [], "idf": [], "stats": [], "stackup": [], "ipcd356": [], "ipc2581": [], "odb": [], "pos": [], "bom": [], "hyperlynx": [], "specctra": [], "copper-json": [],
-         "step": ["--board-only"], "glb": ["--board-only"], "stl": ["--board-only"], "drill": [], "gerbers": ["-l", "F.Cu"], "svg": PLOT, "pdf": PLOT, "dxf": PLOT, "ps": PLOT}
+         "step": ["--board-only"], "glb": ["--board-only"], "stl": ["--board-only"], "drill": [], "gerbers": ["-l", "F.Cu"], "svg": PLOT, "pdf": PLOT, "dxf": PLOT, "ps": PLOT, "png": PLOT}
 COMMANDS = {**{"pcb export " + k: (PCB, v) for k, v in BOARD.items()}, "pcb render": (PCB, ["-w", "64", "-h", "64"]), "pcb drc": (PCB, []), "sch erc": (SCH, []),
-            **{"sch export " + k: (SCH, []) for k in ("netlist", "bom", "python-bom", "pdf", "svg", "dxf", "ps")}}
-ENDING = {"step": "step", "glb": "glb", "stl": "stl", "pdf": "pdf", "svg": "svg", "dxf": "dxf", "ps": "ps", "render": "png", "odb": "zip", "vrml": "wrl"}
-FOLDERS = ("pcb export drill", "pcb export gerbers", "sch export svg", "sch export dxf", "sch export ps")
+            **{"sch export " + k: (SCH, []) for k in ("netlist", "bom", "python-bom", "pdf", "svg", "dxf", "ps", "png")}, "fp export svg": (LIB, [])}
+ENDING = {"step": "step", "glb": "glb", "stl": "stl", "pdf": "pdf", "svg": "svg", "dxf": "dxf", "ps": "ps", "render": "png", "png": "png", "odb": "zip", "vrml": "wrl"}
+FOLDERS = ("pcb export drill", "pcb export gerbers", "sch export svg", "sch export dxf", "sch export ps", "sch export png", "fp export svg")
 WAYS = OrderedDict([
     ("project", ("${PROJECTNAME}_x", [])), ("define", ("${FOO}/y", ["-D", "FOO=bar"])), ("unknown", ("${NOPE}_z", [])), ("title", ("t-${TITLE}-${COMMENT1}", [])),
     ("text", ("v-${MINE}", [])), ("inside", ("n-${OUTER}", [])), ("defined over", ("o-${MINE}", ["-D", "MINE=its"])), ("defined inside", ("p-${FOO}", ["-D", "FOO=a${MINE}b"])),
@@ -31,6 +32,7 @@ KNOWN = {(c, "one variant") for c in ("pcb export vrml", "pcb export ipc2581", "
 def run(exe, cmd, way):
     file, extra = COMMANDS[cmd]
     out, more = WAYS[way]
+    if cmd == "fp export svg": out += "/"  # without it KiCad makes only the folder above
     if cmd not in FOLDERS: out += "." + ENDING.get(cmd.split()[-1], "txt")
     with tempfile.TemporaryDirectory(dir=os.environ.get("BP_TMP")) as t:
         for end in ("pcb", "sch"): shutil.copy(f"{DEMO}ecc83-pp.kicad_{end}", t)
@@ -49,7 +51,9 @@ def run(exe, cmd, way):
                 text = text[:at] + text[end:]
             text = text.replace(f"({tag}", '(title_block (title "Big") (comment 1 "c${MINE}"))\n\t(' + tag, 1)
             open(f"{t}/{name}", "w").write(text)
-        had = set(os.listdir(t))
+        os.mkdir(f"{t}/{LIB}")
+        with open(f"{t}/{LIB}/R.kicad_mod", "w") as f: f.write(PART)
+        had = {*os.listdir(t), LIB + "/R.kicad_mod"}
         env = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "OUT_HERE": "env"}
         try: r = subprocess.run([exe, *cmd.split(), *extra, *more, "-o", out, file], cwd=t, capture_output=True, text=True, timeout=100, env=env)
         except subprocess.TimeoutExpired: return "time", [], ""
