@@ -563,8 +563,8 @@ pub(crate) fn plan_schematic_align(
         }
     }
 
-    // Stage 1d: Verify moved wires/buses do not disconnect stationary connection points
-    // (unselected symbol pins, unselected sheet pins, locked labels, or selected pins on interiors).
+    // Stage 1d: Verify every wire/bus (moved or stationary) retains all attached pins,
+    // locked labels, and selected labels/junctions/no-connects on its final segment.
     for (wire_id, orig_wire) in all_items {
         if !matches!(orig_wire.key(), "wire" | "bus") {
             continue;
@@ -575,9 +575,6 @@ pub(crate) fn plan_schematic_align(
         }
         let old_seg = [old_pts[0], old_pts[1]];
         let new_seg = final_wires.get(wire_id).copied().unwrap_or(old_seg);
-        if !moved_by(old_seg[0], new_seg[0]) && !moved_by(old_seg[1], new_seg[1]) {
-            continue;
-        }
         for (other_id, other) in all_items {
             match other.key() {
                 "symbol" => {
@@ -591,7 +588,7 @@ pub(crate) fn plan_schematic_align(
                                 };
                                 if !point_on_seg(new_pin, new_seg) {
                                     return Err(
-                                        "Align Items to Grid: moved wire would disconnect a symbol pin"
+                                        "Align Items to Grid: move would disconnect a symbol pin from its wire"
                                             .into(),
                                     );
                                 }
@@ -610,26 +607,31 @@ pub(crate) fn plan_schematic_align(
                             };
                             if !point_on_seg(new_pin, new_seg) {
                                 return Err(
-                                    "Align Items to Grid: moved wire would disconnect a sheet pin"
+                                    "Align Items to Grid: move would disconnect a sheet pin from its wire"
                                         .into(),
                                 );
                             }
                         }
                     }
                 }
-                "label" | "global_label" | "hierarchical_label" => {
-                    if other.get("locked").is_some_and(|l| l.arg(0) != "no")
+                "label" | "global_label" | "hierarchical_label" | "junction" | "no_connect" => {
+                    let is_selected = selected_set.contains(other_id);
+                    let is_locked = matches!(
+                        other.key(),
+                        "label" | "global_label" | "hierarchical_label"
+                    ) && other.get("locked").is_some_and(|l| l.arg(0) != "no");
+                    if (is_selected || is_locked)
                         && let Some(at) = other.xy("at")
                         && point_on_seg(at, old_seg)
                     {
-                        let new_at = if selected_set.contains(other_id) {
+                        let new_at = if is_selected {
                             point_targets.get(&nm_key(at)).copied().unwrap_or(at)
                         } else {
                             at
                         };
                         if !point_on_seg(new_at, new_seg) {
                             return Err(
-                                "Align Items to Grid: moved wire would disconnect a locked label"
+                                "Align Items to Grid: move would disconnect an attached item from its wire"
                                     .into(),
                             );
                         }
@@ -991,5 +993,31 @@ mod tests {
             ];
             assert!(plan_schematic_align(&lbl_items, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
         }
+
+        // 4. Reverse control: stationary wire (0, 0.2)->(5, 0.2) with selected symbol pin or label at (2, 0.2).
+        let stat_wire = parse(r#"(wire (pts (xy 0 0.2) (xy 5 0.2)) (uuid "w2"))"#).unwrap();
+        let sym_on_stat = vec![
+            (1, stat_wire.clone()),
+            (2, parse(r#"(symbol (lib_id "Device:R") (at 2 0.2 0) (uuid "s2"))"#).unwrap()),
+        ];
+        let mut stat_pins = HashMap::new();
+        stat_pins.insert(2, vec![[2.0, 0.2]]);
+        assert!(plan_schematic_align(&sym_on_stat, &stat_pins, &[2], 1.0, [0.0, 0.0]).is_err());
+
+        let lbl_on_stat = vec![
+            (1, stat_wire),
+            (2, parse(r#"(label "SIG" (at 2 0.2 0) (uuid "l2"))"#).unwrap()),
+        ];
+        assert!(plan_schematic_align(&lbl_on_stat, &HashMap::new(), &[2], 1.0, [0.0, 0.0]).is_err());
+
+        // Positive control: shifting along a stationary wire (0, 0)->(5, 0) stays on it and succeeds.
+        let on_grid_wire = parse(r#"(wire (pts (xy 0 0) (xy 5 0)) (uuid "w3"))"#).unwrap();
+        let along_lbl = vec![
+            (1, on_grid_wire),
+            (2, parse(r#"(label "SIG" (at 2.2 0 0) (uuid "l3"))"#).unwrap()),
+        ];
+        let put = plan_schematic_align(&along_lbl, &HashMap::new(), &[2], 1.0, [0.0, 0.0]).unwrap();
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0].xy("at"), Some([2.0, 0.0]));
     }
 }
