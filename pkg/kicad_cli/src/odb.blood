@@ -1474,7 +1474,7 @@ priv fn package_key(fp: kicad_cli.model.Footprint, copper: i64) -> str {
             let own = kicad_cli.ipc2581.alone(pad, false)
             if pad.circle_anchor { row.push_str(",round") }
             row.push_str(",turn ${norm_mdeg(pad.angle_mdeg - fp.angle_mdeg)}")
-            for c in own.custom_polys { row.push_str(",p${c.width_nm}"); for q in c.pts { row.push_str(" ${q.x} ${q.y}") } }
+            for c in own.custom_polys { row.push_str(",p${c.width_nm} r${c.radius_nm}"); for q in c.pts { row.push_str(" ${q.x} ${q.y}") } }
             for c in own.custom_circles { row.push_str(",c${c.width_nm} ${c.cx} ${c.cy} ${c.ex} ${c.ey}") }
             for c in own.custom_lines { row.push_str(",l${c.width_nm} ${c.x1} ${c.y1} ${c.x2} ${c.y2}") }
             for c in own.custom_arcs { row.push_str(",a${c.width_nm} ${c.x1} ${c.y1} ${c.mx} ${c.my} ${c.x2} ${c.y2}") }
@@ -1647,8 +1647,8 @@ priv fn land_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, lp: kica
     if pad.shape == "oval" { return slot_reach(box, at, pad.sx, pad.sy, turn) }
     let out = box
     let r: i64 = 0
-    if pad.shape == "custom" && !pad.custom_arcs.is_empty() { return drawn_reach(box, pad, at, turn, error) }
-    if pad.shape == "custom" || pad.shape == "roundrect" && kicad_cli.model.has_cuts(pad) {
+    if pad.shape == "custom" { return drawn_reach(box, pad, at, turn, error) }
+    if pad.shape == "roundrect" && kicad_cli.model.has_cuts(pad) {
         for q in pin_outline(pad, at, turn, error) { out = kicad_cli.model.bbox_include(out, q.x, q.y) }
         return out
     }
@@ -1664,7 +1664,9 @@ priv fn land_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, lp: kica
     out
 }
 
-/// The box around a pad drawn with arcs: KiCad boxes each piece by itself, arcs a nanometre wide of the pen.
+priv fn plot_point(p: pcbnew.geom.P) -> kicad_plot.P { kicad_plot.P { x: p.x, y: p.y } }
+
+/// The box around a drawn pad: KiCad boxes each piece by itself, arcs a nanometre wide of the pen.
 priv fn drawn_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, at: kicad_cli.model.Pt, turn: i64, error: i64) -> kicad_cli.model.BBox {
     let core = kicad_cli.ipc2581.alone(pad, false)
     let own = core.clone()
@@ -1672,7 +1674,26 @@ priv fn drawn_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, at: kic
     core.offset_x = 0; core.offset_y = 0
     let out = land_reach(box, core, at, turn, error)
     let spots: Vec<(i64, i64, i64)> = []
-    for c in own.custom_polys { for q in c.pts { spots.push((q.x, q.y, c.width_nm / 2)) } }
+    let mid = kicad_plot.P { x: at.x, y: at.y }
+    let deg = turn.to_f64() / 1000.0
+    let boxes: Vec<kicad_plot.Box> = []
+    for c in own.custom_polys {
+        if c.radius_nm == 0 || c.pts.len() != 4 {
+            for q in kicad_cli.ipc2581.expand_poly_pts(c) { spots.push((q.x, q.y, (c.width_nm + 1) / 2)) }
+            continue
+        }
+        let box = pcbnew.geom.Box2 {
+            x0: std.num.min(c.pts[0].x, c.pts[2].x), y0: std.num.min(c.pts[0].y, c.pts[2].y), x1: std.num.max(c.pts[0].x, c.pts[2].x), y1: std.num.max(c.pts[0].y, c.pts[2].y)
+        }
+        if c.width_nm <= 0 {
+            for q in pcbnew.parts.box_outline(box, c.radius_nm, 5000) { spots.push((q.x, q.y, 0)) }
+            continue
+        }
+        for (from, way, to) in pcbnew.parts.box_sides(box, c.radius_nm) {
+            if way is .Some(m) { boxes.push(kicad_plot.corner_arc_box(plot_point(from), plot_point(m), plot_point(to), mid, deg).grown(kicad_plot.near(c.width_nm.to_f64() / 2.0) + 1)) }
+            else { spots.push((from.x, from.y, (c.width_nm + 1) / 2)); spots.push((to.x, to.y, (c.width_nm + 1) / 2)) }
+        }
+    }
     for c in own.custom_lines { spots.push((c.x1, c.y1, c.width_nm / 2)); spots.push((c.x2, c.y2, c.width_nm / 2)) }
     for q in spots {
         let p = xform_rot(at.x, at.y, turn, q.0, q.1)
@@ -1680,15 +1701,18 @@ priv fn drawn_reach(box: kicad_cli.model.BBox, pad: kicad_cli.model.Pad, at: kic
     }
     for c in own.custom_circles {
         let p = xform_rot(at.x, at.y, turn, c.cx, c.cy)
-        let dx = (c.ex - c.cx).to_f64(); let dy = (c.ey - c.cy).to_f64()
-        let r = kicad_plot.near(std.f64.sqrt(dx * dx + dy * dy)) + c.width_nm / 2
+        let e = kicad_plot.P { x: c.ex, y: c.ey }
+        let r = kicad_plot.near(std.f64.hypot((c.ex - c.cx).to_f64(), (c.ey - c.cy).to_f64()))
         out = kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(out, p.x - r, p.y - r), p.x + r, p.y + r)
+        // Its line is an arc all the way round, which finds its middle again once it is turned.
+        if c.width_nm > 0 { boxes.push(kicad_plot.corner_arc_box(e, kicad_plot.P { x: 2 * c.cx - c.ex, y: 2 * c.cy - c.ey }, e, mid, deg).grown(kicad_plot.near(c.width_nm.to_f64() / 2.0) + 1)) }
     }
     for c in own.custom_arcs {
-        let a = xform_rot(at.x, at.y, turn, c.x1, c.y1); let m = xform_rot(at.x, at.y, turn, c.mx, c.my); let z = xform_rot(at.x, at.y, turn, c.x2, c.y2)
-        let hw = c.width_nm / 2 + 1
-        for p in arc_spots(a, m, z) { out = kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(out, p.x - hw, p.y - hw), p.x + hw, p.y + hw) }
+        let a = kicad_plot.P { x: c.x1, y: c.y1 }; let m = kicad_plot.P { x: c.mx, y: c.my }; let z = kicad_plot.P { x: c.x2, y: c.y2 }
+        let o = kicad_plot.whole_center(a, m, z)
+        boxes.push(kicad_plot.turned_arc_box(a, m, z, kicad_plot.P { x: kicad_plot.near(o.x), y: kicad_plot.near(o.y) }, mid, deg).grown(kicad_plot.near(c.width_nm.to_f64() / 2.0) + 1))
     }
+    for b in boxes { out = kicad_cli.model.bbox_include(kicad_cli.model.bbox_include(out, b.x, b.y), b.x + b.w, b.y + b.h) }
     out
 }
 

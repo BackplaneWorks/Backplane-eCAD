@@ -100,6 +100,32 @@ fn arc_box_from(a: P, m: P, e: P, track: bool, held: Option<P> = .None) -> Box {
     out
 }
 
+/// The box of an arc about `o` in a pad, turned and moved with it. KiCad goes the way angles grow, and works out the
+/// middle and the end again before it turns them.
+pub fn turned_arc_box(a: P, m: P, z: P, o: P, at: P, angle: f64) -> Box {
+    let (from, mid, to) = (a, m, z)
+    if !is_straight(a, m, z, whole_center(a, m, z)) {
+        if (z.x - a.x) * (m.y - a.y) - (z.y - a.y) * (m.x - a.x) > 0 {
+            from = z
+            to = a
+        }
+        let sweep = turn(bearing((to.x - o.x).to_f64(), (to.y - o.y).to_f64()) - bearing((from.x - o.x).to_f64(), (from.y - o.y).to_f64()))
+        if sweep > 0.0 {
+            mid = spin_about(from, o, -sweep / 2.0)
+            to = spin_about(from, o, -sweep)
+        }
+    }
+    corner_arc_box(from, mid, to, at, angle)
+}
+
+/// The same for an arc whose points are KiCad's own already. One all the way round starts and ends at one point.
+pub fn corner_arc_box(a: P, m: P, z: P, at: P, angle: f64) -> Box {
+    let p = turned([a, m, z], at, angle)
+    if !is_at(a, z) { return arc_box_from(p[0], p[1], p[2], true) }
+    let o = P { x: near((p[0].x + p[1].x).to_f64() / 2.0), y: near((p[0].y + p[1].y).to_f64() / 2.0) }
+    spot_box(o).grown(near(distance(p[0], o)))
+}
+
 // Whether a drawing is filled. Old files say so with a width of nothing.
 fn BoardPlot.is_filled(b: BoardPlot, i: u64, form: str, width: i64, on_edge: bool) -> bool {
     let fill = b.d.kid(i, "fill")
@@ -170,24 +196,27 @@ fn BoardPlot.bare_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupp
     area.grown(high(0, width) / 2)
 }
 
-// `less` is taken off the angle a pad is written down with.
-fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64, less: f64) -> Box fails { Unsupported } {
+// `less` is taken off the angle a pad is written down with. A pad on the back can be measured turned `over`, which can
+// tell a nanometre in the arcs of a custom one.
+fn BoardPlot.pad_box(b: BoardPlot, i: u64, part: u64, less: f64, over: bool = false) -> Box fails { Unsupported } {
     let out: Option<Box> = .None
     for entry in b.stack_entries(i) {
-        let one = b.face_box(i, part, b.face_of(i, entry), less)?
+        let one = b.face_box(i, part, b.face_of(i, entry), less, over)?
         out = .Some(if out is .Some(r) { r.join(one) } else { one })
     }
     out ?? Box { x: 0, y: 0, w: 0, h: 0 }
 }
 
-fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64) -> Box fails { Unsupported } {
+fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64, over: bool) -> Box fails { Unsupported } {
     let zero = P { x: 0, y: 0 }
     let at = b.placed(part, b.d.spot(i, "at"))
     let angle = b.d.real(b.d.kid(i, "at"), 2) - less
-    let pos = plus(at, spin_about(f.offset, zero, angle))
     let size = f.size
     let form = f.form.clone()
     let custom = form == "custom"
+    let back = over && custom
+    if back { angle = -angle }
+    let pos = plus(at, spin_about(if back { P { x: f.offset.x, y: -f.offset.y } } else { f.offset }, zero, angle))
     if custom { form = if f.anchor == "rect" { "rect" } else { "circle" } }
     let ratio = f.ratio
     let half = P { x: size.x / 2, y: size.y / 2 }
@@ -227,7 +256,7 @@ fn BoardPlot.face_box(b: BoardPlot, i: u64, part: u64, f: Land, less: f64) -> Bo
                 if !b.d.n[now].list { continue }
                 let kind = b.d.name(now).to_owned()
                 if kind == "gr_bbox" || kind == "gr_vector" { continue }
-                area = area.join(b.primitive_box(now, kind, pos, angle)?)
+                area = area.join(b.primitive_box(now, kind, pos, angle, back)?)
             }
         }
     }
@@ -244,41 +273,49 @@ fn slot_box(at: P, size: P, angle: f64) -> Box {
     box_of(minus(at, reach), plus(at, reach)).grown(r)
 }
 
-fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -> Box fails { Unsupported } {
+fn over_if(p: P, back: bool) -> P { if back { P { x: p.x, y: -p.y } } else { p } }
+
+fn over_all(pts: [P], back: bool) -> Vec<P> {
+    let out: Vec<P> = []
+    for p in pts { out.push(over_if(p, back)) }
+    out
+}
+
+fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64, back: bool) -> Box fails { Unsupported } {
     let width = b.d.length(i, "width")
     // A hollow shape without a line gets one of 0.1 mm.
     if width <= 0 && !b.is_filled(i, kind[3..kind.len()], width, false) { width = 100000 }
     let grow = if width > 0 { (width + 1) / 2 } else { 0 }
+    let round = if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }
     if kind == "gr_poly" {
-        let pts = b.d.outline(i)
+        let pts = over_all(b.d.outline(i), back)
         if pts.is_empty() { return spot_box(at) }
         return box_around(turned(pts, at, angle)).grown(grow)
     }
-    let a = b.d.spot(i, "start")
-    let e = b.d.spot(i, "end")
+    let a = over_if(b.d.spot(i, "start"), back)
+    let e = over_if(b.d.spot(i, "end"), back)
     if kind == "gr_line" { return box_around(turned([a, e], at, angle)).grown(grow) }
     if kind == "gr_rect" && b.d.length(i, "radius") == 0 {
         return box_around(turned([a, P { x: e.x, y: a.y }, e, P { x: a.x, y: e.y }], at, angle)).grown(grow)
     }
     if kind == "gr_circle" {
-        let o = b.d.spot(i, "center")
-        let r = high(1, near(distance(o, e)))
-        return spot_box(turned([o], at, angle)[0]).grown(r + (if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }))
+        let o = over_if(b.d.spot(i, "center"), back)
+        let whole = spot_box(turned([o], at, angle)[0]).grown(high(1, near(distance(o, e))))
+        // Its line is an arc all the way round, which finds its middle again once it is turned.
+        return if width > 0 { whole.join(corner_arc_box(e, P { x: 2 * o.x - e.x, y: 2 * o.y - e.y }, e, at, angle).grown(round)) } else { whole }
     }
-    let round = if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }
     if kind == "gr_arc" {
-        let (from, mid, to, _) = b.arc_of(i, NOWHERE_AT_ALL)
-        let p = turned([from, mid, to], at, angle)
-        return arc_box(p[0], p[1], p[2]).grown(round)
+        let (from, mid, to, o) = b.arc_of(i, NOWHERE_AT_ALL)
+        return turned_arc_box(over_if(from, back), over_if(mid, back), over_if(to, back), over_if(o, back), at, angle).grown(round)
     }
     if kind == "gr_curve" {
         let .Some(q) = b.curve_of(i, NOWHERE_AT_ALL) else { return spot_box(at) }
         let pts: Vec<P> = []
-        for p in curve_points(q.0, q.1, q.2, q.3, b.error) { pts.push(P { x: near(p.x), y: near(p.y) }) }
+        for p in curve_points(q.0, q.1, q.2, q.3, b.error) { pts.push(over_if(P { x: near(p.x), y: near(p.y) }, back)) }
         return box_around(turned(pts, at, angle)).grown(grow)
     }
     if kind == "gr_ellipse" || kind == "gr_ellipse_arc" {
-        return box_around(turned(b.oval_of(i, NOWHERE_AT_ALL).points(b.error), at, angle)).grown(grow)
+        return box_around(turned(over_all(b.oval_of(i, NOWHERE_AT_ALL).points(b.error), back), at, angle)).grown(grow)
     }
     if kind == "gr_rect" {
         // A solid one without a line is its corners alone. The line goes along the sides and around the corners.
@@ -290,10 +327,7 @@ fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -
         }
         let out: Option<Box> = .None
         for s in sides_of(a, e, b.d.length(i, "radius")) {
-            let p = turned([s.a, s.mid, s.b], at, angle)
-            let one = if !s.curve { box_of(p[0], p[2]).grown(grow) } else if is_at(s.a, s.b) {
-                spot_box(P { x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2 }).grown(near(distance(s.a, s.mid) / 2.0) + round)
-            } else { arc_box(p[0], p[1], p[2]).grown(round) }
+            let one = if s.curve { corner_arc_box(s.a, s.mid, s.b, at, angle).grown(round) } else { box_around(turned([s.a, s.b], at, angle)).grown(grow) }
             out = .Some(if out is .Some(all) { all.join(one) } else { one })
         }
         return out ?? spot_box(at)

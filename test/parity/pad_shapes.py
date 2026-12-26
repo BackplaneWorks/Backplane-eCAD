@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Shapes inside custom pads in plots, against kicad-cli: lines, arcs, circles, rectangles, polygons and curves, hollow, solid and
+"""Shapes inside custom pads in plots and fabrication files, against kicad-cli: lines, arcs, circles, rectangles, polygons and curves, hollow, solid and
 hatched, with and without a pen, in turned pads on both sides, alone and with others. Compares copper and mask in SVG, PDF, DXF
-and Gerber.
+and Gerber, and whole IPC-2581, ODB++, Specctra and HyperLynx files.
 
 usage: pad_shapes.py OURS KICAD [--seed N] [--count N of mixed boards]
 """
@@ -16,6 +16,9 @@ HOLLOW = ["line", "arc", "oldarc", "curve"]
 FULL = ["circle", "rect", "round", "poly"]
 FILLS = ["yes", "no", "hatch", "reverse_hatch", "cross_hatch", ""]
 FORMATS = {"svg": ["--mode-single"], "pdf": ["--mode-single"], "dxf": [], "gerber": []}
+WHOLE = {"ipc2581": [], "odb": ["--compression", "none"], "specctra": [], "hyperlynx": []}
+# What says when, where and with what a file was made.
+MADE = re.compile(r"^\{BOARD |HistoryRecord|SoftwarePackage|<Avl|(CREATION|SAVE)_(DATE|APP|USER)|SAVE_|SOURCE|^\(pcb |host_|^\* |^# \d{4}-|\{VERSION|created", re.I)
 
 
 def shape(kind, fill, width, dx=0, dy=0):
@@ -41,6 +44,9 @@ def board(shapes, turn, side, anchor):
 def drawn(path, form):
     """What a file draws, without the names, dates and versions in it."""
     if not os.path.exists(path): return "no file"
+    if form in WHOLE:
+        files = [path] if os.path.isfile(path) else sorted(os.path.join(d, n) for d, _, ns in os.walk(path) for n in ns)
+        return [(os.path.relpath(f, path), [l for l in open(f, encoding="utf-8", errors="replace").read().splitlines() if not MADE.search(l)]) for f in files]
     if form == "pdf": return plot_diff.pdf_shapes(pathlib.Path(path))
     text = open(path, encoding="utf-8", errors="replace").read()
     if form == "svg": return re.sub(r"<title>.*?</title>", "", text, flags=re.S)
@@ -48,9 +54,16 @@ def drawn(path, form):
     return text
 
 
+def first_difference(ours, theirs):
+    for (name, mine), (other, his) in zip(ours[0][1], theirs[0][1]):
+        if name != other: return f"files {name} {other}"
+        if mine != his: return f"{name}: {next(((a[:70], b[:70]) for a, b in zip(mine, his) if a != b), (len(mine), len(his)))}"
+    return "files"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("ours"); p.add_argument("kicad"); p.add_argument("--seed", type=int, default=1); p.add_argument("--count", type=int, default=24)
+    p.add_argument("ours"); p.add_argument("kicad"); p.add_argument("--seed", type=int, default=1); p.add_argument("--count", type=int, default=24); p.add_argument("--only", nargs="*", help="formats")
     a = p.parse_args()
     rnd = random.Random(a.seed)
     boards = []
@@ -74,6 +87,11 @@ def main():
                 src = os.path.join(d, "b.kicad_pcb")
                 with open(src, "w") as f: f.write(text)
                 got = []
+                if form in WHOLE:
+                    out = os.path.join(d, "out" if form == "odb" else "out." + form)
+                    r = subprocess.run([tool, "pcb", "export", form, *WHOLE[form], "-o", out, src], capture_output=True, text=True, env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"), timeout=60)
+                    seen.append([(r.returncode, drawn(out, form))])
+                    continue
                 for layer in [f"{text.split('(footprint')[1].split('(layer ')[1][1]}.{x}" for x in ("Cu", "Mask")]:
                     out = os.path.join(d, layer + "." + form)
                     kind = "gerbers" if form == "gerber" else form
@@ -86,12 +104,12 @@ def main():
                 seen.append(got)
             return name, form, seen
 
-        jobs = [(n, t, f) for n, t in boards for f in FORMATS]
+        jobs = [(n, t, f) for n, t in boards for f in a.only or [*FORMATS, *WHOLE]]
         same = 0
         with ThreadPoolExecutor(8) as pool:
             for name, form, (ours, theirs) in pool.map(run, jobs):
                 if ours == theirs and all(x[0] == 0 and x[1] != "no file" for x in theirs): same += 1
-                else: print("DIFFERENT", form, name, "codes", [x[0] for x in ours], [x[0] for x in theirs], "no file" if any(x[1] == "no file" for x in ours + theirs) else "")
+                else: print("DIFFERENT", form, name, "codes", [x[0] for x in ours], [x[0] for x in theirs], "no file" if any(x[1] == "no file" for x in ours + theirs) else first_difference(ours, theirs) if form in WHOLE else "")
         print(f"{same} of {len(jobs)} the same")
         return same != len(jobs)
 

@@ -222,6 +222,8 @@ pub struct GrPoly {
     pub hatch: bool = false
     // Destination vertex index and through-point for curved edges.
     pub arcs: Vec<(u64, Pt)> = []
+    /// Of a solid box in a pad whose corners are round: `pts` are the corners it would have.
+    pub radius_nm: i64 = 0
     pub pts: Vec<Pt>
     pub width_nm: i64
     pub layer: str
@@ -300,6 +302,9 @@ pub struct Drawn {
     pub lines: Vec<GrLine> = []
     pub arcs: Vec<GrArc> = []
 }
+
+/// How many there are. Each shape's `seq` is its place among all of them, as KiCad adds them up.
+fn Drawn.count(d: Drawn) -> u64 { d.polys.len() + d.circles.len() + d.lines.len() + d.arcs.len() }
 
 pub struct Pad {
     // The drawn shapes in the pad's own axes, where it is turned to an odd angle.
@@ -1923,52 +1928,71 @@ priv fn own_field(key: str) -> bool {
     }
 }
 
-/// What a pad is drawn with, where it stands.
+priv fn placed_spot(src: str, nodes: [kicad_sexpr.Node], item: u64, field: str, x: i64, y: i64, angle: i64) -> Pt {
+    transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, item, field, 0)), mm_to_nm(child_arg(src, nodes, item, field, 1)))
+}
+
+/// What a pad is drawn with, where it stands. KiCad takes a hatched shape in a pad for a solid one, and draws a hollow
+/// one without a pen with the usual one.
 priv fn drawn_shapes(src: str, nodes: [kicad_sexpr.Node], prims: u64, x: i64, y: i64, angle: i64) -> Drawn {
     let out = Drawn {}
     let k = prims + 2
     while k < nodes[prims].after {
-        let what = if nodes[k].list { list_head(src, nodes, k) } else { "" }
-        if what == "gr_line" || what == "gr_arc" || what == "gr_rect" {
-            let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
-            let x1 = mm_to_nm(child_arg(src, nodes, k, "start", 0)); let y1 = mm_to_nm(child_arg(src, nodes, k, "start", 1))
-            let x2 = mm_to_nm(child_arg(src, nodes, k, "end", 0)); let y2 = mm_to_nm(child_arg(src, nodes, k, "end", 1))
-            let a = transform_fp_pt(x, y, angle, x1, y1)
-            let b = transform_fp_pt(x, y, angle, x2, y2)
-            if what == "gr_line" { out.lines.push(GrLine { x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) }
-            else if what == "gr_rect" {
-                let c = transform_fp_pt(x, y, angle, x2, y1)
-                let d = transform_fp_pt(x, y, angle, x1, y2)
-                let solid = parse_fill_bool(src, nodes, k)
-                if solid { out.polys.push(GrPoly { pts: [a, c, b, d], layer: "", fill: true, width_nm: 0 }) }
-                // An outline without a pen gets the usual one.
-                if wide <= 0 && !solid { wide = 100000 }
-                if wide > 0 {
-                    for e in [(a, c), (c, b), (b, d), (d, a)] {
-                        out.lines.push(GrLine { x1: e.0.x, y1: e.0.y, x2: e.1.x, y2: e.1.y, width_nm: wide, layer: "" })
-                    }
-                }
-            } else {
-                let m = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "mid", 0)), mm_to_nm(child_arg(src, nodes, k, "mid", 1)))
-                out.arcs.push(GrArc { x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
-            }
-        }
-        if what == "gr_circle" {
-            let c = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "center", 0)), mm_to_nm(child_arg(src, nodes, k, "center", 1)))
-            let e = transform_fp_pt(x, y, angle, mm_to_nm(child_arg(src, nodes, k, "end", 0)), mm_to_nm(child_arg(src, nodes, k, "end", 1)))
-            out.circles.push(GrCircle { cx: c.x, cy: c.y, ex: e.x, ey: e.y, layer: "",
-                width_nm: mm_to_nm(child_arg(src, nodes, k, "width", 0)),
-                fill: parse_fill_bool(src, nodes, k) })
-        }
-        if nodes[k].list && list_head(src, nodes, k) == "gr_poly" {
-            if find_child(src, nodes, k, "pts") is .Some(_) {
-                let (pts, arcs) = graphic_path(src, nodes, k, x, y, angle)
-                let solid = parse_fill_bool(src, nodes, k)
-                let wide = mm_to_nm(child_arg(src, nodes, k, "width", 0))
-                out.polys.push(GrPoly { pts: move pts, arcs: move arcs, layer: "", fill: solid, width_nm: if wide <= 0 && !solid { 100000 } else { wide } })
-            }
-        }
+        let i = k
         k = nodes[k].after
+        if !nodes[i].list { continue }
+        let what = list_head(src, nodes, i)
+        let wide = mm_to_nm(child_arg(src, nodes, i, "width", 0))
+        let solid = false
+        if what == "gr_rect" || what == "gr_circle" || what == "gr_poly" { solid = parse_fill_bool(src, nodes, i) || child_arg(src, nodes, i, "fill", 0).contains("hatch") }
+        if wide <= 0 && !solid { wide = 100000 }
+        if what == "gr_line" {
+            let a = placed_spot(src, nodes, i, "start", x, y, angle); let b = placed_spot(src, nodes, i, "end", x, y, angle)
+            out.lines.push(GrLine { seq: out.count(), x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
+        } else if what == "gr_arc" {
+            let (x1, y1, mx, my, x2, y2) = arc_points(src, nodes, i)
+            let a = transform_fp_pt(x, y, angle, x1, y1); let m = transform_fp_pt(x, y, angle, mx, my); let b = transform_fp_pt(x, y, angle, x2, y2)
+            out.arcs.push(GrArc { seq: out.count(), x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
+        } else if what == "gr_curve" {
+            let .Some(list) = find_child(src, nodes, i, "pts") else { continue }
+            let c: Vec<kicad_plot.P> = []
+            for p in parse_pts_list(src, nodes, list) { c.push(kicad_plot.P { x: p.x, y: p.y }) }
+            if c.len() != 4 { continue }
+            // It is a row of straight lines, cut up before the pad is turned.
+            let path: Vec<Pt> = []
+            for p in kicad_plot.curve_points(c[0], c[1], c[2], c[3], 5000) { path.push(transform_fp_pt(x, y, angle, nearest(p.x), nearest(p.y))) }
+            for n in 1..path.len() { out.lines.push(GrLine { seq: out.count(), x1: path[n - 1].x, y1: path[n - 1].y, x2: path[n].x, y2: path[n].y, width_nm: wide, layer: "" }) }
+        } else if what == "gr_circle" {
+            let c = placed_spot(src, nodes, i, "center", x, y, angle); let e = placed_spot(src, nodes, i, "end", x, y, angle)
+            out.circles.push(GrCircle { seq: out.count(), cx: c.x, cy: c.y, ex: e.x, ey: e.y, layer: "", width_nm: wide, fill: solid })
+        } else if what == "gr_poly" {
+            if find_child(src, nodes, i, "pts") is .None { continue }
+            let (pts, arcs) = graphic_path(src, nodes, i, x, y, angle)
+            out.polys.push(GrPoly { seq: out.count(), pts: move pts, arcs: move arcs, layer: "", fill: solid, width_nm: wide })
+        } else if what == "gr_rect" {
+            let (x1, y1) = (mm_to_nm(child_arg(src, nodes, i, "start", 0)), mm_to_nm(child_arg(src, nodes, i, "start", 1)))
+            let (x2, y2) = (mm_to_nm(child_arg(src, nodes, i, "end", 0)), mm_to_nm(child_arg(src, nodes, i, "end", 1)))
+            let box = pcbnew.geom.Box2 { x0: std.num.min(x1, x2), y0: std.num.min(y1, y2), x1: std.num.max(x1, x2), y1: std.num.max(y1, y2) }
+            let radius = std.num.min(mm_to_nm(child_arg(src, nodes, i, "radius", 0)), std.num.min(box.x1 - box.x0, box.y1 - box.y0) / 2)
+            let ring: Vec<Pt> = []
+            for q in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] { ring.push(transform_fp_pt(x, y, angle, q.0, q.1)) }
+            if solid && radius > 0 {
+                out.polys.push(GrPoly { seq: out.count(), pts: move ring, radius_nm: radius, layer: "", fill: true, width_nm: std.num.max(wide, 0) })
+                continue
+            }
+            if radius > 0 {
+                for (from, mid, to) in pcbnew.parts.box_sides(box, radius) {
+                    let a = transform_fp_pt(x, y, angle, from.x, from.y); let b = transform_fp_pt(x, y, angle, to.x, to.y)
+                    if mid is .Some(q) {
+                        let m = transform_fp_pt(x, y, angle, q.x, q.y)
+                        out.arcs.push(GrArc { seq: out.count(), x1: a.x, y1: a.y, mx: m.x, my: m.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" })
+                    } else { out.lines.push(GrLine { seq: out.count(), x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) }
+                }
+                continue
+            }
+            if solid { out.polys.push(GrPoly { seq: out.count(), pts: ring.clone(), layer: "", fill: true, width_nm: 0 }) }
+            if wide > 0 { for n in 0..4 { let (a, b) = (ring[n].clone(), ring[(n + 1) % 4].clone()); out.lines.push(GrLine { seq: out.count(), x1: a.x, y1: a.y, x2: b.x, y2: b.y, width_nm: wide, layer: "" }) } }
+        }
     }
     move out
 }
@@ -2757,4 +2781,17 @@ test "interchange net propagation maps tracks past omitted zones and keeps condi
         assert rings.segments[1].net == "A"
         assert rings.footprints[0].pads[0].bare == ["In1.Cu"]
     }
+}
+
+test "a pad's hatched shape is solid, a hollow one gets a pen, and curves, round corners and old arcs are read" {
+    let shapes = "(gr_rect (start -1 -1) (end 1 1) (width 0) (fill hatch)) (gr_circle (center 0 0) (end 1 0) (width 0) (fill no))
+        (gr_curve (pts (xy 0 0) (xy 1 2) (xy 2 -2) (xy 3 0)) (width 0.2)) (gr_rect (start 3 2) (end -3 -2) (radius 5) (width 0.1) (fill yes))
+        (gr_arc (start 0 0) (end 1 0) (angle 90) (width 0))"
+    let b = parse_board("(kicad_pcb (version 20200829) (footprint \"x\" (layer \"F.Cu\") (at 0 0)
+        (pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\") (options (anchor circle)) (primitives $shapes))))", "")
+    let p = b.footprints[0].pads[0]
+    assert p.custom_polys.len() == 2 && p.custom_polys[0].fill && p.custom_polys[0].width_nm == 0 && p.custom_polys[1].radius_nm == 2000000
+    assert p.custom_circles[0].width_nm == 100000 && !p.custom_circles[0].fill
+    assert p.custom_lines.len() > 4 && p.custom_lines[0].x1 == 0 && p.custom_lines[p.custom_lines.len() - 1].x2 == 3000000
+    assert p.custom_arcs[0].x1 == 1000000 && p.custom_arcs[0].y2 == 1000000 && p.custom_arcs[0].width_nm == 100000
 }

@@ -145,7 +145,7 @@ pub fn pad_frames(text: str, path: str) -> Vec<Vec<(i64, i64)>> needs { std.sys.
     for k in 0..b.parts.len() {
         let row: Vec<(i64, i64)> = []
         for t in b.parts[k].pads {
-            let r = b.pad_box(t.node, k, 0.0) catch { _ => Box { x: 0, y: 0, w: 0, h: 0 } }
+            let r = b.pad_box(t.node, k, 0.0, b.parts[k].back) catch { _ => Box { x: 0, y: 0, w: 0, h: 0 } }
             row.push((r.w, r.h))
         }
         out.push(row)

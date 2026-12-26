@@ -1560,17 +1560,29 @@ priv fn custom_paths(placed: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec
     let zero = kicad_plot.P { x: 0, y: 0 }
     let whole = kicad_plot.PolySet.new()
     if pad.sx > 0 && pad.sy > 0 {
-        if pad.circle_anchor { whole.circle(zero, pad.sx / 2, error, 0) }
+        if pad.circle_anchor { whole.circle(zero, pad.sx / 2, error, 0, !within) }
         else {
             let x = -(pad.sx / 2); let y = -(pad.sy / 2)
             whole.add([kicad_plot.P { x, y }, kicad_plot.P { x: x + pad.sx, y }, kicad_plot.P { x: x + pad.sx, y: y + pad.sy }, kicad_plot.P { x, y: y + pad.sy }])
         }
     }
-    let drawn = kicad_plot.PolySet.new()
+    // Joined in the order the file has them, as KiCad does.
+    let row: Vec<(u64, kicad_plot.PolySet)> = []
     for cp in pad.custom_polys {
+        let drawn = kicad_plot.PolySet.new()
         let ring: Vec<kicad_plot.P> = []
         for pt in expand_poly_pts(cp) { ring.push(pad_point(pad, pt.x, pt.y)) }
         if ring.len() < 2 { continue }
+        if cp.radius_nm > 0 && ring.len() == 4 {
+            let (l, t) = (std.num.min(ring[0].x, ring[2].x), std.num.min(ring[0].y, ring[2].y))
+            let (w, h) = (std.num.max(ring[0].x, ring[2].x) - l, std.num.max(ring[0].y, ring[2].y) - t)
+            let mid = kicad_plot.P { x: l + w / 2, y: t + h / 2 }
+            let pen = cp.width_nm / 2
+            if within { drawn.add(kicad_plot.soft_box(mid, w + 2 * pen, h + 2 * pen, 0.0, cp.radius_nm + pen, [false, false, false, false], 0, error)) }
+            else { drawn.soft(mid, kicad_plot.P { x: w, y: h }, 0.0, cp.radius_nm, 0.0, [false, false, false, false], pen, error, true) }
+            row.push((cp.seq, move drawn))
+            continue
+        }
         if cp.fill {
             let one = kicad_plot.PolySet.new()
             one.add(ring)
@@ -1579,18 +1591,30 @@ priv fn custom_paths(placed: kicad_cli.model.Pad, exp: i64, within: bool) -> Vec
         } else {
             for i in 0..ring.len() { drawn.oval(ring[i], ring[(i + 1) % ring.len()], cp.width_nm, error, 0, !within) }
         }
+        row.push((cp.seq, move drawn))
     }
     for c in pad.custom_circles {
+        let drawn = kicad_plot.PolySet.new()
         let at = pad_point(pad, c.cx, c.cy)
         let edge = pad_point(pad, c.ex, c.ey)
         let radius = std.num.max(1, round_i64(std.f64.hypot((edge.x - at.x).to_f64(), (edge.y - at.y).to_f64())))
         if c.fill { drawn.circle(at, radius + c.width_nm / 2, error, 0, !within) } else { drawn.hoop(at, radius, c.width_nm, error, within, !within) }
+        row.push((c.seq, move drawn))
     }
-    for l in pad.custom_lines { drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0, !within) }
+    for l in pad.custom_lines {
+        let drawn = kicad_plot.PolySet.new()
+        drawn.oval(pad_point(pad, l.x1, l.y1), pad_point(pad, l.x2, l.y2), l.width_nm, error, 0, !within)
+        row.push((l.seq, move drawn))
+    }
     for a in pad.custom_arcs {
+        let drawn = kicad_plot.PolySet.new()
         let (from, to) = one_way(pad_point(pad, a.x1, a.y1), pad_point(pad, a.mx, a.my), pad_point(pad, a.x2, a.y2))
         drawn.arc(from, pad_point(pad, a.mx, a.my), to, a.width_nm, error, within)
+        row.push((a.seq, move drawn))
     }
+    row.sort_by { a, b => a.0.cmp(b.0) }
+    let drawn = kicad_plot.PolySet.new()
+    for one in mut row { drawn.polys.append_move(std.mem.take(mut one.1.polys)) }
     drawn = drawn.simplified()
     if !drawn.polys.is_empty() { whole = whole.with(.Union, drawn).fractured() }
     if exp != 0 { whole = whole.reopened().grown(exp, .Round, error).fractured() }
