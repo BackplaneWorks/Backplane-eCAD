@@ -92,11 +92,11 @@ test "easyedapro v2 schematic import parses symbol, component, wire, label, and 
         "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
         "symbols": { "sym1": { "title": "R_0603", "type": 2 }, "pwr1": { "title": "GND", "type": 18 } },
         "footprints": { "fp1": { "title": "R0603" } },
-        "devices": { "dev1": { "title": "R_10K", "attributes": { "Symbol": "sym1", "Footprint": "fp1", "Value": "10k" } } }
+        "devices": { "dev1": { "title": "R_10K", "attributes": { "Symbol": "sym1", "Footprint": "fp1", "Value": "10k" } }, "dev2": { "title": "GND", "attributes": { "Symbol": "pwr1" } } }
     }"#
-    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"R_0603.1\",{}]\n[\"RECT\",\"r1\",-10,-5,10,5,0,0,0,\"st1\",0]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a2\",\"p1\",\"Pin Name\",\"1\",false,false,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a3\",\"p2\",\"Pin Number\",\"2\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a4\",\"p2\",\"Pin Name\",\"2\",false,false,null,null,0,\"\",0]\n"
-    let pwr1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":18}]\n[\"PART\",\"GND.1\",{}]\n[\"ATTR\",\"pa1\",\"\",\"Global Net Name\",\"GND\",false,true,0,-10,0,\"\",0]\n[\"PIN\",\"pp1\",1,1,0,0,10,270,null,0,0]\n[\"ATTR\",\"pa2\",\"pp1\",\"Pin Number\",\"1\",false,false,null,null,0,\"\",0]\n"
-    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"R_0603.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Device\",\"dev1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca3\",\"c1\",\"Designator\",\"R1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"ca4\",\"c1\",\"Value\",\"10k\",false,true,100,85,0,\"\",0]\n[\"COMPONENT\",\"c2\",\"GND.1\",80,80,0,0,{},0]\n[\"ATTR\",\"ca5\",\"c2\",\"Symbol\",\"pwr1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca6\",\"c2\",\"Global Net Name\",\"GND\",false,true,80,70,0,\"\",0]\n[\"WIRE\",\"w1\",[[80,100,80,80]],\"\",0]\n[\"ATTR\",\"wa1\",\"w1\",\"NET\",\"VIN\",false,true,80,90,0,\"\",0]\n"
+    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"R_0603.1\",{}]\n[\"RECT\",\"r1\",-10,-5,10,5,0,0,0,\"st1\",0]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a2\",\"p1\",\"Pin Name\",\"1\",false,false,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a3\",\"p2\",\"Pin Number\",\"2\",false,true,null,null,0,\"\",0]\n[\"ATTR\",\"a4\",\"p2\",\"Pin Name\",\"2\",false,false,null,null,0,\"\",0]"
+    let pwr1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":18}]\n[\"PART\",\"GND.1\",{}]\n[\"ATTR\",\"pa1\",\"\",\"Global Net Name\",\"GND\",false,true,0,-10,0,\"\",0]\n[\"PIN\",\"pp1\",1,1,0,0,10,270,null,0,0]\n[\"ATTR\",\"pa2\",\"pp1\",\"Pin Number\",\"1\",false,false,null,null,0,\"\",0]"
+    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"R_0603.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Device\",\"dev1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca3\",\"c1\",\"Designator\",\"R1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"ca4\",\"c1\",\"Value\",\"10k\",false,true,100,85,0,\"\",0]\n[\"COMPONENT\",\"c2\",\"GND.1\",80,80,0,0,{},0]\n[\"ATTR\",\"ca7\",\"c2\",\"Device\",\"dev2\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca5\",\"c2\",\"Symbol\",\"pwr1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca6\",\"c2\",\"Global Net Name\",\"GND\",false,true,80,70,0,\"\",0]\n[\"WIRE\",\"w1\",[[80,100,80,80]],\"\",0]\n[\"ATTR\",\"wa1\",\"w1\",\"NET\",\"VIN\",false,true,80,90,0,\"\",0]"
     let zip = epro_make_zip([
         ("project.json", proj),
         ("SYMBOL/sym1.esym", sym1),
@@ -104,7 +104,8 @@ test "easyedapro v2 schematic import parses symbol, component, wire, label, and 
         ("SHEET/s1/1.esch", esch),
     ])
     assert pro_version("demo.epro", zip) == 2
-    let d = read_sch_easyeda_pro("demo.epro", zip)?
+    let heard = EsHeard {}
+    let d = read_sch_easyeda_pro("demo.epro", zip, mut heard)?
     assert d.sheets.len() == 1
     assert d.parts.len() == 2
     let syms: u64 = 0
@@ -158,7 +159,8 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
     ] { extra.push(line); extra.push("\n") }
     ports = ports.replace("{\"type\":\"WIRE\",\"id\":\"w1\"", "${extra}{\"type\":\"WIRE\",\"id\":\"w1\"")
     let ports_zip = epro_make_zip([("project2.json","{}"),("design.epru",ports)])
-    let power = read_sch_easyeda_pro_v3("demo.epro2",ports_zip)?
+    let heard = EsHeard {}
+    let power = read_sch_easyeda_pro_v3("demo.epro2",ports_zip, mut heard)?
     let seen: u64 = 0
     for it in power.sheets[0].items {
         if !it.is("symbol") || !it.value("lib_name",0).contains("##") { continue }
@@ -170,7 +172,7 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
     assert seen == 2
     let zip = epro_make_zip([("project2.json", "{}"), ("design.epru", epru)])
     assert pro_version("demo.epro2", zip) == 3
-    let d = read_sch_easyeda_pro_v3("demo.epro2", zip)?
+    let d = read_sch_easyeda_pro_v3("demo.epro2", zip, mut heard)?
     assert d.sheets.len() == 2
     assert d.sheets[1].file == "2_IO.kicad_sch"
     let (syms, glabels, wires, subsheets) = (0u64, 0u64, 0u64, 0u64)
@@ -184,10 +186,11 @@ test "easyedapro v3 schematic import parses epru docs, multi-sheet, wires, and n
 }
 
 test "easyedapro rejects non-zip and empty archives cleanly" {
-    let bad = (try read_sch_easyeda_pro("bad.epro", std.bytes.of_str("not a zip"))).is_err()
+    let heard = EsHeard {}
+    let bad = (try read_sch_easyeda_pro("bad.epro", std.bytes.of_str("not a zip"), mut heard)).is_err()
     assert bad
     let empty_zip = epro_make_zip([("readme.txt", "hello")])
-    let empty_v3 = read_sch_easyeda_pro_v3("empty.epro2", empty_zip)?
+    let empty_v3 = read_sch_easyeda_pro_v3("empty.epro2", empty_zip, mut heard)?
     assert empty_v3.sheets.is_empty()
 }
 
@@ -238,17 +241,18 @@ test "easyedapro v2 NO_CONNECT marks every placed pin sharing that pin number" {
         "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
         "symbols": { "sym1": { "title": "DUAL_PIN", "type": 2 } },
         "footprints": {},
-        "devices": {}
+        "devices": { "dev1": { "title": "D", "attributes": {} } }
     }"#
     // Two pins on unit 1 both numbered "1" at (-20, 0) and (20, 0).
-    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"DUAL_PIN.1\",{}]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a2\",\"p2\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n"
-    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"DUAL_PIN.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Designator\",\"U1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"nc1\",\"c1p1\",\"NO_CONNECT\",\"true\",false,false,null,null,0,\"\",0]\n"
+    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"DUAL_PIN.1\",{}]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a2\",\"p2\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]"
+    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"DUAL_PIN.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"cd\",\"c1\",\"Device\",\"dev1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Designator\",\"U1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"nc1\",\"c1p1\",\"NO_CONNECT\",\"true\",false,false,null,null,0,\"\",0]"
     let zip = epro_make_zip([
         ("project.json", proj),
         ("SYMBOL/sym1.esym", sym1),
         ("SHEET/s1/1.esch", esch),
     ])
-    let d = read_sch_easyeda_pro("nc.epro", zip)?
+    let heard = EsHeard {}
+    let d = read_sch_easyeda_pro("nc.epro", zip, mut heard)?
     let ncs: u64 = 0
     for it in d.sheets[0].items {
         if it.is("no_connect") { ncs += 1 }
@@ -268,8 +272,8 @@ test "epro_adjust_page matches V3 VECTOR2I truncation vs V2 VECTOR2D rounding" {
             kicad_sexpr.atoms("xy", ["10", "0"]),
         ]),
     ])
-    let v3_out = epro_adjust_page([w.clone()], Map.new(), 200)
-    let v2_out = epro_adjust_page([w], Map.new(), 0)
+    let v3_out = epro_adjust_page([w.clone()], Map.new(), 200, kicad_plot.Font.new())
+    let v2_out = epro_adjust_page([w], Map.new(), 0, kicad_plot.Font.new())
     // V3: off_x = 5 * 1.27 = 6.35 -> -2 + 6.35 = 4.35
     let v3_x = ""
     if v3_out.len() >= 2 {
@@ -302,4 +306,69 @@ test "EasyEDA Pro reports damaged records with the member name and JSON location
     let message = ""
     let _ = read_easyeda_pro("broken.epro",raw) catch { Broken { what } => { message=what; Board.new() } }
     assert message.starts_with("JSON error reading 'project.json': [json.exception.parse_error.101]")
+}
+
+test "easyedapro sizes the number of a pin too short for it as KiCad's integers do" {
+    assert epro_number_size(1270000, "12", 2540000)? == 1270000
+    assert epro_number_size(1270000, "123", 2540000)? == 846600
+    // Letters, not bytes.
+    assert epro_number_size(1270000, "电阻", 2540000)? == 1270000
+    assert epro_number_size(1270000, "1", -5080000)? == -5080000
+    assert epro_number_size(1270000, "12", -5080000)? == -2540000
+    assert epro_number_size(1270000, "303", -5080000)? == 143163883200
+    assert epro_number_size(1270000, "", 0)? == 1270000
+    assert (try epro_number_size(1270000, "", -100)).is_err()
+}
+
+test "easyedapro gives a field called as a variable its name for a text" {
+    assert epro_generated(r"${X}") && epro_generated(r"${}") && epro_generated("@{1 + 2}") && epro_generated(r"${A.b_1}")
+    assert !epro_generated("X") && !epro_generated(r"${a b}") && !epro_generated(r"${X") && !epro_generated("$$X}")
+    assert epro_prop_tree(r"${X}", "10k", 0, 0, 0, false, EproFont {}, true).arg(1) == r"${X}"
+    assert epro_prop_tree("X", "10k", 0, 0, 0, false, EproFont {}, true).arg(1) == "10k"
+}
+
+test "easyedapro counts an empty line as a row, but not the end of the file" {
+    assert epro_rows(std.bytes.of_str("[1]\r\n\r\n[2]\r"))?.len() == 3
+    assert epro_rows(std.bytes.of_str("[1]\r\n[2]"))?.len() == 2
+    assert epro_rows(std.bytes.of_str("[1]\nno json\n[2]"))?.len() == 2
+}
+
+test "easyedapro keeps symbols of one title apart and turns the net port's words with it" {
+    let proj = r#"{
+        "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
+        "symbols": { "one": { "title": "R", "type": 2 }, "two": { "title": "R", "type": 2 }, "port": { "title": "IN", "type": 19 } },
+        "footprints": {}, "devices": { "d": { "title": "D", "attributes": {} } }
+    }"#
+    let r = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"R.1\",{}]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]"
+    let port = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":19}]\n[\"PART\",\"IN.1\",{}]\n[\"PIN\",\"p1\",1,1,0,0,10,0,null,0,0]"
+    let sheet = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n"
+    for (id, sym, x, turn) in [("c1", "one", 100i64, 0i64), ("c2", "two", 200, 0), ("c3", "port", 300, 0), ("c4", "port", 400, 180)] {
+        sheet.push("[\"COMPONENT\",\"$id\",\"R.1\",$x,100,$turn,0,{},0]\n[\"ATTR\",\"${id}s\",\"$id\",\"Symbol\",\"$sym\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"${id}d\",\"$id\",\"Device\",\"d\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"${id}n\",\"$id\",\"Name\",\"SDA\",false,true,null,null,0,\"\",0]\n")
+    }
+    let heard = EsHeard {}
+    let d = read_sch_easyeda_pro("two.epro", epro_make_zip([("project.json", proj), ("SYMBOL/one.esym", r.clone()), ("SYMBOL/two.esym", r.replace("-20,0,10", "-20,0,20")), ("SYMBOL/port.esym", port), ("SHEET/s1/1.esch", sheet.trim())]), mut heard)?
+    assert d.numbered_once
+    let looks: Vec<str> = []
+    let words: Vec<str> = []
+    for it in d.sheets[0].items {
+        if it.is("symbol") { looks.push(it.value("lib_name", 0)) }
+        if it.is("global_label") { words.push((it.find("effects") ?? .List([])).value("justify", 0)) }
+    }
+    assert looks.len() == 2 && looks[0] != looks[1]
+    for k in looks { assert d.looks.contains(k) }
+    words.sort()
+    assert words == ["left", "right"]
+}
+
+test "svg_shapes drops a point that is there twice" {
+    let (shapes, _) = svg_to_lib_symbol_shapes("<svg viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><path d=\"M10,10 L90,10 L90,10 L90,90 Z\" fill=\"#ff0000\"/></svg>", 0.0, 0.0, 10.0, 10.0, false)
+    assert shapes.len() == 1
+    let ends = (shapes[0].find("pts") ?? .List([])).parts()
+    for k in 1..ends.len() { assert ends[k].pretty() != ends[k - 1].pretty() }
+}
+
+test "easyedapro turns a part by the quarters its angle begins, and not below zero" {
+    let quarters: Vec<i64> = []
+    for angle in [0.0f64, 1.0, 90.0, 91.0, 270.0, 360.0, -1.0, -90.0] { quarters.push(epro_quarters(angle)) }
+    assert quarters == [0, 1, 1, 2, 3, 0, 0, 0]
 }

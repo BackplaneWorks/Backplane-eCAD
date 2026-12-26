@@ -18,9 +18,9 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
         "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem)?,
         "DipTrace" => kicad_import.read_diptrace_sch(s.data, s.path, s.stem)?,
         "LTspice" => kicad_import.read_ltspice(s.data, kicad_cli.paths.parent(s.path), kicad_cli.import_job.stem_of(s.path), s.stem)?,
-        "EasyEDA (JLCEDA) Std" => easyeda_sheets(s, mut told)?,
-        "EasyEDA (JLCEDA) Pro" => kicad_import.read_sch_easyeda_pro(s.path, s.data)?,
-        "EasyEDA (JLCEDA) Pro v3" => kicad_import.read_sch_easyeda_pro_v3(s.path, s.data)?,
+        "EasyEDA (JLCEDA) Std" => easyeda_sheets(s, mut told, 1)?,
+        "EasyEDA (JLCEDA) Pro" => easyeda_sheets(s, mut told, 2)?,
+        "EasyEDA (JLCEDA) Pro v3" => easyeda_sheets(s, mut told, 3)?,
         "P-CAD" => kicad_import.read_pcad_sch(s.data, s.path, kicad_cli.import_job.stem_of(s.path), s.stem)?,
         "EAGLE" => eagle_sheets(s)?,
         "gEDA / Lepton EDA" => kicad_import.read_sch_geda_file(s.path, s.data)?,
@@ -33,10 +33,23 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
     }
 }
 
+fn easyeda_design(s: Source, kind: i64, mut heard: kicad_import.EsHeard) -> Result<kicad_import.SchDesign, kicad_import.Broken> {
+    match kind {
+        1 => try kicad_import.read_sch_easyeda(s.path, s.data, s.stem, mut heard),
+        2 => try kicad_import.read_sch_easyeda_pro(s.path, s.data, mut heard),
+        _ => try kicad_import.read_sch_easyeda_pro_v3(s.path, s.data, mut heard),
+    }
+}
+
 /// KiCad names a missing font as it comes to it, on stderr with the time, also when it cannot read the file.
-fn easyeda_sheets(move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
+fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
     let heard = kicad_import.EsHeard {}
-    let read = try kicad_import.read_sch_easyeda(s.path, s.data, s.stem, mut heard)
+    let read = easyeda_design(s, kind, mut heard)
+    // The Pro readers fit the page to its texts, for which their fonts have to be open.
+    if kind > 1 && !heard.fonts.is_empty() {
+        for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) }
+        read = easyeda_design(s, kind, mut heard)
+    }
     let asked: Vec<(str, bool, bool)> = []
     for f in heard.fonts { asked.push((f.clone(), false, false)) }
     let fonts: Vec<str> = []

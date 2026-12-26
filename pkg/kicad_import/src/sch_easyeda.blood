@@ -76,7 +76,8 @@ fn es_unmarked(s: str) -> str {
 }
 
 /// What KiCad says while it reads: the fonts it looks for, and its warnings.
-pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [] }
+/// `open` has the outline fonts by which texts are measured.
+pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new() }
 
 fn EsHeard.font(mut h: EsHeard, name: str) -> str {
     if name.is_empty() { return "KiCad Font" }

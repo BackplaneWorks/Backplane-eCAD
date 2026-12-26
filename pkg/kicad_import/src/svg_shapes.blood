@@ -995,6 +995,7 @@ pub fn svg_to_lib_symbol_shapes(
             let ix_nm = ix_iu * 100
             let iy_nm = iy_iu * 100
             if i == 0 { first_xy = (ix_nm, iy_nm) }
+            else if bbox_pts[bbox_pts.len() - 1].0 == ix_nm && bbox_pts[bbox_pts.len() - 1].1 == iy_nm { continue }
             bbox_pts.push((ix_nm, iy_nm))
             pts_tree.push(epro_xy(ix_nm, -iy_nm))
         }

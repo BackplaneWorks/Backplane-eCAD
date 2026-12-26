@@ -115,10 +115,19 @@ priv fn Lines.pin_hits(t: Lines, p: Point) -> Vec<u64> {
 @derive(Copy)
 priv struct Spot { pins: u64 = 0, entries: u64 = 0, near: u64 = 0, wire_labels: u64 = 0, bus_labels: u64 = 0, dots: u64 = 0 }
 
+/// The way to `to` in whole degrees. Straight to the left is -180, as in KiCad, and so another way than 180, almost straight.
 priv fn angle(from: Point, to: Point) -> i64 {
+    if to.y == from.y { return if to.x >= from.x { 0 } else { -180 } }
     let dx = (to.x - from.x).to_f64()
     let dy = (to.y - from.y).to_f64()
     std.f64.round(std.f64.atan2(dy, dx) * 57.29577951308232).to_i64()
+}
+
+/// Whether `p` lies between `a` and `b`, all three on one line. Angles in whole degrees would take a slight slant for straight.
+priv fn opposite(p: Point, a: Point, b: Point) -> bool {
+    let (ax, ay) = (a.x / 100 - p.x / 100, a.y / 100 - p.y / 100)
+    let (bx, by) = (b.x / 100 - p.x / 100, b.y / 100 - p.y / 100)
+    ax * by == ay * bx && ax * bx + ay * by < 0
 }
 
 @derive(Copy)
@@ -145,12 +154,12 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
         // Collinear lines of one stroke that meet here count as one line, which may pass through.
         let through: Set<i64> = Set.new()
         let stops: Set<i64> = Set.new()
-        let sides: Set<(str, i64)> = Set.new()
+        let sides: Vec<(str, Point)> = []
         for i in found {
             let l = t.all[i]
             if l.bus != (kind == 1) || l.a == l.b { continue }
-            if l.a != p { sides.insert((l.stroke.clone(), angle(p, l.a))) }
-            if l.b != p { sides.insert((l.stroke.clone(), angle(p, l.b))) }
+            if l.a != p { sides.push((l.stroke.clone(), l.a)) }
+            if l.b != p { sides.push((l.stroke.clone(), l.b)) }
         }
         for i in found {
             let l = t.all[i]
@@ -158,7 +167,7 @@ priv fn meeting(t: Lines, spots: Map<Point, Spot>, p: Point, break_crossings: bo
             let a = if l.a == p { angle(p, l.b) } else { angle(p, l.a) }
             let back = if a > 0 { a - 180 } else { a + 180 }
             let passes = l.a != p && l.b != p
-            if !passes && !keep { passes = sides.contains((l.stroke.clone(), back)) || (a == 0 && sides.contains((l.stroke.clone(), -180))) }
+            if !passes && !keep { for q in sides { if q.0 == l.stroke && opposite(p, if l.a == p { l.b } else { l.a }, q.1) { passes = true; back = angle(p, q.1); break } } }
             if passes {
                 through.insert(a)
                 // GetReverseAngleFrom uses the other endpoint. At a pin just
@@ -525,4 +534,13 @@ test "wires that touch become one from left to right, whichever way they were dr
     let back = as_wires([(0, 0, 4, 2), (6, 3, 2, 1)])
     clean(mut back, Map.new())
     assert back.living() == 1
+}
+
+test "a wire that slants a little is not in line with the one it ends on" {
+    // The second ends on the first, half a degree off it, then exactly along it.
+    let slant = as_wires([(0, 0, 2000, 0), (0, 10, 1000, 0)])
+    assert wire_junctions(slant.all, [], []) == [Point { x: 25400000, y: 0 }]
+    assert wire_junctions(as_wires([(0, 0, 2000, 0), (0, 0, 1000, 0)]).all, [], []).is_empty()
+    // Three that end at one point, two of them almost one way.
+    assert wire_junctions(as_wires([(0, 0, 1000, 0), (2000, 0, 1000, 0), (0, 5, 1000, 0)]).all, [], []) == [Point { x: 25400000, y: 0 }]
 }
