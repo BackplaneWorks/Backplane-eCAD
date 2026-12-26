@@ -171,6 +171,7 @@ const COMMON: &[(&str, Does)] = {
         ("Control.panDown", Pan(0, 1)),
         ("Interactive.findNextMarker", Finding(true)),
         ("SuiteControl.openPreferences", Id("file.editing_options")),
+        ("Control.editGrids", Id("view.edit_grids")),
     ]
 };
 
@@ -873,8 +874,9 @@ mod tests {
         // Interactive.deleteTool arms a click-to-delete picker in KiCad; it must not alias immediate Interactive.delete.
         assert_eq!(choose("common.Interactive.delete", 3, BOTH), Ok((EditorMode::Pcb, Does::Run(Command::Delete))));
         assert_eq!(choose("common.Interactive.deleteTool", 3, BOTH), Ok((EditorMode::Pcb, Does::Id("tool.delete_tool"))));
-        assert_eq!(refused("common.Control.editGrids", 3, BOTH).0, 3);
-        assert_eq!(refused("common.Control.editGrids", 0, BOTH).0, 5);
+        assert_eq!(choose("common.Control.editGrids", 3, BOTH), Ok((EditorMode::Pcb, Does::Id("view.edit_grids"))));
+        assert_eq!(refused("common.Control.undoZoom", 3, BOTH).0, 3);
+        assert_eq!(refused("common.Control.undoZoom", 0, BOTH).0, 5);
         // A copy of the board and of a sheet go by names of their own.
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
@@ -933,6 +935,7 @@ mod tests {
         assert_eq!(find("pcbnew.AlignAndDistribute.distributeVerticallyGaps"), Ok(Does::Id("distribute.gaps_v")));
         assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
         assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
+        assert_eq!(find("common.Control.editGrids"), Ok(Does::Id("view.edit_grids")));
         assert_eq!(find("common.Interactive.findPrevious"), Ok(Does::Run(Command::FindPrevious)));
         assert_eq!(find("common.Interactive.group"), Ok(Does::Run(Command::GroupItems)));
         assert_eq!(find("common.Interactive.ungroup"), Ok(Does::Run(Command::UngroupItems)));

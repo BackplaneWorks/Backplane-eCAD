@@ -218,6 +218,10 @@ struct Sheet {
     /// The routing plan beside the board, and what of the board it was last checked against.
     plan: crate::plan::PlanFile,
     planned: Option<plan::Planned>,
+    /// Per-tool grid overrides (`common.Control.editGrids`).
+    grid_overrides: bulk::GridOverrides,
+    /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
+    net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -689,8 +693,10 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
-        if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
+        let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
+        let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
             sheet.scene.veiled |= unseen::veil();
@@ -701,17 +707,35 @@ impl Sheet {
         sheet.show_origins();
         sheet
     }
-    /// Refresh copper layer IDs and `.kicad_pro` PCB net/netclass colors on the scene.
+    /// Refresh copper layer IDs and cached `.kicad_pro` PCB net/netclass colors on the scene.
     fn refresh_net_colors(&mut self) {
         self.scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
-        if self.doc.path().extension().is_some_and(|e| e == "kicad_pcb") {
-            let pro = self.doc.path().with_extension("kicad_pro");
-            if let Ok(text) = std::fs::read_to_string(&pro) {
-                let names: Vec<String> = self.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
-                self.scene.net_colors = canvas::pcb_net_colors(&text, &names);
-            } else {
-                self.scene.net_colors.clear();
+        if self.scene.net_color_mode == canvas::NetColorMode::Off
+            || !self.doc.path().extension().is_some_and(|e| e == "kicad_pcb")
+        {
+            return;
+        }
+        let pro = self.doc.path().with_extension("kicad_pro");
+        let Ok(meta) = std::fs::metadata(&pro) else {
+            self.net_color_cache = None;
+            self.scene.net_colors.clear();
+            return;
+        };
+        let stamp = (meta.len(), meta.modified().ok());
+        let reload = self.net_color_cache.as_ref().is_none_or(|(s, _, _)| *s != stamp);
+        if reload {
+            let rules = std::fs::read_to_string(&pro)
+                .map(|text| canvas::PcbNetColorRules::parse(&text))
+                .unwrap_or_default();
+            self.scene.net_colors.clear();
+            self.net_color_cache = Some((stamp, rules, HashSet::new()));
+        }
+        if let Some((_, rules, resolved)) = self.net_color_cache.as_mut() {
+            if rules.is_empty() {
+                return;
             }
+            let names: Vec<String> = self.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
+            rules.resolve_missing(&names, resolved, &mut self.scene.net_colors);
         }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
@@ -3659,16 +3683,7 @@ impl KicadBloodPane {
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
-        sheet.view.grid_override_mm = match (mode, sheet.tools.mode()) {
-            (_, Mode::Select) => None,
-            (EditorMode::Pcb, Mode::Route | Mode::Pair | Mode::Tune | Mode::Via | Mode::Stack(_)) => Some(0.25),
-            (EditorMode::Pcb, Mode::PlaceFootprint(_)) => Some(1.0),
-            (EditorMode::Pcb, Mode::Graphic(_) | Mode::Text(_) | Mode::Plate(..) | Mode::Dimension(_)) => Some(0.1),
-            (EditorMode::Pcb, Mode::Zone | Mode::ZoneFrom { .. }) => Some(0.5),
-            (EditorMode::Schematic, Mode::Wire { .. } | Mode::BusEntry | Mode::Unfold { .. } | Mode::Junction | Mode::NoConnect | Mode::Label { .. } | Mode::Inside { .. } | Mode::Sheet { .. } | Mode::SheetPin { .. } | Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. }) => Some(1.27),
-            (EditorMode::Schematic, Mode::Graphic(_) | Mode::Text(_) | Mode::Plate(..)) => Some(0.635),
-            _ => None,
-        };
+        sheet.view.grid_override_mm = sheet.grid_overrides.for_tool(mode, sheet.tools.mode());
         sheet.tools.grid = sheet.view.active_grid_mm();
         sheet.tools.follow_layer();
         sheet.tools.flipped = sheet.view.flipped;
@@ -7841,6 +7856,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.unused_pads" => return Some(Bulk(bulk::Kind::Unused)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.editing_options" => return Some(Bulk(bulk::Kind::Options)),
+        "view.edit_grids" => return Some(Bulk(bulk::Kind::Grids)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),
         "edit.find" => Command::Find,
         "edit.find_next" => Command::FindNext,

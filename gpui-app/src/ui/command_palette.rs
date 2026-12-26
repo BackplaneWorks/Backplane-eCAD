@@ -181,6 +181,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.zone_fractured", "Draw Zone Fill Fracture Borders", "View", ""),
         CommandEntry::new("view.zone_triangulated", "Draw Zone Fill Triangulation", "View", ""),
         CommandEntry::new("view.zone_toggle", "Toggle Zone Display", "View", ""),
+        CommandEntry::new("view.edit_grids", "Edit Grids...", "View", ""),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
         CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
         CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
@@ -552,6 +553,7 @@ fn command_icon(id: &str) -> Icon {
         | "view.zone_fractured"
         | "view.zone_triangulated"
         | "view.zone_toggle" => Icon::Layers,
+        "view.edit_grids" => Icon::Grid,
         "view.flip_board" => Icon::FlipBoard,
         "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,
         "mode.project" => Icon::Project,

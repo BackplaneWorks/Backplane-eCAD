@@ -1053,81 +1053,124 @@ fn parse_kicad_css_color(text: &str) -> Option<u32> {
     (a > 0).then_some((r << 24) | (g << 16) | (b << 8) | a)
 }
 
+/// Parsed `.kicad_pro` PCB net/netclass color rules, cached across refreshes by file stamp.
+#[derive(Clone, Debug, Default)]
+pub struct PcbNetColorRules {
+    explicit: HashMap<String, u32>,
+    classes: Vec<(String, i64, Option<u32>)>,
+    assigned: HashMap<String, Vec<String>>,
+    patterns: Vec<(String, regex::Regex)>,
+}
+
+impl PcbNetColorRules {
+    pub fn parse(project_json: &str) -> Self {
+        let Ok(val) = crate::engine::jsonc::parse(project_json.as_bytes()) else {
+            return Self::default();
+        };
+        let Some(ns) = val.get("net_settings") else {
+            return Self::default();
+        };
+        let mut explicit = HashMap::new();
+        if let Some(obj) = ns.get("net_colors").and_then(|v| v.as_object()) {
+            for (name, c) in obj {
+                if let Some(rgba) = c.as_str().and_then(parse_kicad_css_color) {
+                    explicit.insert(name.clone(), rgba);
+                }
+            }
+        }
+        let mut classes = Vec::new();
+        if let Some(arr) = ns.get("classes").and_then(|v| v.as_array()) {
+            for c in arr {
+                let Some(name) = c.get("name").and_then(|v| v.as_str()) else { continue };
+                let prio = c.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+                let color = c.get("pcb_color").and_then(|v| v.as_str()).and_then(parse_kicad_css_color);
+                classes.push((name.to_owned(), prio, color));
+            }
+        }
+        classes.sort_by(|a, b| {
+            let a_def = a.0 == "Default";
+            let b_def = b.0 == "Default";
+            a_def.cmp(&b_def).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+        });
+        let mut assigned = HashMap::new();
+        if let Some(obj) = ns.get("netclass_assignments").and_then(|v| v.as_object()) {
+            for (name, list) in obj {
+                if let Some(arr) = list.as_array() {
+                    let items: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                    if !items.is_empty() {
+                        assigned.insert(name.clone(), items);
+                    }
+                }
+            }
+        }
+        let mut patterns = Vec::new();
+        if let Some(arr) = ns.get("netclass_patterns").and_then(|v| v.as_array()) {
+            for p in arr {
+                if let (Some(pat), Some(nc)) = (
+                    p.get("pattern").and_then(|v| v.as_str()),
+                    p.get("netclass").and_then(|v| v.as_str()),
+                ) && let Some(re) = crate::engine::net_pattern(pat)
+                {
+                    patterns.push((nc.to_owned(), re));
+                }
+            }
+        }
+        Self { explicit, classes, assigned, patterns }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.explicit.is_empty() && self.classes.iter().all(|(_, _, c)| c.is_none())
+    }
+
+    pub fn resolve_name(&self, name: &str) -> Option<u32> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&c) = self.explicit.get(name) {
+            return Some(c);
+        }
+        let mut member_of: HashSet<&str> = HashSet::new();
+        if let Some(list) = self.assigned.get(name) {
+            for item in list {
+                member_of.insert(item.as_str());
+            }
+        }
+        for (nc, re) in &self.patterns {
+            if re.is_match(name) {
+                member_of.insert(nc.as_str());
+            }
+        }
+        self.classes
+            .iter()
+            .find_map(|(nc, _, col)| (nc == "Default" || member_of.contains(nc.as_str())).then_some(*col).flatten())
+    }
+
+    /// Resolve only nets not yet present in `resolved`, inserting any resolved color into `out`.
+    pub fn resolve_missing(&self, names: &[String], resolved: &mut HashSet<u64>, out: &mut HashMap<u64, u32>) {
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            let key = net_key(name);
+            if !resolved.insert(key) {
+                continue;
+            }
+            if let Some(c) = self.resolve_name(name) {
+                out.insert(key, c);
+            }
+        }
+    }
+}
+
 /// Resolve per-net PCB colors from a `.kicad_pro` JSON document (`pcb_painter.cpp:489-508`):
 /// 1. Explicit net override in `net_settings.net_colors[net]`,
 /// 2. Effective netclass `pcb_color` (by `netclass_assignments`, `netclass_patterns`, then `Default`),
 /// 3. Absent if uncolored (so copper keeps its layer color and ratsnest keeps its default color).
 pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, u32> {
-    let Ok(val) = crate::engine::jsonc::parse(project_json.as_bytes()) else {
-        return HashMap::new();
-    };
-    let Some(ns) = val.get("net_settings") else {
-        return HashMap::new();
-    };
-    let mut explicit: HashMap<&str, u32> = HashMap::new();
-    if let Some(obj) = ns.get("net_colors").and_then(|v| v.as_object()) {
-        for (name, c) in obj {
-            if let Some(rgba) = c.as_str().and_then(parse_kicad_css_color) {
-                explicit.insert(name.as_str(), rgba);
-            }
-        }
-    }
-    let mut classes: Vec<(&str, i64, Option<u32>)> = Vec::new();
-    if let Some(arr) = ns.get("classes").and_then(|v| v.as_array()) {
-        for c in arr {
-            let Some(name) = c.get("name").and_then(|v| v.as_str()) else { continue };
-            let prio = c.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
-            let color = c.get("pcb_color").and_then(|v| v.as_str()).and_then(parse_kicad_css_color);
-            classes.push((name, prio, color));
-        }
-    }
-    classes.sort_by(|a, b| {
-        let a_def = a.0 == "Default";
-        let b_def = b.0 == "Default";
-        a_def.cmp(&b_def).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(b.0))
-    });
-    let assigned = ns.get("netclass_assignments").and_then(|v| v.as_object());
-    let mut patterns: Vec<(&str, regex::Regex)> = Vec::new();
-    if let Some(arr) = ns.get("netclass_patterns").and_then(|v| v.as_array()) {
-        for p in arr {
-            if let (Some(pat), Some(nc)) = (
-                p.get("pattern").and_then(|v| v.as_str()),
-                p.get("netclass").and_then(|v| v.as_str()),
-            ) && let Some(re) = crate::engine::net_pattern(pat)
-            {
-                patterns.push((nc, re));
-            }
-        }
-    }
+    let rules = PcbNetColorRules::parse(project_json);
+    let mut resolved = HashSet::new();
     let mut out = HashMap::new();
-    for name in net_names {
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(&c) = explicit.get(name.as_str()) {
-            out.insert(net_key(name), c);
-            continue;
-        }
-        let mut member_of: HashSet<&str> = HashSet::new();
-        if let Some(list) = assigned.and_then(|m| m.get(name)).and_then(|v| v.as_array()) {
-            for item in list {
-                if let Some(s) = item.as_str() {
-                    member_of.insert(s);
-                }
-            }
-        }
-        for (nc, re) in &patterns {
-            if re.is_match(name) {
-                member_of.insert(nc);
-            }
-        }
-        let color = classes
-            .iter()
-            .find_map(|&(nc, _, col)| (nc == "Default" || member_of.contains(nc)).then_some(col).flatten());
-        if let Some(c) = color {
-            out.insert(net_key(name), c);
-        }
-    }
+    rules.resolve_missing(net_names, &mut resolved, &mut out);
     out
 }
 
