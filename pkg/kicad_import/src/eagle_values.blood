@@ -17,12 +17,14 @@ fn lead_int(s: str) -> i64 {
 fn eagle_length(s: str) -> i64 fails { Broken } {
     let unit: i64 = if s.contains("mil") { 25400 } else { 1000000 }
     let i: u64 = 0
-    let minus = s.starts_with("-")
-    if minus || s.starts_with("+") { i = 1 }
+    while i < s.len() && is_blank(s.byte(i)) { i += 1 }
+    if i >= s.len() { return 0 }
+    let minus = s.byte(i) == '-'
+    if minus || s.byte(i) == '+' { i += 1 }
     let from = i
     let whole: i64 = 0
     while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { whole = whole * 10 + (s.byte(i) - '0').to_i64(); i += 1; if whole > 2147483647 { fail broken("") } }
-    if i == from { fail if s.is_empty() || is_blank(s.byte(0)) { broken("") } else { misread("Invalid coordinate") } }
+    if i == from { fail misread("Invalid coordinate") }
     let v = whole * unit
     if i < s.len() && s.byte(i) == '.' {
         i += 1

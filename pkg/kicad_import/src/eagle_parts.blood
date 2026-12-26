@@ -173,13 +173,18 @@ fn Eagle.flat_pad(e: Eagle, t: Tag) -> Option<Pad> fails { Broken } {
     let size = pt(t.length("dx")?, t.length("dy")?)
     let name = t.need("name")?
     if !is_copper(layer) || size.x == 0 || size.y == 0 { return .None }
-    // Pads on inner layers are KiCad's to say.
-    if is_inner(layer) { fail broken("") }
     let r = e.rules.clone()
-    let front = layer == F_CU
-    let layers = layers_of([layer])
-    if t.yes("stop")? ?? true { layers.put(if front { F_MASK } else { B_MASK }) }
-    if t.yes("cream")? ?? true { layers.put(if front { F_PASTE } else { B_PASTE }) }
+    let layers = if is_inner(layer) {
+        // KiCad's packageSMD only calls SetLayerSet for F_Cu and B_Cu; an inner-layer
+        // SMD pad keeps PAD's default B_Cu + *.Mask layer set and ignores stop/cream.
+        layers_of([B_CU, F_MASK, B_MASK])
+    } else {
+        let front = layer == F_CU
+        let ls = layers_of([layer])
+        if t.yes("stop")? ?? true { ls.put(if front { F_MASK } else { B_MASK }) }
+        if t.yes("cream")? ?? true { ls.put(if front { F_PASTE } else { B_PASTE }) }
+        ls
+    }
     let low = std.num.min(size.x, size.y)
     let round = held(r.round_low * 2, (low.to_f64() * r.round).to_i64(), r.round_high * 2)
     let l = Land { layer: F_CU, look: Look.Box, size, offset: pt(0, 0), spoke: .Some(0.0), full: !(t.yes("thermals")? ?? true) }
