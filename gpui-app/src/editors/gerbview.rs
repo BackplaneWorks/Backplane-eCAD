@@ -1783,6 +1783,16 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 missing.push(rel.to_owned());
                 continue;
             }
+            if child
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gbrjob"))
+            {
+                return Err(format!("{rel}: nested .gbrjob is not a valid plot file"));
+            }
+            if layers.len() >= MAX_GERBER_LAYERS {
+                return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            }
             let mut loaded = load_gerber_path(&child)?;
             if let Some(func) = entry.get("FileFunction").and_then(|v| v.as_str()) {
                 for l in &mut loaded {
@@ -1793,6 +1803,9 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
                 }
             }
             layers.extend(loaded);
+            if layers.len() > MAX_GERBER_LAYERS {
+                return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+            }
         }
         if !missing.is_empty() {
             return Err(format!(
@@ -1828,8 +1841,14 @@ pub fn reload_gerber_layers(
         *occ += 1;
     }
     let mut fresh = load_gerber_path(path)?;
+    if fresh.len() > MAX_GERBER_LAYERS {
+        return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+    }
     for extra in extra_paths {
         fresh.extend(load_gerber_path(extra)?);
+        if fresh.len() > MAX_GERBER_LAYERS {
+            return Err(format!("layer limit ({MAX_GERBER_LAYERS}) reached"));
+        }
     }
     let mut replay_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
     for l in &mut fresh {
@@ -2887,11 +2906,20 @@ impl GerbView {
             .collect();
         paths.sort();
         let mut added = 0usize;
+        let mut capped = false;
         for p in paths {
             if self.layers.iter().any(|l| l.path == p) {
                 continue;
             }
+            if self.layers.len() >= MAX_GERBER_LAYERS {
+                capped = true;
+                break;
+            }
             if let Ok(loaded) = load_gerber_path(&p) {
+                if self.layers.len() + loaded.len() > MAX_GERBER_LAYERS {
+                    capped = true;
+                    break;
+                }
                 added += loaded.len();
                 if !self.extra_paths.contains(&p) {
                     self.extra_paths.push(p);
@@ -2904,7 +2932,13 @@ impl GerbView {
             if let Some(b) = combined_bounds(&self.layers) {
                 self.viewport.fit(b);
             }
-            self.message = Some(format!("Loaded {added} sibling layer(s)"));
+            self.message = Some(if capped {
+                format!("Loaded {added} sibling layer(s) (layer limit {MAX_GERBER_LAYERS} reached)")
+            } else {
+                format!("Loaded {added} sibling layer(s)")
+            });
+        } else if capped {
+            self.message = Some(format!("Layer limit ({MAX_GERBER_LAYERS}) reached"));
         } else {
             self.message = Some("All sibling Gerber/drill layers are already loaded".into());
         }
@@ -4479,5 +4513,29 @@ M02*
         assert_eq!(many_loaded.len(), MAX_GERBER_LAYERS);
         assert_eq!(many_errors.len(), 1);
         assert!(many_errors[0].1.contains("layer limit"));
+
+        // Direct open / reload also rejects nested .gbrjob members.
+        let nested_err = load_gerber_path(&nested_job).unwrap_err();
+        assert!(nested_err.contains("nested .gbrjob"));
+
+        // F5 reload rejects exceeding 128 combined layers (127 job members + 1 extra -> grows to 128 + 1 = 129).
+        let cap_job = tmp.path().join("cap.gbrjob");
+        let make_job = |count: usize| {
+            let entries: Vec<_> = (0..count)
+                .map(|_| serde_json::json!({"Path": "a.gbr", "FileFunction": "Copper,L1,Top"}))
+                .collect();
+            serde_json::json!({"FilesAttributes": entries}).to_string()
+        };
+        std::fs::write(&cap_job, make_job(MAX_GERBER_LAYERS - 1)).unwrap();
+        let (mut cap_layers, cap_paths, _, cap_errors) =
+            load_gerber_files_batch(&[cap_job.clone(), c.clone()]);
+        assert!(cap_errors.is_empty());
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        cap_layers[1].visible = false;
+        std::fs::write(&cap_job, make_job(MAX_GERBER_LAYERS)).unwrap();
+        let reload_err = reload_gerber_layers(&cap_paths[0], &cap_paths[1..], &cap_layers).unwrap_err();
+        assert!(reload_err.contains("layer limit"));
+        assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
+        assert!(!cap_layers[1].visible);
     }
 }
