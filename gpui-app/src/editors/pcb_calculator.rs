@@ -783,6 +783,7 @@ pub fn solve_transline(
 pub struct RectWaveguideResult {
     pub fc10_ghz: f64,
     pub propagating: bool,
+    pub at_cutoff: bool,
     pub z0_ohm: Option<f64>,
     pub lambda_g_mm: Option<f64>,
     pub er_eff: f64,
@@ -832,18 +833,21 @@ pub fn solve_rect_waveguide(
     let te_modes = if te.is_empty() { "none".into() } else { te.join(" ") };
     let tm_modes = if tm.is_empty() { "none".into() } else { tm.join(" ") };
 
-    let (propagating, z0_ohm, lambda_g_mm, er_eff, alpha_cutoff_db_per_mm) = if freq_ghz > fc10_ghz {
-        let ratio_sq = (fc10_ghz / freq_ghz).powi(2);
-        let root = (1.0 - ratio_sq).sqrt();
-        let z0 = ZF0_OHM / sqrt_er / root;
-        let lambda_g = (C_MM_GHZ / (freq_ghz * sqrt_er)) / root;
-        (true, Some(z0), Some(lambda_g), 1.0 - ratio_sq, None)
-    } else {
-        let k_sq = (2.0 * PI * freq_ghz * sqrt_er / C_MM_GHZ).powi(2);
-        let kc_sq = (PI / a_mm).powi(2);
-        let alpha = LOG2DB * (kc_sq - k_sq).max(0.0).sqrt();
-        (false, None, None, 0.0, Some(alpha))
-    };
+    let (propagating, at_cutoff, z0_ohm, lambda_g_mm, er_eff, alpha_cutoff_db_per_mm) =
+        if (freq_ghz - fc10_ghz).abs() <= 1e-9 * fc10_ghz {
+            (false, true, None, None, 0.0, None)
+        } else if freq_ghz > fc10_ghz {
+            let ratio_sq = (fc10_ghz / freq_ghz).powi(2);
+            let root = (1.0 - ratio_sq).sqrt();
+            let z0 = ZF0_OHM / sqrt_er / root;
+            let lambda_g = (C_MM_GHZ / (freq_ghz * sqrt_er)) / root;
+            (true, false, Some(z0), Some(lambda_g), 1.0 - ratio_sq, None)
+        } else {
+            let k_sq = (2.0 * PI * freq_ghz * sqrt_er / C_MM_GHZ).powi(2);
+            let kc_sq = (PI / a_mm).powi(2);
+            let alpha = LOG2DB * (kc_sq - k_sq).max(0.0).sqrt();
+            (false, false, None, None, 0.0, Some(alpha))
+        };
 
     // Closed-form broad wall `a` synthesis for TE10 target Z0 (requires target_z0 > ZF0 / sqrt(er)).
     let eta = ZF0_OHM / sqrt_er;
@@ -857,6 +861,7 @@ pub fn solve_rect_waveguide(
     Some(RectWaveguideResult {
         fc10_ghz,
         propagating,
+        at_cutoff,
         z0_ohm,
         lambda_g_mm,
         er_eff,
@@ -3360,15 +3365,23 @@ impl Render for PcbCalculatorView {
                                 d.child(result_row("TE10 cutoff (fc10)", format!("{:.3} GHz", r.fc10_ghz)))
                                     .child(result_row(
                                         "TE10 impedance Z0",
-                                        r.z0_ohm
-                                            .map(|z| format!("{z:.2} Ω"))
-                                            .unwrap_or_else(|| "Below cutoff (evanescent)".into()),
+                                        if r.at_cutoff {
+                                            "At cutoff (∞ Ω)".into()
+                                        } else {
+                                            r.z0_ohm
+                                                .map(|z| format!("{z:.2} Ω"))
+                                                .unwrap_or_else(|| "Below cutoff (evanescent)".into())
+                                        },
                                     ))
                                     .child(result_row(
                                         "Guided wavelength λg",
-                                        r.lambda_g_mm
-                                            .map(|l| format!("{l:.3} mm"))
-                                            .unwrap_or_else(|| "—".into()),
+                                        if r.at_cutoff {
+                                            "∞".into()
+                                        } else {
+                                            r.lambda_g_mm
+                                                .map(|l| format!("{l:.3} mm"))
+                                                .unwrap_or_else(|| "—".into())
+                                        },
                                     ))
                                     .when_some(r.alpha_cutoff_db_per_mm, |d, a| {
                                         d.child(result_row("Cutoff attenuation", format!("{a:.3} dB/mm")))
@@ -4948,9 +4961,18 @@ mod tests {
         assert!((wg500.z0_ohm.unwrap() - 500.0).abs() < 1e-6);
         // Below cutoff (5 GHz < 6.557 GHz) -> evanescent with positive cutoff attenuation
         let ev = solve_rect_waveguide(22.86, 10.16, 5.0, 1.0, 50.0).unwrap();
-        assert!(!ev.propagating);
+        assert!(!ev.propagating && !ev.at_cutoff);
         assert!(ev.z0_ohm.is_none());
         assert!(ev.alpha_cutoff_db_per_mm.unwrap() > 0.5);
         assert!(ev.width_a_for_target_z0_mm.is_none()); // 50 Ω < 376.73 Ω
+
+        // Exact cutoff control (a = 1 mm, b = 0.5 mm, er = 1, fc10 = 149.896229 GHz)
+        let cut = solve_rect_waveguide(1.0, 0.5, 149.896_229, 1.0, 500.0).unwrap();
+        assert!(cut.at_cutoff && !cut.propagating);
+        assert!(cut.z0_ohm.is_none() && cut.lambda_g_mm.is_none() && cut.alpha_cutoff_db_per_mm.is_none());
+        let below = solve_rect_waveguide(1.0, 0.5, 149.89, 1.0, 500.0).unwrap();
+        assert!(!below.at_cutoff && !below.propagating && below.alpha_cutoff_db_per_mm.unwrap() > 0.0);
+        let above = solve_rect_waveguide(1.0, 0.5, 149.90, 1.0, 500.0).unwrap();
+        assert!(!above.at_cutoff && above.propagating && above.z0_ohm.unwrap().is_finite());
     }
 }
