@@ -385,7 +385,9 @@ fn OraLinks.absorb(mut g: OraLinks, i: u64, o: u64) {
     for p in from.ports { ora_put(mut g.knots[i].ports, p) }
     for p in from.pins { g.knots[i].pins.push(p.clone()) }
     for n in from.nets { g.knots[i].nets.push(n.clone()) }
-    for n in from.buses { g.knots[i].buses.push(n.clone()) }
+    // A line of a bus that both are on counts once.
+    let had = g.knots[i].buses.clone()
+    for n in from.buses { if !had.any({ b => b.1 == n.1 && b.0.full() == n.0.full() }) { g.knots[i].buses.push(n.clone()) } }
     if from.many { g.knots[i].many = true }
     g.knots[o].absorbed = .Some(i)
     g.knots[o].dirty = false

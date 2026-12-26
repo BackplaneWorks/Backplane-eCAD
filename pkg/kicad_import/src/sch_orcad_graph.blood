@@ -360,7 +360,7 @@ fn SchDesign.ora_minimize_on(d: SchDesign, mut shelves: OraShelves, laid: [OraLa
             let .Some(f) = after.at.lookup(r.2) else { continue }
             let piece = after.piece(f)
             let sheet = d.sheets[after.own[after.m.facts[f].sheet]].name
-            let net = if after.worn(f) is .Some(t) { t.full() } else { "" }
+            let net = if after.worn(f) is .Some(t) { t.full() } else { "${after.m.sheets[after.m.facts[f].sheet].human_path}<NO NET>" }
             if (last.lookup(piece) ?? i) != i { fail broken("OrCAD net repair joins source nets '${shares[last.lookup(piece) ?? i].name}' and '${shares[i].name}' at '${r.1}' on sheet '$sheet' (net '$net').") }
             last.insert(piece.clone(), i)
             if seen.insert(piece) { detail.push(" $sheet:$net") }
