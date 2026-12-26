@@ -119,7 +119,10 @@ mod group_edits;
 pub(crate) mod select_tools;
 #[path = "quick_edits.rs"]
 pub(crate) mod quick_edits;
+#[path = "pad_tools.rs"]
+pub(crate) mod pad_tools;
 pub(crate) use group_edits::GroupOp;
+pub(crate) use pad_tools::{PadSettings, PushPadFilter};
 pub(crate) use quick_edits::FootprintAttr;
 pub(crate) use select_tools::BoardSelectOp;
 #[path = "new_copies.rs"]
@@ -2233,6 +2236,15 @@ impl Session for Doc {
     }
     fn is_power_symbol(&mut self, id: u64) -> R<bool> {
         Doc::is_power_symbol(self, id)
+    }
+    fn copy_pad_settings(&mut self, pad_id: u64) -> R<PadSettings> {
+        Doc::copy_pad_settings(self, pad_id)
+    }
+    fn apply_pad_settings_to(&mut self, actor: &str, pad_ids: &[u64], src: &PadSettings) -> R<usize> {
+        Doc::apply_pad_settings_to(self, actor, pad_ids, src)
+    }
+    fn push_pad_settings_from(&mut self, actor: &str, pad_id: u64, filter: PushPadFilter) -> R<usize> {
+        Doc::push_pad_settings_from(self, actor, pad_id, filter)
     }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();

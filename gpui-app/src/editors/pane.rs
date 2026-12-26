@@ -1791,6 +1791,8 @@ pub struct KicadBloodPane {
     stack_kept: String,
     /// For Repeat Last Item: what was last drawn on a sheet.
     last_made: Option<Edit>,
+    /// Buffer for Copy / Apply Pad Settings (`pcbnew.PadTool.{Copy,Apply}PadSettings`).
+    pad_settings: Option<crate::engine::PadSettings>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
@@ -2130,6 +2132,7 @@ impl KicadBloodPane {
             editing: super::editing::Editing::kept(),
             stack_kept: String::new(),
             last_made: None,
+            pad_settings: None,
             viewer: None,
             prompt: None,
             found: Default::default(),
@@ -3171,6 +3174,74 @@ impl KicadBloodPane {
                     flag.label(),
                     if new_state { "excluded" } else { "included" }
                 ));
+            }
+            QuickAction::CopyPadSettings => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Copy Pad Settings is available on boards only".into());
+                }
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                if sheet.tools.selection.len() != 1 {
+                    return Err("Copy Pad Settings: select a single pad".into());
+                }
+                let pad_id = *sheet.tools.selection.iter().next().unwrap();
+                if !crate::engine::is_pad(pad_id) {
+                    return Err("Copy Pad Settings: select a single pad".into());
+                }
+                let copied = sheet.doc.copy_pad_settings(pad_id)?;
+                self.pad_settings = Some(copied);
+                self.message = Some("Copied pad settings".into());
+            }
+            QuickAction::ApplyPadSettings => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Apply Pad Settings is available on boards only".into());
+                }
+                let Some(src) = self.pad_settings.clone() else {
+                    return Err("Apply Pad Settings: copy pad settings first".into());
+                };
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                sheet.leave_locked(filter)?;
+                let pad_ids: Vec<u64> = sheet
+                    .tools
+                    .ordered()
+                    .into_iter()
+                    .filter(|&id| crate::engine::is_pad(id))
+                    .collect();
+                if pad_ids.is_empty() {
+                    return Err("Apply Pad Settings: select one or more pads".into());
+                }
+                let n = sheet.doc.apply_pad_settings_to(&pad_ids, &src)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!("Applied pad settings to {n} pad(s)"));
+            }
+            QuickAction::PushPadSettings => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Push Pad Settings is available on boards only".into());
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                sheet.leave_locked(filter)?;
+                if sheet.tools.selection.len() != 1 {
+                    return Err("Push Pad Settings: select a single pad".into());
+                }
+                let pad_id = *sheet.tools.selection.iter().next().unwrap();
+                if !crate::engine::is_pad(pad_id) {
+                    return Err("Push Pad Settings: select a single pad".into());
+                }
+                let n = sheet
+                    .doc
+                    .push_pad_settings_from(pad_id, crate::engine::PushPadFilter::default())?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!("Pushed pad settings to {n} pad(s)"));
             }
         }
         Ok(())
@@ -7492,6 +7563,9 @@ enum Entry {
 enum QuickAction {
     CycleBodyStyle,
     ToggleFpAttr(crate::engine::FootprintAttr),
+    CopyPadSettings,
+    ApplyPadSettings,
+    PushPadSettings,
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -7670,6 +7744,9 @@ fn palette(id: &str) -> Option<Entry> {
                 crate::engine::FootprintAttr::ExcludeFromSim,
             )));
         }
+        "edit.copy_pad_settings" => return Some(Entry::QuickEdit(QuickAction::CopyPadSettings)),
+        "edit.apply_pad_settings" => return Some(Entry::QuickEdit(QuickAction::ApplyPadSettings)),
+        "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,

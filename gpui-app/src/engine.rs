@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, PadSettings, PushPadFilter, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -712,6 +712,25 @@ trait Session {
     }
     fn is_power_symbol(&mut self, _id: u64) -> Result<bool, String> {
         Ok(false)
+    }
+    fn copy_pad_settings(&mut self, _pad_id: u64) -> Result<PadSettings, String> {
+        Err("Pad settings are not supported by this engine".into())
+    }
+    fn apply_pad_settings_to(
+        &mut self,
+        _actor: &str,
+        _pad_ids: &[u64],
+        _src: &PadSettings,
+    ) -> Result<usize, String> {
+        Err("Pad settings are not supported by this engine".into())
+    }
+    fn push_pad_settings_from(
+        &mut self,
+        _actor: &str,
+        _pad_id: u64,
+        _filter: PushPadFilter,
+    ) -> Result<usize, String> {
+        Err("Pad settings are not supported by this engine".into())
     }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
@@ -2056,6 +2075,30 @@ impl Document {
     pub(crate) fn is_power_symbol(&mut self, id: u64) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.is_power_symbol(id)
+    }
+    pub(crate) fn copy_pad_settings(&mut self, pad_id: u64) -> Result<PadSettings, String> {
+        let _turn = self.turn()?;
+        self.engine.copy_pad_settings(pad_id)
+    }
+    pub(crate) fn apply_pad_settings_to(
+        &mut self,
+        pad_ids: &[u64],
+        src: &PadSettings,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.apply_pad_settings_to(actor, pad_ids, src)
+        })
+    }
+    pub(crate) fn push_pad_settings_from(
+        &mut self,
+        pad_id: u64,
+        filter: PushPadFilter,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.push_pad_settings_from(actor, pad_id, filter)
+        })
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         let _turn = self.turn()?;

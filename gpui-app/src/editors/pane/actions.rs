@@ -433,6 +433,9 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.toggleExcludeFromBOM", Id("edit.toggle_exclude_bom")),
         ("InteractiveEdit.toggleExcludeFromPosFiles", Id("edit.toggle_exclude_pos")),
         ("InteractiveEdit.toggleExcludeFromSim", Id("edit.toggle_exclude_sim")),
+        ("PadTool.CopyPadSettings", Id("edit.copy_pad_settings")),
+        ("PadTool.ApplyPadSettings", Id("edit.apply_pad_settings")),
+        ("PadTool.PushPadSettings", Id("edit.push_pad_settings")),
         ("InteractiveEdit.mirrorHoriontally", Run(MirrorAcross)),
         ("InteractiveEdit.mirrorVertically", Run(MirrorDown)),
         ("InteractiveEdit.moveExact", Run(MoveExactly)),
@@ -952,6 +955,9 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromBOM"), Ok(Does::Id("edit.toggle_exclude_bom")));
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromPosFiles"), Ok(Does::Id("edit.toggle_exclude_pos")));
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromSim"), Ok(Does::Id("edit.toggle_exclude_sim")));
+        assert_eq!(find("pcbnew.PadTool.CopyPadSettings"), Ok(Does::Id("edit.copy_pad_settings")));
+        assert_eq!(find("pcbnew.PadTool.ApplyPadSettings"), Ok(Does::Id("edit.apply_pad_settings")));
+        assert_eq!(find("pcbnew.PadTool.PushPadSettings"), Ok(Does::Id("edit.push_pad_settings")));
         assert_eq!(find("common.Control.imperialUnits"), Ok(Does::Run(Command::ImperialUnits)));
         assert_eq!(find("common.Control.gridFast1"), Ok(Does::Run(Command::GridFast1)));
         assert_eq!(find("common.Control.gridFast2"), Ok(Does::Run(Command::GridFast2)));
