@@ -166,7 +166,7 @@ impl State {
     pub(super) fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
         self.push_for_at(None, kind, frame, detail, more, Instant::now());
     }
-    fn push_for(&mut self, pane: Option<u64>, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
+    pub(super) fn push_for(&mut self, pane: Option<u64>, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8]) {
         self.push_for_at(pane, kind, frame, detail, more, Instant::now());
     }
     fn push_for_at(&mut self, pane: Option<u64>, kind: Kind, frame: Option<&Frame>, detail: &str, more: &[u8], now: Instant) {
@@ -282,7 +282,7 @@ impl Teller {
     }
     /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
     pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {
-        self.queue.begin(frame, title, cancellable)
+        self.queue.begin(Some(self.pane), frame, title, cancellable)
     }
     /// A `RunChecks` finished, failed, or was cancelled (`ET_CHECKS_DONE`).
     pub fn checks_done(&self, frame: Option<&Frame>, checks: &Checks) {
@@ -661,6 +661,35 @@ mod tests {
         assert_eq!(crate::engine::agents::number(&reopened[0], 14), u64::MAX);
         assert_eq!(crate::engine::agents::number(&reopened[0], 15), 0);
         assert_eq!(part(&reopened[0], 16), None);
+    }
+
+    #[test]
+    fn split_pane_progress_reports_originating_pane_idle_age() {
+        let queue = Arc::new(Queue::default());
+        let a = Teller::new(queue.clone());
+        let b = a.beside();
+        let pcb = frame(1, "board", true);
+        a.frames(vec![pcb.clone()]);
+        b.frames(vec![pcb.clone()]);
+
+        // Leave pane A untouched (u64::MAX), click only pane B, then start a job in pane B.
+        b.canvas_input(1, Instant::now());
+        b.tool_state(1, true, "Route");
+        let before = read(&queue.next(0, Duration::ZERO, 64)).1;
+        let job = b.job(Some(pcb), "Export PDF", true);
+        drop(job);
+
+        let body = queue.next(before, Duration::ZERO, 16);
+        let mut events = vec![];
+        plan::fields(&body, |key, _, data| if key == 10 { events.push(data.to_vec()) }).unwrap();
+        assert_eq!(events.len(), 2);
+        for ev in &events {
+            let ev_frame = part(ev, 3).unwrap();
+            let ago = crate::engine::agents::number(ev_frame, 14);
+            assert!(ago < 5_000, "expected B's recent click age, got {ago} (A's u64::MAX)");
+            assert_eq!(crate::engine::agents::number(ev_frame, 15), 1);
+            assert_eq!(part(ev_frame, 16).unwrap(), b"Route");
+        }
     }
 
     #[test]

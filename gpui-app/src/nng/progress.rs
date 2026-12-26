@@ -60,6 +60,8 @@ pub fn output(cmd: &mut Command, stop: &Stop) -> Result<Output, String> {
 /// A running job as the queue keeps it.
 pub(super) struct Running {
     id: u64,
+    /// The pane it began in, so split panes on the same file report the right frame idle/tool state.
+    pane: Option<u64>,
     /// The editor it began in, whatever that shows later.
     frame: Option<Frame>,
     title: String,
@@ -86,7 +88,7 @@ impl Running {
 }
 impl State {
     fn tell(&mut self, job: &Running, done: bool, cancelled: bool) {
-        self.push(Kind::Progress, job.frame.as_ref(), &job.title, &field(7, &job.encode(done, cancelled)));
+        self.push_for(job.pane, Kind::Progress, job.frame.as_ref(), &job.title, &field(7, &job.encode(done, cancelled)));
     }
     /// `progress` of a `GetFramesResponse`.
     pub(super) fn progress(&self) -> Vec<u8> {
@@ -154,12 +156,12 @@ impl Drop for Job {
 
 impl Queue {
     /// `frame` is the editor it runs in.
-    pub(super) fn begin(self: &Arc<Self>, frame: Option<Frame>, title: &str, cancellable: bool) -> Job {
+    pub(super) fn begin(self: &Arc<Self>, pane: Option<u64>, frame: Option<Frame>, title: &str, cancellable: bool) -> Job {
         let (now, stop) = (Instant::now(), Stop::default());
         let mut state = self.state();
         state.last_job += 1;
         let id = state.last_job;
-        let job = Running { id, frame, title: title.into(), detail: String::new(), fraction: -1., cancellable, kept: false, stop: stop.clone(), began: now, told: now };
+        let job = Running { id, pane, frame, title: title.into(), detail: String::new(), fraction: -1., cancellable, kept: false, stop: stop.clone(), began: now, told: now };
         state.tell(&job, false, false);
         state.jobs.push(job);
         drop(state);
@@ -215,7 +217,7 @@ mod tests {
         let frame = Frame { kind: 2, document: "/p/a.kicad_sch".into(), ..Default::default() };
         let ok = field(2, &[8, 1]);
         let answer = |id| part(&cancel(&ask(id), &ok, &queue), 2).unwrap()[1];
-        let job = queue.begin(Some(frame), "Running ERC", true);
+        let job = queue.begin(None, Some(frame), "Running ERC", true);
         // Too young for more than its start.
         job.update(0.25, "Pins");
         assert_eq!(told(&queue, 0), [(1, "Running ERC".into(), String::new(), -1., false, true, false)]);
@@ -227,7 +229,7 @@ mod tests {
         assert_eq!((answer(1), part(&queue.frames(), 9)), (3, None));
 
         // One whose result is in use can't be stopped any more, and is not said to have been.
-        let job = queue.begin(None, "Fill All Zones", true);
+        let job = queue.begin(None, None, "Fill All Zones", true);
         job.update(0.25, "");
         assert!(job.keep());
         assert_eq!((answer(2), read(part(&queue.frames(), 9).unwrap()).5), (3, false));
@@ -235,7 +237,7 @@ mod tests {
         assert!(read(part(&queue.frames(), 9).unwrap()).5 && job.keep());
         drop(job);
         assert_eq!(told(&queue, 3), [(2, "Fill All Zones".into(), String::new(), 1., true, true, false)]);
-        let fixed = queue.begin(None, "Print", false);
+        let fixed = queue.begin(None, None, "Print", false);
         assert_eq!((answer(3), fixed.stop().asked()), (3, false));
     }
 
