@@ -39,6 +39,8 @@ mod notices;
 mod actions;
 #[path = "pane/comment.rs"]
 pub mod comment;
+#[path = "pane/graphics.rs"]
+pub mod graphics;
 #[path = "pane/change_footprint.rs"]
 mod change_footprint;
 #[path = "pane/back_annotate.rs"]
@@ -5349,6 +5351,7 @@ impl KicadBloodPane {
         self.keep_up(cx);
         if !self.painted {
             self.painted = true;
+            self.tell_graphics(window, cx);
             let weak = cx.weak_entity();
             window.after_present(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {

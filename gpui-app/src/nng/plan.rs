@@ -46,6 +46,7 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (5, "runaction-frame", true),
             (5, "comment-key-63", true),
             (5, "embed-autopanels", true),
+            (5, "embed-gl-fallback", true),
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
             (6, comment::COMMENT, true),
@@ -246,6 +247,7 @@ mod tests {
                 field(5, b"runaction-frame"),
                 field(5, b"comment-key-63"),
                 field(5, b"embed-autopanels"),
+                field(5, b"embed-gl-fallback"),
                 field(6, action::RUN.as_bytes()),
                 field(6, comment::COMMENT.as_bytes())
             ]
