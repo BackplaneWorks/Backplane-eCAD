@@ -138,7 +138,11 @@ priv fn dielectric(part: [kicad_sexpr.Tree], first: bool, mut layer: Vec<kicad_s
     let items: Vec<kicad_sexpr.Tree> = []
     for p in part { items.push(p.clone()) }
     let t: kicad_sexpr.Tree = .List(move items)
-    if t.find("material") is .None {
+    if !first {
+        // Only the first of a pile starts out as FR4.
+        t = missing(t, ["color"], [node("thickness", "0")])
+        if t.find("material") is .Some(_) { t = missing(t, ["color", "thickness", "material"], [node("epsilon_r", "1"), node("loss_tangent", "0")]) }
+    } else if t.find("material") is .None {
         t = missing(t, ["layer", "type", "color"], [node("thickness", "0"), kicad_sexpr.strings("material", ["FR4"]), node("epsilon_r", "4.5")])
     }
     if t.find("epsilon_r") is .Some(_) {
@@ -1474,6 +1478,26 @@ priv fn corners_once(t: kicad_sexpr.Tree, ring: bool) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
+/// For older versions a pad's own polygons do not end where they began.
+priv fn pads_ringed(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t is .Atom(_) { return t.clone() }
+    let rows = t.items().clone()
+    let own = t.head() == "primitives"
+    for i in 1..rows.len() {
+        if own && rows[i].is("gr_poly") {
+            let parts = rows[i].items().clone()
+            for k in 1..parts.len() { if parts[k].is("pts") { parts[k] = corners_once(parts[k], true) } }
+            rows[i] = .List(move parts)
+        } else if !own {
+            match rows[i].head() {
+                "footprint" | "pad" | "padstack" | "layer" | "primitives" => { rows[i] = pads_ringed(rows[i]) }
+                _ => {}
+            }
+        }
+    }
+    .List(move rows)
+}
+
 /// Whether a table is turned by a non-cardinal angle but gives its cells unturned, as early KiCad 10 files do.
 priv fn turned_table(t: kicad_sexpr.Tree) -> bool {
     if t is .Atom(_) { return false }
@@ -1666,15 +1690,6 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     if head == "fill" && out.len() == 2 && out[1].raw() == "none" { return node("fill", "no") }
     if (head == "property" || head == "fp_text" || head == "gr_text") && t.find("at") is .Some(_) && t.find("effects") is .None { out.push(plain_effects()) }
     if head == "island" && out.len() == 1 { out.push(kicad_sexpr.atom("yes")) }
-    // The corners of a pad's own shape are a ring too.
-    if head == "primitives" {
-        for i in 0..out.len() {
-            if !is_list(out[i], "gr_poly") { continue }
-            let rows: Vec<kicad_sexpr.Tree> = []
-            for x in out[i].parts() { rows.push(if is_list(x, "pts") { corners_once(x, true) } else { x.clone() }) }
-            out[i] = .List(move rows)
-        }
-    }
     if wide_bold && head == "font" && t.value("bold", 0) == "yes" && (t.value("face", 0).is_empty() || t.value("face", 0) == "KiCad Font") {
         // Until then KiCad stored the stroke already widened, but not that of an outline font.
         for i in 0..out.len() {
@@ -1686,16 +1701,17 @@ priv fn everywhere(t: kicad_sexpr.Tree, wide_bold: bool) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
-/// File upgrades can also resolve the project's drills and outline fonts.
-pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
+/// File upgrades can also resolve the project's drills and outline fonts. An import keeps the charts,
+/// tables and end pads of net chains as they are `stored`.
+pub fn upgrade_board_at(src: str, path: str, stored: bool = false) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { NoUpgrade } {
     let tables = src.contains("(drill_chart") || src.contains("(stackup_table")
-    if !tables && !src.contains("(render_cache") && !src.contains("(padstack") { return upgrade_board(src)? }
+    if !tables && !stored && !src.contains("(render_cache") && !src.contains("(padstack") { return upgrade_board(src)? }
     let stem = if path.ends_with(".kicad_pcb") { path[0..(path.len() - 10)].clone() } else { path.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
-    let charts: Option<str> = if tables {
+    let charts: Option<str> = if tables && !stored {
         kicad_plot.refreshed_charts(src, path, pro) catch { kicad_plot.Unsupported { what } => fail NoUpgrade { what } }
     } else { .None }
-    let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
+    let tree = nameless(read_board(charts ?? src, false, charts.is_some() || stored, false, false, stored)?.tree)
     let text = tree.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
     if !src.contains("(render_cache") || is_current(src, true) { return text }
     let now = letters_anew(tree, pro, path, kicad_cli.plot.places_here()) ?? return text
@@ -1767,7 +1783,7 @@ pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false, libra
     read_board(src, lower, false, for_v9, library)?
 }
 
-priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false, library: bool = false) -> Upgraded fails { NoUpgrade } {
+priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false, library: bool = false, stored: bool = false) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = dated(read.value("version", 0))
@@ -1779,6 +1795,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
         read = .List(move rows)
     }
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
+    if lower && src.contains("(primitives") { whole = pads_ringed(whole) }
     if !lower && (src.contains("(start_shape") || src.contains("(end_shape")) { whole = without_closed_ends(whole) }
     if !lower && !refreshed && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
     if !lower && !library && (src.contains("(fp_poly") || src.contains("(fp_curve") || src.contains("(barcode")) {
@@ -1814,7 +1831,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", ["10.99"])),
             "net" | "net_class" => {}
             "variants" => if x.parts().len() > 1 { out.push(x.clone()) },
-            "net_chains" => out.push(without_pads(x)),
+            "net_chains" => out.push(if stored { x.clone() } else { without_pads(x) }),
             "group" => out.push(missing(x, ["uuid", "locked", "lib_id"], [.List([kicad_sexpr.atom("members")])])),
             "setup" => out.push(setup(x, version < LAYERS_RENUMBERED)?),
             "layers" => {
@@ -2078,7 +2095,9 @@ test "bold outline text keeps its stroke and a pad's polygon does not end where 
         assert t.pretty().contains("(thickness ${c.1})")
     }
     let pad = "(pad \"1\" smd custom (primitives (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 0)) (width 0) (fill yes))))"
-    let t = everywhere(kicad_sexpr.tree(pad) catch { _ => .List([]) }, true)
+    let read = everywhere(kicad_sexpr.tree(pad) catch { _ => .List([]) }, true)
+    assert read.pretty().contains("(xy 1 1) (xy 0 0)")
+    let t = pads_ringed(kicad_sexpr.Tree.List([kicad_sexpr.atom("footprint"), read]))
     assert !t.pretty().contains("(xy 1 1) (xy 0 0)")
 }
 

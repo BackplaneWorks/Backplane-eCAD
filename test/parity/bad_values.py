@@ -84,6 +84,7 @@ def clean(s, d):
     # KiCad puts the time of day before what its toolkit says; ours is without it.
     s = re.sub(r"^\d\d:\d\d:\d\d( [AP]M)?: ", "", s, flags=re.M)
     s = re.sub(r"\b\d+\.\d+ s\b", "TIME s", s)
+    s = re.sub(r"kicad-save-\d+-\d+", "kicad-save", s)
     return re.sub(r"\d{4}-\d\d-\d\d[T ]", "DAY ", s)
 
 

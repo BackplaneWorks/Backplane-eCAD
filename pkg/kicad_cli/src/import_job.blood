@@ -152,7 +152,7 @@ pub fn run_pcb_with_pro(args: [str], pcb_id: str, multi_board: bool) -> (u8, kic
     let map: Vec<(str, str)> = []
     if a.map != "" {
         let text = std.sys.Fs.read_text(kicad_cli.paths.portable(a.map)) catch { std.Malformed { .. } => return (254, empty), _ => {
-            std.sys.Stdio.eprintln("Could not open layer map file '${a.map}'")
+            std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: Error: ${if is_folder(kicad_cli.paths.portable(a.map)) { "Read error on file '${a.map}' (error 14: Bad address)" } else { "can't open file '${a.map}' (error 2: No such file or directory)" }}")
             return (1, empty)
         } }
         let v = std.json.Value.parse(text) catch { _ => {
@@ -168,7 +168,8 @@ pub fn run_pcb_with_pro(args: [str], pcb_id: str, multi_board: bool) -> (u8, kic
     if code != 254 { return (code, a.pro) }
     let data = std.sys.Fs.read(path) catch { _ => return (254, empty) }
     if a.format == "auto" {
-        if may_be_board(a.file, data) { return (254, empty) }
+        let own = lower(a.file).ends_with(".kicad_pcb") && !kicad_cli.usage.begins_as(path, "kicad_pcb")
+        if !own && may_be_board(a.file, data) { return (254, empty) }
         say("No PCB importer recognizes the file format of '${a.file}'\n")
         return (3, empty)
     }
@@ -264,6 +265,7 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
         if a.format == "fabmaster" || kicad_import.is_fabmaster(data) { return run_plain(mut a, move data, map, Plain.Fab) }
     }
     // P-CAD's boards are known by what they hold, whatever their name; those of the usual names are looked at below.
+    if a.format == "auto" && lower(a.file).ends_with(".kicad_pcb") { return if kicad_cli.usage.begins_as(path, "kicad_pcb") { run_own(a, path) } else { 254 } }
     let usual: [str; 6] = [".pcb", ".asc", ".pcbdoc", ".lay6", ".lay", ".kicad_pcb"]
     if a.format == "pcad" || (a.format == "auto" && !usual.any({ e => lower(a.file).ends_with(e) }) && !kicad_import.is_easy_name(a.file)) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
@@ -546,10 +548,7 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, whole, .None, [], true) is .Some(t) { board = t }
     say(start)
     for n in made { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else { say("${n.text}\n") } }
-    kicad_cli.paths.save_bytes(out, std.bytes.of_str(board)) catch { _ => {
-        std.sys.Stdio.eprintln("Error during import: Cannot create file '$shown'.")
-        return 2
-    } }
+    if !saved(out, shown, board) { return 2 }
     if !b.dru.is_empty() {
         let rules = with_ending(out, "kicad_dru")
         kicad_cli.paths.put_bytes(rules, std.bytes.of_str(b.dru)) catch { _ => say("Could not write imported design rules to '$rules'\n") }
@@ -568,17 +567,97 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     }
     let layers: Vec<(str, str)> = []
     for l in b.layer_names { layers.push((l.0.clone(), if l.1 == -2 { "UNDEFINED" } else if l.1 < 0 { "" } else { kicad_import.layer_text(l.1) })) }
-    let facts = Facts {
+    told(a, Facts {
         source: kicad_cli.paths.leaf(a.file), format: kind.clone(), output: kicad_cli.paths.leaf(shown), layers, chosen: b.chosen.clone(), warnings, errors
         counts: [("footprints", b.foots.len()), ("tracks", b.tracks.len()), ("vias", b.vias.len()), ("zones", b.zones.len())]
-    }
+    })
+}
+
+/// The report where it was asked for, and the code to end with.
+fn told(a: Asked, facts: Facts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let report = if a.report == "json" { report_json(facts) } else { report_text(facts) }
     if a.report_file.is_empty() { say("$report\n"); return 0 }
     kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report_file), std.bytes.of_str(report)) catch { _ => {
+        let why = if is_folder(kicad_cli.paths.portable(a.report_file)) { "error 21: Is a directory" } else { "error 2: No such file or directory" }
+        std.sys.Stdio.eprintln("${kicad_cli.drill.creation_date()[11..19]}: Error: can't open file '${a.report_file}' ($why)")
         std.sys.Stdio.eprintln("Failed to write import report to '${a.report_file}'")
         return 4
     } }
     0
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind == .Dir }
+
+/// Saves the board, or says as KiCad does why it cannot: it writes beside the file first, then puts that in its place.
+fn saved(out: str, shown: str, board: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let why = ""
+    if is_folder(out) {
+        why = "Cannot rename temp file over '$shown': ${if shown == "." || shown == ".." { "Device or resource busy" } else if shown.ends_with("/") { "Directory not empty" } else { "Is a directory" }}"
+    } else {
+        kicad_cli.paths.save_bytes(out, std.bytes.of_str(board)) catch { _ => {
+            let near = kicad_cli.paths.parent(out)
+            let there = near.is_empty() || (std.sys.Fs.exists(near) ?? false)
+            // The number in the name is that of the process, which nobody can look for: the file is not there.
+            why = "Cannot create temp file '$shown.kicad-save-0-0': ${if there && !near.is_empty() && !is_folder(near) { "Not a directory" } else if there { "Permission denied" } else { "No such file or directory" }}"
+        } }
+    }
+    if why.is_empty() { return true }
+    std.sys.Stdio.eprintln("Error during import: $why")
+    false
+}
+
+/// A board of KiCad's own, which is saved in the format of today. 254 for what only KiCad reads.
+fn run_own(a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let src = std.sys.Fs.read_text(path) catch { _ => return 254 }
+    let start = "Importing '${a.file}' using KiCad format...\n"
+    if newer(src) is .Some(why) {
+        say(start)
+        std.sys.Stdio.eprintln("Failed to load board: $why")
+        return 3
+    }
+    let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
+    let out = kicad_cli.paths.portable(shown)
+    // The project is the one beside the new file.
+    let board = kicad_cli.upgrade.upgrade_empty_board(src) ?? kicad_cli.upgrade.upgrade_board_at(src, out, true) catch { kicad_cli.upgrade.NoUpgrade { .. } => return 254 }
+    say(start)
+    let named: Set<str> = Set.new()
+    kicad_cli.missing_fonts.say(["pcb", "upgrade", a.file.clone()], mut named)
+    kicad_cli.upgrade.say_fills(kicad_cli.upgrade.read_warning(src, a.file), 1)
+    if !saved(out, shown, board) { return 2 }
+    say("Successfully saved imported board to '$shown'\n")
+    if a.report == "none" { return 0 }
+    let t = kicad_sexpr.tree(board) catch { _ => return 254 }
+    let (foots, tracks, vias, zones) = (0u64, 0u64, 0u64, 0u64)
+    let layers: Vec<(str, str)> = []
+    for x in t.parts() {
+        match x.head() {
+            "footprint" => { foots += 1 }
+            "segment" | "arc" => { tracks += 1 }
+            "via" => { vias += 1 }
+            "zone" => { zones += 1 }
+            "layers" => for row in x.parts() {
+                if row.parts().len() < 3 { continue }
+                let name = row.arg(0)
+                layers.push((if row.parts().len() > 3 { row.arg(2) } else { name.clone() }, name))
+            }
+            _ => {}
+        }
+    }
+    // Without a table of layers KiCad has them all in use, also the one for what lost its layer.
+    if (kicad_sexpr.tree(src) catch { _ => return 254 }).find("layers") is .None { layers.push(("Rescue", "Rescue")) }
+    told(a, Facts {
+        source: kicad_cli.paths.leaf(a.file), format: "KiCad", output: kicad_cli.paths.leaf(shown), layers, chosen: Set.new(), warnings: [], errors: []
+        counts: [("footprints", foots), ("tracks", tracks), ("vias", vias), ("zones", zones)]
+    })
+}
+
+/// What KiCad says of a board from a later version than its own.
+fn newer(src: str) -> Option<str> {
+    let t = kicad_sexpr.tree(src) catch { _ => return .None }
+    let version = std.num.parse_u64(t.value("version", 0)) catch { _ => return .None }
+    if version <= 20261031 { return .None }
+    let by = kicad_sexpr.unquote(t.value("generator_version", 0))
+    .Some("KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to ${if by.is_empty() { "a version dated $version or later." } else { "version $by or later (file format dated $version or later)." }}")
 }
 
 test "arguments and the report of an import" {

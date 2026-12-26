@@ -106,7 +106,7 @@ priv fn modern_words(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
         "property" | "fp_text" | "gr_text" => {
             let kept: Vec<kicad_sexpr.Tree> = []
             for x in whole.parts() { if !(head == "gr_text" && is_list(x, "hide")) { kept.push(x.clone()) } }
-            .List(arranged(kept, ["at", "unlocked", "locked", "layer", "hide", "uuid", "effects"], []))
+            .List(arranged(kept, ["locked", "at", "unlocked", "layer", "hide", "uuid", "effects"], []))
         }
         "group" => .List(arranged(whole.items(), ["uuid", "locked"], ["members"])),
         "segment" | "arc" => if whole.find("width") is .Some(_) { .List(arranged(whole.items(), ["start", "mid", "end", "width", "locked", "layer", "net", "uuid"], [])) } else { whole },
