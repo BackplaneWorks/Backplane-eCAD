@@ -202,7 +202,8 @@ test "svg_shapes parses CSS, compound path holes, ellipse transforms, and xMidYM
             <ellipse class="st0" transform="matrix(1 0 0 1 20 0)" cx="140" cy="50" rx="15" ry="15"/>
         </g>
     </svg>"#
-    let (shapes, bpts) = svg_to_lib_symbol_shapes(svg, 10.0, 20.0, 20.0, 8.0, false)
+    let fonts = SvgFonts {}
+    let (shapes, bpts) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 10.0, 20.0, 20.0, 8.0, false)
     assert shapes.len() == 2
     assert !bpts.is_empty()
     assert shapes[0].is("polyline")
@@ -362,7 +363,8 @@ test "easyedapro keeps symbols of one title apart and turns the net port's words
 }
 
 test "svg_shapes drops a point that is there twice" {
-    let (shapes, _) = svg_to_lib_symbol_shapes("<svg viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><path d=\"M10,10 L90,10 L90,10 L90,90 Z\" fill=\"#ff0000\"/></svg>", 0.0, 0.0, 10.0, 10.0, false)
+    let fonts = SvgFonts {}
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing("<svg viewBox=\"0 0 100 100\" width=\"100\" height=\"100\"><path d=\"M10,10 L90,10 L90,10 L90,90 Z\" fill=\"#ff0000\"/></svg>", mut fonts)?, 0.0, 0.0, 10.0, 10.0, false)
     assert shapes.len() == 1
     let ends = (shapes[0].find("pts") ?? .List([])).parts()
     for k in 1..ends.len() { assert ends[k].pretty() != ends[k - 1].pretty() }

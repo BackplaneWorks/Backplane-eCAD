@@ -76,8 +76,8 @@ fn es_unmarked(s: str) -> str {
 }
 
 /// What KiCad says while it reads: the fonts it looks for, and its warnings.
-/// `open` has the outline fonts by which texts are measured.
-pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new() }
+/// `open` has the outline fonts by which texts are measured, and `letters` those that vector pictures draw their texts with.
+pub struct EsHeard { pub fonts: Vec<str> = [], pub warned: Vec<str> = [], pub open: kicad_plot.Font = kicad_plot.Font.new(), pub letters: SvgFonts = SvgFonts {} }
 
 fn EsHeard.font(mut h: EsHeard, name: str) -> str {
     if name.is_empty() { return "KiCad Font" }
@@ -261,16 +261,14 @@ fn es_picture(url: str) -> Option<(str, str)> {
 }
 
 /// The shapes of a vector picture at `at`, with the axes of a sheet.
-fn es_vectors(data: str, at: kicad_plot.P, size: kicad_plot.PF) -> Vec<kicad_sexpr.Tree> fails { Broken } {
-    let text = svg_decode_base64(data) ?? fail broken("")
-    let doc = parse_svg_doc(text) ?? fail broken("")
-    if doc.strange { fail broken("") }
-    let (shapes, _) = svg_to_lib_symbol_shapes(text, at.x.to_f64() / 10000.0, at.y.to_f64() / 10000.0, mils_of(size.x).to_f64() / 10000.0, mils_of(size.y).to_f64() / 10000.0, false)
+fn es_vectors(data: str, at: kicad_plot.P, size: kicad_plot.PF, on_sheet: bool, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let doc = svg_drawing(svg_decode_base64(data) ?? fail broken(""), mut fonts)?
+    let (shapes, _) = svg_to_lib_symbol_shapes(doc, at.x.to_f64() / 10000.0, at.y.to_f64() / 10000.0, mils_of(size.x).to_f64() / 10000.0, mils_of(size.y).to_f64() / 10000.0, false, on_sheet)
     shapes.map({ s => es_lib_axes(s) })
 }
 
 /// A shape of a symbol, with the axes of a sheet; nothing for a kind that KiCad does not draw.
-fn es_graphic(a: [str], zero: Zero) -> str fails { Broken } {
+fn es_graphic(a: [str], zero: Zero, mut heard: EsHeard) -> str fails { Broken } {
     match a[0] {
         "R" => es_rectangle(a, zero)?,
         "E" => {
@@ -312,7 +310,7 @@ fn es_graphic(a: [str], zero: Zero) -> str fails { Broken } {
             let out = ""
             if es_picture(es_at(a, 10)?) is .Some((kind, data)) {
                 let at = zero.at(start.x, start.y)
-                let shapes = if kind == "image/svg+xml" { es_vectors(data, at, size)? } else { picture_areas(kind, data, at, mils_of(size.x), mils_of(size.y))? }
+                let shapes = if kind == "image/svg+xml" { es_vectors(data, at, size, false, mut heard.letters)? } else { picture_areas(kind, data, at, mils_of(size.x), mils_of(size.y))? }
                 for s in shapes { out.push(s.pretty()) }
             }
             out
@@ -375,7 +373,7 @@ fn EsPage.component(mut page: EsPage, mut d: SchDesign, parts: [str], a: [str], 
             if f[1] == "P" { fields[0].1 = txt }
             else if f[1] == "N" { fields[1].1 = txt }
             else { body.push("(text ${es_q(txt.value)} ${txt.layout(pt(0, 0), true)})") }
-        } else { body.push(es_graphic(f, zero)?) }
+        } else { body.push(es_graphic(f, zero, mut heard)?) }
     }
     let lib = "(symbol ${es_q(id)} $flags"
     let key = "${page.path}/$id"
@@ -550,7 +548,7 @@ fn es_posed(file: Vec<u8>, steps: [EsStep]) -> (Vec<u8>, u64) fails { Broken } {
 }
 
 /// A picture on the sheet.
-fn EsPage.picture(mut page: EsPage, a: [str]) fails { Broken } {
+fn EsPage.picture(mut page: EsPage, a: [str], mut heard: EsHeard) fails { Broken } {
     let zero = es_sheet()
     let (start, size) = (es_pair(a, 1)?, es_pair(a, 3)?)
     let url = es_at(a, 6)?
@@ -559,7 +557,7 @@ fn EsPage.picture(mut page: EsPage, a: [str]) fails { Broken } {
     let .Some((kind, data)) = es_picture(url) else { return }
     let at = zero.at(start.x, start.y)
     if kind == "image/svg+xml" {
-        for s in es_vectors(data, at, size)? {
+        for s in es_vectors(data, at, size, true, mut heard.letters)? {
             let shape = es_reshaped(s, steps)
             // A straight line is one of the sheet's own, which has no filling.
             if shape.is("polyline") && (shape.find("pts") ?? fail broken("")).items().len() == 3 {
@@ -567,7 +565,7 @@ fn EsPage.picture(mut page: EsPage, a: [str]) fails { Broken } {
                 let _ = xs.pop() catch { _ => fail broken("") }
                 shape = .List(move xs)
             }
-            page.items.push(move shape)
+            page.items.push(shape.without(["bends"]))
         }
         return
     }
@@ -649,7 +647,7 @@ fn es_page(mut d: SchDesign, shapes: [str], file: str, path: str, mut heard: EsH
                 page.items.push(es_tree("(label ${es_q(name)} (at ${es_xy(at)} $angle) (effects (font (size 1.27 1.27)) $how))")?)
             }
             "R" => page.items.push(es_tree(es_rectangle(a, zero)?)?),
-            "I" => page.picture(a)?,
+            "I" => page.picture(a, mut heard)?,
             _ => {}
         }
     }
@@ -716,6 +714,7 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
     let several = items.len() > 1
     if several { d.sheets.push(empty.clone()) }
     let names: Set<str> = Set.new()
+    names.insert(lower(stem))
     let num: i64 = 0
     for i in 0..items.len() {
         let item = items[i]
@@ -728,8 +727,10 @@ fn es_design(name: str, data: [u8], stem: str, mut heard: EsHeard) -> SchDesign 
         if !several { es_page(mut d, shapes, "", "/root", mut heard)?; continue }
         let title = match item.get_view("title") { .Some(.Str { value }) => value.clone(), .None => "", _ => fail broken("") }
         if title.is_empty() { title = "$num" }
+        // KiCad writes sheets of one name over each other, and one named like the project over the first sheet. Here each has a file.
         let base = file_escaped(title)
-        if lower(base) == lower(stem) || !names.insert(lower(base)) { fail broken("") }
+        let twin: i64 = 0
+        while !names.insert(lower(base)) { twin += 1; base = "${file_escaped(title)}_$twin" }
         let file = "$base.kicad_sch"
         let y = 5080000 + (num - 1) * 8890000
         let sub = "(sheet (at 5.08 ${mm(y)}) (size 12.7 3.81) (fields_autoplaced yes) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid \"sheet$num\") (page \"$num\")"

@@ -490,7 +490,7 @@ fn epro_parse_symbol(
             let o = epro_object(r, Map.new())?
             if o.mime.is_empty() || o.data.is_empty() { continue }
             let list = unit_shapes.remove(0) ?? []
-            for sh in (if o.mime == "image/svg+xml" { epro_vectors(o, o.flipped)? } else { epro_areas(o)? }) { list.push(sh.clone()) }
+            for sh in (if o.mime == "image/svg+xml" { epro_vectors(o, o.flipped, false, mut heard.letters)? } else { epro_areas(o)? }) { list.push(sh.clone()) }
             unit_shapes.insert(0, move list)
         } else if kind == "PIN" {
             let pid = row_text(r, 1)?
@@ -772,11 +772,9 @@ fn epro_object(r: std.json.Value, blobs: Map<str, str>) -> EproObject fails { Br
 fn epro_in_mm(v: f64) -> f64 { (epro_scale(v) / 100).to_f64() / 10000.0 }
 
 /// The shapes of a vector picture, with the axes of a symbol.
-fn epro_vectors(o: EproObject, upside_down: bool) -> Vec<kicad_sexpr.Tree> fails { Broken } {
-    let text = svg_decode_base64(o.data) ?? fail broken("")
-    let doc = parse_svg_doc(text) ?? fail broken("")
-    if doc.strange { fail broken("") }
-    svg_to_lib_symbol_shapes(text, epro_in_mm(o.x), -epro_in_mm(o.y), epro_in_mm(o.w), epro_in_mm(o.h), upside_down).0
+fn epro_vectors(o: EproObject, upside_down: bool, on_sheet: bool, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let doc = svg_drawing(svg_decode_base64(o.data) ?? fail broken(""), mut fonts)?
+    svg_to_lib_symbol_shapes(doc, epro_in_mm(o.x), -epro_in_mm(o.y), epro_in_mm(o.w), epro_in_mm(o.h), upside_down, on_sheet).0
 }
 
 /// The areas of any other picture in a symbol, which KiCad does not turn or mirror.
@@ -787,7 +785,7 @@ fn epro_areas(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
 }
 
 /// What KiCad draws on the sheet for a picture.
-fn epro_sheet_picture(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+fn epro_sheet_picture(o: EproObject, mut fonts: SvgFonts) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
     if o.mime.is_empty() || o.data.is_empty() { return out }
     let at = pt(epro_scale(o.x) / 100, -epro_scale(o.y) / 100)
@@ -795,9 +793,11 @@ fn epro_sheet_picture(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let steps: Vec<EsStep> = [.Turn(n, at)]
     if o.flipped { steps.push(.Mirror(true, false)); steps.push(.Move(pt(2 * at.x, 0))) }
     if o.mime == "image/svg+xml" {
-        for s in epro_vectors(o, false)? {
+        for s in epro_vectors(o, false, true, mut fonts)? {
             let shape = es_reshaped(es_lib_axes(s), steps)
             if shape.is("polyline") && (shape.find("pts") ?? fail broken("")).items().len() == 3 { shape = shape.without(["fill"]) }
+            // KiCad bends a mirrored one again.
+            if o.flipped { shape = shape.without(["bends"]) }
             out.push(move shape)
         }
         return out
@@ -931,7 +931,7 @@ fn epro_parse_sheet(
                 ]))
             }
         } else if kind == "OBJ" {
-            for x in epro_sheet_picture(epro_object(r, blobs)?)? { created.push(x.clone()) }
+            for x in epro_sheet_picture(epro_object(r, blobs)?, mut heard.letters)? { created.push(x.clone()) }
         } else if kind == "TEXT" {
             if row_is_number(r, 2)? {
                 if row_is_number(r, 3)? {
@@ -1293,7 +1293,7 @@ fn epro_finished(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>
     let laid = epro_adjust_page(items, looks, margin_mils, font)
     let done = epro_fixup_junctions(laid, looks)
     let order = epro_symbol_order(laid, done, looks, font, last)
-    for k in 0..done.len() { if done[k].is("image") { done[k] = done[k].without(["room"]) } }
+    for k in 0..done.len() { if done[k].is("image") || done[k].is("bezier") { done[k] = done[k].without(["room", "bends"]) } }
     SchSheet { file: "", items: move done, library_order: move order }
 }
 

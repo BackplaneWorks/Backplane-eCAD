@@ -317,7 +317,7 @@ fn epro3_parse_symbol(
             let content = word3(v, "content")
             if svg_decode_url(content, blobs) is .Some(xml) {
                 let (svg_shapes, bbox_pts) = svg_to_lib_symbol_shapes(
-                    xml,
+                    svg_drawing(xml, mut heard.letters)?,
                     epro_in_mm(sx_e),
                     epro_in_mm(sy_e),
                     epro_in_mm(w_e),
@@ -691,7 +691,7 @@ fn epro3_parse_sheet(
             }
             epro_content(mut o, word3(v, "content"), blobs)
             for far in [o.x, o.y, o.w, o.h] { let _ = epro_far(far)? }
-            for x in epro_sheet_picture(o)? { items.push(x.clone()) }
+            for x in epro_sheet_picture(o, mut heard.letters)? { items.push(x.clone()) }
         }
     }
 

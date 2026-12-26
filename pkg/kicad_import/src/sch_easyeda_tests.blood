@@ -70,6 +70,36 @@ test "EasyEDA Standard pictures are drawn and changed from the last step on" {
     let steps = es_steps("scale(1,-1) translate(-20,30) rotate(270,40,50)")?
     assert alike(es_stepped(pt(25400, 25400), steps), pt(152400, -127000))
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\" viewBox=\"0 0 100 50\"><path d=\"M50 10 L80 40\" stroke=\"#00f\" fill=\"none\"/><path d=\"M0 0 C 10 20 30 20 40 0\" stroke=\"#00f\" fill=\"none\"/></svg>"
-    let (shapes, _) = svg_to_lib_symbol_shapes(svg, 0.0, 0.0, 25.4, 12.7, false)
+    let fonts = SvgFonts {}
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)
     assert shapes.len() == 2 && shapes[0].is("polyline") && shapes[1].is("bezier")
+}
+
+fn es_one(t: str) -> str { "{\"docType\":1,\"title\":\"$t\",\"dataStr\":{\"shape\":[\"LIB~0~0~spiceSymbolName`R#@$$R~0~0~~~10~5~black~1~0~none\"]}}" }
+
+test "EasyEDA Standard sheets of one name each have a file" {
+    let heard = EsHeard {}
+    let d = read_sch_easyeda("x.json", std.bytes.of_str("{\"docType\":5,\"schematics\":[${es_one("A")},${es_one("a")},${es_one("A")},${es_one("Main")},${es_one("A_1")}]}"), "main", mut heard)?
+    let files: Vec<str> = []
+    for s in d.sheets { files.push(s.file.clone()) }
+    assert files == ["", "A.kicad_sch", "a_1.kicad_sch", "A_2.kicad_sch", "Main_1.kicad_sch", "A_1_1.kicad_sch"]
+}
+
+test "gradients fill a shape and texts ask for their font" {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs><rect width="9" height="9" fill="url(#g)"/><text x="5" y="20" font-family="Arial, serif" font-weight="bold">A&#66;</text><text x="5" y="20" font-family="Arial, serif" font-weight="bold">C</text></svg>"##
+    let fonts = SvgFonts {}
+    let doc = svg_drawing(svg, mut fonts)?
+    let (shapes, _) = svg_to_lib_symbol_shapes(doc, 0.0, 0.0, 25.4, 12.7, false)
+    assert shapes.len() == 1
+    assert fonts.asked.len() == 1 && fonts.asked[0].0 == "Arial, serif" && fonts.asked[0].1 == 200 && !fonts.asked[0].2
+    assert svg_letters("A&#x42;&amp;&x;", false) == [65u64, 66, 38, 38, 120, 59]
+}
+
+test "a picture's lines come before the area they go with" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\"><rect width=\"9\" height=\"9\"/><path d=\"M10 10 L30 10 L30 30\" fill=\"#00f\" stroke=\"#f00\" stroke-width=\"1\"/><path d=\"M50 10 L60 10\" fill=\"none\" stroke=\"#0f0\"/><rect x=\"70\" width=\"9\" height=\"9\"/></svg>"
+    let fonts = SvgFonts {}
+    let (shapes, _) = svg_to_lib_symbol_shapes(svg_drawing(svg, mut fonts)?, 0.0, 0.0, 25.4, 12.7, false)
+    let sizes = shapes.map({ s => (s.find("pts") ?? .List([])).items().len() })
+    assert sizes[0] > 3 && sizes[1..4].all({ n => n == 3 })
+    assert sizes.len() == 6 && sizes[4] > 3 && sizes[5] > 3
 }

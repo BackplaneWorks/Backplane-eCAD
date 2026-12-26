@@ -27,7 +27,8 @@ fn SchMeasure.leaf(mut m: SchMeasure, t: kicad_sexpr.Tree, look: kicad_sexpr.Tre
         "hierarchical_label" => (17, m.label(t, true).grown(letters_of(t).pen())),
         "sheet" => (23, m.item(t).grown(pen)),
         "symbol" => (20, m.item(t, look, key)),
-        _ => (1, m.item(t).grown(pen)),
+        // A drawn shape has the width it was given, also none, or less than none where only its area shows.
+        _ => (1, m.item(t).grown(if t.find("stroke") is .Some(s) { sch_units(s.value("width", 0)) } else { 0 })),
     }
 }
 

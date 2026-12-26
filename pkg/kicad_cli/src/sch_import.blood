@@ -45,9 +45,11 @@ fn easyeda_design(s: Source, kind: i64, mut heard: kicad_import.EsHeard) -> Resu
 fn easyeda_sheets(move s: Source, mut told: Vec<str>, kind: i64) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { kicad_import.Broken } {
     let heard = kicad_import.EsHeard {}
     let read = easyeda_design(s, kind, mut heard)
-    // The Pro readers fit the page to its texts, for which their fonts have to be open.
-    if kind > 1 && !heard.fonts.is_empty() {
-        for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) }
+    // The Pro readers fit the page to its texts, for which their fonts have to be open, as for texts in vector pictures.
+    let more = heard.letters.open(mut heard.open, s.fonts)
+    if more || kind > 1 && !heard.fonts.is_empty() {
+        if kind > 1 { for f in heard.fonts { let _ = heard.open.face_named(f, false, false, s.fonts) } }
+        heard.warned = []
         read = easyeda_design(s, kind, mut heard)
     }
     let asked: Vec<(str, bool, bool)> = []

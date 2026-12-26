@@ -175,8 +175,10 @@ fn drawing_box(t: kicad_sexpr.Tree, up: bool) -> SchBox {
             let p: Vec<kicad_plot.P> = []
             if t.find("pts") is .Some(k) { for q in k.parts() { if q.is("xy") { p.push(pt(sch_units(q.arg(0)), sch_units(q.arg(1)) * y)) } } }
             if t.is("polyline") { for q in p { e.add(q.x, q.y) } } else if p.len() == 4 {
-                // SCH_SHAPE uses BEZIER_POLY at ARC_LOW_DEF_MM (0.02 mm).
-                for q in kicad_plot.curve_points(p[0], p[1], p[2], p[3], 200) {
+                let fine = lead_int(t.value("bends", 0))
+                if fine <= 0 { fine = 200 }
+                // SCH_SHAPE uses BEZIER_POLY at ARC_LOW_DEF_MM (0.02 mm); one just imported may be bent finer.
+                for q in kicad_plot.curve_points(p[0], p[1], p[2], p[3], fine) {
                     e.add(nearest(q.x), nearest(q.y))
                 }
             }

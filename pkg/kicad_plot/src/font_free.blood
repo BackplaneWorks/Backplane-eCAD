@@ -12,6 +12,15 @@ pub struct FreeLetter { pub g: u64, pub wide: i64, pub tall: i64, pub from: u64 
 /// Reads a font file. It has no useful size yet.
 pub fn FreeFont.read(move d: Vec<u8>) -> FreeFont fails { Unsupported } { FreeFont { s: size_font(move d, 768)?, drawn: Map.new() } }
 
+/// The font of this computer for a list of families, by fontconfig's weight and slant; nothing when it is not read.
+pub fn Font.free_font(mut f: Font, families: [str], weight: i64, slant: bool, places: FontPlaces) -> Option<FreeFont> needs { std.sys.Fs } {
+    if f.book.is_empty() { f.book.push(open_font_book(places) ?? return .None) }
+    let (path, face) = f.book[0].pick_of(families, weight, slant) ?? return .None
+    let d = std.sys.Fs.read(path) catch { _ => return .None }
+    let s = size_font(move d, 768, face) catch { _ => return .None }
+    .Some(FreeFont { s: move s, drawn: Map.new() })
+}
+
 /// Picks a size in 64ths of a pixel; FreeType has none below one pixel.
 pub fn FreeFont.size(mut f: FreeFont, tall: i64) {
     let asked = div_fix(high(tall, 64), f.s.f.upem)

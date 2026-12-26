@@ -787,12 +787,17 @@ fn NanoReader.reach(r: NanoReader) -> [f32; 4] {
     out
 }
 
-/// Reads the text. The shapes come out in the order in which they are drawn.
-fn nano_read(d: [u8], mut fonts: EmfFonts) -> NanoReader fails { EmfEnd } {
+/// A reader that has read nothing.
+fn nano_new() -> NanoReader {
     let family: Vec<u8> = []
     for i in 0..10 { family.push("sans-serif".byte(i)) }
     let style = NanoStyle { axes: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], fill: .Some(0), line: .None, wide: 0.0, dashes: [], join: 0, cap: 0, limit: 4.0, tall: 16.0, family: move family, weight: 80, slant: false, anchor: 0, keep: false }
-    let r = NanoReader { styles: [move style], p: [], paths: [], shapes: [], wide: 0.0, tall: 0.0, places: [], from: 0, lost: 0, chunk: 0, active: false, anchor: 0, start: 0.0, x: 0.0, y: 0.0, space: false, began: false }
+    NanoReader { styles: [move style], p: [], paths: [], shapes: [], wide: 0.0, tall: 0.0, places: [], from: 0, lost: 0, chunk: 0, active: false, anchor: 0, start: 0.0, x: 0.0, y: 0.0, space: false, began: false }
+}
+
+/// Reads the text. The shapes come out in the order in which they are drawn.
+fn nano_read(d: [u8], mut fonts: EmfFonts) -> NanoReader fails { EmfEnd } {
+    let r = nano_new()
     let (i, mark, tag) = (0u64, 0u64, false)
     while i < d.len() {
         if d[i] == '<' && !tag {
