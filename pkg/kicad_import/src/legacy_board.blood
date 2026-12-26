@@ -76,11 +76,15 @@ fn Leg.net(g: Leg, code: i64) -> u64 {
 /// Whether KiCad finds a net for a number; at a pad it stops short without one.
 fn Leg.known(g: Leg, code: i64) -> bool { code >= 0 && (code.to_u64() < g.codes.len() || code.to_u64() < g.b.nets.len()) }
 
+fn leg_cu_layers(n: i64) -> Layers {
+    if n <= 0 { NO_LAYERS } else if n == 1 { layers_of(copper_of(2)) } else { layers_of(copper_of(n)) }
+}
+
 fn Leg.set_copper(mut g: Leg, n: i64) fails { Broken } {
-    if n < 2 || n > 16 { fail broken("") }
+    if n < 1 || n > 16 { fail broken("") }
     g.copper = n
-    g.b.copper = n
-    g.b.enabled = g.b.enabled.less(ALL_COPPER).either(layers_of(copper_of(n)))
+    g.b.copper = if n == 1 { 2 } else { n }
+    g.b.enabled = g.b.enabled.less(ALL_COPPER).either(leg_cu_layers(n))
 }
 
 fn Leg.size_nets(mut g: Leg, n: i64) fails { Broken } {
@@ -99,7 +103,7 @@ fn Leg.general(mut g: Leg) fails { Broken } {
         } else if g.t.is("LayerCount") { g.set_copper(g.t.int(10)?.0)?; counted = true }
         else if g.t.is("EnabledLayers") {
             if !counted { fail broken("Missing '$$GENERAL's LayerCount") }
-            g.b.enabled = g.layers(g.t.hex(13)?).less(ALL_COPPER).either(layers_of([F_YARD, B_YARD, EDGE, MARGIN])).either(layers_of(copper_of(g.copper)))
+            g.b.enabled = g.layers(g.t.hex(13)?).less(ALL_COPPER).either(layers_of([F_YARD, B_YARD, EDGE, MARGIN])).either(leg_cu_layers(g.copper))
             g.b.bare = true
         } else if g.t.is("Ly") {
             if counted { continue }
@@ -357,13 +361,13 @@ fn leg_arc(c: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P, width: i64, layer:
 }
 
 fn Leg.draw(mut g: Leg) fails { Broken } {
-    let (placed, layered, ended) = (false, false, false)
-    let (shape, a, b, c, c1, c2, bx, width, layer, stamp) = (0i64, pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), 0i64, 0i64, CMTS, 0u64)
+    let (placed, ended) = (false, false)
+    let (shape, a, b, c, c1, c2, bx, width, layer, stamp) = (0i64, pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), 0i64, 100000i64, F_CU, 0u64)
     while g.t.next()? {
         if g.t.is("Po") {
             let (kind, end) = g.t.int(2)?
             let (v, _) = g.t.sizes(end, 5)?
-            if kind < 0 || (kind > 3 && kind != 5) { fail broken("") }
+            if kind < 0 || kind > 5 { fail broken("") }
             shape = kind
             width = std.num.max(0, v[4])
             if shape == 2 { c = pt(v[0], v[1]); a = pt(v[2], v[3]) } else { a = pt(v[0], v[1]); b = pt(v[2], v[3]) }
@@ -374,7 +378,7 @@ fn Leg.draw(mut g: Leg) fails { Broken } {
             let i: u64 = 0
             while word is .Some(at) {
                 match i {
-                    0 => { layer = g.layer(held(16, g.t.int(at)?.0, 28)); layered = true }
+                    0 => { layer = g.layer(held(16, g.t.int(at)?.0, 28)) }
                     2 => { let (angle, _) = g.t.angle(at)?; if shape == 2 { b = leg_arc_end(a, c, angle); ended = true } }
                     3 => stamp = g.t.stamp(word)?
                     5 => bx = g.t.size(at)?.0
@@ -387,8 +391,10 @@ fn Leg.draw(mut g: Leg) fails { Broken } {
                 i += 1
             }
         } else if g.t.is("$$EndDRAWSEGMENT") {
-            if !placed || !layered || (shape == 2 && !ended) { fail broken("") }
+            if shape == 4 { return }
+            if shape == 2 && !ended { fail broken("") }
             let d = if shape == 2 { leg_arc(c, a, b, width, layer) } else { line(a, b, width, layer) }
+            if !placed { d.pen = 1 }
             if shape == 1 { d.form = Form.Box }
             if shape == 3 { d.form = Form.Circle }
             if shape == 5 { d.form = Form.Curve; d.m = c1; d.c = .Some(c2) }
@@ -408,8 +414,7 @@ fn Leg.justified(g: Leg, word: Option<u64>, low: str, high: str) -> i64 fails { 
 }
 
 fn Leg.board_text(mut g: Leg) fails { Broken } {
-    let w = plain_words("", CMTS, pt(0, 0), FIELD_SIZE, 0)
-    let (placed, styled) = (false, false)
+    let w = plain_words("", F_CU, pt(0, 0), FIELD_SIZE, 0)
     while g.t.next()? {
         if g.t.is("Te") { w.text = new_bars(g.t.words(2, 1024)?) }
         else if g.t.is("nl") { w.text = "${w.text}\n${g.t.words(2, 1024)?}" }
@@ -420,7 +425,6 @@ fn Leg.board_text(mut g: Leg) fails { Broken } {
             w.wide = text_size(v[2]); w.high = text_size(v[3])
             if v[4] < 0 { fail broken("") }
             w.pen = v[4]
-            placed = true
         } else if g.t.is("De") {
             let (n, a) = g.t.int(2)?
             let (straight, save) = g.t.int(a)?
@@ -435,9 +439,7 @@ fn Leg.board_text(mut g: Leg) fails { Broken } {
             if down.is_some() { w.down = g.justified(down, "T", "B")? }
             let layer = held(0, n, 28)
             w.layer = if layer >= 15 || layer < g.copper { g.layer(layer) } else { F_CU }
-            styled = true
         } else if g.t.is("$$EndTEXTPCB") {
-            if !placed || !styled { fail broken("") }
             g.b.words.push(w)
             return
         }
@@ -464,7 +466,6 @@ fn Leg.dimension(mut g: Leg) fails { Broken } {
     let seen: Set<str> = Set.new()
     while g.t.next()? {
         if g.t.is("$$endCOTATION") {
-            if seen.len() != 5 { fail broken("") }
             // How far the line is from the start, on the side where the first of its ends lies.
             let (high, bar) = (minus(from, d.a), minus(to, from))
             let far = length(high).to_i64()
@@ -691,4 +692,12 @@ test "legacy SETUP and NCLASS populate ProSettings" {
     assert b.pro.via_dimensions.len() == 1 && b.pro.via_dimensions[0].0 == 1016000 && b.pro.via_dimensions[0].1 == 508000
     assert b.pro.defaults_nm.len() == 13 && b.pro.classes.len() == 2 && b.pro.classes[0].name == "Default" && b.pro.classes[1].name == "PWR"
     assert b.pro.patterns.len() == 1 && b.pro.patterns[0].0 == "VCC" && b.pro.patterns[0].1 == "PWR"
+}
+
+test "legacy 1-layer, empty poly, drawless, textless, and dimshort" {
+    let text = "PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 1\n$$EndGENERAL\n$$DRAWSEGMENT\nPo 4 0 0 5 5 100\nDe 24 0 0 0 0\n$$EndDRAWSEGMENT\n$$DRAWSEGMENT\n$$EndDRAWSEGMENT\n$$TEXTPCB\n$$EndTEXTPCB\n$$COTATION\nGe 1 24 0\n$$endCOTATION\n$$EndBOARD\n"
+    let b = read_legacy(std.bytes.of_str(text), "a.brd")?
+    assert b.copper == 2 && b.drawn.len() == 1 && b.drawn[0].pen == 1 && b.drawn[0].width == 100000 && b.drawn[0].layer == F_CU
+    assert b.words.len() == 1 && b.words[0].layer == F_CU && b.words[0].text.is_empty()
+    assert b.dimensions.len() == 1 && b.dimensions[0].layer == DWGS
 }
