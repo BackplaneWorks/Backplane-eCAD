@@ -8,19 +8,20 @@ const FAST2: &str = "Fast grid 2 (mm)";
 const OVERRIDES: &str = "Enable grid overrides";
 const TRACKS: &str = "Tracks override (mm)";
 const VIAS: &str = "Vias override (mm)";
+const CONNECTED: &str = "Connected override (mm)";
 const TEXT: &str = "Text override (mm)";
 const GRAPHICS: &str = "Graphics override (mm)";
 const WIRES: &str = "Wires override (mm)";
 
-/// Per-tool grid override spacings in mm (`None` = override disabled for that tool).
+/// Per-tool grid override spacings in mm (`None` = override disabled / `GRID_CURRENT` for that tool).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::editors::pane) struct GridOverrides {
     pub tracks: Option<f64>,
     pub vias: Option<f64>,
+    /// Connectable items (`GRID_CONNECTABLE`): footprints on PCB (blank/disabled by default), symbols on Schematic (`1.27 mm`).
+    pub connected: Option<f64>,
     pub text: Option<f64>,
     pub graphics: Option<f64>,
-    pub zones: Option<f64>,
-    pub footprints: Option<f64>,
     pub wires: Option<f64>,
 }
 
@@ -30,19 +31,17 @@ impl GridOverrides {
             EditorMode::Schematic => Self {
                 tracks: None,
                 vias: None,
+                connected: Some(1.27),
                 text: Some(0.635),
                 graphics: Some(0.635),
-                zones: None,
-                footprints: None,
                 wires: Some(1.27),
             },
             _ => Self {
                 tracks: Some(0.25),
                 vias: Some(0.25),
+                connected: None,
                 text: Some(0.1),
                 graphics: Some(0.1),
-                zones: Some(0.5),
-                footprints: Some(1.0),
                 wires: None,
             },
         }
@@ -51,12 +50,15 @@ impl GridOverrides {
     pub(in crate::editors::pane) fn for_tool(&self, mode: EditorMode, tool: &Mode) -> Option<f64> {
         match (mode, tool) {
             (_, Mode::Select) => None,
+            // KiCad `pcb_grid_helper.cpp:1650-1702`: zones use GRID_CURRENT (`None`), footprints use GRID_CONNECTABLE.
             (EditorMode::Pcb, Mode::Route | Mode::Pair | Mode::Tune) => self.tracks,
             (EditorMode::Pcb, Mode::Via | Mode::Stack(_)) => self.vias,
-            (EditorMode::Pcb, Mode::PlaceFootprint(_)) => self.footprints,
+            (EditorMode::Pcb, Mode::PlaceFootprint(_)) => self.connected,
             (EditorMode::Pcb, Mode::Text(_)) => self.text,
             (EditorMode::Pcb, Mode::Graphic(_) | Mode::Plate(..) | Mode::Dimension(_)) => self.graphics,
-            (EditorMode::Pcb, Mode::Zone | Mode::ZoneFrom { .. }) => self.zones,
+            (EditorMode::Pcb, Mode::Zone | Mode::ZoneFrom { .. }) => None,
+            // Schematic keeps connected symbol placement separate from wire drawing so a fine wire grid leaves symbols at 1.27 mm.
+            (EditorMode::Schematic, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. }) => self.connected,
             (
                 EditorMode::Schematic,
                 Mode::Wire { .. }
@@ -67,9 +69,7 @@ impl GridOverrides {
                 | Mode::Label { .. }
                 | Mode::Inside { .. }
                 | Mode::Sheet { .. }
-                | Mode::SheetPin { .. }
-                | Mode::PlaceSymbol(_)
-                | Mode::PlaceUnit { .. },
+                | Mode::SheetPin { .. },
             ) => self.wires,
             (EditorMode::Schematic, Mode::Text(_)) => self.text,
             (EditorMode::Schematic, Mode::Graphic(_) | Mode::Plate(..)) => self.graphics,
@@ -123,6 +123,7 @@ impl Form {
             self.text(TRACKS, &fmt_opt(now.overrides.tracks));
             self.text(VIAS, &fmt_opt(now.overrides.vias));
         }
+        self.text(CONNECTED, &fmt_opt(now.overrides.connected));
         self.text(TEXT, &fmt_opt(now.overrides.text));
         self.text(GRAPHICS, &fmt_opt(now.overrides.graphics));
         self.active = 1;
@@ -140,6 +141,7 @@ impl Form {
             overrides.tracks = optional_grid_mm(self.typed(TRACKS)?, TRACKS)?;
             overrides.vias = optional_grid_mm(self.typed(VIAS)?, VIAS)?;
         }
+        overrides.connected = optional_grid_mm(self.typed(CONNECTED)?, CONNECTED)?;
         overrides.text = optional_grid_mm(self.typed(TEXT)?, TEXT)?;
         overrides.graphics = optional_grid_mm(self.typed(GRAPHICS)?, GRAPHICS)?;
         Ok(GridSettings { mode: base.mode, grid_mm, fast_grid_1, fast_grid_2, grid_overrides, overrides })
@@ -244,6 +246,26 @@ mod tests {
         assert_eq!(applied.overrides.for_tool(EditorMode::Pcb, &Mode::Via), Some(0.4));
         assert_eq!(applied.overrides.for_tool(EditorMode::Pcb, &Mode::Text(String::new())), Some(0.1));
         assert_eq!(applied.overrides.for_tool(EditorMode::Pcb, &Mode::Graphic(GraphicKind::Line)), None);
+        // Zone uses GRID_CURRENT (`None`) and PlaceFootprint uses Connected (blank by default).
+        assert_eq!(applied.overrides.for_tool(EditorMode::Pcb, &Mode::Zone), None);
+        assert_eq!(applied.overrides.for_tool(EditorMode::Pcb, &Mode::PlaceFootprint(String::new())), None);
+        // Blanking every PCB override leaves zero hidden overrides across all tools.
+        set(&mut f, GRID, "0.2");
+        set(&mut f, TRACKS, "");
+        set(&mut f, VIAS, "");
+        set(&mut f, CONNECTED, "");
+        set(&mut f, TEXT, "");
+        set(&mut f, GRAPHICS, "");
+        let blanked = f.grids(base).unwrap();
+        assert_eq!(blanked.overrides.for_tool(EditorMode::Pcb, &Mode::Zone), None);
+        assert_eq!(blanked.overrides.for_tool(EditorMode::Pcb, &Mode::PlaceFootprint(String::new())), None);
+        assert_eq!(blanked.overrides.for_tool(EditorMode::Pcb, &Mode::Route), None);
+        assert_eq!(blanked.overrides.for_tool(EditorMode::Pcb, &Mode::Via), None);
+        // Setting Connected applies to PlaceFootprint while Zone stays GRID_CURRENT.
+        set(&mut f, CONNECTED, "1.0");
+        let with_conn = f.grids(base).unwrap();
+        assert_eq!(with_conn.overrides.for_tool(EditorMode::Pcb, &Mode::PlaceFootprint(String::new())), Some(1.0));
+        assert_eq!(with_conn.overrides.for_tool(EditorMode::Pcb, &Mode::Zone), None);
         // Reopen with applied settings preserves every override including disabled graphics.
         let mut reopened = blank(Kind::Grids);
         reopened.lay_out_grids(applied);
@@ -255,5 +277,24 @@ mod tests {
         set(&mut f, GRID, "1001");
         f.settle();
         assert!(f.grids(base).is_err());
+    }
+
+    #[test]
+    fn schematic_wire_override_is_separate_from_connected_symbol_placement() {
+        let base = GridSettings {
+            mode: EditorMode::Schematic,
+            grid_mm: 1.27,
+            fast_grid_1: 1.27,
+            fast_grid_2: 0.635,
+            grid_overrides: true,
+            overrides: GridOverrides::for_mode(EditorMode::Schematic),
+        };
+        let mut f = blank(Kind::Grids);
+        f.lay_out_grids(base);
+        set(&mut f, WIRES, "0.254");
+        f.settle();
+        let applied = f.grids(base).unwrap();
+        assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::Wire { bus: false }), Some(0.254));
+        assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::PlaceSymbol(String::new())), Some(1.27));
     }
 }
