@@ -57,19 +57,21 @@ impl GridOverrides {
             (EditorMode::Pcb, Mode::Text(_)) => self.text,
             (EditorMode::Pcb, Mode::Graphic(_) | Mode::Plate(..) | Mode::Dimension(_)) => self.graphics,
             (EditorMode::Pcb, Mode::Zone | Mode::ZoneFrom { .. }) => None,
-            // Schematic keeps connected symbol placement separate from wire drawing so a fine wire grid leaves symbols at 1.27 mm.
-            (EditorMode::Schematic, Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. }) => self.connected,
+            // Schematic (`ee_grid_helper.cpp:823-857`, `sch_drawing_tools.cpp:1934-1941,2042`):
+            // symbols, labels, sheets, sheet pins, and no-connects use Connected; wires, bus entries, and junctions use Wires.
             (
                 EditorMode::Schematic,
-                Mode::Wire { .. }
-                | Mode::BusEntry
-                | Mode::Unfold { .. }
-                | Mode::Junction
-                | Mode::NoConnect
+                Mode::PlaceSymbol(_)
+                | Mode::PlaceUnit { .. }
                 | Mode::Label { .. }
                 | Mode::Inside { .. }
                 | Mode::Sheet { .. }
-                | Mode::SheetPin { .. },
+                | Mode::SheetPin { .. }
+                | Mode::NoConnect,
+            ) => self.connected,
+            (
+                EditorMode::Schematic,
+                Mode::Wire { .. } | Mode::BusEntry | Mode::Unfold { .. } | Mode::Junction,
             ) => self.wires,
             (EditorMode::Schematic, Mode::Text(_)) => self.text,
             (EditorMode::Schematic, Mode::Graphic(_) | Mode::Plate(..)) => self.graphics,
@@ -295,6 +297,21 @@ mod tests {
         f.settle();
         let applied = f.grids(base).unwrap();
         assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::Wire { bus: false }), Some(0.254));
+        assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::BusEntry), Some(0.254));
+        assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::Junction), Some(0.254));
         assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::PlaceSymbol(String::new())), Some(1.27));
+        assert_eq!(
+            applied.overrides.for_tool(EditorMode::Schematic, &Mode::Label { kind: crate::editors::tools::LabelKind::Local, text: String::new() }),
+            Some(1.27)
+        );
+        assert_eq!(applied.overrides.for_tool(EditorMode::Schematic, &Mode::NoConnect), Some(1.27));
+        assert_eq!(
+            applied.overrides.for_tool(EditorMode::Schematic, &Mode::Sheet { name: String::new(), file: String::new() }),
+            Some(1.27)
+        );
+        assert_eq!(
+            applied.overrides.for_tool(EditorMode::Schematic, &Mode::SheetPin { left: vec![] }),
+            Some(1.27)
+        );
     }
 }
