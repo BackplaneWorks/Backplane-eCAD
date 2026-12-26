@@ -111,6 +111,9 @@ mod zones;
 #[path = "pane/origins.rs"]
 mod origins;
 mod by_reference;
+mod increment;
+#[cfg(all(test, target_os = "linux"))]
+mod increment_tests;
 mod pack;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
@@ -3452,6 +3455,13 @@ impl KicadBloodPane {
             self.message = Some("Align and Distribute are available on boards and schematics".into());
             return;
         }
+        // As in KiCad nothing is spread out when something of it is locked.
+        if op.distributes() && mode == EditorMode::Pcb {
+            let left = self.picked().and_then(|(sheet, filter)| sheet.leave_locked(filter));
+            if left != Ok(0) {
+                return self.message = Some(left.err().unwrap_or_else(|| "Something selected is locked. L unlocks it".into()));
+            }
+        }
         let planned = match self.sheet() {
             Ok(sheet) if op == AlignOp::ToGrid && mode == EditorMode::Schematic => {
                 let ids = sheet.tools.ordered();
@@ -3473,21 +3483,24 @@ impl KicadBloodPane {
             }
             Ok(sheet) => {
                 let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
-                let boxes = align::item_bounds(&sheet.scene, &ids);
-                // A pad comes to the line with its footprint, and one of them moves that.
-                let mut moved = std::collections::HashSet::new();
-                align::plan_align(op, &boxes).and_then(|edits| {
+                sheet.edges(&ids, mode == EditorMode::Pcb).and_then(|units| {
+                    let boxes: Vec<(u64, Rect)> = units.iter().map(|u| (u.0[0], u.1)).collect();
+                    // A pad comes to the line with its footprint, and one of them moves that.
+                    let mut moved = HashSet::new();
                     let mut out = vec![];
-                    for edit in edits {
-                        match edit {
-                            Edit::Move { ids, delta } if ids.iter().any(|id| is_pad(*id)) => {
-                                let mut ids = sheet.doc.in_place_of_pins(&ids)?;
-                                ids.retain(|id| moved.insert(*id));
-                                if !ids.is_empty() {
-                                    out.push(Edit::Move { ids, delta });
-                                }
-                            }
-                            edit => out.push(edit),
+                    for edit in align::plan_align(op, &boxes)? {
+                        let Edit::Move { ids, delta } = edit else { continue };
+                        let mut ids = match units.iter().find(|u| u.0[0] == ids[0]) {
+                            Some((unit, _)) if unit.len() > 1 => unit.clone(),
+                            _ => sheet.doc.in_place_of_pins(&ids)?,
+                        };
+                        // What stands at an end or between two others cannot take one of those along.
+                        if op.distributes() && sheet.takes_another(&units, &ids)? {
+                            return Err("Select only one pad of a footprint that is to move".into());
+                        }
+                        ids.retain(|id| moved.insert(*id));
+                        if !ids.is_empty() {
+                            out.push(Edit::Move { ids, delta });
                         }
                     }
                     Ok(out)
@@ -6033,6 +6046,7 @@ impl KicadBloodPane {
                 self.fill_zones(None, None, 0, cx);
             }
             Properties => self.open_bulk(bulk::Kind::Own)?,
+            Increment { by, place } => self.increment(by, place)?,
             _ => {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
@@ -7702,6 +7716,10 @@ fn palette(id: &str) -> Option<Entry> {
         "mode.pcb" => return mode(EditorMode::Pcb),
         "mode.symbol" => return mode(EditorMode::Symbol),
         "mode.footprint" => return mode(EditorMode::Footprint),
+        "edit.increment" => Command::Increment { by: 1, place: 0 },
+        "edit.decrement" => Command::Increment { by: -1, place: 0 },
+        "edit.increment_secondary" => Command::Increment { by: 1, place: 1 },
+        "edit.decrement_secondary" => Command::Increment { by: -1, place: 1 },
         "tool.select" => Command::Cancel,
         "tool.move" => Command::Move,
         "tool.drag" => Command::Drag,

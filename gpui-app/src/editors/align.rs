@@ -24,14 +24,20 @@ pub enum AlignOp {
     DistributeHorizontally,
     /// Evenly space items vertically by center Y between the topmost and bottommost items.
     DistributeVertically,
+    /// The same gap between each two items, by their edges, between the first and the last.
+    GapsHorizontally,
+    GapsVertically,
     /// Snap each selected item's KiCad anchor position to the active grid.
     ToGrid,
 }
 
 impl AlignOp {
+    pub fn distributes(self) -> bool {
+        matches!(self, Self::DistributeHorizontally | Self::DistributeVertically | Self::GapsHorizontally | Self::GapsVertically)
+    }
     pub fn min_items(self) -> usize {
         match self {
-            Self::DistributeHorizontally | Self::DistributeVertically => 3,
+            _ if self.distributes() => 3,
             Self::ToGrid => 1,
             _ => 2,
         }
@@ -47,6 +53,8 @@ impl AlignOp {
             Self::CenterVertical => "Align to Vertical Center",
             Self::DistributeHorizontally => "Distribute Horizontally",
             Self::DistributeVertically => "Distribute Vertically",
+            Self::GapsHorizontally => "Distribute Horizontally with Even Gaps",
+            Self::GapsVertically => "Distribute Vertically with Even Gaps",
             Self::ToGrid => "Align Items to Grid",
         }
     }
@@ -61,6 +69,8 @@ impl AlignOp {
             "align.center_v" => Some(Self::CenterVertical),
             "distribute.h" => Some(Self::DistributeHorizontally),
             "distribute.v" => Some(Self::DistributeVertically),
+            "distribute.gaps_h" => Some(Self::GapsHorizontally),
+            "distribute.gaps_v" => Some(Self::GapsVertically),
             "align.grid" => Some(Self::ToGrid),
             _ => None,
         }
@@ -200,12 +210,41 @@ pub fn plan_align(op: AlignOp, items: &[(u64, Rect)]) -> Result<Vec<Edit>, Strin
                 }
             }
         }
+        AlignOp::GapsHorizontally | AlignOp::GapsVertically => {
+            let axis = usize::from(op == AlignOp::GapsVertically);
+            let nm = |v: f64| (v * 1e6).round() as i64;
+            let mut spans: Vec<(u64, i64, i64)> = items.iter().map(|(id, r)| (*id, nm(r[axis]), nm(r[axis + 2]))).collect();
+            spans.sort_by_key(|s| (s.1, s.0));
+            for (id, by) in even_gaps(&spans) {
+                let mut delta = [0.0; 2];
+                delta[axis] = by as f64 / 1e6;
+                edits.push(Edit::Move { ids: vec![id], delta });
+            }
+        }
         AlignOp::ToGrid => {
             return Err("Align Items to Grid requires item anchor positions and grid settings".into());
         }
     }
 
     Ok(edits)
+}
+
+/// How far each of these `(id, start, end)`, in order, goes for even gaps, in nanometres. The first and last stay. The
+/// rounding is that of KiCad's `GetDeltasForDistributeByGaps`.
+fn even_gaps(spans: &[(u64, i64, i64)]) -> Vec<(u64, i64)> {
+    let [first, inner @ .., last] = spans else { return vec![] };
+    let free = last.1 - first.2 - inner.iter().map(|s| s.2 - s.1).sum::<i64>();
+    let gap = free as f64 / (inner.len() + 1) as f64;
+    let mut to = first.2;
+    let mut out = vec![];
+    for (i, (id, start, end)) in inner.iter().enumerate() {
+        let by = to - start + ((i + 1) as f64 * gap).round() as i64;
+        if by != 0 {
+            out.push((*id, by));
+        }
+        to += end - start;
+    }
+    out
 }
 
 fn snap_to_grid(p: XY, grid_mm: f64, origin: XY) -> XY {
@@ -359,6 +398,21 @@ mod tests {
                 Edit::Move { ids: vec![3], delta: [0.0, 8.0] },
             ]
         );
+    }
+
+    #[test]
+    fn even_gaps_round_as_kicad_does() {
+        assert_eq!(even_gaps(&[(1, 0, 6), (2, 1, 5), (3, 9, 10)]), [(2, 4)]);
+        // 10 / 3 each: 3.33 and 6.67.
+        assert_eq!(even_gaps(&[(1, 0, 10), (2, 10, 20), (3, 20, 30), (4, 40, 50)]), [(2, 3), (3, 7)]);
+        // They overlap, and halves go away from zero.
+        assert_eq!(even_gaps(&[(1, 0, 10), (2, 8, 20), (3, 19, 30)]), []);
+        assert_eq!(even_gaps(&[(1, 0, 10), (2, 10, 20), (3, 25, 30)]), [(2, 3)]);
+        assert_eq!(even_gaps(&[(1, 0, 10), (2, 5, 14), (3, 14, 30)]), [(2, 2)]);
+        assert_eq!(even_gaps(&[(1, 0, 10), (2, 10, 20)]), []);
+        let items = [(3, box_at(0.0, 20.0, 2.0, 1.0)), (1, box_at(0.0, 0.0, 2.0, 2.0)), (2, box_at(9.0, 3.0, 2.0, 4.0))];
+        assert_eq!(plan_align(AlignOp::GapsVertically, &items).unwrap(), vec![Edit::Move { ids: vec![2], delta: [0.0, 6.0] }]);
+        assert!(plan_align(AlignOp::GapsHorizontally, &items[1..]).is_err());
     }
 
     #[test]

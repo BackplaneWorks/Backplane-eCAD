@@ -29,6 +29,61 @@ impl Sheet {
         self.tools.choose(&whole);
         Ok(whole)
     }
+    /// What Align and Distribute move as one, with the box they go by: a group as a whole, and a footprint without its
+    /// texts. On a board a pad or text by itself has its own box.
+    pub(super) fn edges(&mut self, ids: &[u64], board: bool) -> Result<Vec<(Vec<u64>, Rect)>, String> {
+        let ids: Vec<u64> = ids.iter().copied().filter(|id| board || !crate::engine::is_piece(*id)).collect();
+        let owners = ids.iter().map(|id| self.doc.owner(*id)).collect::<Result<Vec<_>, _>>()?;
+        let whole = self.doc.promote_in_group(&owners, self.entered_group)?;
+        // Every group among them, with how deep in it each of its items is.
+        let groups = std::cell::RefCell::new(vec![]);
+        self.doc.promote_contained_in_group(&whole, self.entered_group, &|_, leaves| {
+            groups.borrow_mut().push(leaves.to_vec());
+            true
+        })?;
+        let groups = groups.into_inner();
+        let grouped: HashSet<u64> = groups.iter().flatten().map(|l| l.0).collect();
+        let single: Vec<u64> = ids.iter().zip(&owners).filter(|(_, owner)| !grouped.contains(owner)).map(|(id, _)| *id).collect();
+        let units: Vec<Vec<(u64, usize)>> = groups.into_iter().chain(single.iter().map(|id| vec![(*id, 0)])).collect();
+        let mut parts = vec![];
+        for id in &single {
+            if self.doc.kind(*id)?.0 == "footprint" {
+                parts.push(*id);
+            }
+        }
+        let all: Vec<u64> = units.iter().flatten().map(|l| l.0).collect();
+        let mut boxes: HashMap<u64, Rect> = crate::editors::align::item_bounds(&self.scene, &all).into_iter().collect();
+        boxes.extend(self.bodies(&parts)?.into_iter().map(|p| (p.id, p.area)));
+        let chosen: HashSet<u64> = single.iter().copied().filter(|id| crate::engine::is_piece(*id)).collect();
+        if !chosen.is_empty() {
+            for &(at, id) in self.scene.pieces.iter().filter(|p| chosen.contains(&p.1)) {
+                let b = self.scene.boxes()[at as usize];
+                boxes.entry(id).and_modify(|a| *a = around(*a, b)).or_insert(b);
+            }
+        }
+        Ok(units.into_iter().filter_map(|unit| {
+            // A group of KiCad's boards reaches a little further than what is in it, and so does one in another.
+            let reach = |(id, depth): &(u64, usize)| {
+                let ([x, y, r, b], more) = (*boxes.get(id)?, if board { 0.25 * *depth as f64 } else { 0. });
+                Some([x - more, y - more, r + more, b + more])
+            };
+            let area = unit.iter().filter_map(reach).reduce(around)?;
+            Some((unit.into_iter().map(|l| l.0).collect(), area))
+        }).collect())
+    }
+    /// Whether moving a footprint among `ids` takes more than one of these along.
+    pub(super) fn takes_another(&self, units: &[(Vec<u64>, Rect)], ids: &[u64]) -> Result<bool, String> {
+        for &id in ids {
+            let mut held = 0;
+            for (unit, _) in units {
+                held += usize::from(self.doc.owner(unit[0])? == id);
+            }
+            if held > 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// These footprints by the boxes around them without texts, as KiCad's `GetBoundingBox( false )`.
     pub(super) fn bodies(&mut self, ids: &[u64]) -> Result<Vec<pack::Part>, String> {
         let notes: Vec<i32> = self.layers.iter().filter(|l| matches!(l.name.as_str(), "Cmts.User" | "Dwgs.User" | "Eco1.User" | "Eco2.User")).map(|l| l.id).collect();
@@ -37,15 +92,30 @@ impl Sheet {
             let [x, y] = s.at;
             pack::Part { id: s.id, reference: s.reference.unwrap_or_default(), area: [x - 0.25, y - 0.25, x + 0.25, y + 0.25] }
         }).collect();
+        // What is only drawn on those layers has no side, and then they count.
+        let mut noted: Vec<(bool, Option<Rect>)> = vec![(true, None); parts.len()];
         let place: HashMap<u64, usize> = parts.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
         for (i, (item, b)) in self.scene.items().iter().zip(self.scene.boxes()).enumerate() {
-            if let Some(&at) = place.get(&item.id) && !texts.contains(&(i as u32)) && !notes.contains(&item.layer) {
-                let a = &mut parts[at].area;
-                *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+            if let Some(&at) = place.get(&item.id) && !texts.contains(&(i as u32)) {
+                if notes.contains(&item.layer) {
+                    noted[at].1 = Some(noted[at].1.map_or(*b, |a| around(a, *b)));
+                } else {
+                    noted[at].0 = false;
+                    parts[at].area = around(parts[at].area, *b);
+                }
+            }
+        }
+        for (part, (only, area)) in parts.iter_mut().zip(noted) {
+            if let Some(b) = area.filter(|_| only) {
+                part.area = around(part.area, b);
             }
         }
         Ok(parts)
     }
+}
+
+fn around(a: Rect, b: Rect) -> Rect {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 impl KicadBloodPane {

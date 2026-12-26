@@ -44,6 +44,8 @@ enum Does {
     /// Pan the camera by 10 grid steps in world coordinates (`dx`, `dy` in -1..=1).
     Pan(i8, i8),
     Redraw,
+    /// It is for a drawing under way, and while there is one the answer is busy, as in KiCad.
+    Nothing,
     /// To another sheet.
     Go(Where),
     /// The next finding of the last check, or the one before.
@@ -120,6 +122,8 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.cancel", Run(Cancel)),
         ("Interactive.selectAll", Run(SelectAll)),
         ("Interactive.unselectAll", Unselect),
+        ("Interactive.finish", Nothing),
+        ("InteractiveDrawing.deleteLastPoint", Nothing),
         ("InteractiveSelection.clear", Unselect),
         ("Interactive.find", Run(Find)),
         ("Interactive.findNext", Run(FindNext)),
@@ -239,6 +243,8 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InteractiveDrawingLineWireBus.drawBuses", Run(Bus)),
         ("InteractiveDrawingLineWireBus.drawLines", Run(Line)),
         ("InteractiveDrawingLineWireBus.unfoldBus", Run(Unfold)),
+        ("InteractiveDrawingLineWireBus.undoLastSegment", Nothing),
+        ("InteractiveDrawing.closeOutline", Nothing),
         ("InteractiveEdit.assignNetclass", Run(NetClass)),
         ("InteractiveEdit.autoplaceFields", Run(AutoplaceFields)),
         ("InteractiveEdit.breakWire", Id("route.break")),
@@ -394,6 +400,8 @@ const BOARD: &[(&str, Does)] = {
         ("InspectionTool.simulateSelectedInEmSim", Id("tools.em_simulate_selected")),
         ("InspectionTool.ShowBoardStatistics", Id("tools.board_statistics")),
         ("InteractiveDrawing.barcode", Run(Barcode)),
+        ("InteractiveDrawing.closeOutline", Nothing),
+        ("InteractiveRouter.UndoLastSegment", Nothing),
         ("InteractiveDrawing.drawTable", Run(Table)),
         ("InteractiveDrawing.line", Run(Line)),
         ("InteractiveDrawing.placeDrillChart", Run(DrillChart)),
@@ -469,6 +477,8 @@ const BOARD: &[(&str, Does)] = {
         ("ZoneFiller.zoneUnfillAll", Run(UnfillAll)),
         ("AlignAndDistribute.distributeHorizontallyCenters", Id("distribute.h")),
         ("AlignAndDistribute.distributeVerticallyCenters", Id("distribute.v")),
+        ("AlignAndDistribute.distributeHorizontallyGaps", Id("distribute.gaps_h")),
+        ("AlignAndDistribute.distributeVerticallyGaps", Id("distribute.gaps_v")),
         ("Control.showLayersManager", Panel(ui::PanelId::Layers)),
         ("Control.showRatsnest", Object("Ratsnest")),
         ("EditorControl.drillOrigin", Id("board.drill_origin")),
@@ -530,12 +540,22 @@ fn does(action: &str, mode: EditorMode) -> Option<Does> {
     let list = match (family, mode) {
         ("common", EditorMode::Pcb) if BOARD_COMMON.iter().any(|(n, _)| *n == name) => BOARD_COMMON,
         ("common", _) => COMMON,
+        ("eeschema", EditorMode::Schematic | EditorMode::Pcb) if COUNTS.iter().any(|(n, _)| *n == name) => COUNTS,
         ("eeschema", EditorMode::Schematic) => SCHEMATIC,
         ("pcbnew", EditorMode::Pcb) => BOARD,
         _ => return None,
     };
     list.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
 }
+
+/// KiCad's board editor takes these by the schematic's names too.
+const COUNTS: &[(&str, Does)] = &[
+    ("Interactive.increment", Does::Id("edit.increment")),
+    ("Interactive.incrementPrimary", Does::Id("edit.increment")),
+    ("Interactive.decrementPrimary", Does::Id("edit.decrement")),
+    ("Interactive.incrementSecondary", Does::Id("edit.increment_secondary")),
+    ("Interactive.decrementSecondary", Does::Id("edit.decrement_secondary")),
+];
 
 /// The editor for a request and what to do there. `frame` is KiCad's `FrameType`, 0 for none.
 fn choose(action: &str, frame: u64, open: impl Fn(EditorMode) -> bool) -> Result<(EditorMode, Does), Refusal> {
@@ -687,6 +707,7 @@ impl KicadBloodPane {
                 }
             }
             Does::Redraw => cx.notify(),
+            Does::Nothing => {}
             Does::Center(selection_only) => {
                 if let Ok(sheet) = self.sheet() {
                     let bounds = if selection_only {
@@ -860,7 +881,7 @@ mod tests {
 
     #[test]
     fn every_action_leads_somewhere_once() {
-        for list in [COMMON, BOARD_COMMON, SCHEMATIC, BOARD] {
+        for list in [COMMON, BOARD_COMMON, SCHEMATIC, BOARD, COUNTS] {
             let mut seen = HashSet::new();
             for (name, does) in list {
                 assert!(seen.insert(name), "{name} twice");
@@ -888,6 +909,13 @@ mod tests {
         assert_eq!(find("common.Control.gridSetOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(refused("common.Control.gridSetOrigin", 2, BOTH).0, 3);
         assert_eq!(find("eeschema.AlignToGrid"), Ok(Does::Id("align.grid")));
+        let up = "eeschema.Interactive.incrementSecondary";
+        assert_eq!(find(up), Ok(Does::Id("edit.increment_secondary")));
+        assert_eq!(choose(up, 3, BOTH), Ok((EditorMode::Pcb, Does::Id("edit.increment_secondary"))));
+        assert_eq!(choose(up, 2, BOTH), Ok((EditorMode::Schematic, Does::Id("edit.increment_secondary"))));
+        // Not Backspace itself, which unroutes when nothing is being drawn.
+        assert_eq!(find("pcbnew.InteractiveRouter.UndoLastSegment"), Ok(Does::Nothing));
+        assert_eq!(find("pcbnew.AlignAndDistribute.distributeVerticallyGaps"), Ok(Does::Id("distribute.gaps_v")));
         assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
         assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(find("common.Interactive.findPrevious"), Ok(Does::Run(Command::FindPrevious)));

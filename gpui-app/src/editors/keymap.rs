@@ -14,6 +14,8 @@ pub enum Command {
     Cancel,
     Finish,
     StepBack,
+    /// The last number or letters of the selected labels or texts, or with `place` 1 those before them.
+    Increment { by: i64, place: usize },
     Delete,
     Move,
     Drag,

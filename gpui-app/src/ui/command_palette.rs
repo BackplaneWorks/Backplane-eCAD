@@ -388,6 +388,12 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("align.center_v", "Align to Vertical Center", "Align", ""),
         CommandEntry::new("distribute.h", "Distribute Horizontally", "Align", ""),
         CommandEntry::new("distribute.v", "Distribute Vertically", "Align", ""),
+        CommandEntry::new("distribute.gaps_h", "Distribute Horizontally with Even Gaps", "Align", ""),
+        CommandEntry::new("distribute.gaps_v", "Distribute Vertically with Even Gaps", "Align", ""),
+        CommandEntry::new("edit.increment", "Increment", "Edit", ""),
+        CommandEntry::new("edit.decrement", "Decrement", "Edit", ""),
+        CommandEntry::new("edit.increment_secondary", "Increment Secondary", "Edit", ""),
+        CommandEntry::new("edit.decrement_secondary", "Decrement Secondary", "Edit", ""),
         CommandEntry::new("align.grid", "Align Items to Grid", "Align", ""),
         CommandEntry::new("view.cross_probe", "Go to the Selected Part on the Board or in the Schematic", "View", ""),
         CommandEntry::new("view.theme", "Next Theme: Dark, Light, KiCad Dark", "View", ""),
@@ -620,7 +626,7 @@ fn command_icon(id: &str) -> Icon {
         | "align.center_h"
         | "align.center_v"
         | "align.grid" => Icon::Align,
-        "distribute.h" | "distribute.v" => Icon::Distribute,
+        "distribute.h" | "distribute.v" | "distribute.gaps_h" | "distribute.gaps_v" => Icon::Distribute,
         "edit.find" | "edit.find_next" => Icon::Search,
         "view.cross_probe" => Icon::CrossProbe,
         "view.theme" => Icon::Contrast,
