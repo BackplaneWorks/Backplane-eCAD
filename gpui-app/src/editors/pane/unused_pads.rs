@@ -36,8 +36,8 @@ impl Form {
         self.head("Which ones");
         self.tick(VIAS, true);
         self.tick(PADS, true);
-        let some = self.unused.rings.iter().any(|r| chosen(&self.selected, r));
-        self.tick(ONLY, some);
+        // Also when nothing of it can change: that must not come to mean the whole board.
+        self.tick(ONLY, !self.selected.is_empty());
     }
     /// What this changes, in words. Keeps the changes.
     pub(super) fn unused_outcome(&mut self) -> Result<String, String> {
@@ -73,7 +73,8 @@ impl Form {
         let same = all.len() - new.len();
         let same = if same > 0 { format!(". {same} already so") } else { String::new() };
         let fill = if self.has_zones() { ". Then the zones are filled" } else { "" };
-        let said = format!("Changes {}: copper {how}{same}{fill}", parts.join(" and "));
+        let place = if only { "" } else { " on the whole board" };
+        let said = format!("Changes {}{place}: copper {how}{same}{fill}", parts.join(" and "));
         self.unused.changes = ids.into_iter().map(|id| (id, KEY.to_owned(), to.word().to_owned())).collect();
         Ok(said)
     }
@@ -110,8 +111,8 @@ mod tests {
         };
         let (ids, word, said) = told(&[]).unwrap();
         assert_eq!((ids, word.as_str()), (vec![1, 2, 3], "keep outer"));
-        assert_eq!(said, "Changes 2 vias and 1 pad: copper on the first and last layer and where something joins. 1 already so");
-        assert_eq!(done(&(said + ". Then the zones are filled")), "Changed 2 vias and 1 pad: copper on the first and last layer and where something joins. 1 already so. Run DRC");
+        assert_eq!(said, "Changes 2 vias and 1 pad on the whole board: copper on the first and last layer and where something joins. 1 already so");
+        assert_eq!(done(&(said + ". Then the zones are filled")), "Changed 2 vias and 1 pad on the whole board: copper on the first and last layer and where something joins. 1 already so. Run DRC");
         assert_eq!(told(&[(OUTER, "no"), (VIAS, "no")]).unwrap().0, [3]);
         // What can go on the ends only has no copper between, so to restore it is a change.
         assert_eq!(told(&[(WHAT, RESTORE), (VIAS, "yes")]).unwrap().0, [2, 3]);
@@ -122,6 +123,13 @@ mod tests {
         f.settle();
         let Edit::SetProperties { changes } = f.edit().unwrap().0 else { panic!() };
         assert_eq!(changes.iter().map(|c| c.0).collect::<Vec<_>>(), [1, 91]);
+        assert!(f.outcome().unwrap().starts_with("Changes 1 via and 1 pad: copper"));
         assert!(f.unused.rings.iter().filter(|r| chosen(&[3].into(), r)).count() == 2);
+        // A selection without any such via or pad is not the whole board.
+        let mut f = blank(Kind::Unused);
+        (f.unused.rings, f.selected) = (vec![ring(1, 0, Some(Keep::All))], [7].into());
+        f.lay_out_unused();
+        f.settle();
+        assert_eq!(f.edit().unwrap_err(), "Nothing selected has a layer to go without");
     }
 }
