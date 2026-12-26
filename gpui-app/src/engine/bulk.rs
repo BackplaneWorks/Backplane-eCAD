@@ -74,7 +74,10 @@ impl Line {
         let xy = |k: &str| n.get(k).and_then(|s| Some([s.num(0)?, s.num(1)?]));
         let pts = match n.key() {
             "segment" => ["start", "end"].into_iter().filter_map(xy).collect(),
-            "arc" => ["start", "mid", "end"].into_iter().filter_map(xy).collect(),
+            "arc" => match (xy("start"), xy("mid"), xy("end")) {
+                (Some(a), Some(b), Some(c)) => sample_arc(a, b, c),
+                _ => ["start", "mid", "end"].into_iter().filter_map(xy).collect(),
+            },
             "via" => xy("at").into_iter().collect(),
             "zone" if class == Class::Zone => n
                 .get("polygon")
@@ -297,18 +300,48 @@ fn area_on_layer(area: &DruArea, layer: &str) -> bool {
     })
 }
 
-fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+fn sample_arc(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Vec<[f64; 2]> {
+    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+    if d.abs() < 1e-9 {
+        return vec![a, c];
+    }
+    let a2 = a[0] * a[0] + a[1] * a[1];
+    let b2 = b[0] * b[0] + b[1] * b[1];
+    let c2 = c[0] * c[0] + c[1] * c[1];
+    let cx = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
+    let cy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
+    let r = (a[0] - cx).hypot(a[1] - cy);
+    let ta = (a[1] - cy).atan2(a[0] - cx);
+    let tb = (b[1] - cy).atan2(b[0] - cx);
+    let tc = (c[1] - cy).atan2(c[0] - cx);
+    let norm = |ang: f64| ang.rem_euclid(std::f64::consts::TAU);
+    let ccw_b = norm(tb - ta);
+    let ccw_c = norm(tc - ta);
+    let sweep = if ccw_b <= ccw_c { ccw_c } else { ccw_c - std::f64::consts::TAU };
+    let steps = 32usize;
+    (0..=steps)
+        .map(|i| {
+            let t = ta + sweep * (i as f64 / steps as f64);
+            [cx + r * t.cos(), cy + r * t.sin()]
+        })
+        .collect()
+}
+
+fn dist_point_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len_sq = dx * dx + dy * dy;
     if len_sq <= 1e-12 {
-        return (p[0] - a[0]).hypot(p[1] - a[1]) <= 1e-6;
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
     }
     let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
-    let (px, py) = (a[0] + t * dx, a[1] + t * dy);
-    (p[0] - px).hypot(p[1] - py) <= 1e-6
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
 }
 
-fn point_in_or_on_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    dist_point_to_segment(p, a, b) <= 1e-6
+}
+
+fn point_strictly_in_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     let n = poly.len();
     if n < 3 {
         return false;
@@ -318,7 +351,7 @@ fn point_in_or_on_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     for i in 0..n {
         let (a, b) = (poly[i], poly[j]);
         if point_on_segment(p, a, b) {
-            return true;
+            return false;
         }
         let cond = (a[1] > p[1]) != (b[1] > p[1]);
         if cond {
@@ -332,21 +365,24 @@ fn point_in_or_on_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+fn segments_strictly_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let cross = |o: [f64; 2], u: [f64; 2], v: [f64; 2]| (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
     let d1 = cross(a, b, c);
     let d2 = cross(a, b, d);
     let d3 = cross(c, d, a);
     let d4 = cross(c, d, b);
-    if ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+    ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
         && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9))
-    {
-        return true;
+}
+
+fn dist_segment_to_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    if segments_strictly_cross(a, b, c, d) {
+        return 0.0;
     }
-    point_on_segment(c, a, b)
-        || point_on_segment(d, a, b)
-        || point_on_segment(a, c, d)
-        || point_on_segment(b, c, d)
+    dist_point_to_segment(a, c, d)
+        .min(dist_point_to_segment(b, c, d))
+        .min(dist_point_to_segment(c, a, b))
+        .min(dist_point_to_segment(d, a, b))
 }
 
 fn line_inside_area(
@@ -367,15 +403,40 @@ fn line_inside_area(
     if !layer_ok {
         return false;
     }
-    if line.pts.iter().any(|&p| point_in_or_on_poly(p, &area.poly)) {
+    // 1. Any vertex strictly inside the polygon always overlaps.
+    if line.pts.iter().any(|&p| point_strictly_in_poly(p, &area.poly)) {
         return true;
     }
+    // 2. Any segment strictly crossing a polygon edge always overlaps.
+    let n = area.poly.len();
     if line.pts.len() >= 2 {
-        let n = area.poly.len();
         for seg in line.pts.windows(2) {
             for i in 0..n {
-                let (e0, e1) = (area.poly[i], area.poly[(i + 1) % n]);
-                if segments_intersect(seg[0], seg[1], e0, e1) {
+                if segments_strictly_cross(seg[0], seg[1], area.poly[i], area.poly[(i + 1) % n]) {
+                    return true;
+                }
+            }
+        }
+    }
+    // 3. Effective copper half-width / via radius overlap with DRC epsilon (`pcbexpr_functions.cpp:569,699-702`):
+    //    tangent touching (dist == half) does NOT match.
+    let half = line.size.max(line.drill) * 0.5;
+    let eps = 1e-5;
+    if half <= eps {
+        return false;
+    }
+    let limit = half - eps;
+    if line.pts.len() == 1 {
+        let p = line.pts[0];
+        for i in 0..n {
+            if dist_point_to_segment(p, area.poly[i], area.poly[(i + 1) % n]) < limit {
+                return true;
+            }
+        }
+    } else {
+        for seg in line.pts.windows(2) {
+            for i in 0..n {
+                if dist_segment_to_segment(seg[0], seg[1], area.poly[i], area.poly[(i + 1) % n]) < limit {
                     return true;
                 }
             }
@@ -570,7 +631,7 @@ impl<'a> DruEval<'a> {
             self.pos += 1;
             return match ident.as_str() {
                 "A.hasNetclass" => Some(glob_match(&arg, self.net_class)),
-                "A.insideArea" => {
+                "A.insideArea" | "A.intersectsArea" => {
                     let matched = self.areas.iter().any(|area| {
                         glob_match(&arg, &area.name)
                             && line_inside_area(
@@ -1034,6 +1095,35 @@ mod tests {
         assert_eq!(resolve_track_width(&rules, &sig_f, "Default", Some(0.25), None, &areas), Some(0.25));
         assert_eq!(resolve_track_width(&rules, &sig_in_bga, "Default", Some(0.25), None, &areas), Some(0.1));
         assert_eq!(resolve_track_width(&rules, &sig_cross_bga, "Default", Some(0.25), None, &areas), Some(0.1));
+        // Copper half-width + DRC epsilon (`pcbexpr_functions.cpp:569,699-702`):
+        // 0.4 mm track at y=-0.1 overlaps [0..10]^2, tangent y=-0.2 misses; same for 0.6 mm via at y=-0.2 vs -0.3.
+        let intersects_dru = parse_dru_rules(
+            r#"(version 1)
+(rule "BGA track" (condition "A.intersectsArea('BGA')") (constraint track_width (opt 0.12mm)))
+(rule "BGA via" (condition "A.intersectsArea('BGA')") (constraint via_diameter (opt 0.45mm)))
+"#,
+        );
+        let trk_over = mk(20, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.1], [8.0, -0.1]]);
+        let trk_tang = mk(21, Class::Track, "SIG", &["F.Cu"], 0.4, 0.0, vec![[2.0, -0.2], [8.0, -0.2]]);
+        assert_eq!(resolve_track_width(&intersects_dru, &trk_over, "Default", Some(0.25), None, &areas), Some(0.12));
+        assert_eq!(resolve_track_width(&intersects_dru, &trk_tang, "Default", Some(0.25), None, &areas), Some(0.25));
+        let via_over = mk(22, Class::Through, "SIG", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[5.0, -0.2]]);
+        let via_tang = mk(23, Class::Through, "SIG", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[5.0, -0.3]]);
+        assert_eq!(resolve_via_size(&intersects_dru, &via_over, "Default", Some((0.6, 0.3)), no_min, &two_cu, &areas), Some((0.45, 0.3)));
+        assert_eq!(resolve_via_size(&intersects_dru, &via_tang, "Default", Some((0.6, 0.3)), no_min, &two_cu, &areas), Some((0.6, 0.3)));
+        // Circular arc (5,0) via (0,5) to (-5,0): [2.4,2.6]^2 hits chord but misses arc; [3.45,3.6]^2 hits arc.
+        let arc_line = line(r#"(arc (start 5 0) (mid 0 5) (end -5 0) (width 0.2) (layer "F.Cu") (net "SIG"))"#);
+        let chord_box = DruArea { name: "CHORD".into(), layers: vec!["F.Cu".into()], poly: vec![[2.4, 2.4], [2.6, 2.4], [2.6, 2.6], [2.4, 2.6]] };
+        let arc_box = DruArea { name: "ARC".into(), layers: vec!["F.Cu".into()], poly: vec![[3.45, 3.45], [3.6, 3.45], [3.6, 3.6], [3.45, 3.6]] };
+        let arc_dru = parse_dru_rules(
+            r#"(version 1)
+(rule "in chord" (condition "A.insideArea('CHORD')") (constraint track_width (opt 0.90mm)))
+(rule "in arc" (condition "A.insideArea('ARC')") (constraint track_width (opt 0.15mm)))
+"#,
+        );
+        assert_eq!(resolve_track_width(&arc_dru, &arc_line, "Default", Some(0.25), None, &[chord_box.clone(), arc_box.clone()]), Some(0.15));
+        let neg_arc_dru = parse_dru_rules(r#"(version 1) (rule "not chord" (condition "!A.insideArea('CHORD')") (constraint track_width (opt 0.33mm)))"#);
+        assert_eq!(resolve_track_width(&neg_arc_dru, &arc_line, "Default", Some(0.25), None, &[chord_box, arc_box]), Some(0.33));
         // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
         let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &areas).unwrap();
         assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);
