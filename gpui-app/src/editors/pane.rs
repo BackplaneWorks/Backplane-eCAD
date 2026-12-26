@@ -3072,11 +3072,6 @@ impl KicadBloodPane {
             } else {
                 Vec::new()
             };
-            let tree_has_subsheets = self
-                .hierarchy
-                .tree
-                .as_ref()
-                .is_some_and(|t| t.nodes.len() > 1);
             let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
             if sheet.doc.unsaved_now() {
                 return Err("Save before exporting".to_string());
@@ -3088,12 +3083,11 @@ impl KicadBloodPane {
                 sheet.doc.path().to_owned()
             };
             if mode == EditorMode::Schematic {
-                let target_set = schematic_export_target_set(&path, &hierarchy_files);
+                let target_set = sheets_now_in(&path, None, &hierarchy_files);
                 if let Some(names) = unsaved_names(&target_set) {
                     return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
                 }
-                let has_subsheets = tree_has_subsheets
-                    || target_set.len() > 1
+                let has_subsheets = target_set.len() > 1
                     || crate::engine::text_of(&path).is_ok_and(|t| t.contains("\"Sheetfile\""));
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
@@ -5636,21 +5630,21 @@ fn export_output_target(
     }
 }
 
-fn schematic_export_target_set(
-    root_path: &Path,
-    cached_files: &[PathBuf],
-) -> std::collections::HashSet<PathBuf> {
-    let files: Vec<PathBuf> = if !cached_files.is_empty() {
-        cached_files.to_vec()
-    } else if let Ok(tree) = super::schematic_hierarchy::HierarchyTree::from_root(root_path) {
-        tree.unique_files()
-    } else {
-        vec![root_path.to_path_buf()]
-    };
-    files
-        .into_iter()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .collect()
+/// The files of the project as they are now: on disk, but for the sheet `own` with its live text. The `remembered`
+/// ones count only when a sheet cannot be read, as the tree on screen can be older than the files.
+fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+    let mut unread = false;
+    let tree = schematic_hierarchy::HierarchyTree::read(root, &mut |file| {
+        let text = match own {
+            Some((path, text)) if is_file(file, path) => text.to_owned(),
+            _ => std::fs::read_to_string(file).unwrap_or_default(),
+        };
+        super::sexpr::parse(&text).map_err(|e| e.to_string()).inspect_err(|_| unread = true)
+    });
+    let whole = !unread && tree.as_ref().is_ok_and(|t| t.nodes.iter().all(|n| !n.missing));
+    let files = tree.map_or_else(|_| vec![root.to_owned()], |t| t.unique_files());
+    let more = if whole { &[] } else { remembered };
+    files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
 }
 
 fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -6643,9 +6637,12 @@ impl KicadBloodPane {
         }
         // The other sheets of the project are read from their files and changed there, whatever pane they are open in.
         let files = self.hierarchy.tree.as_ref().map(|t| t.unique_files()).unwrap_or_default();
-        let mut others = schematic_export_target_set(&root, &files);
-        let own = self.sheets.get(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc.path();
-        others.remove(&std::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned()));
+        let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc;
+        let (own, text) = (doc.path().to_owned(), doc.text()?);
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let mut others = sheets_now_in(&root, Some((&own, &text)), &files);
+        others.extend(plan.elsewhere(&own).into_iter().map(real));
+        others.remove(&real(&own));
         if let Some(names) = unsaved_names(&others) {
             return Err(format!("Save the schematic first. Other sheets with unsaved changes: {names}"));
         }
@@ -7481,9 +7478,18 @@ mod tests {
         std::fs::write(&leaf_sch, "(kicad_sch (version 20250114))\n").unwrap();
         std::fs::write(&other_sch, "(kicad_sch (version 20250114))\n").unwrap();
 
-        // With hierarchy.tree not yet loaded (empty cached_files), target set still walks root -> sub -> leaf.
-        let targets = schematic_export_target_set(&root_sch, &[]);
+        // What is on disk counts, not what the tree on screen was made from.
+        let targets = sheets_now_in(&root_sch, None, &[]);
         assert_eq!(targets.len(), 3);
+        assert_eq!(sheets_now_in(&root_sch, None, &[root_sch.clone()]), targets);
+        assert_eq!(sheets_now_in(&root_sch, None, &[other_sch.clone()]), targets);
+        // The open sheet counts as it is on screen, here without the one inside, or with another.
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).len(), 2);
+        let with_other = std::fs::read_to_string(&sub_sch).unwrap().replace("leaf.", "other.");
+        let live = sheets_now_in(&root_sch, Some((&sub_sch, &with_other)), &[]);
+        assert_eq!(those_in(&live, vec![other_sch.clone(), leaf_sch.clone()]), [other_sch.clone()]);
+        // With one that cannot be read, those known before are the best guess.
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad")), &[leaf_sch.clone()]).len(), 3);
         assert_eq!(those_in(&targets, vec![other_sch.clone(), sub_sch.clone(), leaf_sch.clone()]), [sub_sch, leaf_sch]);
         assert!(those_in(&targets, vec![other_sch]).is_empty());
 
