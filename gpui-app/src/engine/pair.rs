@@ -657,6 +657,9 @@ impl Doc {
             }
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Different ways off the pads can come to the same traces. Each is tried once.
+        let mut seen: Vec<Two<Vec<XY>>> = vec![];
+        found.retain(|f| !seen.contains(&f.2) && { seen.push(f.2.clone()); true });
         let kept = leg.corners.len();
         let lead = |(_, line, traces, there): (f64, Vec<XY>, Two<Vec<XY>>, Option<Two>), clear| PairLead {
             corners: line,
