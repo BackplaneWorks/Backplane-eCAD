@@ -256,7 +256,10 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     if c.kind == "kiapi.common.commands.ParseAndCreateItemsFromString" || c.kind == "kiapi.board.commands.InjectDrcError" {
         let board = part(body, 1)
         if uint(board, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(index) = find_doc_spec(s, board) else { return unhandled(c.kind) }
+        let .Some(index) = find_doc_spec(s, board) else {
+            if c.kind == "kiapi.board.commands.InjectDrcError" { return missing_pcb_doc(s, board, c.kind) }
+            return unhandled(c.kind)
+        }
         return board_clipboard_or_marker(mut s.docs[index], c, body)
     }
     // The document sits in the item header for item commands, else in field 1.
@@ -268,7 +271,12 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
     } else if c.kind == "kiapi.common.commands.SaveDocument" && uint(body, 100) != 0 && uint(spec, 1) == DOC_SCH && !has(spec, 3) {
         lone_sheet(mut s, spec) catch { Failed { why } => return refuse(BAD, why) }
     } else { spec_root(mut s, spec) }
-    let .Some(root) = at else { return unhandled(c.kind) }
+    let .Some(root) = at else {
+        if (c.kind == "kiapi.board.commands.GetCustomDesignRules" || c.kind == "kiapi.board.commands.SetCustomDesignRules" || c.kind == "kiapi.backplane.coedit.EditCustomRules") && uint(spec, 1) == DOC_PCB {
+            return missing_pcb_doc(s, spec, c.kind)
+        }
+        return unhandled(c.kind)
+    }
     let i = resolve_target_doc(mut s, root, spec) catch { Failed { why } => return refuse(BAD, why) }
     match c.kind {
         "kiapi.schematic.commands.PlaceSymbolFromLibrary" => place_schematic_symbol(mut s, root, i, c, body, api_library_home(home)),
