@@ -6251,14 +6251,24 @@ impl KicadBloodPane {
                 let mode = self.mode();
                 let sheet = self.sheet()?;
                 let sel_ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
-                let step_grid = selection_cursor_grid(
-                    mode,
-                    &sheet.scene,
-                    &sel_ids,
-                    sheet.grid_overrides,
-                    sheet.view.grid_overrides,
-                    sheet.view.active_grid_mm(),
-                );
+                let step_grid = if mode == EditorMode::Schematic {
+                    schematic_selection_cursor_grid(
+                        &mut sheet.doc,
+                        &sel_ids,
+                        sheet.grid_overrides,
+                        sheet.view.grid_overrides,
+                        sheet.view.active_grid_mm(),
+                    )
+                } else {
+                    selection_cursor_grid(
+                        mode,
+                        &sheet.scene,
+                        &sel_ids,
+                        sheet.grid_overrides,
+                        sheet.view.grid_overrides,
+                        sheet.view.active_grid_mm(),
+                    )
+                };
                 sheet.view.magnet = None;
                 if !sheet.view.keyboard_cursor
                     && !sel_ids.is_empty()
@@ -10945,18 +10955,124 @@ mod run_checks_idle_tests {
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.5);
         ov.tracks = None;
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.5);
-        // Schematic: wire 0.254 vs connected symbol 1.27 takes max 1.27; wire alone takes 0.254.
-        let mut sch = Scene::new(vec![
-            canvas::Item { id: 10, layer: 0, color: 0, shape: canvas::Shape::Line([0., 0.], [5., 0.], 0.15) },
-            canvas::Item { id: 11, layer: 0, color: 0, shape: canvas::Shape::Rect([5., 5.], [4., 4.], 0., 0.) },
-        ]);
-        sch.classes = [canvas::class::TRACKS, canvas::class::FRONT].into();
+        // Schematic filed-key grid mapping (`ee_grid_helper.cpp:823-857`).
         let mut sch_ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
         sch_ov.wires = Some(0.254);
         sch_ov.connected = Some(1.27);
-        assert_eq!(super::selection_cursor_grid(EditorMode::Schematic, &sch, &[10], sch_ov, true, 1.27), 0.254);
-        assert_eq!(super::selection_cursor_grid(EditorMode::Schematic, &sch, &[10, 11], sch_ov, true, 1.27), 1.27);
+        sch_ov.text = Some(0.254);
+        sch_ov.graphics = Some(0.635);
+        assert_eq!(super::schematic_key_grid("wire", sch_ov, 1.27), 0.254);
+        assert_eq!(super::schematic_key_grid("bus_entry", sch_ov, 1.27), 0.254);
+        assert_eq!(super::schematic_key_grid("symbol", sch_ov, 1.27), 1.27);
+        assert_eq!(super::schematic_key_grid("directive_label", sch_ov, 1.27), 1.27);
+        assert_eq!(super::schematic_key_grid("rule_area", sch_ov, 1.27), 1.27);
+        assert_eq!(super::schematic_key_grid("property", sch_ov, 1.27), 0.254);
+        assert_eq!(super::schematic_key_grid("polyline", sch_ov, 1.27), 0.635);
     }
+
+    #[test]
+    #[ignore = "real Blood library"]
+    fn real_engine_schematic_cursor_grid_uses_filed_keys() {
+        use super::{EditorMode, bulk};
+        let dir = std::env::temp_dir().join(format!("bp-sch-cursor-grid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("top.kicad_sch");
+        let sch = r#"(kicad_sch
+  (version 20250114)
+  (generator "eeschema")
+  (uuid "00000000-0000-0000-0000-000000000001")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (property "Reference" "R" (at 0 0 0) (effects (font (size 1.27 1.27))))
+      (property "Value" "R" (at 0 -2 0) (effects (font (size 1.27 1.27))))
+      (symbol "R_1_1"
+        (rectangle (start -1 -2) (end 1 2) (stroke (width 0.254) (type default)) (fill (type none)))
+        (pin passive line (at 0 3.81 270) (length 1.81) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      )
+    )
+  )
+  (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000010"))
+  (bus_entry (at 20 10) (size 2.54 2.54) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000011"))
+  (symbol (lib_id "Device:R") (at 40 20 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-0000-0000-000000000012")
+    (property "Reference" "R1" (at 42 18 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "10k" (at 42 22 0) (effects (font (size 1.27 1.27))))
+  )
+  (netclass_flag "Power" (at 15 10 0) (length 2.54) (effects (font (size 1.27 1.27))) (uuid "00000000-0000-0000-0000-000000000013")
+    (property "Netclass" "Power" (at 15 8 0) (effects (font (size 1.27 1.27))))
+  )
+  (rule_area (polyline (pts (xy 5 5) (xy 25 5) (xy 25 15) (xy 5 15) (xy 5 5)) (stroke (width 0.15) (type dash)) (fill (type none)) (uuid "00000000-0000-0000-0000-000000000014")))
+  (polyline (pts (xy 60 10) (xy 70 10) (xy 70 20)) (stroke (width 0.2) (type default)) (uuid "00000000-0000-0000-0000-000000000015"))
+)"#;
+        std::fs::write(&path, sch).unwrap();
+        let mut doc = crate::engine::Document::open(&path).unwrap();
+        let scene = doc.scene().unwrap();
+        let mut ids: std::collections::BTreeSet<u64> = scene.items().iter().map(|i| i.id).filter(|&id| id != 0).collect();
+        ids.extend(scene.pieces.iter().map(|p| p.1));
+        let find_key = |doc: &mut crate::engine::Document, want: &str| {
+            ids.iter().copied().find(|&id| doc.filed(id).ok().is_some_and(|f| f.key == want))
+        };
+        let wire_id = find_key(&mut doc, "wire").expect("wire");
+        let bus_entry_id = find_key(&mut doc, "bus_entry").expect("bus_entry");
+        let sym_id = find_key(&mut doc, "symbol").expect("symbol");
+        let prop_id = find_key(&mut doc, "property").expect("property (Reference field)");
+        let dir_id = find_key(&mut doc, "netclass_flag").or_else(|| find_key(&mut doc, "directive_label")).expect("directive");
+        let area_id = find_key(&mut doc, "rule_area").expect("rule_area");
+        let poly_id = find_key(&mut doc, "polyline").expect("polyline");
+        let mut ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
+        ov.wires = Some(0.254);
+        ov.connected = Some(1.27);
+        ov.text = Some(0.254);
+        ov.graphics = Some(0.635);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[wire_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[bus_entry_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[sym_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[prop_id], ov, true, 1.27), 0.254);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[dir_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[area_id], ov, true, 1.27), 1.27);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[poly_id], ov, true, 1.27), 0.635);
+        assert_eq!(super::schematic_selection_cursor_grid(&mut doc, &[wire_id, sym_id], ov, true, 1.27), 1.27);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Map a schematic item's file key (`Document::filed(id)?.key`) to its effective grid override
+/// (`ee_grid_helper.cpp:823-857`).
+fn schematic_key_grid(key: &str, overrides: bulk::GridOverrides, current_mm: f64) -> f64 {
+    match key {
+        "wire" | "bus" | "bus_entry" | "junction" => overrides.wires.unwrap_or(current_mm),
+        "symbol" | "pin" | "label" | "global_label" | "hierarchical_label" | "netclass_flag"
+        | "directive_label" | "rule_area" | "sheet" | "no_connect" => {
+            overrides.connected.unwrap_or(current_mm)
+        }
+        "text" | "text_box" | "property" => overrides.text.unwrap_or(current_mm),
+        _ => overrides.graphics.unwrap_or(current_mm),
+    }
+}
+
+/// Resolve the schematic keyboard cursor grid from real `Document::filed(id)?.key` values,
+/// taking the maximum effective spacing across selected items.
+fn schematic_selection_cursor_grid(
+    doc: &mut Document,
+    selection: &[u64],
+    overrides: bulk::GridOverrides,
+    overrides_on: bool,
+    current_mm: f64,
+) -> f64 {
+    if !overrides_on || selection.is_empty() {
+        return current_mm;
+    }
+    let mut best: f64 = 0.0;
+    for &id in selection {
+        let g = doc
+            .filed(id)
+            .ok()
+            .map(|f| schematic_key_grid(&f.key, overrides, current_mm))
+            .unwrap_or(current_mm);
+        best = best.max(g);
+    }
+    if best > 0.0 { best } else { current_mm }
 }
 
 /// Resolve the grid step for keyboard cursor control from the active selection when grid overrides
