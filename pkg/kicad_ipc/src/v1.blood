@@ -329,7 +329,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
                 }
             }
             let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending, move context)
-            if reply.code == OK { attach_children(mut s, move pending) }
+            if reply.code == OK { attach_children(mut s, root, move pending) }
             move reply
         }
         "kiapi.common.commands.UpdateItems" => {
@@ -726,7 +726,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
-        attach_children(mut s, move pending)
+        attach_children(mut s, root, move pending)
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }

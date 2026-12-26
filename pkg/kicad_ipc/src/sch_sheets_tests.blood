@@ -421,13 +421,24 @@ test "detach drops orphaned lazy child sheets while keeping shared children owne
         assert(commit(mut s.docs[2], "agent-1", "label", [edit(s.docs[2], lid, .Some(label))], base, 1).status == "OK")
         assert(modified(s.docs[2]))
 
-        // Detaching A keeps shared alive because B still owns it.
+        // Plain detach + reattach (e.g. root watcher reload) keeps dirty lazy child intact.
         assert(detach(mut s, id_a))
         assert(s.docs.len() == 2)
         assert(s.docs[1].path == shared && modified(s.docs[1]))
+        let sa2 = kicad_doc.open_owned(a_src.clone()) catch { _ => { assert(false); return } }
+        let saved_a2: u64 = 0
+        let .Ok(id_a2) = attach(mut s, root_a, mut sa2, mut saved_a2) else { assert(false); return }
+        assert(s.docs.len() == 3)
 
-        // Detaching B drops the now-orphaned dirty lazy child.
+        // Explicit discard on A keeps shared alive because B still owns it.
+        assert(detach(mut s, id_a2))
+        discard_lazy(mut s, root_a)
+        assert(s.docs.len() == 2)
+        assert(s.docs[1].path == shared && modified(s.docs[1]))
+
+        // Explicit discard on B drops the now-orphaned dirty lazy child.
         assert(detach(mut s, id_b))
+        discard_lazy(mut s, root_b)
         assert(s.docs.is_empty())
 
         // Re-attaching shared reads clean disk content and does not resurrect DISCARDED.

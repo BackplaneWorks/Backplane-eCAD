@@ -223,9 +223,14 @@ priv fn prepare_children(d: Open, edits: [kicad_doc.Edit], mut pending: Vec<Open
     }
 }
 
-priv fn attach_children(mut s: Server, move pending: Vec<Open>) {
+priv fn attach_children(mut s: Server, root_idx: u64, move pending: Vec<Open>) {
+    let root_norm = normalize_path(s.docs[root_idx].path)
     for child in move pending {
         if s.docs.find_index({ d => d.kind == DOC_SCH && normalize_path(d.path) == child.path }).is_none() {
+            if s.embedded {
+                child.lazy_owned = true
+                child.lazy_owners.push(root_norm.clone())
+            }
             s.docs.push(move child)
         }
     }
@@ -233,11 +238,11 @@ priv fn attach_children(mut s: Server, move pending: Vec<Open>) {
 
 priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failed } {
     if normalize_path(s.docs[root_idx].path) == target_path { return root_idx }
-    let root_id = s.docs[root_idx].id.clone()
+    let root_norm = normalize_path(s.docs[root_idx].path)
     for i in 0..s.docs.len() {
         if s.docs[i].kind == DOC_SCH && normalize_path(s.docs[i].path) == target_path {
-            if s.embedded && s.docs[i].lazy_owned && !s.docs[i].lazy_owners.contains(root_id) {
-                s.docs[i].lazy_owners.push(root_id)
+            if s.embedded && s.docs[i].lazy_owned && !s.docs[i].lazy_owners.contains(root_norm) {
+                s.docs[i].lazy_owners.push(root_norm)
             }
             return i
         }
@@ -245,7 +250,7 @@ priv fn sheet_document(mut s: Server, root_idx: u64, target_path: str) -> u64 ne
     let sub = open_doc(DOC_SCH, target_path)?
     if s.embedded {
         sub.lazy_owned = true
-        sub.lazy_owners.push(root_id)
+        sub.lazy_owners.push(root_norm)
     }
     // Inherit any active schematic commits from the root sheet so edits on
     // lazily opened child sheets participate in BeginCommit / EndCommit.

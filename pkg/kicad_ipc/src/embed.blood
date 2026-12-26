@@ -118,22 +118,59 @@ pub fn take_back(mut s: Server, id: str, mut src: kicad_doc.Source) -> Option<u6
 }
 
 pub fn detach(mut s: Server, id: str) -> bool {
+    let detached_path = ""
+    for d in s.docs {
+        if d.id == id {
+            detached_path = normalize_path(d.path)
+            break
+        }
+    }
     let n = s.docs.len()
     s.docs.retain { d => d.id != id }
     if n == s.docs.len() { return false }
+    if !detached_path.is_empty() {
+        for i in 0..s.docs.len() {
+            // Plain detach (including watcher/explicit root reload) only prunes CLEAN lazy
+            // children so unsaved edits on unopened subsheets survive root reloads.
+            if !s.docs[i].src.text.is_empty()
+                && s.docs[i].lazy_owned
+                && !modified(s.docs[i])
+                && s.docs[i].txs.is_empty()
+            {
+                let kept: Vec<str> = []
+                for o in s.docs[i].lazy_owners {
+                    if o != detached_path { kept.push(o.clone()) }
+                }
+                s.docs[i].lazy_owners = move kept
+            }
+        }
+        s.docs.retain { d =>
+            d.src.text.is_empty()
+                || !d.lazy_owned
+                || modified(d)
+                || !d.txs.is_empty()
+                || !d.lazy_owners.is_empty()
+        }
+    }
+    true
+}
+
+/// Explicitly discard server-owned lazy child sheets owned by `root_path` (called only when the
+/// user chooses Discard or `Close(CM_DISCARD)`). Shared children still owned by another open root
+/// stay intact.
+pub fn discard_lazy(mut s: Server, root_path: str) {
+    let norm = normalize_path(file_path(root_path))
+    if norm.is_empty() { return }
     for i in 0..s.docs.len() {
         if !s.docs[i].src.text.is_empty() && s.docs[i].lazy_owned {
             let kept: Vec<str> = []
             for o in s.docs[i].lazy_owners {
-                if o != id { kept.push(o.clone()) }
+                if o != norm { kept.push(o.clone()) }
             }
             s.docs[i].lazy_owners = move kept
         }
     }
-    // Drop server-owned lazy child sheets once their last owning root detaches
-    // so discarded edits are neither resurrected on reopen nor written on a later Close(0, CM_SAVE).
     s.docs.retain { d => d.src.text.is_empty() || !d.lazy_owned || !d.lazy_owners.is_empty() }
-    true
 }
 
 /// Whether a request works only on what it carries. Route previews do, and may
