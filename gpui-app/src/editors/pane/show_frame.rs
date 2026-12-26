@@ -444,19 +444,24 @@ impl KicadBloodPane {
         out
     }
 
-    fn has_transaction_for(&self, mode: EditorMode, tx_targets: &[(EditorMode, u64, PathBuf)]) -> bool {
+    fn has_transaction_for(
+        &self,
+        mode: EditorMode,
+        tx_targets: &[(EditorMode, u64, PathBuf)],
+        engine_docs: &crate::engine::agents::EngineDocs,
+    ) -> bool {
         if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
             return false;
         }
         let engine_commit = self
             .sheets
             .get(&mode)
-            .is_some_and(|s| crate::engine::agents::has_open_commit(s.doc.path()))
+            .is_some_and(|s| engine_docs.has_open_commit(s.doc.path()))
             || (mode == EditorMode::Schematic
                 && self
                     .parked_schematics
                     .values()
-                    .any(|s| crate::engine::agents::has_open_commit(s.doc.path())));
+                    .any(|s| engine_docs.has_open_commit(s.doc.path())));
         if engine_commit {
             return true;
         }
@@ -479,6 +484,7 @@ impl KicadBloodPane {
         kind: u64,
         mode_code: u64,
         tx_targets: &[(EditorMode, u64, PathBuf)],
+        engine_docs: &crate::engine::agents::EngineDocs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Result<Vec<Vec<u8>>, Refused>> {
@@ -531,7 +537,7 @@ impl KicadBloodPane {
         if !open {
             return None;
         }
-        if self.at_work(mode) || self.has_transaction_for(mode, tx_targets) {
+        if self.at_work(mode) || self.has_transaction_for(mode, tx_targets, engine_docs) {
             return Some(Err((3, "KiCad did not close (a save failed or a frame is busy)".into())));
         }
         self.refresh_saved_state();
@@ -543,6 +549,40 @@ impl KicadBloodPane {
         let mut modified_frames = Vec::new();
         if frame.modified {
             modified_frames.push(frame.clone());
+        }
+        // Engine-only modified schematic children (e.g. lazy subsheets edited via EndCommit without a GPUI tab).
+        let engine_only_modified: Vec<(PathBuf, String)> = if mode == EditorMode::Schematic {
+            let root_dir = self
+                .schematic_root_path()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .map(|d| crate::engine::agents::canonical_path(&d).unwrap_or(d));
+            let open_paths: Vec<PathBuf> = self
+                .sheets
+                .get(&EditorMode::Schematic)
+                .into_iter()
+                .chain(self.parked_schematics.values())
+                .map(|s| crate::engine::agents::canonical_path(s.doc.path()).unwrap_or_else(|_| s.doc.path().to_path_buf()))
+                .collect();
+            engine_docs
+                .modified_docs()
+                .iter()
+                .filter(|d| {
+                    if !d.modified || d.kind != "sch" {
+                        return false;
+                    }
+                    let canon = crate::engine::agents::canonical_path(&d.path).unwrap_or_else(|_| d.path.clone());
+                    !open_paths.iter().any(|p| *p == canon)
+                        && root_dir.as_ref().is_some_and(|dir| canon.starts_with(dir))
+                })
+                .map(|d| (d.path.clone(), d.kind.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !engine_only_modified.is_empty() && modified_frames.is_empty() {
+            let mut f = frame.clone();
+            f.modified = true;
+            modified_frames.push(f);
         }
         let matching_libs: Vec<Entity<LibraryEditor>> =
             if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
@@ -596,7 +636,13 @@ impl KicadBloodPane {
                         .map_or(Ok(()), |s| s.doc.save_changed()),
                     EditorMode::Schematic => self
                         .make_sheets()
-                        .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc))),
+                        .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc)))
+                        .and_then(|()| {
+                            for (p, k) in &engine_only_modified {
+                                crate::engine::agents::save_engine_document(p, k)?;
+                            }
+                            Ok(())
+                        }),
                     EditorMode::Symbol | EditorMode::Footprint => {
                         let mut failed = Vec::new();
                         for l in &matching_libs {
@@ -707,12 +753,21 @@ impl KicadBloodPane {
             // Hold the agents' turn from before preflight until the app exits so no direct NNG
             // edit can succeed between save and shutdown and then be lost.
             let turn = crate::engine::person_turn();
+            let engine_docs = match crate::engine::agents::snapshot_engine_docs() {
+                Ok(docs) => docs,
+                Err(_) => {
+                    return refuse(
+                        request,
+                        (7, "KiCad did not close (a save failed or a frame is busy)".into()),
+                    );
+                }
+            };
             // Close everything and exit after replying.
             let mut modified = self.collect_modified_frames(cx);
             let mut busy = self.at_work(EditorMode::Pcb)
                 || self.at_work(EditorMode::Schematic)
                 || !self.transactions.is_empty()
-                || crate::engine::agents::has_any_open_commit()
+                || engine_docs.has_any_open_commit()
                 || self.open_libraries().any(|l| l.read(cx).busy());
             for peer in self.other_panes() {
                 let (peer_mod, peer_busy) = peer.update(cx, |p, cx| {
@@ -757,6 +812,35 @@ impl KicadBloodPane {
                     }
                 }
             }
+            // Include any engine-only modified documents (e.g. lazy schematic children edited via EndCommit).
+            let mut engine_only_modified = Vec::new();
+            for d in engine_docs.modified_docs() {
+                if !d.modified {
+                    continue;
+                }
+                let canon = crate::engine::agents::canonical_path(&d.path).unwrap_or_else(|_| d.path.clone());
+                let already = modified.iter().any(|(f, _)| {
+                    crate::engine::agents::canonical_path(Path::new(&f.document))
+                        .unwrap_or_else(|_| PathBuf::from(&f.document))
+                        == canon
+                });
+                engine_only_modified.push((d.path.clone(), d.kind.clone()));
+                if !already {
+                    let gkind = if d.kind == "pcb" { 1 } else if d.kind == "sch" { 2 } else { 0 };
+                    let editor = if gkind == 1 { "PCB Editor" } else { "Schematic Editor" };
+                    let stem = d.path.file_stem().unwrap_or_default().to_string_lossy();
+                    let f = Frame {
+                        kind: gkind,
+                        document: d.path.display().to_string(),
+                        title: format!("*{stem} — {editor}"),
+                        modified: true,
+                        shown: false,
+                        ..Default::default()
+                    };
+                    let raw = self.events.encode_frame(&f);
+                    modified.push((f, raw));
+                }
+            }
             let has_unsaved = !modified.is_empty() || !self.unsaved(cx).is_empty();
             if mode_code == 0 && has_unsaved {
                 let list = modified
@@ -772,13 +856,21 @@ impl KicadBloodPane {
                     (3, "KiCad did not close (a save failed or a frame is busy)".into()),
                 );
             }
-            if mode_code == 1 && has_unsaved
-                && let Err(why) = self.save_all(cx)
-            {
-                return refuse(
-                    request,
-                    (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
-                );
+            if mode_code == 1 && has_unsaved {
+                if let Err(why) = self.save_all(cx) {
+                    return refuse(
+                        request,
+                        (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
+                    );
+                }
+                for (p, k) in &engine_only_modified {
+                    if let Err(why) = crate::engine::agents::save_engine_document(p, k) {
+                        return refuse(
+                            request,
+                            (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
+                        );
+                    }
+                }
             }
             for (em, _) in self.group.em_sims() {
                 em.read(cx).stop();
@@ -861,27 +953,36 @@ impl KicadBloodPane {
         // Hold the agents' turn across single-frame preflight, save, and drop so no direct NNG
         // edit can land between the modified check/save and the document withdrawal.
         let turn = crate::engine::person_turn();
+        let engine_docs = match crate::engine::agents::snapshot_engine_docs() {
+            Ok(docs) => docs,
+            Err(_) => {
+                return refuse(
+                    request,
+                    (7, "KiCad did not close (a save failed or a frame is busy)".into()),
+                );
+            }
+        };
         // Snapshot open transaction targets before entering any peer.update() to avoid reentrant GPUI leases.
         let tx_targets = self.transaction_targets(cx);
         // Close the first matching registration in `GetFrames` order.
         let mut outcome: Option<Result<Vec<Vec<u8>>, Refused>> = None;
         if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
             if self.events.pane_id() == first_pane {
-                outcome = self.close_local(kind, mode_code, &tx_targets, window, cx);
+                outcome = self.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx);
             } else if let Some(peer) = self
                 .other_panes()
                 .into_iter()
                 .find(|p| p.read(cx).events.pane_id() == first_pane)
             {
-                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, window, cx));
+                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx));
             }
         }
         if outcome.is_none() {
-            outcome = self.close_local(kind, mode_code, &tx_targets, window, cx);
+            outcome = self.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx);
         }
         if outcome.is_none() {
             for peer in self.other_panes() {
-                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, window, cx)) {
+                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx)) {
                     outcome = Some(res);
                     break;
                 }

@@ -138,48 +138,157 @@ static DESK: Mutex<Desk> = Mutex::new(Desk {
     open_commits: Vec::new(),
 });
 
-/// Query the engine's actual `d.txs.len()` via `ListDocuments` (already under the caller's turn).
-/// Returns `None` only when running against an older `libkicad_blood` that omits `open_commits`.
-fn engine_open_commits() -> Option<Vec<(PathBuf, u64)>> {
+/// One attached document reported by the engine's `ListDocuments`.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineDoc {
+    pub path: PathBuf,
+    pub kind: String,
+    pub modified: bool,
+    pub open_commits: u64,
+}
+
+/// Snapshot of engine documents under the caller's turn.
+/// `Unsupported` is returned ONLY when no agent server has started (`server == 0`) or a
+/// successful `ListDocuments` reply came from an older `libkicad_blood` omitting `open_commits`.
+#[derive(Clone, Debug)]
+pub(crate) enum EngineDocs {
+    Docs(Vec<EngineDoc>),
+    Unsupported,
+}
+
+impl EngineDocs {
+    pub(crate) fn has_any_open_commit(&self) -> bool {
+        match self {
+            EngineDocs::Docs(docs) => docs.iter().any(|d| d.open_commits > 0),
+            EngineDocs::Unsupported => !lock(&DESK).open_commits.is_empty(),
+        }
+    }
+    pub(crate) fn has_open_commit(&self, path: &Path) -> bool {
+        match self {
+            EngineDocs::Docs(docs) => {
+                let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+                docs.iter().any(|d| {
+                    d.open_commits > 0
+                        && canonical_path(&d.path).unwrap_or_else(|_| d.path.clone()) == canon
+                })
+            }
+            EngineDocs::Unsupported => lock(&DESK)
+                .open_commits
+                .iter()
+                .any(|c| commit_matches_path(c, path)),
+        }
+    }
+    pub(crate) fn modified_docs(&self) -> &[EngineDoc] {
+        match self {
+            EngineDocs::Docs(docs) => docs,
+            EngineDocs::Unsupported => &[],
+        }
+    }
+}
+
+/// Take ONE `ListDocuments` snapshot under the caller's turn.
+/// Returns `Err` if `prepare(a, true)` cannot flush pending detaches or `dispatch` is busy
+/// (e.g. a `Run*` preview holds the server) — never silently falling back to the Rust tracker.
+pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
     let server = lock(&DESK).server;
     if server == 0 {
-        return None;
+        return Ok(EngineDocs::Unsupported);
     }
-    let a = library().ok()?;
-    // Flush any pending UI-closed detaches before reading `s.docs`.
-    let _ = prepare(a, true);
-    let reply = match dispatch(a, server, &call("", "kiapi.backplane.v2.ListDocuments", &[]), Duration::ZERO) {
-        Ok(Some(Answer::Reply(bytes))) => bytes,
-        _ => return None,
+    let a = library()?;
+    if !prepare(a, true)? {
+        return Err("engine is busy".into());
+    }
+    let reply = match dispatch(
+        a,
+        server,
+        &call("", "kiapi.backplane.v2.ListDocuments", &[]),
+        Duration::ZERO,
+    )? {
+        Some(Answer::Reply(bytes)) => bytes,
+        _ => return Err("engine is busy".into()),
     };
-    let json_bytes = part(&reply, 3)
+    let Some(json_bytes) = part(&reply, 3)
         .and_then(|any| part(any, 2))
-        .and_then(|body| part(body, 1))?;
-    let val: Value = serde_json::from_slice(json_bytes).ok()?;
-    let docs = val["documents"].as_array()?;
+        .and_then(|body| part(body, 1))
+    else {
+        return Err("engine returned malformed ListDocuments".into());
+    };
+    let val: Value = serde_json::from_slice(json_bytes).map_err(|e| e.to_string())?;
+    let Some(docs) = val["documents"].as_array() else {
+        return Err("engine returned malformed ListDocuments".into());
+    };
     if docs.is_empty() {
-        return Some(Vec::new());
+        return Ok(EngineDocs::Docs(Vec::new()));
     }
     if !docs.iter().any(|d| d.get("open_commits").is_some()) {
-        return None;
+        return Ok(EngineDocs::Unsupported);
     }
-    Some(
+    Ok(EngineDocs::Docs(
         docs.iter()
             .filter_map(|d| {
-                let path = PathBuf::from(d["doc_id"].as_str()?);
-                let count = d["open_commits"].as_u64().unwrap_or(0);
-                Some((path, count))
+                Some(EngineDoc {
+                    path: PathBuf::from(d["doc_id"].as_str()?),
+                    kind: d["kind"].as_str().unwrap_or_default().to_owned(),
+                    modified: d["modified"].as_bool().unwrap_or(false),
+                    open_commits: d["open_commits"].as_u64().unwrap_or(0),
+                })
             })
             .collect(),
-    )
+    ))
+}
+
+/// Save an engine-only modified document (such as a lazy schematic child edited via `EndCommit`
+/// without an open GPUI tab) under the caller's turn.
+pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let a = library()?;
+    let parent = path
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or_default();
+    let spec = if kind_word == "sch" {
+        let mut s = vec![8, 1];
+        if let Some(name) = path.to_str() {
+            s.extend(field(3, &field(2, name.as_bytes())));
+        }
+        if !parent.is_empty() {
+            s.extend(field(5, &field(2, parent.as_bytes())));
+        }
+        s
+    } else {
+        let mut s = vec![8, 3];
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            s.extend(field(4, name.as_bytes()));
+        }
+        if !parent.is_empty() {
+            s.extend(field(5, &field(2, parent.as_bytes())));
+        }
+        s
+    };
+    let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            remember_api_saves(a);
+            Ok(())
+        }
+        Some(Answer::Reply(bytes)) => {
+            let msg = part(&bytes, 2)
+                .and_then(|s| part(s, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("SaveDocument failed");
+            Err(msg.to_owned())
+        }
+        _ => Err("engine is busy".into()),
+    }
 }
 
 /// True when any agent holds an open `BeginCommit` on the engine.
+#[cfg(test)]
 pub(crate) fn has_any_open_commit() -> bool {
-    if let Some(docs) = engine_open_commits() {
-        return docs.iter().any(|(_, count)| *count > 0);
-    }
-    !lock(&DESK).open_commits.is_empty()
+    snapshot_engine_docs().map_or(true, |d| d.has_any_open_commit())
 }
 
 fn commit_direct_match(c: &OpenCommit, path: &Path) -> bool {
@@ -248,14 +357,9 @@ fn clear_detached_commit(desk: &mut Desk, doc: u64) {
 }
 
 /// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
+#[cfg(test)]
 pub(crate) fn has_open_commit(path: &Path) -> bool {
-    if let Some(docs) = engine_open_commits() {
-        let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-        return docs.iter().any(|(doc_path, count)| {
-            *count > 0 && canonical_path(doc_path).unwrap_or_else(|_| doc_path.clone()) == canon
-        });
-    }
-    lock(&DESK).open_commits.iter().any(|c| commit_matches_path(c, path))
+    snapshot_engine_docs().map_or(true, |d| d.has_open_commit(path))
 }
 
 fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
