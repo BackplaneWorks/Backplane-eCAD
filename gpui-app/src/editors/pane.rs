@@ -109,6 +109,7 @@ mod origins;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
+mod show_frame;
 #[path = "pane/live_probe.rs"]
 pub mod live_probe;
 #[path = "pane/tabs.rs"]
@@ -1045,6 +1046,8 @@ pub struct KicadBloodPane {
     project: Entity<ProjectManager>,
     /// Give the keyboard back to the view on screen once no overlay has it.
     refocus: bool,
+    /// A host brings an editor up here and keeps the keyboard.
+    keep_focus: bool,
     /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
     ime_marked_utf16: usize,
     watching_plan: bool,
@@ -1373,6 +1376,7 @@ impl KicadBloodPane {
             parked_libraries: vec![],
             project,
             refocus: false,
+            keep_focus: false,
             ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
@@ -4039,28 +4043,7 @@ impl KicadBloodPane {
                 }
                 match palette(&id) {
                     Some(Entry::Spice) => {
-                        let root = self.schematic_root_path();
-                        if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
-                            self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
-                            self.spice_sim.source_schematic = root;
-                            self.spice_sim.analysis_overridden = false;
-                            self.spice_sim.deck.clear();
-                            self.spice_sim.result = None;
-                            self.spice_sim.error = None;
-                            self.spice_sim.running = false;
-                        }
-                        if self.spice_sim.open() {
-                            let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
-                            cx.spawn(async move |this, cx| {
-                                let ready = check.await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.spice_sim.checked(ready);
-                                    if this.spice_sim.is_open {
-                                        cx.notify();
-                                    }
-                                });
-                            }).detach();
-                        }
+                        self.open_simulator(cx);
                         cx.notify();
                         return;
                     }
@@ -4572,6 +4555,31 @@ impl KicadBloodPane {
         let peers = self.other_panes();
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
     }
+    /// The circuit simulator, with the schematic that is open.
+    fn open_simulator(&mut self, cx: &mut Context<Self>) {
+        let root = self.schematic_root_path();
+        if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
+            self.spice_run_seq = self.spice_run_seq.wrapping_add(1);
+            self.spice_sim.source_schematic = root;
+            self.spice_sim.analysis_overridden = false;
+            self.spice_sim.deck.clear();
+            self.spice_sim.result = None;
+            self.spice_sim.error = None;
+            self.spice_sim.running = false;
+        }
+        if self.spice_sim.open() {
+            let check = cx.background_executor().spawn(async { SpiceSimState::check_ngspice() });
+            cx.spawn(async move |this, cx| {
+                let ready = check.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.spice_sim.checked(ready);
+                    if this.spice_sim.is_open {
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
+    }
     /// A dialog, a list or a question is over the page.
     fn overlaid(&self) -> bool {
         self.prompt.is_some()
@@ -4612,6 +4620,12 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.run") {
             return self.route_checks(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "frame.show") {
+            return self.route_show(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "items.select") {
+            return self.route_select(request, window, cx);
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_theme") {
             return self.route_set_theme(request, cx);
@@ -5777,7 +5791,7 @@ impl KicadBloodPane {
         if let Some(form) = self.importing.as_ref().map(|f| f.focus_handle(cx)).filter(|f| !f.contains_focused(window, cx)) {
             form.focus(window);
         }
-        if !overlay && std::mem::take(&mut self.refocus) {
+        if !overlay && std::mem::take(&mut self.refocus) && !self.keep_focus {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
                 (_, Some(library)) => library.focus_handle(cx).focus(window),

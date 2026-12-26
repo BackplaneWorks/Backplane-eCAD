@@ -6,7 +6,7 @@ use std::{path::Path, time::Duration};
 const OPEN: &str = "kiapi.backplane.openems.OpenOpenEmsFrame";
 const SET: &str = "kiapi.backplane.openems.SetOpenEmsSettings";
 const GET: &str = "kiapi.backplane.openems.GetOpenEmsSettings";
-const SHOW: &str = "kiapi.backplane.embed.ShowFrame";
+use super::show::SHOW;
 /// `FK_EM_SIMULATOR`
 const FRAME: u64 = 9;
 

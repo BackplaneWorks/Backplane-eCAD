@@ -1,0 +1,640 @@
+//! `ShowFrame` brings an editor to the front, at a sheet, a part or a library part, and `SelectItems`
+//! selects what a host names. The bytes of both are in `nng::show`.
+use super::*;
+use crate::editors::{gerbview::is_gerber_file, library::Unit, schematic_hierarchy::SheetNode, sexpr::Sexpr, split::Leaf};
+use crate::nng::events::Frame;
+
+const LOST: &str = "KiCad did not open the frame (see its log)";
+const DIALOG: &str = "KiCad is showing a dialog; a new frame cannot be opened until it is closed";
+/// How long an editor that was not open yet may take to read its file.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+type Refused = (u8, String);
+
+fn refuse(request: IpcEnvelope, (status, why): Refused) {
+    request.reply_ok(json!({"status": status, "error": why}));
+}
+
+/// The page that an editor of KiCad's `FrameKind` is on here.
+fn page(kind: u64) -> Option<EditorMode> {
+    Some(match kind {
+        1 => EditorMode::Pcb,
+        2 | 8 => EditorMode::Schematic,
+        3 => EditorMode::Symbol,
+        4 => EditorMode::Footprint,
+        5 => EditorMode::Viewer3D,
+        _ => return None,
+    })
+}
+
+#[derive(Clone)]
+struct Asked {
+    kind: u64,
+    mode: EditorMode,
+    document: String,
+    item: String,
+    focus: bool,
+}
+
+// What is named, and where it is
+
+/// The unit of a placed symbol has a pin of that number, as KiCad's `GetPin`.
+fn has_pin(sheet: &Sexpr, symbol: &Sexpr, unit: &str, number: &str) -> bool {
+    let name = symbol.get("lib_name").or(symbol.get("lib_id")).map(|n| n.arg(0)).unwrap_or_default();
+    let drawn = sheet.get("lib_symbols").and_then(|l| l.all("symbol").find(|s| s.arg(0) == name));
+    let Some(drawn) = drawn else {
+        return symbol.all("pin").any(|p| p.arg(0) == number);
+    };
+    drawn.all("symbol").any(|part| {
+        let name = part.arg(0);
+        let of = name.rsplitn(3, '_').nth(1).unwrap_or_default();
+        (of == "0" || of == unit) && part.all("pin").any(|p| p.get("number").is_some_and(|n| n.arg(0) == number))
+    })
+}
+
+/// A net as people write it: "GND" is also the local "/GND", and the other way round.
+fn alike(net: &str, name: &str) -> bool {
+    net == name || net.strip_prefix('/') == Some(name) || name.strip_prefix('/') == Some(net)
+}
+
+/// What gives a net its name can be on this sheet: a label, a power symbol or the part it is called after.
+fn may_name(sheet: &Sexpr, copy: &str, net: &str) -> bool {
+    let plain = find::plain(net);
+    let last = plain.rsplit('/').next().unwrap_or_default();
+    let says = |text: String| {
+        let text = find::plain(&text);
+        !text.is_empty() && (text == last || alike(&plain, &text) || plain.ends_with(&format!("/{text}")))
+    };
+    let after = plain.split_once("-(").map(|(_, part)| part);
+    sheet.items().iter().any(|item| match item.key() {
+        "label" | "global_label" | "hierarchical_label" => says(item.arg(0)),
+        "symbol" => {
+            let (reference, _) = placed(item, copy);
+            if reference.starts_with('#') {
+                item.all("property").any(|p| p.arg(0) == "Value" && says(p.arg(1)))
+            } else {
+                after.is_some_and(|a| a.strip_prefix(reference.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())))
+            }
+        }
+        _ => false,
+    })
+}
+
+/// The reference and the unit of a symbol on one copy of its sheet.
+fn placed(symbol: &Sexpr, copy: &str) -> (String, String) {
+    let mut paths = symbol.get("instances").into_iter().flat_map(|i| i.all("project")).flat_map(|p| p.all("path"));
+    let own = paths.find(|p| p.arg(0) == copy);
+    let of = |key: &str| own.and_then(|p| p.get(key)).or(symbol.get(key)).map(|v| v.arg(0));
+    let reference = own.and_then(|p| p.get("reference")).map(|r| r.arg(0));
+    let reference = reference.or_else(|| symbol.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1)));
+    (reference.unwrap_or_default(), of("unit").unwrap_or_else(|| "1".into()))
+}
+
+/// What a host names in `SelectItems`.
+#[derive(Default)]
+struct Named {
+    references: Vec<String>,
+    nets: Vec<String>,
+    pins: Vec<String>,
+    ids: Vec<String>,
+}
+/// The same names, apart into those that are there and those that are not.
+#[derive(Default)]
+struct Answer {
+    found: Named,
+    lost: Named,
+}
+impl Answer {
+    fn say(&self, kind: u64) -> Value {
+        let names = |n: &Named| json!({"references": n.references, "nets": n.nets, "pins": n.pins});
+        json!({"status": 0, "kind": kind, "found": names(&self.found), "not_found": names(&self.lost), "ids_not_found": self.lost.ids})
+    }
+}
+
+/// The items named on each copy of the sheets, by the place of the copy in `copies`: parts, then pins, then the rest.
+fn look_up(copies: &[(String, &Sexpr)], named: &Named, answer: &mut Answer) -> Vec<(usize, String)> {
+    let mut hits = vec![];
+    let parts = |reference: &str| -> Vec<(usize, &Sexpr, String, String)> {
+        let mut out = vec![];
+        for (at, (copy, sheet)) in copies.iter().enumerate() {
+            for symbol in sheet.all("symbol") {
+                let (own, unit) = placed(symbol, copy);
+                if own == reference && let Some(uuid) = symbol.get("uuid") {
+                    out.push((at, symbol, unit, uuid.arg(0)));
+                }
+            }
+        }
+        out
+    };
+    let mut sort = |found: Vec<(usize, String)>, name: &String, yes: &mut Vec<String>, no: &mut Vec<String>| {
+        if found.is_empty() { no } else { yes }.push(name.clone());
+        hits.extend(found);
+    };
+    for name in &named.references {
+        let found = parts(name).into_iter().map(|(at, _, _, uuid)| (at, uuid)).collect();
+        sort(found, name, &mut answer.found.references, &mut answer.lost.references);
+    }
+    for name in &named.pins {
+        let found = name.rsplit_once('.').into_iter().flat_map(|(part, number)| {
+            let on = parts(part).into_iter().filter(move |(at, symbol, unit, _)| has_pin(copies[*at].1, symbol, unit, number));
+            on.map(move |(at, _, _, uuid)| (at, format!("{uuid}.{number}")))
+        });
+        sort(found.collect(), name, &mut answer.found.pins, &mut answer.lost.pins);
+    }
+    for id in &named.ids {
+        let on = |sheet: &Sexpr| sheet.items().iter().any(|i| i.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(id)));
+        let found = copies.iter().enumerate().filter(|(_, (_, sheet))| on(sheet)).map(|(at, _)| (at, id.clone()));
+        sort(found.collect(), id, &mut answer.found.ids, &mut answer.lost.ids);
+    }
+    hits
+}
+
+/// KiCad's margin about what it zooms to.
+fn roomy([x, y, r, b]: Rect, least: f64) -> Rect {
+    let by = (r - x).max(b - y) / 5. + least;
+    [x - by, y - by, r + by, b + by]
+}
+/// `fit` leaves a tenth free, which is not wanted about an area that was asked for.
+fn exactly([x, y, r, b]: Rect) -> Rect {
+    let (w, h) = ((r - x) * 0.05, (b - y) * 0.05);
+    [x + w, y + h, r - w, b - h]
+}
+
+/// Where a host wants to look.
+struct Look {
+    zoom: bool,
+    at: Option<XY>,
+    within: Option<Rect>,
+}
+
+impl Sheet {
+    /// The footprint of that reference, the first when several have it.
+    fn footprint(&mut self, reference: &str) -> Option<u64> {
+        let is = |s: &mut Self, id: u64| s.doc.kind(id).is_ok_and(|k| k.0 == "footprint")
+            && s.doc.properties(id).is_ok_and(|p| p.iter().any(|f| f.0 == "Reference" && f.1 == reference));
+        if let Ok(id) = self.doc.find(reference) && is(self, id) {
+            return Some(id);
+        }
+        let mut ids: Vec<u64> = self.scene.items().iter().map(|i| i.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().find(|&id| is(self, id))
+    }
+    /// Selects these and has the nets stand out, both instead of what was, and returns where they are.
+    fn point_out(&mut self, items: Vec<Address>, nets: &[String]) -> Result<Option<Rect>, String> {
+        self.select(items)?;
+        self.scene.selected = self.tools.selection.iter().copied().collect();
+        let lit = self.lit_by(nets)?;
+        self.light(lit);
+        let pins = self.children.iter().map(|c| c.bounds).reduce(shared::union);
+        let lit = if nets.is_empty() { None } else { self.scene.lit_bounds() };
+        Ok([self.scene.selection_bounds(), pins, lit].into_iter().flatten().reduce(shared::union))
+    }
+    fn look_at(&mut self, look: &Look, bounds: Option<Rect>, margin: f64) {
+        if let Some(area) = look.within {
+            self.view.fit(exactly(area));
+        } else if let Some(bounds) = bounds.filter(|_| look.zoom) {
+            self.view.fit(exactly(roomy(bounds, margin)));
+        } else if let Some(at) = look.at {
+            let scale = self.view.camera().1;
+            self.view.set_camera(at, scale);
+        }
+    }
+}
+
+impl KicadBloodPane {
+    /// A dialog is over the page. The circuit simulator is a window of its own in KiCad.
+    fn modal(&mut self) -> bool {
+        let simulator = std::mem::take(&mut self.spice_sim.is_open);
+        let over = self.overlaid();
+        self.spice_sim.is_open = simulator;
+        over
+    }
+    fn at_work(&self, mode: EditorMode) -> bool {
+        self.plan_hand.is_some() && mode == EditorMode::Pcb || self.sheets.get(&mode).is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
+    }
+    /// The one Gerber view to be shown: the first there is.
+    fn gerbers(&self, cx: &App) -> Option<(EntityId, Frame)> {
+        self.group.guests().into_iter().find_map(|g| {
+            let path = g.path(cx);
+            is_gerber_file(&path).then(|| (g.id(), gerber_frame(&path)))
+        })
+    }
+
+    // ShowFrame
+
+    /// The pane to show an editor in: one that has it, or else one with its other half.
+    fn home_of(&self, kind: u64, mode: EditorMode, cx: &App) -> Option<Entity<Self>> {
+        let active = self.group.active.get();
+        let best = |mode: EditorMode| {
+            let rank = |pane: &Self| (pane.sheets.contains_key(&mode) || pane.libraries.contains_key(&mode) || pane.mode() == mode && mode == EditorMode::Viewer3D)
+                .then(|| (pane.mode() == mode, pane.id() == active));
+            let peers = self.other_panes().into_iter().filter_map(|p| Some((rank(p.read(cx))?, Some(p))));
+            rank(self).map(|r| (r, None)).into_iter().chain(peers).max_by_key(|(r, _)| *r).map(|(_, p)| p)
+        };
+        let partner = if kind == 1 { EditorMode::Schematic } else { EditorMode::Pcb };
+        best(mode).or_else(|| best(partner)).flatten()
+    }
+
+    pub(super) fn route_show(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let words = |key: &str| params[key].as_str().unwrap_or_default().to_owned();
+        let (kind, focus) = (params["kind"].as_u64().unwrap_or(0), params["focus"] == true);
+        if params["prewarm"] == true {
+            // An editor here takes no time to come up, so nothing is opened early. As in KiCad nothing else of
+            // the request counts.
+            let is = |f: &Frame| u64::from(f.kind) == kind;
+            let mut open = self.frames(cx).into_iter().find(is);
+            for pane in self.other_panes() {
+                open = open.or_else(|| pane.update(cx, |p, cx| p.frames(cx).into_iter().find(is)));
+            }
+            return request.reply_ok(json!({"status": 0, "frame": open.unwrap_or_else(|| blank(kind))}));
+        }
+        let Some(mode) = page(kind) else {
+            let Some((id, frame)) = self.gerbers(cx) else {
+                return refuse(request, (9, "KiCad did not open the frame: open a Gerber file first".into()));
+            };
+            if focus {
+                let group = self.group.clone();
+                window.defer(cx, move |window, cx| group.focus(id, window, cx));
+            }
+            return request.reply_ok(json!({"status": 0, "frame": frame}));
+        };
+        let asked = Asked { kind, mode, document: words("document"), item: words("item"), focus };
+        match self.home_of(kind, mode, cx) {
+            Some(peer) => window.defer(cx, move |window, cx| peer.update(cx, |p, cx| p.show_frame(request, asked, window, cx))),
+            None => self.show_frame(request, asked, window, cx),
+        }
+    }
+
+    fn show_frame(&mut self, request: IpcEnvelope, asked: Asked, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = asked.mode;
+        let there = self.mode() == mode && self.spice_sim.is_open == (asked.kind == 8);
+        // What a sheet or a part is looked for in moves away under a dialog, or a drawing in progress.
+        let goes = !asked.item.is_empty() && !matches!(asked.kind, 5 | 8) || asked.kind == 2 && !asked.document.is_empty();
+        if (!there || goes) && self.modal() {
+            return refuse(request, (7, DIALOG.into()));
+        }
+        if goes && self.at_work(mode) {
+            return refuse(request, (7, actions::OCCUPIED.into()));
+        }
+        if mode == EditorMode::Viewer3D && !self.sheets.contains_key(&EditorMode::Pcb) {
+            return refuse(request, (9, LOST.into()));
+        }
+        let before = self.mode();
+        // What an earlier request did not find.
+        self.message = None;
+        // Coming up takes the keyboard, which may be with the host.
+        self.keep_focus = !asked.focus && !self.focus.contains_focused(window, cx);
+        self.spice_sim.is_open &= asked.kind == 8;
+        if self.group.main.entity_id() == self.id() && !self.group.shows(self.id()) {
+            let (group, at) = (self.group.clone(), self.group.active.get());
+            window.defer(cx, move |_, cx| group.put(at, false, Leaf::Main, cx));
+        }
+        if self.mode() != mode {
+            self.enter(mode, cx);
+        }
+        if matches!(asked.kind, 3 | 4) && !asked.item.is_empty() {
+            match self.library_part(&asked.item, asked.kind == 3, cx) {
+                Some(file) if !self.libraries.get(&mode).is_some_and(|l| is_file(&l.read(cx).doc.path, &file)) => self.open(file, None, cx),
+                Some(_) => {}
+                None => self.message = Some(format!("Not in the libraries: {}", asked.item)),
+            }
+        }
+        cx.notify();
+        if self.loading.is_none() {
+            return self.shown(request, asked, before, window, cx);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let since = Instant::now();
+            while since.elapsed() < PATIENCE && this.update(cx, |p, _| p.loading.is_some()).unwrap_or(false) {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+            }
+            let _ = this.update_in(cx, |p, window, cx| p.shown(request, asked, before, window, cx));
+        })
+        .detach();
+    }
+
+    /// Once its file is read.
+    fn shown(&mut self, request: IpcEnvelope, asked: Asked, before: EditorMode, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = asked.mode;
+        let has = if mode == EditorMode::Viewer3D { EditorMode::Pcb } else { mode };
+        if self.loading.is_some() || matches!(has, EditorMode::Pcb | EditorMode::Schematic) && !self.sheets.contains_key(&has) {
+            if self.mode() == mode && before != mode && self.loading.is_none() {
+                self.enter(before, cx);
+            }
+            self.settle_focus(false, window, cx);
+            return refuse(request, (9, LOST.into()));
+        }
+        let gone = match asked.kind {
+            1 if !asked.item.is_empty() => self.go_to_footprint(&asked.item),
+            2 => self.go_to_sheet_part(&asked.document, &asked.item),
+            3 | 4 if !asked.item.is_empty() => {
+                let name = asked.item.rsplit_once(':').map_or(asked.item.as_str(), |n| n.1).to_owned();
+                if let Some(library) = self.libraries.get(&mode) {
+                    library.update(cx, |l, cx| l.show_split_part(&name, Unit { number: 1, style: 1 }, cx));
+                }
+                Ok(())
+            }
+            8 => {
+                self.open_simulator(cx);
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        // As KiCad: the editor is shown also when the part is not in it.
+        self.say(gone);
+        if self.mode() != mode {
+            self.enter(mode, cx);
+        }
+        self.sync();
+        self.settle_focus(asked.focus, window, cx);
+        self.tell_events(cx);
+        let frame = self.frames(cx).into_iter().find(|f| u64::from(f.kind) == asked.kind).unwrap_or_else(|| blank(asked.kind));
+        request.reply_ok(json!({"status": 0, "frame": frame}));
+        cx.notify();
+    }
+    fn settle_focus(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.keep_focus) {
+            self.refocus = false;
+        }
+        if focus {
+            let (group, id) = (self.group.clone(), self.id());
+            window.defer(cx, move |window, cx| group.focus(id, window, cx));
+        }
+    }
+
+    fn go_to_footprint(&mut self, reference: &str) -> Result<(), String> {
+        let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or(LOST)?;
+        let id = sheet.footprint(reference).ok_or_else(|| format!("Not on the board: {reference}"))?;
+        sheet.go_to(vec![Address::Id(id)])
+    }
+    /// The sheet that is the file `document`, then the part on whichever sheet it is.
+    fn go_to_sheet_part(&mut self, document: &str, item: &str) -> Result<(), String> {
+        if !document.is_empty() {
+            let file = Path::new(document);
+            let here = self.hierarchy.active_node().is_some_and(|n| is_file(&n.file, file));
+            let tree = self.hierarchy.tree.as_ref().ok_or(LOST)?;
+            let on = tree.find_by_file(file).first().map(|n| (n.file.clone(), n.instance_path.clone()));
+            let (file, copy) = on.ok_or_else(|| format!("Not a sheet of this schematic: {document}"))?;
+            if !here {
+                self.activate_schematic_sync(&file, Some(&copy))?;
+                self.show_active_copy()?;
+            }
+        }
+        if item.is_empty() {
+            return Ok(());
+        }
+        let named = Named { references: vec![item.to_owned()], ..Default::default() };
+        let answer = self.select_on_sheets(&named, "", &Look { zoom: false, at: None, within: None })?;
+        if !answer.lost.references.is_empty() {
+            return Err(format!("Not in the schematic: {item}"));
+        }
+        let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
+        let chosen = sheet.tools.ordered().into_iter().map(Address::Id).collect();
+        sheet.go_to(chosen)
+    }
+    /// The library file of `Lib:Name`, by the project's tables and KiCad's own.
+    fn library_part(&self, id: &str, symbol: bool, cx: &App) -> Option<PathBuf> {
+        let (library, name) = id.split_once(':')?;
+        let project = self.project.read(cx).project().map(|p| p.directory().to_owned());
+        let folder = project.or_else(|| self.sheets.values().next()?.doc.path().parent().map(Path::to_owned));
+        if !symbol {
+            let files = crate::engine::footprint_files(folder.as_deref().unwrap_or(Path::new(".")));
+            return files.into_iter().find(|f| f.0 == id).map(|f| f.1);
+        }
+        let found = symbol_browser::discover_libraries(folder.as_deref()).into_iter().find(|l| l.nickname == library)?;
+        let file = if found.path.is_dir() { found.path.join(format!("{name}.kicad_sym")) } else { found.path };
+        file.is_file().then_some(file)
+    }
+
+    // SelectItems
+
+    pub(super) fn route_select(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0);
+        let place = page(kind).and_then(|mode| self.pane_with(mode, cx));
+        match place {
+            Some(Some(peer)) => window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.select_items(request, kind, cx))),
+            Some(None) => self.select_items(request, kind, cx),
+            // KiCad's answer when no editor takes the request.
+            None => refuse(request, (5, "no such editor is open".into())),
+        }
+    }
+    fn select_items(&mut self, request: IpcEnvelope, kind: u64, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let mode = if kind == 1 { EditorMode::Pcb } else { EditorMode::Schematic };
+        if self.modal() || self.at_work(mode) {
+            return refuse(request, (7, actions::OCCUPIED.into()));
+        }
+        let list = |key: &str| params[key].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+        let named = Named { references: list("references"), nets: list("nets"), pins: list("pins"), ids: list("ids") };
+        let look = Look {
+            zoom: params["zoom"] == true,
+            at: serde_json::from_value(params["at"].clone()).ok(),
+            within: serde_json::from_value(params["within"].clone()).ok(),
+        };
+        let done = if kind == 1 { self.select_on_board(&named, &look) } else { self.select_on_sheets(&named, params["sheet"].as_str().unwrap_or_default(), &look) };
+        // The host is not told of what it selected itself.
+        if let Some(sheet) = self.sheets.get(&mode) {
+            self.chosen.insert(mode, sheet.tools.ordered());
+        }
+        if self.mode() == mode {
+            self.sync();
+        }
+        match done {
+            Ok(answer) => request.reply_ok(answer.say(kind)),
+            Err(why) => refuse(request, (9, why)),
+        }
+        cx.notify();
+    }
+    fn select_on_board(&mut self, named: &Named, look: &Look) -> Result<Answer, String> {
+        // The plan has the selection while only it is shown.
+        let planning = self.ui.plan.is_open && self.ui.plan.alone;
+        let sheet = self.sheets.get_mut(&EditorMode::Pcb).ok_or(LOST)?;
+        let (mut answer, mut items) = (Answer::default(), vec![]);
+        for name in &named.references {
+            match sheet.footprint(name) {
+                Some(id) => {
+                    items.push(Address::Id(id));
+                    answer.found.references.push(name.clone());
+                }
+                None => answer.lost.references.push(name.clone()),
+            }
+        }
+        for name in &named.pins {
+            let pad = name.rsplit_once('.').and_then(|(part, number)| {
+                let part = sheet.footprint(part)?;
+                let address = format!("{}.{number}", sheet.doc.uuid(part).ok()?);
+                sheet.doc.child(&address).is_ok().then_some(address)
+            });
+            match pad {
+                Some(pad) => {
+                    items.push(Address::Name(pad));
+                    answer.found.pins.push(name.clone());
+                }
+                None => answer.lost.pins.push(name.clone()),
+            }
+        }
+        for name in &named.nets {
+            let on = !name.is_empty() && !sheet.doc.net_items(name)?.is_empty();
+            if on { &mut answer.found.nets } else { &mut answer.lost.nets }.push(name.clone());
+        }
+        for id in &named.ids {
+            // Only by its UUID: a reference is not an id.
+            let item = sheet.doc.find(id).ok().filter(|&i| sheet.doc.uuid(i).is_ok_and(|u| u.eq_ignore_ascii_case(id)));
+            let there = item.is_some() || !id.contains('.') && sheet.doc.child(id).is_ok();
+            if there {
+                items.push(item.map_or_else(|| Address::Name(id.clone()), Address::Id));
+            }
+            if there { &mut answer.found.ids } else { &mut answer.lost.ids }.push(id.clone());
+        }
+        let nets = &answer.found.nets;
+        if planning {
+            let was = (sheet.tools.selection.clone(), sheet.scene.selected.clone(), sheet.children.clone(), sheet.scene.highlighted.clone(), sheet.scene.lit_nets.clone());
+            let bounds = sheet.point_out(items, nets);
+            (sheet.tools.selection, sheet.scene.selected, sheet.children, sheet.scene.highlighted, sheet.scene.lit_nets) = was;
+            sheet.look_at(look, bounds?, 1.);
+            return Ok(answer);
+        }
+        let bounds = sheet.point_out(items, nets)?;
+        sheet.look_at(look, bounds, 1.);
+        self.ui.layers.highlighted_net = nets.first().cloned();
+        Ok(answer)
+    }
+
+    /// One sheet is shown: the one asked for, or else the one of the first item found. Only what is on it is selected.
+    fn select_on_sheets(&mut self, named: &Named, wanted: &str, look: &Look) -> Result<Answer, String> {
+        let sheets = self.sheets_now()?;
+        let tree = self.hierarchy.tree.as_ref().ok_or(LOST)?;
+        let nodes: Vec<(&SheetNode, &Sexpr)> = tree.nodes.iter().filter_map(|n| Some((n, &sheets.iter().find(|s| s.0 == n.file)?.1))).collect();
+        let copies: Vec<(String, &Sexpr)> = nodes.iter().map(|(n, sheet)| (tree.kicad_instance_path(n), *sheet)).collect();
+        let places: Vec<(PathBuf, String)> = nodes.iter().map(|(n, _)| (n.file.clone(), n.instance_path.clone())).collect();
+        let mut answer = Answer::default();
+        let hits = look_up(&copies, named, &mut answer);
+
+        self.show_active_copy()?;
+        let all = if named.nets.is_empty() { vec![] } else { self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc.all_nets()? };
+        let mut nets: Vec<String> = vec![];
+        for name in &named.nets {
+            let on: Vec<&String> = all.iter().filter(|n| !name.is_empty() && alike(n, name)).collect();
+            if on.is_empty() { &mut answer.lost.nets } else { &mut answer.found.nets }.push(name.clone());
+            nets.extend(on.into_iter().cloned());
+        }
+
+        let wanted = wanted.trim_end_matches('/');
+        let asked = copies.iter().position(|c| !wanted.is_empty() && c.0 == wanted).or(hits.first().map(|h| h.0));
+        let before = self.hierarchy.active_path.clone();
+        let here = places.iter().position(|p| p.1 == before);
+        if let Some(at) = asked {
+            self.show_copy_at(&places[at], &before)?;
+        } else if !nets.is_empty() {
+            // Which sheets have a net is only known of the one shown. Those that can give it its name come first,
+            // in their order.
+            let mut may: Vec<usize> = (0..copies.len()).filter(|&at| nets.iter().any(|n| may_name(copies[at].1, &copies[at].0, n))).collect();
+            may.extend(here.filter(|h| !may.contains(h)));
+            let mut done = false;
+            for at in may {
+                let now = self.hierarchy.active_path.clone();
+                self.show_copy_at(&places[at], &now)?;
+                let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
+                if nets.iter().any(|n| sheet.doc.net_items(n).is_ok_and(|i| !i.is_empty())) {
+                    done = true;
+                    break;
+                }
+            }
+            if !done && let Some(at) = here {
+                let now = self.hierarchy.active_path.clone();
+                self.show_copy_at(&places[at], &now)?;
+            }
+        }
+        let shown = places.iter().position(|p| p.1 == self.hierarchy.active_path);
+        let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
+        let mut items: Vec<Address> = hits.into_iter().filter(|h| Some(h.0) == shown).map(|h| Address::Name(h.1)).collect();
+        // One that the engine does not know would leave all of them out.
+        items.retain(|i| matches!(i, Address::Name(name) if sheet.doc.find(name).is_ok() || sheet.doc.child(name).is_ok()));
+        let mut on = vec![];
+        for net in nets {
+            let of = sheet.doc.net_items(&net)?;
+            if !of.is_empty() {
+                on.push(net);
+            }
+            // A part is on many nets. Its pin stands out, and the part is not selected for it.
+            items.extend(of.into_iter().filter(|&id| sheet.doc.kind(id).is_ok_and(|k| k.0 != "symbol" && k.0 != "sheet")).map(Address::Id));
+        }
+        let bounds = sheet.point_out(items, &on)?;
+        sheet.look_at(look, bounds, 2.54);
+        self.ui.layers.highlighted_net = on.into_iter().next();
+        Ok(answer)
+    }
+    fn show_copy_at(&mut self, (file, copy): &(PathBuf, String), now: &str) -> Result<(), String> {
+        if copy == now {
+            return Ok(());
+        }
+        self.activate_schematic_sync(file, Some(copy))?;
+        self.show_active_copy()
+    }
+}
+
+/// Of an editor that is not open, or has no file.
+fn blank(kind: u64) -> Frame {
+    Frame { kind: kind as u8, document: String::new(), title: String::new(), modified: false, shown: false }
+}
+pub(super) fn gerber_frame(path: &Path) -> Frame {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Frame { kind: 7, document: path.display().to_string(), title: format!("{name} — Gerber Viewer"), modified: false, shown: true }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editors::sexpr;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn items_are_found_on_the_copy_that_has_them() {
+        let part = |uuid: &str, first: &str, second: &str, unit: u8| format!(
+            r#"(symbol (lib_id "L:Dual") (unit {unit}) (uuid "{uuid}") (property "Reference" "U9")
+                (instances (project "p" (path "/r/a" (reference "{first}") (unit {unit})) (path "/r/b" (reference "{second}") (unit {unit})))))"#);
+        let library = r#"(lib_symbols (symbol "L:Dual" (symbol "Dual_0_1" (pin power_in line (number "8")))
+            (symbol "Dual_1_1" (pin input line (number "1"))) (symbol "Dual_2_1" (pin input line (number "5")))))"#;
+        let sub = sexpr::parse(&format!("(kicad_sch {library} {} {} (wire (uuid \"w\")))", part("s1", "U1", "U2", 1), part("s2", "U3", "U1", 2))).unwrap();
+        let copies = [("/r/a".to_owned(), &sub), ("/r/b".to_owned(), &sub)];
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let look = |references: &[&str], pins: &[&str], ids: &[&str]| {
+            let mut answer = Answer::default();
+            let hits = look_up(&copies, &Named { references: list(references), nets: vec![], pins: list(pins), ids: list(ids) }, &mut answer);
+            (hits, answer)
+        };
+        let (hits, answer) = look(&["U1", "U9"], &[], &["W", "none"]);
+        // U9 is only what the file says for no copy in particular.
+        assert_eq!(hits, [(0, "s1".into()), (1, "s2".into()), (0, "W".into()), (1, "W".into())]);
+        assert_eq!((answer.found.references, answer.lost.references, answer.lost.ids), (list(&["U1"]), list(&["U9"]), list(&["none"])));
+        // Pin 5 is on the second unit, and pin 8 on both.
+        let (hits, answer) = look(&[], &["U1.5", "U1.8", "U1.77", "U1"], &[]);
+        assert_eq!(hits, [(1, "s2.5".into()), (0, "s1.8".into()), (1, "s2.8".into())]);
+        assert_eq!((answer.found.pins, answer.lost.pins), (list(&["U1.5", "U1.8"]), list(&["U1.77", "U1"])));
+    }
+
+    #[test]
+    fn a_net_is_named_as_people_write_it() {
+        assert!(alike("GND", "GND") && alike("/GND", "GND") && alike("GND", "/GND"));
+        assert!(!alike("/a/GND", "GND") && !alike("GND", "GNDA") && !alike("//GND", "GND"));
+        let sheet = sexpr::parse(r##"(kicad_sch (label "SDA") (global_label "A{slash}B")
+            (symbol (property "Reference" "#PWR01") (property "Value" "+5V")) (symbol (property "Reference" "R1") (property "Value" "10k")))"##).unwrap();
+        for net in ["/x/SDA", "SDA", "/SDA", "A{slash}B", "+5V", "Net-(R1-Pad1)", "unconnected-(R1-Pad2)"] {
+            assert!(may_name(&sheet, "/r", net), "{net}");
+        }
+        for net in ["10k", "/SCL", "Net-(R12-Pad1)", "Net-(U1-Pad1)", ""] {
+            assert!(!may_name(&sheet, "/r", net), "{net}");
+        }
+    }
+
+    #[test]
+    fn an_area_asked_for_fills_the_view() {
+        assert_eq!(roomy([0., 0., 10., 5.], 1.), [-3., -3., 13., 8.]);
+        let [x, y, r, b] = exactly([0., 0., 100., 50.]);
+        assert!(((r - x) / 0.9 - 100.).abs() < 1e-9 && ((b - y) / 0.9 - 50.).abs() < 1e-9);
+        assert_eq!(((x + r) / 2., (y + b) / 2.), (50., 25.));
+    }
+}

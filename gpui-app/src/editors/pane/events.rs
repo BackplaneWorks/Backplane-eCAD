@@ -33,6 +33,14 @@ impl KicadBloodPane {
             out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: true });
         }
         out.extend(self.em_frame(cx));
+        if self.spice_sim.is_open && let Some(root) = self.schematic_root_path() {
+            out.push(Frame { kind: 8, document: root.display().to_string(), title: title(&file(&root), false, "SPICE Simulator"), modified: false, shown: on == EditorMode::Schematic });
+        }
+        // The main pane speaks for the views of other files.
+        if self.group.main.entity_id() == self.id() {
+            let guests = self.group.guests().into_iter().map(|g| g.path(cx));
+            out.extend(guests.filter(|p| crate::editors::gerbview::is_gerber_file(p)).map(|p| show_frame::gerber_frame(&p)));
+        }
         out
     }
 
