@@ -118,3 +118,38 @@ test "LTspice label orientation considers the rotated block pin as well as its w
         assert a[4].is("sheet") && a[4].pretty().contains("(at 104.14 74.93 90)")
     }
 }
+
+test "LTspice imports X/B/T/Value2 sim attrs, missing asy dummy symbol, and subfolder block" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lt/lib/sym/sub")?
+        std.sys.Fs.make_dir_all("/lt/lib/sub/sub")?
+        let opamp = "Version 4\nSymbolType CELL\nRECTANGLE Normal -32 -32 32 32\nSYMATTR Prefix X\nSYMATTR ModelFile mylib.sub\nSYMATTR SpiceLine GAIN=10\nPIN -32 0 NONE 0\nPINATTR SpiceOrder 1\n"
+        let bv = "Version 4\nSymbolType CELL\nCIRCLE Normal -16 -16 16 16\nSYMATTR Prefix B\nPIN 0 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let tl = "Version 4\nSymbolType CELL\nRECTANGLE Normal -32 -16 32 16\nSYMATTR Prefix T\nPIN -32 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let vs = "Version 4\nSymbolType CELL\nCIRCLE Normal -16 -16 16 16\nSYMATTR Prefix V\nPIN 0 -16 NONE 0\nPINATTR SpiceOrder 1\n"
+        let blk_asy = "Version 4\nSymbolType BLOCK\nRECTANGLE Normal -32 -32 32 32\nPIN -32 0 LEFT 8\nPINATTR PinName A\n"
+        let blk_asc = "Version 4\nSHEET 1 880 680\nWIRE 0 0 64 0\nFLAG 0 0 A\nIOPIN 0 0 In\n"
+        std.sys.Fs.write("/lt/opamp.asy", std.bytes.of_str(opamp))?
+        std.sys.Fs.write("/lt/bv.asy", std.bytes.of_str(bv))?
+        std.sys.Fs.write("/lt/tline.asy", std.bytes.of_str(tl))?
+        std.sys.Fs.write("/lt/voltage.asy", std.bytes.of_str(vs))?
+        std.sys.Fs.write("/lt/lib/sym/sub/blk.asy", std.bytes.of_str(blk_asy))?
+        std.sys.Fs.write("/lt/lib/sub/sub/blk.asc", std.bytes.of_str(blk_asc))?
+        let top = "Version 4\nSHEET 1 880 680\nSYMBOL opamp 0 0 R0\nSYMATTR InstName U1\nSYMATTR Value OP1\nSYMBOL bv 128 0 R0\nSYMATTR InstName B1\nSYMATTR Value V=2*V(in)\nSYMBOL tline 256 0 R0\nSYMATTR InstName T1\nSYMATTR Value Td=50n\nSYMBOL voltage 384 0 R0\nSYMATTR InstName V1\nSYMATTR Value SINE(0 1 1k)\nSYMATTR Value2 AC 1\nSYMBOL ghost 512 0 R0\nSYMATTR InstName U9\nSYMBOL ghost 640 0 R0\nSYMATTR InstName U10\nSYMBOL sub\\blk 768 0 R0\nSYMATTR InstName X1\n"
+        let d = read_ltspice(std.bytes.of_str(top), "/lt", "top")?
+        assert d.sheets.len() == 2 && d.sheets[1].file == "blk.kicad_sch"
+        assert d.looks.contains("ltspice:")
+        let missing_warns: u64 = 0
+        for w in d.warnings { if w.starts_with("Missing symbol file 'ghost.asy'") { missing_warns += 1 } }
+        assert missing_warns == 1
+        let (has_subckt, has_bv, has_tline, has_val2) = (false, false, false, false)
+        for it in d.sheets[0].items {
+            if !it.is("symbol") { continue }
+            if lt_prop(it, "Sim.Device") == "SUBCKT" && lt_prop(it, "Sim.Library") == "mylib.sub" && lt_prop(it, "Sim.Name") == "OPAMP" && lt_prop(it, "Sim.Params") == "GAIN=10" { has_subckt = true }
+            if lt_prop(it, "Sim.Device") == "V" && lt_prop(it, "Sim.Type") == "=" && lt_prop(it, "Sim.Params") == "V=2*V(in)" { has_bv = true }
+            if lt_prop(it, "Sim.Device") == "TLINE" && lt_prop(it, "Sim.Params") == "Td=50n" { has_tline = true }
+            if lt_prop(it, "Value2") == "AC 1" && lt_prop(it, "Sim.Params").contains("$${VALUE} $${VALUE2}") { has_val2 = true }
+        }
+        assert has_subckt && has_bv && has_tline && has_val2
+    }
+}

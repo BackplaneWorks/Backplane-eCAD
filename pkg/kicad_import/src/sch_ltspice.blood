@@ -7,7 +7,7 @@ fn lt_tree(s: str) -> kicad_sexpr.Tree fails { Broken } {
     kicad_sexpr.tree(s) catch { _ => fail broken("") }
 }
 
-struct LtRow { w: Vec<str> }
+struct LtRow { w: Vec<str>, line: u64 = 0 }
 fn LtRow.get(r: LtRow, i: u64) -> str { if i < r.w.len() { r.w[i].clone() } else { "" } }
 fn LtRow.num(r: LtRow, i: u64) -> i64 fails { Broken } {
     let v = pcad_whole(r.get(i)) ?? fail broken("")
@@ -39,9 +39,11 @@ fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
     let s = ltspice_text(data)
     if s.contains("\0") { fail broken("") }
     let rows: Vec<LtRow> = []
+    let ln: u64 = 0
     for line in s.split("\n") {
+        ln += 1
         let w = trax_words(line)
-        if !w.is_empty() { rows.push(LtRow { w }) }
+        if !w.is_empty() { rows.push(LtRow { w, line: ln }) }
     }
     if rows.is_empty() || rows[0].get(0) != "Version" { fail broken("") }
     move rows
@@ -135,14 +137,17 @@ fn LtPage.spin(p: LtPage, a: kicad_plot.P, fallback: i64) -> i64 {
     if up { 90 } else if down { 270 } else if left != right { if left { 180 } else { 0 } } else { fallback }
 }
 
-fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool) -> str fails { Broken } {
+fn lt_graphic(r: LtRow, origin: kicad_plot.P, lib: bool, bg_fill: bool = false) -> str fails { Broken } {
     let a = lt_add(origin,r.pos(2)?)
     let b = lt_add(origin,r.pos(4)?)
     if lib { a.y = -a.y; b.y = -b.y }
     let width = if r.get(1) == "Wide" { "0.3048" } else { "0.1524" }
     let kind = match r.get(if r.get(0)=="ARC" { 10 } else { 6 }) { "1" => "dash", "2" => "dot", "3" => "dash_dot", "4" => "dash_dot_dot", _ => "solid" }
     let pen = "(stroke (width $width) (type $kind))"
-    if lib || r.get(0) != "LINE" { pen.push(" (fill (type none))") }
+    if lib || r.get(0) != "LINE" {
+        let ftype = if bg_fill && r.get(0) == "RECTANGLE" { "background" } else { "none" }
+        pen.push(" (fill (type $ftype))")
+    }
     match r.get(0) {
         "ARC" => {
             let center = lt_add(origin,pt(lt_scale((r.num(2)?+r.num(4)?)/2),lt_scale((r.num(3)?+r.num(5)?)/2)))
@@ -293,24 +298,45 @@ fn lt_pin(rows: [LtRow], i: u64, number: u64, passive: bool) -> (str,str) fails 
     (pin,n)
 }
 
-fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
+fn lt_find_asy(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name.contains("/") {
+        let local = "$folder/$name.asy"
+        if std.sys.Fs.exists(local) ?? false { return .Some(local) }
+    }
+    let in_sym = "$folder/lib/sym/$name.asy"
+    if std.sys.Fs.exists(in_sym) ?? false { return .Some(in_sym) }
+    let in_sub = "$folder/lib/sub/$name.asy"
+    if std.sys.Fs.exists(in_sub) ?? false { return .Some(in_sub) }
+    .None
+}
+
+fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mut page: LtPage, stem: str, folder: str, src_name: str, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let instance = rows[index]
     let name = instance.get(1).replace("\\","/")
+    while name.contains("//") { name = name.replace("//","/") }
     if name.starts_with("/") || name.contains("..") || name.contains(":") || name.is_empty() { fail broken("") }
     let rot = instance.get(4)
     let pos = lt_add(page.origin,instance.pos(2)?)
-    let file = "$folder/$name.asy"
-    if !(std.sys.Fs.exists(file) ?? false) { file = "$folder/lib/sym/$name.asy" }
-    let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
-    let sym = lt_read(bytes)?
-    for r in sym {
-        if called(r.get(0),"symboltype") && called(r.get(1),"block") {
-            return lt_block(sym,rows,index,name,folder,stem,mut page,mut sh,mut ctx,mut d)?
+    let is_dummy = false
+    let sym: Vec<LtRow> = []
+    if lt_find_asy(folder, name) is .Some(file) {
+        let bytes = std.sys.Fs.read(file) catch { _ => fail broken("") }
+        sym = lt_read(bytes)?
+        for r in sym {
+            if called(r.get(0),"symboltype") && called(r.get(1),"block") {
+                return lt_block(sym,rows,index,name,folder,stem,mut page,mut sh,mut ctx,mut d)?
+            }
+        }
+    } else {
+        is_dummy = true
+        let mkey = pcad_small(name)
+        if ctx.missing.insert(mkey) {
+            d.warnings.push("Missing symbol file '$name.asy', referenced from '$src_name' at line ${instance.line}")
         }
     }
     let leaf = name.split("/")
-    let key = leaf[leaf.len()-1]
-    let id = "$stem-import-syms:$key"
+    let key = if is_dummy { "" } else { leaf[leaf.len()-1].clone() }
+    let id = if is_dummy { "ltspice:" } else { "$stem-import-syms:$key" }
     let attrs: Map<str,str> = Map.new()
     let windows: Map<str,LtRow> = Map.new()
     let pins: u64 = 0
@@ -335,21 +361,26 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
     let prefix = upper(attrs.lookup("prefix") ?? "")
     let reference = upper(attrs.lookup("instname") ?? "")
     let value = attrs.lookup("value") ?? ""
-    let passive = pins == 2 && (key == "res" || key == "cap" || key == "ind")
+    let value2 = attrs.lookup("value2") ?? ""
+    let passive = !is_dummy && pins == 2 && (key == "res" || key == "cap" || key == "ind")
     let body = ""
     let placed = ""
-    let n: u64 = 0
-    for j in 0..sym.len() {
-        let r = sym[j]
-        match r.get(0) {
-            "PIN" => {
-                page.pins.push(lt_add(instance.pos(2)?,lt_turn(r.pos(1)?,rot)))
-                n += 1
-                let (pin,num) = lt_pin(sym,j,n,passive)?
-                body.push(pin); placed.push("(pin ${quoted(num)})")
-            },
-            "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => body.push(lt_graphic(r,pt(0,0),true)?),
-            _ => {},
+    if is_dummy {
+        body = "(rectangle (start 3.9624 -3.9624) (end -3.9624 3.9624) (stroke (width 0.3048) (type dash)) (fill (type none)))"
+    } else {
+        let n: u64 = 0
+        for j in 0..sym.len() {
+            let r = sym[j]
+            match r.get(0) {
+                "PIN" => {
+                    page.pins.push(lt_add(instance.pos(2)?,lt_turn(r.pos(1)?,rot)))
+                    n += 1
+                    let (pin,num) = lt_pin(sym,j,n,passive)?
+                    body.push(pin); placed.push("(pin ${quoted(num)})")
+                },
+                "LINE" | "RECTANGLE" | "CIRCLE" | "ARC" => body.push(lt_graphic(r,pt(0,0),true,prefix == "X")?),
+                _ => {},
+            }
         }
     }
     if !d.looks.contains(id) { d.looks.insert(id.clone(),lt_look(key,"(pin_numbers (hide yes))",body)?) }
@@ -364,18 +395,50 @@ fn lt_symbol(mut sh: SchSheet, mut ctx: LtContext, rows: [LtRow], index: u64, mu
         } else { s.push(lt_field(field,v,pos,"1.27","",false,0)) }
     }
     s.push(lt_properties(pos))
-    let device = "SPICE"
-    let params = "model=\"$value\""
-    match prefix {
-        "R" | "C" | "L" => { device = prefix.clone(); params = "$prefix=$${VALUE}" },
-        "E" | "F" | "G" | "H" => { device = prefix.clone(); params = "gain=$${VALUE}" },
-        "V" => { if value.contains("FILE=") { fail broken("") }; params = "type=\"V\" model=\"$${VALUE}\" " },
-        "X" | "B" | "T" => fail broken(""),
-        _ => { if attrs.lookup("spiceline") is .Some(line) { params = line.clone() } },
+    let sym_upper = upper(key)
+    let lib_file = attrs.lookup("modelfile") ?? ""
+    let spice_line = attrs.lookup("spiceline") ?? ""
+    if prefix == "R" || prefix == "C" || prefix == "L" {
+        s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
+        s.push(lt_field("Sim.Params","$prefix=$${VALUE}",pos,"1.27","",true,0))
+    } else if prefix == "E" || prefix == "F" || prefix == "G" || prefix == "H" {
+        s.push(lt_field("Sim.Device",prefix.clone(),pos,"1.27","",true,0))
+        s.push(lt_field("Sim.Params","gain=$${VALUE}",pos,"1.27","",true,0))
+    } else if prefix == "B" {
+        if sym_upper.starts_with("BV") {
+            s.push(lt_field("Sim.Device","V",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+        } else if sym_upper.starts_with("BI") {
+            s.push(lt_field("Sim.Device","I",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Type","=",pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+        }
+    } else if prefix == "T" {
+        s.push(lt_field("Sim.Device","TLINE",pos,"1.27","",true,0))
+        s.push(lt_field("Sim.Params",value.clone(),pos,"1.27","",true,0))
+    } else if prefix == "V" || sym_upper == "I" {
+        if upper(value).starts_with("PWL ") && upper(value).contains("FILE=") { fail broken("") }
+        s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
+        let p = if value2.is_empty() { "type=\"$prefix\" model=\"$${VALUE}\" " } else { "type=\"$prefix\" model=\"$${VALUE} $${VALUE2}\" " }
+        s.push(lt_field("Sim.Params",p,pos,"1.27","",true,0))
+    } else {
+        if !lib_file.is_empty() {
+            s.push(lt_field("Sim.Library",lib_file,pos,"1.27","",true,0))
+            s.push(lt_field("Sim.Name",sym_upper,pos,"1.27","",true,0))
+        }
+        if prefix == "X" {
+            s.push(lt_field("Sim.Device","SUBCKT",pos,"1.27","",true,0))
+            if !spice_line.is_empty() { s.push(lt_field("Sim.Params",spice_line,pos,"1.27","",true,0)) }
+        } else {
+            s.push(lt_field("Sim.Device","SPICE",pos,"1.27","",true,0))
+            let p = if !spice_line.is_empty() { spice_line } else { "model=\"$value\"" }
+            s.push(lt_field("Sim.Params",p,pos,"1.27","",true,0))
+        }
     }
-    if attrs.contains("modelfile") || attrs.contains("value2") { fail broken("") }
-    s.push(lt_field("Sim.Device",device,pos,"1.27","",true,0))
-    s.push(lt_field("Sim.Params",params,pos,"1.27","",true,0))
+    if !value2.is_empty() {
+        s.push(lt_field("Value2",value2,pos,"1.27","",true,0))
+    }
     s.push("$placed)")
     move s
 }
@@ -393,20 +456,20 @@ fn lt_preamble() -> str {
 pub fn read_ltspice(data: [u8], folder: str, stem: str, output: str = "") -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let d = SchDesign.new()
     d.shared = true
-    let ctx = LtContext { active:Set.new(), seen:Set.new() }
+    let ctx = LtContext { active:Set.new(), seen:Set.new(), missing:Set.new(), files:Map.new() }
     ctx.active.insert(pcad_small(stem))
     if !output.is_empty() { ctx.active.insert(pcad_small(output)) }
     if !(std.sys.Fs.exists("$folder/lib") ?? false) {
         d.warnings.push("Unable to find LTspice symbols.\nInstall LTspice or put its library files into $folder/lib/")
     }
-    lt_load(data,folder,stem,"",mut ctx,mut d)?
+    lt_load(data,folder,stem,"","$stem.asc",mut ctx,mut d)?
     if d.sheets.len()>1 { lt_paths(mut d,if output.is_empty() { stem } else { output })? }
     move d
 }
 
-struct LtContext { active: Set<str>, seen: Set<str> }
+struct LtContext { active: Set<str>, seen: Set<str>, missing: Set<str>, files: Map<str,str> }
 
-fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
+fn lt_load(data: [u8], folder: str, stem: str, file: str, src_name: str, mut ctx: LtContext, mut d: SchDesign) needs { std.sys.Fs } fails { Broken } {
     let slot = d.sheets.len()
     d.sheets.push(SchSheet { file:file.clone(), items:[] })
     let rows = lt_read(data)?
@@ -428,7 +491,7 @@ fn lt_load(data: [u8], folder: str, stem: str, file: str, mut ctx: LtContext, mu
                 flags.push((drawing.items.len(),i))
                 sh.items[0].clone() // reserve the flag's place until the pins are known
             },
-            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,mut d)?)?,
+            "SYMBOL" => lt_tree(lt_symbol(mut drawing,mut ctx,rows,i,mut p,stem,folder,src_name,mut d)?)?,
             _ => continue,
         }
         if item.is("sheet") {
@@ -523,13 +586,33 @@ fn lt_edge(b: SchBox, q: kicad_plot.P) -> (kicad_plot.P,i64) {
     (pt(b.x0,q.y),180)
 }
 
+fn lt_find_asc(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name.contains("/") {
+        let local = "$folder/$name.asc"
+        if std.sys.Fs.exists(local) ?? false { return .Some(local) }
+    }
+    let in_sub = "$folder/lib/sub/$name.asc"
+    if std.sys.Fs.exists(in_sub) ?? false { return .Some(in_sub) }
+    let in_sym = "$folder/lib/sym/$name.asc"
+    if std.sys.Fs.exists(in_sym) ?? false { return .Some(in_sym) }
+    .None
+}
+
 // A BLOCK is both a drawing on the parent and an instance of a child ASC.
 // Load a reused file once but number each placement independently.
 fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, stem: str,
             mut page: LtPage, mut sh: SchSheet, mut ctx: LtContext, mut d: SchDesign) -> str needs { std.sys.Fs } fails { Broken } {
     let key = pcad_small(name)
-    if name.contains("/") || ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
-    let file = "$name.kicad_sch"
+    if ctx.active.contains(key) || ctx.active.len()>=64 { fail broken("") }
+    let leaf_parts = name.split("/")
+    let leaf_name = leaf_parts[leaf_parts.len()-1].clone()
+    let short_key = pcad_small(leaf_name)
+    let file = if ctx.files.lookup(short_key) is .Some(prev) && prev != key {
+        "${name.replace("/", "_")}.kicad_sch"
+    } else {
+        ctx.files.insert(short_key, key.clone())
+        "$leaf_name.kicad_sch"
+    }
     let inst = "_"
     for i in index+1..rows.len() {
         let r = rows[i]
@@ -587,7 +670,7 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     let size = pt(bounds.wide(),bounds.tall())
     let text = "(sheet (at ${mm2(at)}) (size ${mm2(size)}) (fields_autoplaced yes) (stroke (width 0.0254) (type solid)) (fill (color 0 0 0 0))"
     // The fields were placed on KiCad's default sheet before resizing.
-    text.push(lt_field("Sheetname","$name:$inst",plus(at,pt(0,-711600)),"1.27","left bottom",true,0))
+    text.push(lt_field("Sheetname","${name.replace("/", "_")}:$inst",plus(at,pt(0,-711600)),"1.27","left bottom",true,0))
     text.push(lt_field("Sheetfile",file,plus(at,pt(0,4394600)),"1.27","left top",true,0))
     text.push(lt_field("LT_InstName",inst,at,"1.27","",true,0))
     for (raw,label,font) in pins {
@@ -602,8 +685,12 @@ fn lt_block(sym: [LtRow], rows: [LtRow], index: u64, name: str, folder: str, ste
     text.push(")")
     if ctx.seen.insert(key.clone()) {
         ctx.active.insert(key.clone())
-        let data = std.sys.Fs.read("$folder/$name.asc") catch { _ => fail broken("") }
-        lt_load(data,folder,stem,file,mut ctx,mut d)?
+        if lt_find_asc(folder, name) is .Some(asc_path) {
+            let data = std.sys.Fs.read(asc_path) catch { _ => fail broken("") }
+            lt_load(data,folder,stem,file,"$leaf_name.asc",mut ctx,mut d)?
+        } else {
+            d.warnings.push("Missing '$key.asc' schematic file")
+        }
         ctx.active.remove(key)
     }
     text
