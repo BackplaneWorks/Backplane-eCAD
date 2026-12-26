@@ -14,6 +14,24 @@ const RELOADED: u8 = 1;
 const UNCHANGED: u8 = 2;
 const CONFLICT: u8 = 3;
 
+/// The window area and the camera of a view, and the layers and classes that are off in it.
+type Looks = ((Rect, (XY, f64)), std::collections::HashSet<i32>, u16);
+/// A file read again: for the pane that asked, and for each other one that shows it.
+type Again = (Read, Vec<Option<Read>>);
+
+/// With the picture, so that a click never meets what is no longer shown.
+fn read_for(doc: Document, looks: Option<Looks>) -> Result<Read, String> {
+    let mut read = Sheet::read(doc, None)?;
+    if let Some(((frame, camera), hidden, veiled)) = looks {
+        (read.1.hidden, read.1.veiled) = (hidden, veiled);
+        read.4 = Some(crate::canvas::Prepared::at(&read.1, frame, Some(camera)));
+    }
+    Ok(read)
+}
+fn give_up((read, others): Again) {
+    others.into_iter().flatten().chain([read]).for_each(|mut r| r.0.withdraw());
+}
+
 /// A file as someone else left it.
 pub(super) struct Outside {
     stamp: Stamp,
@@ -183,8 +201,14 @@ impl KicadBloodPane {
             let _ = s.catch_up();
             (s.doc.handle(), s.doc.mark(), s.tools.doing())
         });
-        // The new picture is there with the new document, so a click never meets what is no longer shown.
-        let looks = self.watched().find(|(_, s)| s.doc.path() == path).and_then(|(_, s)| Some((s.view.looks()?, s.scene.hidden.clone(), s.scene.veiled)));
+        let of = |s: &Sheet| Some((s.view.looks()?, s.scene.hidden.clone(), s.scene.veiled));
+        let looks = self.watched().find(|(_, s)| s.doc.path() == path).and_then(|(_, s)| of(s));
+        let (peers, theirs): (Vec<_>, Vec<_>) = self.other_panes().into_iter().filter_map(|p| {
+            let pane = p.read(cx);
+            let mut sheets = pane.sheets.values().chain(pane.parked_schematics.values());
+            let looks = of(sheets.find(|s| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle()))?);
+            Some((p, looks))
+        }).unzip();
         let file = path.clone();
         let task = cx.background_executor().spawn(async move {
             // Touched, or written again as it was.
@@ -192,19 +216,17 @@ impl KicadBloodPane {
                 return Ok(None);
             }
             let doc = if lose { Document::open_anew(&file) } else { Document::open_shared(&file) }?;
-            let mut read = Sheet::read(doc, None)?;
-            if let Some(((frame, camera), hidden, veiled)) = looks {
-                (read.1.hidden, read.1.veiled) = (hidden, veiled);
-                read.4 = Some(crate::canvas::Prepared::at(&read.1, frame, Some(camera)));
-            }
-            Ok(Some(read))
+            let read = read_for(doc, looks)?;
+            // One that fails here is tried again by its pane, which then tells why.
+            let others = theirs.into_iter().map(|looks| read_for(Document::open_shared(&file).ok()?, looks).ok()).collect();
+            Ok(Some((read, others)))
         });
         cx.spawn(async move |this, cx| {
-            let mut read = task.await;
+            let read = task.await;
             let _ = this.update(cx, |this, cx| {
                 // Not one that was opened since, nor what another pane has read meanwhile.
                 let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
-                    if let Ok(Some(read)) = &mut read { read.0.withdraw() }
+                    if let Ok(Some(read)) = read { give_up(read) }
                     this.outside.remove(&path);
                     asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
                     return;
@@ -212,7 +234,7 @@ impl KicadBloodPane {
                 let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.doing()));
                 // A host may end what was being done when it asked, not what was done since.
                 let over = asked.is_some() && work.is_some_and(|w| w.2 == sheet.tools.doing());
-                let result = this.came_back(path.clone(), stamp, lose, over, read, cx);
+                let result = this.came_back(path.clone(), stamp, lose, over, read, peers, cx);
                 if let Some(asked) = asked { this.answer_reload(asked, &path, result, cx) }
             });
         })
@@ -280,10 +302,10 @@ impl KicadBloodPane {
     }
 
     /// What came of it, as KiCad's `ReloadResult`, or the status and why not. `over`: whatever tool is in use.
-    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, over: bool, read: Result<Option<Read>, String>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
+    fn came_back(&mut self, path: PathBuf, stamp: Stamp, lose: bool, over: bool, read: Result<Option<Again>, String>, peers: Vec<Entity<Self>>, cx: &mut Context<Self>) -> Result<u8, (u8, String)> {
         let (held, elsewhere) = (self.held(), self.held_elsewhere(cx));
         let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path) else { return Err((3, NO_FRAME.into())) };
-        let mut read = match read {
+        let read = match read {
             Ok(Some(read)) => read,
             Ok(None) => {
                 if sheet.doc.outside() == Some(stamp) && !sheet.doc.dirty() { sheet.doc.know(stamp) }
@@ -296,11 +318,12 @@ impl KicadBloodPane {
         let dirty = !lose && sheet.doc.dirty();
         let busy = held || elsewhere.contains(&sheet.doc.handle()) || sheet.tools.busy() && !lose && !over;
         if dirty || busy {
-            read.0.withdraw();
+            give_up(read);
             self.outside.remove(&path);
             return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
         }
         let was = sheet.doc.handle();
+        let (read, others) = read;
         let mut old = sheet.take_over(read);
         old.doc.withdraw();
         // Freeing a large document is slow enough to miss a frame.
@@ -311,8 +334,16 @@ impl KicadBloodPane {
         if let Some(frame) = self.frame_at(&path, cx) {
             self.events.file(&frame, false, &path.display().to_string());
         }
+        let mut ready: Vec<_> = peers.into_iter().zip(others).collect();
         let peers = self.other_panes();
-        cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.follow_reread(&path, was, cx))));
+        cx.defer(move |cx| {
+            for peer in peers {
+                let read = ready.iter().position(|(p, _)| *p == peer).and_then(|i| ready.swap_remove(i).1);
+                peer.update(cx, |p, cx| p.follow_reread(&path, was, read, cx));
+            }
+            // For panes that were closed meanwhile.
+            ready.into_iter().filter_map(|(_, read)| read).for_each(|mut r| r.0.withdraw());
+        });
         Ok(RELOADED)
     }
 
@@ -429,12 +460,17 @@ impl KicadBloodPane {
         kept
     }
 
-    /// Another pane has read the file again: this one shows that too, and gives up `was`.
-    fn follow_reread(&mut self, path: &Path, was: u64, cx: &mut Context<Self>) {
-        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path && s.doc.handle() == was) else { return };
-        match Document::open_shared(path).and_then(|doc| Sheet::read(doc, None)) {
+    /// Another pane has read the file again, and for this one, too, if it was here then: this one shows
+    /// that, and gives up `was`.
+    fn follow_reread(&mut self, path: &Path, was: u64, read: Option<Read>, cx: &mut Context<Self>) {
+        let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path && s.doc.handle() == was) else {
+            return read.into_iter().for_each(|mut r| r.0.withdraw());
+        };
+        match read.map_or_else(|| Document::open_shared(path).and_then(|doc| Sheet::read(doc, None)), Ok) {
             Ok(read) => {
-                sheet.take_over(read).doc.withdraw();
+                let mut old = sheet.take_over(read);
+                old.doc.withdraw();
+                cx.background_executor().spawn(async move { drop(old.doc) }).detach();
                 self.outside.remove(path);
                 self.reread(mode, cx);
                 if let Some(frame) = self.frame_at(path, cx) {
