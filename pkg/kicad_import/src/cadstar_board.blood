@@ -293,8 +293,8 @@ fn CadBoard.lock_groups(mut o: CadBoard) fails { Broken } {
 }
 
 /// A board of CADSTAR's. `map` says where layers are to go; `told` gets what KiCad says before it gives up.
-pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>) -> Board fails { Broken } {
-    let c = read_cadstar_lists(d)?
+pub fn read_cadstar(d: [u8], map: Vec<(str, str)>, mut told: Vec<str>, source: str = "") -> Board fails { Broken } {
+    let c = read_cadstar_lists(d, source)?
     let assigned = c.all(0, "ASSIGNMENTS")
     let (defs, codes, tech): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
     for a in assigned { for k in c.all(a, "LAYERDEFS") { defs.push(k) }; for k in c.all(a, "CODEDEFS") { codes.push(k) }; for k in c.all(a, "TECHNOLOGY") { tech.push(k) } }

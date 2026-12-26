@@ -1104,7 +1104,7 @@ fn cad_round_grid(v: i64, grid: i64) -> i64 {
 
 /// Main entry point: read a CADSTAR Schematic Archive (`.csa`) into `SchDesign`.
 pub fn read_cadstar_sch(data: [u8], path: str, stem: str) -> SchDesign fails { Broken } {
-    let a = parse_cadstar_scm(data)?
+    let a = parse_cadstar_scm(data, path)?
     let d = SchDesign.new()
 
     // Check design limits (2^31 - 1 SCH IU)

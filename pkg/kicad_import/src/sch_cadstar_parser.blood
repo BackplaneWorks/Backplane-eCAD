@@ -7,13 +7,13 @@ namespace kicad_import
 const CAD_UNDEF: i64 = -1
 
 /// Read a `(CADSTARSCM ...)` archive into a `Cadstar` node tree.
-pub fn read_cadstar_scm_lists(d: [u8]) -> Cadstar fails { Broken } {
+pub fn read_cadstar_scm_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
     let c = Cadstar { nodes: [] }
     let open: Vec<u64> = []
-    let (at, fresh, done, named) = (0u64, true, false, true)
+    let (at, fresh, done, named, line, line_start) = (0u64, true, false, true, 1u64, 0u64)
     while at < d.len() {
         let b = d[at]
-        if b == '\n' { fresh = true; at += 1; continue }
+        if b == '\n' { fresh = true; at += 1; line += 1; line_start = at; continue }
         if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
         if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
         fresh = false
@@ -32,7 +32,7 @@ pub fn read_cadstar_scm_lists(d: [u8]) -> Cadstar fails { Broken } {
         }
         let word = ""
         if b == '"' {
-            let (w, next) = quoted_word(d, at)?
+            let (w, next) = quoted_word(d, at, line, line_start, source)?
             word = w; at = next
         } else {
             let from = at
@@ -660,8 +660,8 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
     n
 }
 
-fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
-    let c = read_cadstar_scm_lists(d)?
+fn parse_cadstar_scm(d: [u8], source: str = "") -> CadSchArchive fails { Broken } {
+    let c = read_cadstar_scm_lists(d, source)?
     let a = CadSchArchive {
         line_codes: Map.new(), text_codes: Map.new(), attr_names: Map.new(), attr_visible: Map.new(),
         symdefs: Map.new(), parts: Map.new(), sheet_names: Map.new(),

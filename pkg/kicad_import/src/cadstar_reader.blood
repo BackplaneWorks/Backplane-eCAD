@@ -45,7 +45,7 @@ fn hex_value(b: u8) -> i64 {
 }
 
 /// The text in quotes that starts at `at`, and where it ends.
-fn quoted_word(d: [u8], at: u64) -> (str, u64) fails { Broken } {
+fn quoted_word(d: [u8], at: u64, line: u64 = 1, line_start: u64 = 0, source: str = "") -> (str, u64) fails { Broken } {
     let out: Vec<u8> = []
     let i = at + 1
     while i < d.len() && d[i] != '\n' {
@@ -67,17 +67,21 @@ fn quoted_word(d: [u8], at: u64) -> (str, u64) fails { Broken } {
         }
         out.push(if n > 0 { (v & 255).to_u8() } else if c == 'x' { 'x' } else { '\\' })
     }
+    if !source.is_empty() {
+        let col = (at - line_start) + out.len() + (if i < d.len() && d[i] == '\n' { 1 } else { 0 }) + 1
+        fail broken("Unterminated delimited string in '$source', line $line, offset $col.")
+    }
     fail broken("")
 }
 
 /// The lists of a file.
-fn read_lists(d: [u8]) -> Cadstar fails { Broken } {
+fn read_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
     let c = Cadstar { nodes: [] }
     let open: Vec<u64> = []
-    let (at, fresh, done, named) = (0u64, true, false, true)
+    let (at, fresh, done, named, line, line_start) = (0u64, true, false, true, 1u64, 0u64)
     while at < d.len() {
         let b = d[at]
-        if b == '\n' { fresh = true; at += 1; continue }
+        if b == '\n' { fresh = true; at += 1; line += 1; line_start = at; continue }
         if b == ' ' || b == '\r' || b == '\t' || b == 0 { at += 1; continue }
         if fresh && b == '#' { while at < d.len() && d[at] != '\n' { at += 1 }; continue }
         fresh = false
@@ -97,7 +101,7 @@ fn read_lists(d: [u8]) -> Cadstar fails { Broken } {
         }
         let word = ""
         if b == '"' {
-            let (w, next) = quoted_word(d, at)?
+            let (w, next) = quoted_word(d, at, line, line_start, source)?
             word = w; at = next
         } else {
             let from = at
@@ -261,8 +265,8 @@ fn Cadstar.table(c: Cadstar, parts: [u64], name: str) -> Map<str, u64> {
 }
 
 /// A board's file as lists that KiCad would read as well.
-pub fn read_cadstar_lists(d: [u8]) -> Cadstar fails { Broken } {
-    let c = read_lists(d)?
+pub fn read_cadstar_lists(d: [u8], source: str = "") -> Cadstar fails { Broken } {
+    let c = read_lists(d, source)?
     let head = c.first(0, "HEADER") ?? fail broken("")
     let kind = if c.last(head, "FORMAT") is .Some(f) { c.s(f, 0) } else { fail broken("") }
     if kind == "LIBRARY" { fail broken("The selected file is a CADSTAR library file (as opposed to a layout file). You can import this library by adding it to the library table.") }
@@ -285,4 +289,10 @@ test "CADSTAR's lists, with quotes and comments" {
     assert (try read_lists(bytes_of("(CADSTARPCB (PT 5 -7)"))).ok().is_none() && (try read_lists(bytes_of("(CADSTARPCB))"))).ok().is_none()
     assert strict_western([0x80, 0xe9])? == "€é"
     assert cad_long("12x").is_none() && cad_long("+12") == .Some(12) && cad_long("-").is_none()
+    let why_eol = ""
+    let _ = read_lists(bytes_of("(CADSTARPCB\n(HEADER \"unterminated\n))\n"), "eol.cpa") catch { Broken { what } => { why_eol = what.clone(); Cadstar { nodes: [] } } }
+    assert why_eol == "Unterminated delimited string in 'eol.cpa', line 2, offset 22."
+    let why_eof = ""
+    let _ = read_lists(bytes_of("(CADSTARPCB\n(HEADER \"unterminated"), "eof.cpa") catch { Broken { what } => { why_eof = what.clone(); Cadstar { nodes: [] } } }
+    assert why_eof == "Unterminated delimited string in 'eof.cpa', line 2, offset 21."
 }
