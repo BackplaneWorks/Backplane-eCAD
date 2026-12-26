@@ -427,24 +427,46 @@ impl KicadBloodPane {
         request.reply_ok(json!({"status": 0}));
     }
 
-    fn has_transaction_for(&self, mode: EditorMode, cx: &App) -> bool {
+    fn transaction_targets(&self, cx: &App) -> Vec<(EditorMode, u64, PathBuf)> {
+        let mut out: Vec<_> = self
+            .transactions
+            .values()
+            .map(|tx| (tx.mode, tx.on, tx.path.clone()))
+            .collect();
+        for peer in self.other_panes() {
+            out.extend(
+                peer.read(cx)
+                    .transactions
+                    .values()
+                    .map(|tx| (tx.mode, tx.on, tx.path.clone())),
+            );
+        }
+        out
+    }
+
+    fn has_transaction_for(&self, mode: EditorMode, tx_targets: &[(EditorMode, u64, PathBuf)]) -> bool {
         if !matches!(mode, EditorMode::Pcb | EditorMode::Schematic) {
             return false;
         }
-        let targets = |tx: &Transaction| {
-            tx.mode == mode
-                && (self.sheets.get(&mode).is_some_and(|s| s.doc.handle() == tx.on || is_file(s.doc.path(), &tx.path))
+        tx_targets.iter().any(|(tx_mode, tx_on, tx_path)| {
+            *tx_mode == mode
+                && (self.sheets.get(&mode).is_some_and(|s| s.doc.handle() == *tx_on || is_file(s.doc.path(), tx_path))
                     || (mode == EditorMode::Schematic
-                        && self.parked_schematics.values().any(|s| s.doc.handle() == tx.on || is_file(s.doc.path(), &tx.path))))
-        };
-        self.transactions.values().any(targets)
-            || self.other_panes().iter().any(|p| p.read(cx).transactions.values().any(targets))
+                        && self.parked_schematics.values().any(|s| s.doc.handle() == *tx_on || is_file(s.doc.path(), tx_path))))
+        })
+    }
+
+    fn refresh_saved_state(&mut self) {
+        for s in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
+            let _ = s.doc.unsaved_now();
+        }
     }
 
     fn close_local(
         &mut self,
         kind: u64,
         mode_code: u64,
+        tx_targets: &[(EditorMode, u64, PathBuf)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Result<Vec<Frame>, Refused>> {
@@ -489,9 +511,10 @@ impl KicadBloodPane {
         if !open {
             return None;
         }
-        if self.at_work(mode) || self.has_transaction_for(mode, cx) {
+        if self.at_work(mode) || self.has_transaction_for(mode, tx_targets) {
             return Some(Err((3, "KiCad did not close (a save failed or a frame is busy)".into())));
         }
+        self.refresh_saved_state();
         let frame = self
             .frames(cx)
             .into_iter()
@@ -533,6 +556,9 @@ impl KicadBloodPane {
             } else {
                 Vec::new()
             };
+        if matching_libs.iter().any(|l| l.read(cx).busy()) {
+            return Some(Err((3, "KiCad did not close (a save failed or a frame is busy)".into())));
+        }
         if !modified_frames.is_empty() {
             if mode_code == 0 {
                 let list = modified_frames
@@ -602,6 +628,7 @@ impl KicadBloodPane {
     }
 
     fn collect_modified_frames(&mut self, cx: &App) -> Vec<Frame> {
+        self.refresh_saved_state();
         let mut out: Vec<Frame> = self.frames(cx).into_iter().filter(|f| f.modified).collect();
         for lib in &self.parked_libraries {
             let l = lib.read(cx);
@@ -642,18 +669,28 @@ impl KicadBloodPane {
                     (5, "Close(FK_UNKNOWN) is not supported in an embedded pane".into()),
                 );
             };
+            // Hold the agents' turn from before preflight until the app exits so no direct NNG
+            // edit can succeed between save and shutdown and then be lost.
+            let Some(turn) = crate::engine::try_idle_turn() else {
+                return refuse(
+                    request,
+                    (3, "KiCad did not close (a save failed or a frame is busy)".into()),
+                );
+            };
             // Close everything and exit after replying.
             let mut modified = self.collect_modified_frames(cx);
             let mut busy = self.at_work(EditorMode::Pcb)
                 || self.at_work(EditorMode::Schematic)
-                || !self.transactions.is_empty();
+                || !self.transactions.is_empty()
+                || self.open_libraries().any(|l| l.read(cx).busy());
             for peer in self.other_panes() {
                 let (peer_mod, peer_busy) = peer.update(cx, |p, cx| {
                     (
                         p.collect_modified_frames(cx),
                         p.at_work(EditorMode::Pcb)
                             || p.at_work(EditorMode::Schematic)
-                            || !p.transactions.is_empty(),
+                            || !p.transactions.is_empty()
+                            || p.open_libraries().any(|l| l.read(cx).busy()),
                     )
                 });
                 modified.extend(peer_mod);
@@ -713,10 +750,12 @@ impl KicadBloodPane {
             for (em, _) in self.group.em_sims() {
                 em.read(cx).stop();
             }
-            self.exiting = true;
+            self.group.exiting.set(true);
             request.reply_ok(json!({"status": 0, "modified": modified, "exiting": true}));
-            // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting.
+            // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting,
+            // while continuing to hold the agents' turn so no direct NNG edit can land during shutdown.
             cx.spawn_in(window, async move |this, cx| {
+                let _hold_turn = turn;
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let _ = this.update_in(cx, |_, window, cx| exit(window, cx));
             })
@@ -776,25 +815,35 @@ impl KicadBloodPane {
         if page(kind).is_none() {
             return refuse(request, (3, "no such frame".into()));
         }
+        // Hold the agents' turn across single-frame preflight, save, and drop so no direct NNG
+        // edit can land between the modified check/save and the document withdrawal.
+        let Some(_turn) = crate::engine::try_idle_turn() else {
+            return refuse(
+                request,
+                (3, "KiCad did not close (a save failed or a frame is busy)".into()),
+            );
+        };
+        // Snapshot open transaction targets before entering any peer.update() to avoid reentrant GPUI leases.
+        let tx_targets = self.transaction_targets(cx);
         // Close the first matching registration in `GetFrames` order.
         let mut outcome: Option<Result<Vec<Frame>, Refused>> = None;
         if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
             if self.events.pane_id() == first_pane {
-                outcome = self.close_local(kind, mode_code, window, cx);
+                outcome = self.close_local(kind, mode_code, &tx_targets, window, cx);
             } else if let Some(peer) = self
                 .other_panes()
                 .into_iter()
                 .find(|p| p.read(cx).events.pane_id() == first_pane)
             {
-                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, window, cx));
+                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, window, cx));
             }
         }
         if outcome.is_none() {
-            outcome = self.close_local(kind, mode_code, window, cx);
+            outcome = self.close_local(kind, mode_code, &tx_targets, window, cx);
         }
         if outcome.is_none() {
             for peer in self.other_panes() {
-                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, window, cx)) {
+                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, window, cx)) {
                     outcome = Some(res);
                     break;
                 }

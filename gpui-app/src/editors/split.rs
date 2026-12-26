@@ -382,6 +382,8 @@ pub struct Group {
     parked_em_sims: RefCell<Vec<Entity<EmSim>>>,
     /// Stable registration order of `GerbView` and `EmSim` guests across hide/show cycles.
     guest_order: RefCell<Vec<EntityId>>,
+    /// Set once `Close(FK_UNKNOWN)` commits to exiting so every pane refuses queued or deferred IPC requests.
+    pub exiting: Cell<bool>,
 }
 
 impl Node {
@@ -438,6 +440,7 @@ impl Group {
             parked_gerbviews: RefCell::new(Vec::new()),
             parked_em_sims: RefCell::new(Vec::new()),
             guest_order: RefCell::new(Vec::new()),
+            exiting: Cell::new(false),
         })
     }
     fn remember_guest_order(&self, id: EntityId) {

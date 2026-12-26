@@ -1060,8 +1060,6 @@ pub struct KicadBloodPane {
     /// Optional exit callback installed by the standalone app (`main.rs`) for `Close(FK_UNKNOWN)`.
     /// Left `None` in embedded panes so whole-app `Close` never quits the host application.
     on_exit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    /// Set once `Close(FK_UNKNOWN)` commits to exiting so subsequent queued IPC requests are refused.
-    exiting: bool,
     /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
     ime_marked_utf16: usize,
     watching_plan: bool,
@@ -1399,7 +1397,6 @@ impl KicadBloodPane {
             refocus: false,
             keep_focus: false,
             on_exit: None,
-            exiting: false,
             ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
@@ -4698,7 +4695,7 @@ impl KicadBloodPane {
         let only_opening =
             !requests.is_empty() && requests.iter().all(|r| matches!(r.command, IpcCommand::Open { .. }));
         for request in requests {
-            if self.exiting {
+            if self.group.exiting.get() {
                 match &request.command {
                     IpcCommand::Raw { .. } => request.reply_ok(json!({"status": 7, "error": "KiCad is closing"})),
                     _ => request.reply_err("KiCad is closing"),
@@ -4770,6 +4767,12 @@ impl KicadBloodPane {
             || self.board_setup.is_open
     }
     fn handle(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        if self.group.exiting.get() {
+            return match &request.command {
+                IpcCommand::Raw { .. } => request.reply_ok(json!({"status": 7, "error": "KiCad is closing"})),
+                _ => request.reply_err("KiCad is closing"),
+            };
+        }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if matches!(cmd.as_str(), "plan.select" | "plan.view_state")) {
             return self.route_plan(request, cx);
         }
