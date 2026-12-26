@@ -522,11 +522,12 @@ impl KicadBloodPane {
 
         self.show_active_copy()?;
         let all = if named.nets.is_empty() { vec![] } else { self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc.all_nets()? };
-        let mut nets: Vec<String> = vec![];
+        // What each name asked for means here, in the order asked.
+        let mut nets: Vec<Vec<String>> = vec![];
         for name in &named.nets {
             let on: Vec<&String> = all.iter().filter(|n| !name.is_empty() && alike(n, name)).collect();
             if on.is_empty() { &mut answer.lost.nets } else { &mut answer.found.nets }.push(name.clone());
-            nets.extend(on.into_iter().cloned());
+            nets.extend((!on.is_empty()).then(|| on.into_iter().cloned().collect()));
         }
 
         let asked = copy_named(&places, &copies, wanted).or(hits.first().map(|h| h.0));
@@ -541,17 +542,19 @@ impl KicadBloodPane {
             }
         } else {
             // Which sheets have a net is only known of the one shown. Those that can give it its name come first,
-            // in their order.
-            let mut may: Vec<usize> = (0..copies.len()).filter(|&at| nets.iter().any(|n| may_name(copies[at].1, &copies[at].0, n))).collect();
-            may.extend(here.filter(|h| !may.contains(h)));
+            // in their order. As in KiCad a net asked for earlier goes before a sheet that comes earlier.
             let mut done = false;
-            for at in may {
-                let now = self.hierarchy.active_path.clone();
-                self.show_copy_at(&places[at], &now)?;
-                let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
-                if nets.iter().any(|n| sheet.doc.net_items(n).is_ok_and(|i| !i.is_empty())) {
-                    done = true;
-                    break;
+            'nets: for net in &nets {
+                let mut may: Vec<usize> = (0..copies.len()).filter(|&at| net.iter().any(|n| may_name(copies[at].1, &copies[at].0, n))).collect();
+                may.extend(here.filter(|h| !may.contains(h)));
+                for at in may {
+                    let now = self.hierarchy.active_path.clone();
+                    self.show_copy_at(&places[at], &now)?;
+                    let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?;
+                    if net.iter().any(|n| sheet.doc.net_items(n).is_ok_and(|i| !i.is_empty())) {
+                        done = true;
+                        break 'nets;
+                    }
                 }
             }
             if !done && let Some(at) = last {
@@ -565,7 +568,7 @@ impl KicadBloodPane {
         // One that the engine does not know would leave all of them out.
         items.retain(|i| matches!(i, Address::Name(name) if sheet.doc.find(name).is_ok() || sheet.doc.child(name).is_ok()));
         let mut on = vec![];
-        for net in nets {
+        for net in nets.into_iter().flatten() {
             let of = sheet.doc.net_items(&net)?;
             if !of.is_empty() {
                 on.push(net);
