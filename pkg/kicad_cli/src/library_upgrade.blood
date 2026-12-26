@@ -172,7 +172,7 @@ pub fn all_copper(text: str) -> str { text.replace("(layers \"F&B.Cu\"", "(layer
 
 /// A footprint of a library as KiCad 10.99 would save it. `name` is that of its file.
 pub fn upgrade_footprint(src: str, name: str) -> str fails { NoUpgrade } {
-    let made = upgraded_board(footprint_on_board(src)?)?.tree.find("footprint") ?? fail NoUpgrade { what: "a footprint that is lost" }
+    let made = upgraded_board(footprint_on_board(src)?, false, false, true)?.tree.find("footprint") ?? fail NoUpgrade { what: "a footprint that is lost" }
     let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("footprint"), kicad_sexpr.quoted(name)]
     for x in library_rows(made, ["uuid", "transform", "path", "locked"], ["pad", "zone"]) { rows.push(x.clone()) }
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("kicad_footprint_lib"), node("version", BOARD_FORMAT), kicad_sexpr.strings("generator", ["kicad_footprint_editor"]), kicad_sexpr.strings("generator_version", ["10.99"]), .List(move rows)]

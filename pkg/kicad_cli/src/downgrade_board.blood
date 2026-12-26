@@ -471,6 +471,13 @@ priv fn Work.via(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     done
 }
 
+/// A stack for KiCad 9, whose custom lands say only at the pad how zones keep clear of them.
+priv fn without_layer_clearance(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out = t.items()
+    for i in 0..out.len() { if out[i].find("options") is .Some(o) { out[i] = out[i].with("options", o.without(["clearance"])) } }
+    .List(move out)
+}
+
 priv fn Work.pad(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in w.plain(t).items() {
@@ -480,6 +487,7 @@ priv fn Work.pad(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
             if name == "die_delay" || name == "front_post_machining" || name == "back_post_machining" { continue }
             if name == "property" && x.arg(0) == "pad_prop_pressfit" { continue }
             if name == "tenting" { out.push(sides(x)); continue }
+            if name == "padstack" { out.push(without_layer_clearance(x)); continue }
             if name == "layers" && x.arg(0) == "F&B.Cu" && w.copper > 2 { out.push(x.clone()); continue }
             if name == "net" { out.push(.List([kicad_sexpr.atom("net"), kicad_sexpr.atom(w.net_number(x.arg(0))), kicad_sexpr.quoted(x.arg(0))])); continue }
         }

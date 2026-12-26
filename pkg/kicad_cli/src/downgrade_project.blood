@@ -379,7 +379,10 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
 
 /// Writes the copy, or says why not and leaves nothing of it.
 priv fn save_project(dir: str, to: str, files: [(str, Vec<u8>)], late: str) -> str needs { std.sys.Fs } {
-    if to == dir || to.starts_with("$dir/") || (std.sys.Fs.resolve(to) ?? to) == (std.sys.Fs.resolve(dir) ?? dir) { return "Choose a destination outside the current project." }
+    // By where the folders are, not by name: a link may lead back into the project.
+    let real = real_path(to)
+    let home = real_path(dir)
+    if to == dir || to.starts_with("$dir/") || real == home || real.starts_with("$home/") { return "Choose a destination outside the current project." }
     let there = std.sys.Fs.exists(to) ?? false
     if there { if (std.sys.Fs.list(to) catch { _ => return "Could not create the folder '$to'." }).len() > 0 { return "The folder '$to' is not empty. Choose a new or empty folder." } }
     if !late.is_empty() { return late.clone() }

@@ -482,37 +482,107 @@ priv fn bad_land(t: kicad_sexpr.Tree) -> bool {
     number(t.value("size", 0)) <= 0.0 || number(t.value("size", 1)) <= 0.0
 }
 
-/// Early 8.99 stacks repeated the front land. The current writer represents
-/// that land on the pad itself, followed by the remaining copper layers.
-priv fn old_stack(p: kicad_sexpr.Tree, copper: [str]) -> kicad_sexpr.Tree fails { NoUpgrade } {
+priv const LAND: [str; 14] = ["shape", "size", "rect_delta", "offset", "roundrect_rratio", "chamfer_ratio", "chamfer", "options", "primitives",
+    "thermal_bridge_angle", "thermal_gap", "thermal_bridge_width", "clearance", "zone_connect"]
+
+/// The land a pad gives all its layers, up to where its stack stands. The angle of its spokes is only for the front.
+priv fn first_land(p: kicad_sexpr.Tree) -> Map<str, kicad_sexpr.Tree> {
+    let land: Map<str, kicad_sexpr.Tree> = Map.new()
+    land.insert("shape", node("shape", p.arg(2)))
+    land.insert("roundrect_rratio", node("roundrect_rratio", "0.25"))
+    land.insert("chamfer_ratio", node("chamfer_ratio", "0.2"))
+    land.insert("chamfer", .List([kicad_sexpr.atom("chamfer")]))
+    land.insert("options", kicad_sexpr.atoms("anchor", ["circle"]))
+    land.insert("thermal_bridge_angle", node("thermal_bridge_angle", "45"))
+    land.insert("zone_connect", node("zone_connect", "-1"))
+    for x in p.parts() {
+        if x.is("padstack") { break }
+        if x.is("drill") { if x.find("offset") is .Some(o) { land.insert("offset", o) }; continue }
+        if x.is("thermal_width") { land.insert("thermal_bridge_width", node("thermal_bridge_width", x.arg(0))); continue }
+        if !x.is("shape") && !x.is("offset") { lay(mut land, x) }
+    }
+    land
+}
+
+/// Takes one line of a land over, but for the angle of its spokes: KiCad reads that of a layer and forgets it.
+priv fn lay(mut land: Map<str, kicad_sexpr.Tree>, x: kicad_sexpr.Tree) {
+    if x.is("options") { if x.find("anchor") is .Some(a) { land.insert("options", a) }; return }
+    let known = false
+    for name in LAND { if x.is(name) { known = true } }
+    if known && !x.is("thermal_bridge_angle") { land.insert(x.head(), x.clone()) }
+    if (x.is("chamfer_ratio") && number(x.arg(0)) > 0.0) || (x.is("chamfer") && x.parts().len() > 1) { land.insert("shape", node("shape", "chamfered")) }
+}
+
+/// The lands of the layers a stack names, each with what it does not say itself from the land it starts as.
+priv fn named_lands(p: kicad_sexpr.Tree, stack: kicad_sexpr.Tree) -> Vec<(str, Map<str, kicad_sexpr.Tree>)> {
+    let out: Vec<(str, Map<str, kicad_sexpr.Tree>)> = []
+    let first = first_land(p)
+    for row in stack.parts() {
+        if !row.is("layer") || row.arg(0) == "F.Cu" { continue }
+        let land = land_of(out, row.arg(0), first)
+        land.remove("offset")
+        land.remove("rect_delta")
+        for x in row.parts() { lay(mut land, x) }
+        out.push((row.arg(0), move land))
+    }
+    out
+}
+
+/// The land of `layer`: its own, for the back the one of the inner layers, or the first.
+priv fn land_of(lands: [(str, Map<str, kicad_sexpr.Tree>)], layer: str, first: Map<str, kicad_sexpr.Tree>) -> Map<str, kicad_sexpr.Tree> {
+    for name in [layer.clone(), if layer == "B.Cu" { "Inner" } else { "" }] { for l in lands { if l.0 == name { return l.1.clone() } } }
+    first.clone()
+}
+
+priv fn written_land(name: str, land: Map<str, kicad_sexpr.Tree>, hull: str) -> kicad_sexpr.Tree {
+    let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("layer"), kicad_sexpr.quoted(name)]
+    let shape = if land.lookup("shape") is .Some(s) { s.arg(0) } else { "circle" }
+    let anchor = if land.lookup("options") is .Some(a) { a.arg(0) } else { "circle" }
+    let rounded = shape == "roundrect" || shape == "chamfered"
+    let usual = if shape == "circle" || (shape == "custom" && anchor == "circle") { 45.0 } else { 90.0 }
+    for part in LAND {
+        let .Some(x) = land.lookup(part) else { if part == "primitives" && shape == "custom" { rows.push(.List([kicad_sexpr.atom("primitives")])) }; continue }
+        match part {
+            "shape" => rows.push(node("shape", if shape == "chamfered" { "roundrect" } else { shape.clone() })),
+            "rect_delta" | "offset" => if number(x.arg(0)) != 0.0 || number(x.arg(1)) != 0.0 { rows.push(x) },
+            "roundrect_rratio" => if rounded { rows.push(x) },
+            "chamfer_ratio" | "chamfer" => if shape == "chamfered" { rows.push(x) },
+            "options" => if shape == "custom" { rows.push(.List([kicad_sexpr.atom("options"), node("clearance", hull), node("anchor", anchor)])) },
+            "primitives" => if shape == "custom" { rows.push(x) },
+            "thermal_bridge_angle" => if number(x.arg(0)) != usual { rows.push(x) },
+            _ => rows.push(x),
+        }
+    }
+    .List(move rows)
+}
+
+/// A pad with a stack that names every layer with all its land, as KiCad writes it. The front is the pad itself, though
+/// early stacks name it again. In a library, where no board tells the layers, only those named in the file are written.
+priv fn whole_lands(p: kicad_sexpr.Tree, copper: [str], library: bool) -> kicad_sexpr.Tree fails { NoUpgrade } {
     let stack = p.find("padstack") ?? return p.clone()
     let mode = stack.value("mode", 0)
-    let expected: Vec<str> = []
-    if mode == "front_inner_back" { expected = ["Inner", "B.Cu"] }
-    else if mode == "custom" { for name in copper { if name != "F.Cu" { expected.push(name.clone()) } } }
-    let rows = stack.without(["layer"]).items().clone()
-    let unsupported = NoUpgrade { what: "incomplete or conflicting pre-9 padstack" }
-    if expected.is_empty() || rows.len() != 2 { fail unsupported }
-    let i: u64 = 0
+    let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("padstack"), node("mode", mode)]
     for layer in stack.parts() {
-        if !layer.is("layer") { continue }
-        let shape = layer.value("shape", 0)
-        if layer.arg(0) == "F.Cu" {
-            if layer.parts().len() != 4 || shape != p.arg(2) || layer.value("size", 0) != p.value("size", 0) || layer.value("size", 1) != p.value("size", 1) { fail unsupported }
-            continue
-        }
-        if i >= expected.len() || expected[i] != layer.arg(0) || shape.is_empty() || shape == "custom" || layer.find("size").is_none() { fail unsupported }
-        i += 1
-        let land = layer.clone()
-        if bad_land(layer) { land = land.with("size", kicad_sexpr.atoms("size", ["0.001", "0.001"])) }
-        if shape != "circle" && land.find("thermal_bridge_angle").is_none() {
-            land = missing(land, ["layer", "shape", "size", "rect_delta", "offset", "roundrect_rratio", "chamfer_ratio", "chamfer"], [node("thermal_bridge_angle", "45")])
-        }
-        let items = land.items().clone()
-        if land.find("zone_connect").is_none() { items.push(node("zone_connect", "-1")) }
-        rows.push(.List(move items))
+        if layer is .Atom(_) || layer.is("mode") { continue }
+        if !layer.is("layer") { fail NoUpgrade { what: "a pad stack with ${layer.head()}" } }
+        if layer.arg(0) == "F.Cu" && (layer.parts().len() != 4 || layer.value("shape", 0) != p.arg(2) || layer.value("size", 0) != p.value("size", 0) || layer.value("size", 1) != p.value("size", 1)) { fail NoUpgrade { what: "a pad stack with two lands for the front" } }
     }
-    if i != expected.len() { fail unsupported }
+    // Layers that nothing is said of have all of the front, with the angle of its spokes.
+    let first = first_land(p)
+    let round = p.arg(2) == "circle"
+    if p.arg(2) == "custom" { if first.lookup("options") is .Some(a) { round = a.arg(0) == "circle" } }
+    let angle = p.value("thermal_bridge_angle", 0)
+    first.insert("thermal_bridge_angle", node("thermal_bridge_angle", if !angle.is_empty() { angle } else if round { "45" } else { "90" }))
+    let lands = named_lands(p, stack)
+    let hull = if p.find("options") is .Some(o) { if o.value("clearance", 0).is_empty() { "outline" } else { o.value("clearance", 0) } } else { "outline" }
+    let names: Vec<str> = []
+    if mode == "front_inner_back" { names = ["Inner", "B.Cu"] }
+    else { for name in copper { if name != "F.Cu" { names.push(name.clone()) } } }
+    for name in names {
+        let named = false
+        for l in lands { if l.0 == name { named = true } }
+        if named || !library || mode == "front_inner_back" { rows.push(written_land(name, land_of(lands, name, first), hull)) }
+    }
     let out = p.without(["padstack"]).items().clone()
     out.push(.List(move rows))
     .List(move out)
@@ -545,16 +615,12 @@ pub fn land_warning(src: str, file: str) -> Option<str> {
         if !n.list || i + 1 >= n.after || src[nodes[i+1].start..nodes[i+1].end] != "pad" { continue }
         let t = kicad_sexpr.build(src, nodes, i)
         let bad: u64 = 0
-        // Early stacks name the front land again.
-        let fronted = false
+        if t.find("size").is_some() && bad_land(t) { bad += 1 }
         if t.find("padstack") is .Some(stack) {
-            for layer in stack.parts() {
-                if !layer.is("layer") { continue }
-                if layer.arg(0) == "F.Cu" { fronted = true }
-                if layer.find("size").is_some() && bad_land(layer) { bad += 1 }
+            for l in named_lands(t, stack) {
+                if l.1.lookup("size") is .Some(z) { if number(z.arg(0)) <= 0.0 || number(z.arg(1)) <= 0.0 { bad += 1 } }
             }
         }
-        if !fronted && t.find("size").is_some() && bad_land(t) { bad += 1 }
         if bad == 0 { continue }
         while pos < n.end {
             if src.byte(pos) == '\n' { line += 1; start = pos + 1 }
@@ -1459,11 +1525,11 @@ pub fn whole_stack(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 pub struct Upgraded { pub tree: kicad_sexpr.Tree, pub nets: Map<str, u64> }
 
 /// With `lower` the pictures have the scale that KiCad 10 and before need.
-pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false) -> Upgraded fails { NoUpgrade } {
-    read_board(src, lower, false, for_v9)?
+pub fn upgraded_board(src: str, lower: bool = false, for_v9: bool = false, library: bool = false) -> Upgraded fails { NoUpgrade } {
+    read_board(src, lower, false, for_v9, library)?
 }
 
-priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false) -> Upgraded fails { NoUpgrade } {
+priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false, library: bool = false) -> Upgraded fails { NoUpgrade } {
     let read = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     if read.head() != "kicad_pcb" { fail NoUpgrade { what: "a file that is no board" } }
     let version = dated(read.value("version", 0))
@@ -1492,19 +1558,19 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false)
     if whole.find("layers") is .Some(table) {
         for row in layers(table).items() { if row is .List(_) && kicad_sexpr.unquote(row.parts()[1].raw()).ends_with(".Cu") { copper.push(kicad_sexpr.unquote(row.parts()[1].raw())) } }
     }
-    let old_stacks = version < KICAD_9 && src.contains("(padstack")
+    let stacks = src.contains("(padstack")
     let out: Vec<kicad_sexpr.Tree> = []
     for x in whole.parts() {
         if x is .Atom(_) { out.push(x.clone()); continue }
-        if old_stacks && x.is("footprint") {
+        if stacks && x.is("footprint") {
             let rows = x.items().clone()
             for i in 0..rows.len() {
-                if rows[i].is("pad") { rows[i] = old_stack(rows[i], copper)? }
+                if rows[i].is("pad") { rows[i] = whole_lands(rows[i], copper, library)? }
             }
-            out.push(zones_on_layers(footprint(.List(move rows), nets, true)?, copper))
+            out.push(zones_on_layers(footprint(.List(move rows), nets, version < ZONES_LOCAL)?, copper))
             continue
         }
-        if old_stacks && x.is("via") && x.find("padstack").is_some() { fail NoUpgrade { what: "pre-9 via stacks" } }
+        if stacks && version < KICAD_9 && x.is("via") && x.find("padstack").is_some() { fail NoUpgrade { what: "pre-9 via stacks" } }
         match x.head() {
             "version" => out.push(node("version", BOARD_FORMAT)),
             "general" => out.push(missing(x, ["thickness"], [node("legacy_teardrops", "no")])),
@@ -1788,20 +1854,22 @@ test "only canonical board layers can terminate a duplicated stackup" {
     assert s.parts()[5].arg(0) == "B.Cu"
 }
 
-test "8.99 padstack retains layer overrides, repairs negative sizes and writes the uuid first" {
+test "a padstack gets whole lands, no negative sizes and stands after the uuid" {
     let p = kicad_sexpr.tree(r#"(pad "1" thru_hole rect (size 1 1)
         (padstack (mode custom) (layer "F.Cu" (shape rect) (size 1 1))
             (layer "In1.Cu" (shape rect) (size 2 -1))
             (layer "B.Cu" (shape oval) (size 3 2) (thermal_bridge_angle 30) (zone_connect 2)))
         (uuid "id"))"#)?
-    let q = old_stack(p, ["F.Cu", "In1.Cu", "B.Cu"])?
-    assert q.parts()[5].is("uuid")
-    let rows = q.parts()[6].parts()
+    let q = pad(whole_lands(p, ["F.Cu", "In1.Cu", "B.Cu"], false)?)
+    let last = q.parts().len() - 1
+    assert q.parts()[last - 1].is("uuid") && q.parts()[last].is("padstack")
+    let rows = q.parts()[last].parts()
     assert rows.len() == 4 && rows[2].arg(0) == "In1.Cu"
     assert rows[2].value("size", 0) == "0.001" && rows[2].value("size", 1) == "0.001"
     assert rows[2].value("thermal_bridge_angle", 0) == "45" && rows[2].value("zone_connect", 0) == "-1"
-    assert rows[3].value("thermal_bridge_angle", 0) == "30" && rows[3].value("zone_connect", 0) == "2"
-    assert (try old_stack(p, ["F.Cu", "B.Cu"])).is_err()
+    assert rows[3].value("thermal_bridge_angle", 0) == "45" && rows[3].value("zone_connect", 0) == "2"
+    let two = whole_lands(p, ["F.Cu", "B.Cu"], false)?.find("padstack") ?? .List([])
+    assert two.parts().len() == 3 && two.parts()[2].arg(0) == "B.Cu"
 }
 
 test "empty copper finish, dielectric defaults, empty variants, and Rescue pad layers" {
