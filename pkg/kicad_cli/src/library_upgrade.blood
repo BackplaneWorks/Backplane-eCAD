@@ -130,6 +130,19 @@ priv fn save_new_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { st
     written?
 }
 
+priv fn rollback_created(created: [(str, str)]) needs { std.sys.Fs, std.sys.Stdio } {
+    for (p, expected) in created {
+        let same = (try std.sys.Fs.read(p)) is .Ok(got) && got == std.bytes.of_str(expected)
+        if same {
+            if (try std.sys.Fs.remove(p)).is_err() {
+                std.sys.Stdio.eprintln("Could not remove partial file '$p'.")
+            }
+        } else {
+            std.sys.Stdio.eprintln("Left modified or unreadable file '$p' intact.")
+        }
+    }
+}
+
 /// `sym upgrade [-o OUTPUT] [--force] LIBRARY`
 pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
@@ -160,14 +173,14 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             planned.push((dest, eeschema.symbol_format.write([e.clone()])))
         }
         std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
-        let created: Vec<str> = []
+        let created: Vec<(str, str)> = []
         for (dest, one) in planned {
             save_new_bytes(dest, std.bytes.of_str(one)) catch { _ => {
-                for p in created { std.sys.Fs.remove(p) ?? () }
+                rollback_created(created)
                 std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }
                 return 2
             } }
-            created.push(dest.clone())
+            created.push((dest.clone(), one.clone()))
         }
         return 0
     }
@@ -335,5 +348,14 @@ test "sym upgrade to a folder refuses source alias, existing targets, and duplic
         save_new_bytes("/d4/Only.kicad_sym", std.bytes.of_str("overwrite")) catch { _ => { exists_err = true } }
         assert exists_err
         assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
+
+        // Rollback removes only files still matching written bytes and preserves modified ones.
+        std.sys.Fs.make_dir_all("/d5")?
+        save_new_bytes("/d5/Same.kicad_sym", std.bytes.of_str("written-1"))?
+        save_new_bytes("/d5/Edited.kicad_sym", std.bytes.of_str("written-2"))?
+        std.sys.write_text("/d5/Edited.kicad_sym", "concurrent-edit")?
+        rollback_created([("/d5/Same.kicad_sym", "written-1"), ("/d5/Edited.kicad_sym", "written-2"), ("/d5/Missing.kicad_sym", "written-3")])
+        assert !(std.sys.Fs.exists("/d5/Same.kicad_sym") ?? true)
+        assert std.sys.Fs.read_text("/d5/Edited.kicad_sym")? == "concurrent-edit"
     }
 }
