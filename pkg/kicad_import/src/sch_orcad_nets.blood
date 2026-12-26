@@ -434,7 +434,7 @@ struct OraWiring {
 }
 
 /// The label of a port or an off-page connector.
-struct OraFar { at: kicad_plot.P, text: str, kind: str, shape: str, turn: i64, look: str, wires: Vec<(kicad_plot.P, kicad_plot.P)> }
+struct OraFar { at: kicad_plot.P, text: str, kind: str, shape: str, turn: i64, look: str, wires: Vec<(kicad_plot.P, kicad_plot.P)>, trouble: str }
 
 fn ora_on(a: kicad_plot.P, b: kicad_plot.P) -> bool { a.x == b.x && a.y == b.y }
 fn ora_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
@@ -1095,8 +1095,8 @@ fn OraWiring.lie_of(w: OraWiring, p: OraPiece) -> str {
     "${w.lines[p.wire].0} ${w.lines[p.wire].1.replace("solid", "default")} ${a.x} ${a.y} ${b.x} ${b.y}"
 }
 
-/// Finds the places of the wires and labels of a page, once its symbols are there.
-fn SchDesign.ora_lay_sheet(mut d: SchDesign, w: OraWiring, source: str, file: str) -> OraLaid fails { Broken } {
+/// Finds the places of the wires of a page and, as KiCad does while it draws the page, those of its ports.
+fn SchDesign.ora_lay_sheet(d: SchDesign, w: OraWiring, source: str) -> OraLaid fails { Broken } {
     let s = w.sheet
     let page = d.sheets[s].order
     let g = OraGround {}
@@ -1117,50 +1117,60 @@ fn SchDesign.ora_lay_sheet(mut d: SchDesign, w: OraWiring, source: str, file: st
         }
     }
     let far: Vec<kicad_plot.P> = []
-    for f in w.far { far.push(g.place(f.at, f.wires) ?? fail broken("Cannot place OrCAD interface '${f.text}' clear of wires and pins.")) }
-    let spots: Vec<eeschema.erc.Point> = []
+    for f in w.far { far.push(g.place(f.at, f.wires) ?? fail broken(f.trouble)) }
+    OraLaid { w: w.clone(), g, pieces, tags: [], far }
+}
+
+/// Finds the places of the labels of a page, once its symbols are there; the places of its pins go into `spots`.
+fn SchDesign.ora_lay_tags(d: SchDesign, mut l: OraLaid, source: str, mut spots: Vec<eeschema.erc.Point>) fails { Broken } {
+    let s = l.w.sheet
+    let page = d.sheets[s].order
     let every: Set<(i64, i64)> = Set.new()
-    let leads = d.ora_leads(s, source, mut every, mut spots)
+    d.ora_leads(s, source, mut every, mut spots)
     for t in d.sheets[s].items { if t.is("sheet") { for q in t.parts() { if q.is("pin") { every.insert((sch_units(q.value("at", 0)), sch_units(q.value("at", 1)))) } } } }
-    g.pins = move every
-    let tags: Vec<OraTag> = []
-    for i in 0..w.tags.len() {
-        let t = w.tags[i].clone()
+    l.g.pins = move every
+    for i in 0..l.w.tags.len() {
+        let t = l.w.tags[i].clone()
         t.id = ora_id(source, "page:$page:item:$ORA_LABEL:$i")
         if t.net != 0 {
             let own: Vec<(kicad_plot.P, kicad_plot.P)> = []
-            for p in pieces { if !p.note && w.lines[p.wire].2 == t.net { own.push((p.a, p.b)) } }
-            t.at = g.place(t.at, own) ?? fail broken("Cannot place OrCAD label '${t.text}' without a wire intersection.")
+            for p in l.pieces { if !p.note && l.w.lines[p.wire].2 == t.net { own.push((p.a, p.b)) } }
+            t.at = l.g.place(t.at, own) ?? fail broken("Cannot place OrCAD label '${t.text}' without a wire intersection.")
         }
-        tags.push(t)
+        l.tags.push(t)
     }
-    for i in 0..far.len() { far[i] = g.place(far[i], w.far[i].wires) ?? fail broken("Cannot place OrCAD interface '${w.far[i].text}' clear of wires and pins.") }
+}
 
-    // Junctions that the file left out, and the wires cut there.
+/// The ports once more, now that the pins are known.
+fn OraLaid.settle(mut l: OraLaid) fails { Broken } {
+    for i in 0..l.far.len() { l.far[i] = l.g.place(l.far[i], l.w.far[i].wires) ?? fail broken("Cannot place OrCAD interface '${l.w.far[i].text}' clear of wires and pins.") }
+}
+
+/// Junctions that the file left out, and the wires cut there.
+fn SchDesign.ora_join(mut d: SchDesign, mut l: OraLaid, spots: [eeschema.erc.Point], source: str, file: str) fails { Broken } {
+    let s = l.w.sheet
     let lines: Vec<eeschema.erc.RawLine> = []
-    for p in pieces { if !p.note { lines.push(eeschema.erc.RawLine { id: p.id.clone(), bus: w.lines[p.wire].0, a: ora_big(p.a), b: ora_big(p.b), stroke: w.lines[p.wire].1.clone() }) } }
+    for p in l.pieces { if !p.note { lines.push(eeschema.erc.RawLine { id: p.id.clone(), bus: l.w.lines[p.wire].0, a: ora_big(p.a), b: ora_big(p.b), stroke: l.w.lines[p.wire].1.clone() }) } }
     let marks: Vec<eeschema.erc.Point> = []
-    for t in tags { marks.push(ora_big(t.at)) }
-    for p in far { marks.push(ora_big(p)) }
+    for t in l.tags { marks.push(ora_big(t.at)) }
+    for p in l.far { marks.push(ora_big(p)) }
     let needed: Vec<(i64, i64)> = []
-    for p in eeschema.erc.wire_junctions(lines, spots, marks) { if !g.joints.contains((p.x / 100, p.y / 100)) { needed.push((p.x / 100, p.y / 100)) } }
+    for p in eeschema.erc.wire_junctions(lines, spots, marks) { if !l.g.joints.contains((p.x / 100, p.y / 100)) { needed.push((p.x / 100, p.y / 100)) } }
     needed.sort()
     for q in needed {
         let p = pt(q.0, q.1)
         let screen = ora_screen_id(source, s)
         d.sheets[s].ora_add("(junction (at ${ora_iu_mm(p.x)} ${ora_iu_mm(p.y)}) (uuid ${quoted(ora_named_id("implied-junction:$screen:$file:${p.x},${p.y}"))}))")?
-        g.joints.insert(q)
-        for i in 0..pieces.len() {
-            let o = pieces[i].clone()
+        l.g.joints.insert(q)
+        for i in 0..l.pieces.len() {
+            let o = l.pieces[i].clone()
             if o.note || ora_on(p, o.a) || ora_on(p, o.b) || !ora_along(o.a, o.b, p) { continue }
-            pieces[i].b = p
-            pieces.push(OraPiece { a: p, b: o.b, wire: o.wire, note: false, id: ora_named_id("orcad-import:split:${o.id}:${p.x}:${p.y}:${o.b.x}:${o.b.y}") })
+            l.pieces[i].b = p
+            l.pieces.push(OraPiece { a: p, b: o.b, wire: o.wire, note: false, id: ora_named_id("orcad-import:split:${o.id}:${p.x}:${p.y}:${o.b.x}:${o.b.y}") })
         }
     }
-    g.wires = []
-    for p in pieces { if !p.note { g.wires.push((p.a, p.b)) } }
-
-    OraLaid { w: w.clone(), g, pieces, tags, far }
+    l.g.wires = []
+    for p in l.pieces { if !p.note { l.g.wires.push((p.a, p.b)) } }
 }
 
 /// The way to a sheet as KiCad writes it, which leaves out the first.
@@ -1169,7 +1179,11 @@ fn SchSheet.ora_below(h: SchSheet) -> str { let out = "/"; for i in 1..h.way.len
 /// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
 fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) fails { Broken } {
     let laid: Vec<OraLaid> = []
-    for i in 0..wirings.len() { let one = d.ora_lay_sheet(wirings[i], source, files[i])?; laid.push(move one) }
+    for i in 0..wirings.len() { let one = d.ora_lay_sheet(wirings[i], source)?; laid.push(move one) }
+    let spots: Vec<Vec<eeschema.erc.Point>> = []
+    for i in 0..laid.len() { let own: Vec<eeschema.erc.Point> = []; d.ora_lay_tags(mut laid[i], source, mut own)?; spots.push(move own) }
+    for i in 0..laid.len() { laid[i].settle()? }
+    for i in 0..laid.len() { d.ora_join(mut laid[i], spots[i], source, files[i])? }
     let (kept, repairs, nets) = d.ora_minimize(laid, source)?
     d.ora_count_renames(laid, nets, done, lost)
     for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs)? }
@@ -1259,13 +1273,13 @@ fn OraNets.far_labels(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, Ora
             let kind = if l == 1 && !up { "hierarchical_label" } else { "global_label" }
             let upper = ora_lower(c.name)
             let shape = if l == 0 { "bidirectional" } else if upper.contains("left") { "input" } else if upper.contains("right") { "output" } else { "bidirectional" }
-            out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: net.clone(), kind, shape, turn, look: "(effects $font (justify ${if turn >= 180 { "right" } else { "left" }}))", wires })
+            out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: net.clone(), kind, shape, turn, look: "(effects $font (justify ${if turn >= 180 { "right" } else { "left" }}))", wires, trouble: trouble.clone() })
             if l == 0 && n.s.inside {
                 // The pin of the block that shows this page.
                 for q in n.s.pins {
                     if !ora_ieq(q.0, net) { continue }
                     let back = (turn + 180) % 360
-                    out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: q.0.clone(), kind: "hierarchical_label", shape: q.1.clone(), turn: back, look: "(effects $font (justify ${if back >= 180 { "right" } else { "left" }}))", wires: out[out.len() - 1].wires.clone() })
+                    out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: q.0.clone(), kind: "hierarchical_label", shape: q.1.clone(), turn: back, look: "(effects $font (justify ${if back >= 180 { "right" } else { "left" }}))", wires: out[out.len() - 1].wires.clone(), trouble: trouble.clone() })
                     break
                 }
             }

@@ -134,9 +134,12 @@ fn OraGraph.tie(g: OraGraph, f: u64) -> Option<view OraTie> {
 /// The name of the net that an item is on, if it has one and is no bus.
 fn OraGraph.net(g: OraGraph, f: u64) -> Option<str> { if g.tie(f) is .Some(t) { if t.kind == ORA_TIE_NET { return .Some(t.full()) } }; .None }
 
+/// What an item itself is called, which can differ from its piece where that is a bus.
+fn OraGraph.worn(g: OraGraph, f: u64) -> Option<view OraTie> { g.links.worn(g.m, f) }
+
 /// What tells the nets apart: KiCad's number of the net, and without one the piece that hangs together.
 fn OraGraph.piece(g: OraGraph, f: u64) -> str {
-    if g.tie(f) is .Some(t) { if t.kind == ORA_TIE_NET { return "net ${t.code}" } }
+    if g.worn(f) is .Some(t) { if t.kind == ORA_TIE_NET { return "net ${t.code}" } }
     "piece ${if g.m.facts[f].island == eeschema.erc.NONE { eeschema.erc.NONE } else { g.links.root(g.m.facts[f].island) }}"
 }
 
@@ -175,7 +178,7 @@ fn OraGraph.shares(g: OraGraph, given: Map<str, bool>, order: [(u64, str, u64)])
     for i in 0..g.m.facts.len() {
         let f = g.m.facts[i]
         let .Some(name) = g.net(i) else { continue }
-        let key = "${g.piece(i)} $name"
+        let key = "${if g.tie(i) is .Some(t) { t.code } else { 0 }} $name"
         let k = by.lookup(key) ?? out.len()
         if k == out.len() { by.insert(key, k); out.push(OraShare { name: name.clone() }) }
         if given.lookup(f.id) is .Some(own) { if own { ora_put(mut out[k].given, f.raw_text) } }
@@ -241,7 +244,7 @@ fn SchDesign.ora_minimize(d: SchDesign, laid: [OraLaid], source: str) -> (Set<st
             for g in shares[i].given { ora_claim_name(mut names, "${p.sheet}", g, i) }
             for r in p.rows {
                 let f = bare.m.facts[r.1]
-                if bare.tie(r.1) is .Some(t) { if t.kind == ORA_TIE_NET { ora_claim_name(mut names, "${p.sheet}", t.short(), i) } }
+                if bare.worn(r.1) is .Some(t) { if t.kind == ORA_TIE_NET { ora_claim_name(mut names, "${p.sheet}", t.short(), i) } }
                 if ora_priority(f) > eeschema.erc.PRIORITY_SHEET_PIN {
                     ora_claim_name(mut names, "${p.sheet}", f.name, i)
                     if ora_priority(f) >= eeschema.erc.PRIORITY_GLOBAL_POWER { ora_claim_name(mut names, "all", f.name, i) }
@@ -304,7 +307,7 @@ fn SchDesign.ora_minimize(d: SchDesign, laid: [OraLaid], source: str) -> (Set<st
             let .Some(f) = after.at.lookup(r.2) else { continue }
             let piece = after.piece(f)
             let sheet = d.sheets[after.own[after.m.facts[f].sheet]].name
-            let net = after.net(f) ?? ""
+            let net = if after.worn(f) is .Some(t) { t.full() } else { "" }
             if (last.lookup(piece) ?? i) != i { fail broken("OrCAD net repair joins source nets '${shares[last.lookup(piece) ?? i].name}' and '${shares[i].name}' at '${r.1}' on sheet '$sheet' (net '$net').") }
             last.insert(piece.clone(), i)
             if seen.insert(piece) { detail.push(" $sheet:$net") }

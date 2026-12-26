@@ -281,7 +281,7 @@ fn SchDesign.ora_count_renames(mut d: SchDesign, laid: [OraLaid], g: OraGraph, d
         if f.kind != eeschema.erc.Kind.Pin { continue }
         let at = ora_small(f.at())
         spots.insert((g.own[f.sheet], at.x, at.y), i)
-        if g.tie(i) is .Some(t) { if t.kind == ORA_TIE_NET && !names.contains(t.code) { names.insert(t.code, t.full()) } }
+        if g.worn(i) is .Some(t) { if t.kind == ORA_TIE_NET && !names.contains(t.code) { names.insert(t.code, t.full()) } }
     }
     // What each name of the source came to be.
     let became: Map<str, Vec<str>> = Map.new()
@@ -299,7 +299,7 @@ fn SchDesign.ora_count_renames(mut d: SchDesign, laid: [OraLaid], g: OraGraph, d
             let called: Vec<str> = []
             let bus = false
             for f in on {
-                let .Some(t) = g.tie(f) else { continue }
+                let .Some(t) = g.worn(f) else { continue }
                 if t.kind != ORA_TIE_NET { bus = true; continue }
                 ora_put_number(mut codes, t.code)
                 ora_put(mut called, names.lookup(t.code) ?? t.full())

@@ -11,7 +11,7 @@ import concurrent.futures, os, random, re, struct, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
-from orcad_design import MARK, Occurrences, Page, block, body_at, compound, empty_scope, record, streams, word
+from orcad_design import MARK, Occurrences, Page, block, block_spots, body_at, compound, empty_scope, record, rename_pin, streams, word
 from sch_orcad_cases import KICAD, compare, run
 
 ROOT = ("Views", "SCHEMATIC1")
@@ -86,6 +86,86 @@ def join(page, strings, rng, kind, done):
         done.append(f"{look.decode()} {name.decode('cp1252')} {x + off},{y}")
 
 
+def drawn_wire(number, net, x1, y1, x2, y2, bus=False, alias=None):
+    """A wire (20) or bus (21), which may have its name written at its start."""
+    aliases = [record(49, struct.pack("<5I", x1, y1, 48, 0, 0) + word(alias))] if alias else []
+    return record(21 if bus else 20, struct.pack("<7i", number, net, 48, x1, y1, x2, y2) + b"\0" + struct.pack("<H", len(aliases)) + b"".join(aliases) + struct.pack("<H2I", 0, 3, 5))
+
+
+def group(net, members=None):
+    """The row of a net (0x34), or of a bus with its lines (0x35)."""
+    body = struct.pack("<I", net) + word(b"") + struct.pack("<4I", 0, 48, 5, 3)
+    if members is not None:
+        body += struct.pack("<H", len(members)) + struct.pack(f"<{len(members)}I", *members)
+    return struct.pack("<BII", 0x34 if members is None else 0x35, len(body), 0) + body
+
+
+RANGE = re.compile(rb"(\w+)\[(\d+)(\.\.|:|-)(\d+)\]")
+
+
+def buses(page, strings, rng, done, given=()):
+    """Buses beside the drawing, whose lines leave them by entries or as plain wires. Those `given` have a port."""
+    ids = {n: i for n, i in page.nets}
+    for k in range(len(given) or rng.randint(1, 3)):
+        base, first, last = rng.choice([(b"GPIO", 4, 1), (b"GPIO", 1, 9), (b"LED", 1, 2), (b"D", 3, 0), (b"D", 0, 3), (b"AD", 7, 4)])
+        name = base + b"[%d%s%d]" % (first, rng.choice([b"..", b"..", b"..", b":", b"-"]), last)
+        if given:
+            name = given[k]
+            m = RANGE.fullmatch(name)
+            base, first, last = m[1], int(m[2]), int(m[4])
+        lines = [base + b"%d" % i for i in range(min(first, last), max(first, last) + 1)]
+        for n in [name, *lines]:
+            if n not in ids:
+                ids[n] = 700000 + 100 * k + len(ids)
+                page.nets.append((n, ids[n]))
+                if n != name:
+                    page.groups[0].append(group(ids[n]))
+        x, y, high = 1900 + 200 * k, 200 + 10 * rng.randint(0, 5), 30 * len(lines) + 40
+        page.wires.append(drawn_wire(800000 + 1000 * k, ids[name], x, y, x, y + high, True, name if rng.random() < .8 else None))
+        if rng.random() < .4:
+            page.wires.append(drawn_wire(800001 + 1000 * k, ids[name], x, y + high, x + 100, y + high, True))
+        shown = [n for n in lines if rng.random() < .85]
+        for j, n in enumerate(shown):
+            at, entry = y + 20 + 30 * j, rng.random() < .7
+            side = rng.choice([1, 1, -1])
+            if entry:
+                page.entries.append(record(29, struct.pack("<I4i8x", 48, x, at, x + 10 * side, at + 10)))
+            here = (x + 10 * side, at + 10) if entry else (x, at)
+            page.wires.append(drawn_wire(800010 + 1000 * k + j, ids[n], *here, x + 60 * side, here[1], alias=n if rng.random() < .8 else None))
+        if rng.random() < .7:
+            page.groups[1].append(group(ids[name], [ids[n] for n in lines]))
+        if rng.random() < (.85 if given else .3):
+            port = rng.random() < (.85 if given else .5)
+            (page.ports if port else page.offpage).append(connector(23 if port else 38, strings, name, b"PORTLEFT-L" if port else b"OFFPAGELEFT-L", x, y, 910000 + 10 * k, None))
+        done.append(f"bus {name.decode()} {len(shown)}")
+
+
+def bus_pins(page, rng, done):
+    """Pins of blocks that take a bus, which often goes by another name outside."""
+    ids = {n: i for n, i in page.nets}
+    drawn = [i for i, r in enumerate(page.parts) if r[0] == 12]
+    for k, i in enumerate(rng.sample(drawn, rng.randint(1, 4))):
+        r, spots = page.parts[i], block_spots(page.parts[i])
+        n = rng.randrange(len(block(r)[2]))
+        inner, outer = rng.choice([(b"D[3..0]", b"DATA[7..4]"), (b"D[0..3]", b"D[0..3]"), (b"AD[1..2]", b"LED[1..2]"), (b"GPIO[4..1]", b"GPIO[4..1]"), (b"X[0..3]", b"GPIO[1..4]"), (b"D[3..0]", b"AD[0..3]"), (b"A[0..1]", b"B[0..3]")])
+        if n not in spots or RANGE.fullmatch(block(r)[2][n]):
+            continue
+        page.parts[i] = rename_pin(r, n, inner)
+        x, y = spots[n]
+        for name in (outer,):
+            if name not in ids:
+                ids[name] = 760000 + k
+                page.nets.append((name, ids[name]))
+        kept, made = [], 0
+        for w in page.wires:
+            q, _ = wire(w)
+            if (x, y) in ((q[3], q[4]), (q[5], q[6])):
+                w, made = drawn_wire(820000 + 10 * k + made, ids[outer], *q[3:7], True, outer if rng.random() < .7 else None), made + 1
+            kept.append(w)
+        page.wires = kept
+        done.append(f"pin {inner.decode()} of {block(r)[1].decode()} at {outer.decode()} {made}")
+
+
 def without(page, rng, part):
     """The page with only some of its things."""
     for name in ("wires", "parts", "globals", "graphics"):
@@ -120,8 +200,11 @@ def below(tree, strings, rng, source, table, done, some):
                 q, _ = wire(r)
                 if q[1] in known:
                     ends += [(q[3], q[4], known[q[1]]), (q[5], q[6], known[q[1]])]
+            wide = [n for n in dict.fromkeys(pins) if RANGE.fullmatch(n) and rng.random() < .8]
+            if wide:
+                buses(p, strings, rng, [], wide)
             for i, called in enumerate(pins):
-                if not ends or rng.random() < .3:
+                if called in wide or not ends or rng.random() < .3:
                     continue
                 x, y, there = next((e for e in ends if called in e[2]), None) or rng.choice(ends)
                 if rng.random() < .5:
@@ -172,7 +255,14 @@ def build(data, seed, only):
     strings = Strings(tree[("Library",)])
     source = tree[ROOT + ("Pages", "PAGE1")]
     page = Page(source)
-    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part"], rng.choice([1, 1, 2]))
+    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part", "bus", "busblock"], rng.choice([1, 1, 2]))
+    if "busblock" in kinds:
+        # Buses that go into blocks.
+        bus_pins(page, rng, done)
+        if rng.random() < .5:
+            buses(page, strings, rng, done)
+        source = page.data()
+        kinds.append(rng.choice(["block", "block", "part"]))
     if "block" in kinds or "part" in kinds:
         # With "part" some blocks have no folder, and every page becomes a sheet of its own.
         table = Occurrences(tree[ROOT + ("Hierarchy", "Hierarchy")])
@@ -194,6 +284,7 @@ def build(data, seed, only):
     for n, p in pages:
         if "offpage" in kinds: join(p, strings, rng, 38, done)
         if "port" in kinds: join(p, strings, rng, 23, done)
+        if "bus" in kinds: buses(p, strings, rng, done)
     order = [n for n, _ in pages]
     rng.shuffle(order)
     if len(pages) > 1:

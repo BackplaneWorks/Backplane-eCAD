@@ -186,3 +186,39 @@ test "orcad pins are in the net their page lists, and in none that it does not" 
     b.word_b = 8
     assert page.net_of_pin(b).is_empty()
 }
+
+/// A bus that is called `D[0..3]` and a wire with the trial name `net` that ends in its middle, with a dot there or not.
+fn ora_test_bus(net: str, dot: bool) -> (SchDesign, Vec<OraLaid>) fails { Broken } {
+    let d = SchDesign.new()
+    d.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: ["11111111-0000-0000-0000-000000000000"] })
+    if dot { d.sheets[0].ora_add("(junction (at 10 10))")? }
+    let l = OraLaid { w: OraWiring { sheet: 0 }, g: OraGround {}, pieces: [], tags: [], far: [] }
+    let ends = [(pt(100000, 0), pt(100000, 200000)), (pt(100000, 100000), pt(300000, 100000))]
+    for i in 0..2u64 {
+        l.w.lines.push((i == 0, "", i + 1))
+        l.pieces.push(OraPiece { a: ends[i].0, b: ends[i].1, wire: i, note: false, id: "2222222$i-0000-0000-0000-000000000000" })
+        l.g.wires.push(ends[i])
+        l.tags.push(OraTag { text: if i == 0 { "D[0..3]" } else { net.clone() }, look: if i == 0 { "0|(effects (font (size 1.27 1.27)))" } else { "" }, at: ends[i].1, id: "3333333$i-0000-0000-0000-000000000000", given: true })
+    }
+    (d, [move l])
+}
+
+test "orcad wires that end in the middle of a bus are one piece with it where a dot is" {
+    let (d, laid) = ora_test_bus("B", true)?
+    let (_, repairs, _) = d.ora_minimize(laid, "S")?
+    assert repairs.is_empty()
+    let (apart, others) = ora_test_bus("B", false)?
+    let (_, own, _) = apart.ora_minimize(others, "S")?
+    assert own.len() == 1 && own[0].1 == "B"
+}
+
+test "orcad wires on a bus do not take its name, and its label does" {
+    let (d, laid) = ora_test_bus("Q", true)?
+    let none: Set<str> = Set.new()
+    let g = d.ora_base("S")?.graph(laid, "S", d, none, [])
+    let (wire, label) = (g.at.lookup("0 22222221-0000-0000-0000-000000000000") ?? 99, g.at.lookup("0 33333330-0000-0000-0000-000000000000") ?? 99)
+    assert g.tie(wire) is .Some(_)
+    assert g.net(wire).is_none() && g.worn(wire).is_none()
+    let called = if g.worn(label) is .Some(t) { t.short() } else { "" }
+    assert called == "D[0..3]"
+}

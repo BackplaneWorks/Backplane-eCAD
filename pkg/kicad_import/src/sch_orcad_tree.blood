@@ -493,6 +493,7 @@ fn OraState.place_page(mut st: OraState, mut pens: OraPens, mut d: SchDesign, mu
     s.top = at == 0 || had.top
     s.inside = !s.top
     s.pins = st.pins_of(at)
+    s.buses = st.buses.lookup(at) ?? []
     let digits = had.name.len() > 5 && had.name.starts_with("Sheet")
     if digits { for i in 5..had.name.len() { if !digit(had.name.byte(i)) { digits = false } } }
     if digits { s.shared = true }
@@ -533,7 +534,7 @@ fn OraState.box_label(st: OraState, mut d: SchDesign, sheet: u64, name: str, at:
     let kind = ORA_LABEL + if outer { 2 } else { 0 }
     let id = ora_id(st.source_id, "post:$sheet:$kind:${at.x}:${at.y}:0")
     let shape = if outer { "(shape bidirectional) " } else { "" }
-    d.sheets[sheet].ora_add("(${if outer { "hierarchical_label" } else { "label" }} ${quoted(name)} $shape(at ${ora_iu_mm(at.x)} ${ora_iu_mm(at.y)} 0) (effects (font (size 1.27 1.27))${if outer { " (justify left)" } else { "" }}) (uuid ${quoted(id)}))")?
+    d.sheets[sheet].ora_add("(${if outer { "hierarchical_label" } else { "label" }} ${quoted(name)} $shape(at ${ora_iu_mm(at.x)} ${ora_iu_mm(at.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(id)}))")?
 }
 
 /// The filled mark that KiCad puts on a block's pin.

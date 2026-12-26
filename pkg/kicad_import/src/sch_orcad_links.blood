@@ -67,6 +67,8 @@ struct OraKnot {
     /// What can name it, the best first, and whether something does.
     claims: Vec<eeschema.erc.Claim>, named: bool = false
     tie: OraTie = OraTie {}
+    /// What it was called before the sheets were tied together, which some of its items keep.
+    early: OraTie = OraTie {}
     strong: bool = false, many: bool = false, wide: bool = false
     absorbed: Option<u64> = .None
     dirty: bool = true
@@ -111,21 +113,59 @@ fn ora_holder(f: eeschema.erc.Fact) -> str {
     if f.pin is .Some(p) { "${f.owner} ${p.number}" } else { f.id.clone() }
 }
 
+/// To which piece each piece belongs: a junction joins a wire to the bus it ends on, which KiCad's newer engine keeps apart.
+fn ora_dotted(m: eeschema.erc.Model) -> Vec<u64> {
+    let up: Vec<u64> = []
+    for i in 0..m.islands.len() { up.push(i) }
+    let dots: Map<(u64, i64, i64), u64> = Map.new()
+    let lines: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.facts.len() {
+        let f = m.facts[i]
+        if f.island == eeschema.erc.NONE { continue }
+        if f.kind is .Junction { let p = f.at(); dots.insert((f.sheet, p.x, p.y), i) }
+        if f.kind is .Wire | .Bus { Map.push_entry(mut lines, f.sheet, i) }
+    }
+    for d in dots.keys() {
+        let p = ora_small(eeschema.erc.Point { x: d.1, y: d.2 })
+        let (wires, buses): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in lines.lookup(d.0) ?? [] {
+            let f = m.facts[i]
+            let (a, b) = (ora_small(f.ports[0].at), ora_small(f.ports[1].at))
+            if !ora_on(p, a) && !ora_on(p, b) && !ora_along(a, b, p) { continue }
+            if f.kind is .Bus { buses.push(f.island) } else { wires.push(f.island) }
+        }
+        if wires.is_empty() || buses.is_empty() { continue }
+        for i in wires { buses.push(i) }
+        for i in buses { let (a, b) = (ora_root(mut up, buses[0]), ora_root(mut up, i)); if a < b { up[b] = a } else { up[a] = b } }
+    }
+    for i in 0..up.len() { up[i] = ora_root(mut up, i) }
+    up
+}
+
 fn ora_links(m: eeschema.erc.Model) -> OraLinks {
     let g = OraLinks {}
     let below: Map<(u64, str), u64> = Map.new()
     for i in 0..m.sheets.len() { g.depth.push(m.sheets[i].depth); g.up.push(m.sheets[i].parent); below.insert((m.sheets[i].parent, m.sheets[i].id.clone()), i) }
-    for i in m.islands {
-        let k = OraKnot { sheet: i.sheet, claims: i.claims.clone() }
-        for f in i.items {
-            if m.facts[f].kind == eeschema.erc.Kind.HierLabel { ora_put(mut k.ports, m.facts[f].name) }
-            if m.facts[f].kind == eeschema.erc.Kind.SheetPin { if below.lookup((i.sheet, m.facts[f].owner.clone())) is .Some(s) { k.pins.push((s, m.facts[f].name.clone())) } }
+    let to = ora_dotted(m)
+    let all: Vec<Vec<u64>> = []
+    for i in m.islands { all.push([]) }
+    for i in 0..m.islands.len() { all[to[i]].push(i) }
+    for i in 0..m.islands.len() {
+        let k = OraKnot { sheet: m.islands[i].sheet, claims: [] }
+        if to[i] != i { k.absorbed = .Some(to[i]); k.dirty = false; g.knots.push(move k); continue }
+        for o in all[i] {
+            for c in m.islands[o].claims { k.claims.push(c.clone()) }
+            for f in m.islands[o].items {
+                if m.facts[f].kind == eeschema.erc.Kind.HierLabel { ora_put(mut k.ports, m.facts[f].name) }
+                if m.facts[f].kind == eeschema.erc.Kind.SheetPin { if below.lookup((m.islands[i].sheet, m.facts[f].owner.clone())) is .Some(s) { k.pins.push((s, m.facts[f].name.clone())) } }
+            }
         }
         k.resolve(m)
         g.knots.push(move k)
     }
     for i in 0..g.knots.len() { if g.knots[i].named { Map.push_entry(mut g.names, g.knots[i].tie.full(), i); if g.knots[i].tie.kind == ORA_TIE_BUS { Map.push_entry(mut g.names, "${g.knots[i].tie.full().split("[")[0]}[]", i) } } }
     g.join_on_sheets(m)
+    for i in 0..g.knots.len() { g.knots[i].early = g.knots[i].tie.clone() }
     g.join_everywhere()
     g.spread_all(m)
     for i in 0..g.knots.len() {
@@ -137,7 +177,41 @@ fn ora_links(m: eeschema.erc.Model) -> OraLinks {
             g.knots[i].tie.local = move name
         }
     }
+    // The pin of a sheet is a bus where the label behind it is.
+    let deep: Vec<u64> = []
+    for i in 0..g.knots.len() {
+        let k = g.knots[i]
+        if !k.named || k.absorbed.is_some() || k.tie.kind != ORA_TIE_NET { continue }
+        let f = m.facts[k.claims[0].fact]
+        if f.kind != eeschema.erc.Kind.SheetPin { continue }
+        let .Some(s) = below.lookup((f.sheet, f.owner.clone())) else { continue }
+        for o in 0..m.facts.len() {
+            let l = m.facts[o]
+            if l.kind != eeschema.erc.Kind.HierLabel || l.sheet != s || l.name != f.name { continue }
+            if g.worn(m, o) is .Some(t) { if t.kind != ORA_TIE_NET { deep.push(i) } }
+            break
+        }
+    }
+    for i in deep { g.knots[i].tie.kind = ORA_TIE_BUS }
     g
+}
+
+/// What an item itself is called. KiCad writes the name of a piece on its items twice, before and after it ties the
+/// sheets together, and leaves out a wire where the piece is a bus then, and the other way round.
+fn OraLinks.worn(g: OraLinks, m: eeschema.erc.Model, f: u64) -> Option<view OraTie> {
+    let x = m.facts[f]
+    if x.island == eeschema.erc.NONE { return .None }
+    let i = g.root(x.island)
+    let k = g.knots[i]
+    if !k.named { return .None }
+    let (first, last) = (k.early.kind == ORA_TIE_NET, k.tie.kind == ORA_TIE_NET)
+    if first == last || k.claims[0].fact == f {
+        let own = k.claims[0].fact == f || !(x.kind is .Wire | .Bus | .Pin) || (x.kind != eeschema.erc.Kind.Bus) == last
+        return if own { .Some(g.knots[i].tie) } else { .None }
+    }
+    // The name changed between a net and a bus.
+    if x.kind is .Wire | .Bus | .Pin { return if (x.kind != eeschema.erc.Kind.Bus) == last { .Some(g.knots[i].tie) } else { .Some(g.knots[i].early) } }
+    .Some(g.knots[i].early)
 }
 
 fn OraLinks.code_of(mut g: OraLinks, name: str) -> u64 {

@@ -269,3 +269,32 @@ def block(r):
     k = struct.unpack_from("<H", r, at)[0]
     pins = [r[m.end():m.end() + struct.unpack("<H", m.group(1))[0]] for m in PIN.finditer(r, 0, at)]
     return struct.unpack_from("<I", r, body_at(r, 0)[0] + 11)[0], r[at + 2:at + 2 + k], pins
+
+
+def block_spots(r):
+    """Where the pins of a drawn block are, in the order of their names."""
+    ends = [struct.unpack_from("<I", r, 1 + 9 * i)[0] + 9 * (i + 1) for i in range(3)]
+    q = sorted(ends)[1]
+    q += struct.unpack_from("<H", r, q)[0] + 3 + 14
+    n, q, out = struct.unpack_from("<H", r, q)[0], q + 2, {}
+    for _ in range(n):
+        a, end = body_at(r, q)
+        k, x, y = struct.unpack_from("<3h", r, a)
+        out[abs(k) - 1] = x, y
+        q = end
+    return out
+
+
+def rename_pin(r, number, name):
+    """The drawn block with another name for a pin: every length around the name changes with it."""
+    ends = [struct.unpack_from("<I", r, 1 + 9 * i)[0] + 9 * (i + 1) for i in range(3)]
+    m = list(PIN.finditer(r, 0, sorted(ends)[1]))[number]
+    old = struct.unpack("<H", m.group(1))[0]
+    at, by, out = m.end(), len(name) - old, bytearray(r)
+    for i in range(at - 9):
+        if r[i] in (0x0C, 0x18, 0x1A, 0x27) and r[i + 9] == r[i] and r[i + 5:i + 9] == bytes(4):
+            n = struct.unpack_from("<I", r, i + 1)[0]
+            if n < len(r) and i + 9 + n >= at + old:
+                struct.pack_into("<I", out, i + 1, n + by)
+    struct.pack_into("<H", out, m.start(1), len(name))
+    return bytes(out[:at]) + name + bytes(out[at + old:])
