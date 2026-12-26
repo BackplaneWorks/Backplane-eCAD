@@ -464,6 +464,53 @@ priv fn slope(at: [(f64, f64)], i: u64, step: f64) -> (f64, f64) {
     (x / (12.0 * step), y / (12.0 * step))
 }
 
+/// A projection on a spline boundary can briefly trace the same edge
+/// backwards. Interpolate over a single small reversal without moving
+/// either endpoint. Keep the original projection for curved paths.
+priv fn straighten_fold(mut at: Vec<(f64, f64)>, u: bool) -> bool {
+    let n = at.len() - 1
+    let delta = if u { at[n].0 - at[0].0 } else { at[n].1 - at[0].1 }
+    if std.f64.abs(delta) < 1e-9 { return false }
+    let (first, last) = (n, 0u64)
+    for i in 1..=n {
+        let (a, b) = (at[i - 1], at[i])
+        let step = if u { b.0 - a.0 } else { b.1 - a.1 }
+        let across = if u { b.1 - at[0].1 } else { b.0 - at[0].0 }
+        if std.f64.abs(across) > 1e-6 { return false }
+        if step * delta <= 0.0 {
+            if first == n { first = i - 1 }
+            last = i
+        }
+    }
+    if last == 0 || first == 0 || last == n || last - first > n / 16 { return false }
+    let (lo, hi) = (first - 1, last + 1)
+    let start = if u { at[lo].0 } else { at[lo].1 }
+    let span = (if u { at[hi].0 } else { at[hi].1 }) - start
+    // Extend to samples on either side that bracket the whole reversal.
+    let top = if u { at[first].0 } else { at[first].1 }
+    let bottom = if u { at[last].0 } else { at[last].1 }
+    while (start - bottom) * delta >= 0.0 || (start + span - top) * delta <= 0.0 {
+        if lo == 0 || hi == n || hi - lo + 2 > n / 16 { return false }
+        lo -= 1
+        hi += 1
+        start = if u { at[lo].0 } else { at[lo].1 }
+        span = (if u { at[hi].0 } else { at[hi].1 }) - start
+    }
+    if span * delta <= 0.0 { return false }
+    for i in lo + 1..hi {
+        let t = start + span * (i - lo).to_f64() / (hi - lo).to_f64()
+        if u { at[i].0 = t } else { at[i].1 = t }
+    }
+    true
+}
+
+/// Keep each control point in the half interval next to its knot.
+priv fn bounded_handle(a: f64, b: f64, c: f64, h: f64) -> f64 {
+    let bound = std.num.min(std.f64.abs(b - a), std.f64.abs(c - b)) * 0.5
+    if (c - a) * h <= 0.0 { return 0.0 }
+    std.num.max(-bound, std.num.min(bound, h))
+}
+
 fn trail(s: Skin, r: Rib) -> Trail {
     let n: u64 = 16
     let at = trace(s, r, n)
@@ -490,11 +537,20 @@ fn trail(s: Skin, r: Rib) -> Trail {
         n = n * 2
         at = trace(s, r, n)
         step = (r.to - r.from) / n.to_f64()
+        let limit_u = n == 256 && s.kind == 9 && straighten_fold(mut at, true)
+        let limit_v = n == 256 && s.kind == 9 && straighten_fold(mut at, false)
         let poles: Vec<(f64, f64)> = []
         let (knots, mults): (Vec<f64>, Vec<u64>) = ([], [])
         for i in 0..n + 1 {
             let m = slope(at.view_of(), i, step)
             let (x, y) = (m.0 * step / 3.0, m.1 * step / 3.0)
+            if limit_u || limit_v {
+                let a = at[if i > 0 { i - 1 } else { 1 }]
+                let c = at[if i < n { i + 1 } else { n - 1 }]
+                let b = at[i]
+                if limit_u { x = bounded_handle(if i == 0 { 2.0 * b.0 - c.0 } else { a.0 }, b.0, if i == n { 2.0 * b.0 - a.0 } else { c.0 }, x) }
+                if limit_v { y = bounded_handle(if i == 0 { 2.0 * b.1 - c.1 } else { a.1 }, b.1, if i == n { 2.0 * b.1 - a.1 } else { c.1 }, y) }
+            }
             if i > 0 { poles.push((at[i].0 - x, at[i].1 - y)) } else { poles.push(at[0]) }
             if i < n { poles.push((at[i].0 + x, at[i].1 + y)) } else { poles.push(at[n]) }
             knots.push(if i == n { r.to } else { r.from + step * i.to_f64() })
@@ -1671,4 +1727,16 @@ test "BREP crossed bevel shares both split sides with its neighbours" {
     d.bevels(mut expanded, 1, true, mut panels)
     assert expanded.len() == 4 && panels.len() == 1 && panels[0].rings[0].len() == 3
     assert !panels[0].same && d.linked(expanded)
+}
+
+test "BREP spline boundary turns back over several samples" {
+    let at: Vec<(f64, f64)> = []
+    for i in 0..=256u64 { at.push((i.to_f64(), 1.0)) }
+    for i in 126..=130u64 { at[i].0 = 256.0 - i.to_f64() }
+    let curved = at.clone()
+    curved[128].1 = 0.8
+    assert !straighten_fold(mut curved, true)
+    assert straighten_fold(mut at, true)
+    for i in 0..=256u64 { assert at[i].0 == i.to_f64() }
+    assert !straighten_fold(mut at, true)
 }
