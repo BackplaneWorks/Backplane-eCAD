@@ -312,7 +312,10 @@ priv fn derive_board_structure(s: Server, bpath: str, mut comp: CompanionDoc, in
 priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     let .Some(bpath) = resolve_board_path(s, body, 1) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
     if c.kind == "kiapi.backplane.ValidateBoardStructure" {
-        let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
+        let input = text(body, 2)
+        if input.trim().is_empty() { return refuse(BAD, "board_structure JSON is empty") }
+        let _ = std.json.Value.parse(input.trim()) catch { std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at") }
+        let (norm, ok, errs, warns) = validate_structure_json(input)
         return encode_structure_reply(norm, ok, errs, warns)
     }
     let comp = match load_companion(bpath) {
@@ -330,6 +333,8 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
         }
         "kiapi.backplane.SetBoardStructure" => {
             let input = text(body, 2)
+            if input.trim().is_empty() { return refuse(BAD, "board_structure JSON is empty") }
+            let _ = std.json.Value.parse(input.trim()) catch { std.json.Bad { at, .. } => return refuse(BAD, "invalid JSON at byte $at") }
             let validate_only = uint(body, 3) != 0
             let (norm, ok, errs, warns) = validate_structure_json(input)
             if ok && !validate_only {
@@ -635,7 +640,11 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.CreateBendLine" => {
-            let b = decode_rf_bend(part(body, 2))
+            let bend_raw = part(body, 2)
+            if !has(bend_raw, 3) || !has(bend_raw, 4) || !has(bend_raw, 5) {
+                return refuse(BAD, "Missing bend endpoints or angle")
+            }
+            let b = decode_rf_bend(bend_raw)
             if b.id.is_empty() { b.id = "bend-${st.bends.len() + 1}" }
             st.bends.retain { x => x.id != b.id }
             st.bends.push(b)
@@ -656,7 +665,9 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
         }
         "kiapi.backplane.rigid_flex.DeleteBendLine" => {
             let id = text(body, 2)
+            let before_len = st.bends.len()
             st.bends.retain { x => x.id != id }
+            if st.bends.len() == before_len { return refuse(BAD, "Unknown bend") }
             if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
@@ -975,6 +986,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
         "kiapi.backplane.GetAssembly" => {
             let p = text(body, 1)
             let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
+            let _ = std.json.Value.parse(m) catch { std.json.Bad { at, .. } => return assembly_failure("manifest_json invalid at byte $at") }
             encode_assembly_reply(1, p, m, "", "")
         }
         "kiapi.backplane.SaveAssembly" => {
@@ -1111,7 +1123,7 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
             let p = text(body, 1)
             let m = load_assembly_manifest(s, p, text(body, 2)) catch { Failed { why } => return assembly_failure(why) }
             let boxes: Vec<AsmBox> = []
-            let parsed = std.json.Value.parse(m) catch { std.json.Bad { .. } => std.json.Value.Null }
+            let parsed = std.json.Value.parse(m) catch { std.json.Bad { at, .. } => return assembly_failure("manifest_json invalid at byte $at") }
             let resolved = asm_resolve_for_collisions(parsed) catch { Failed { why } => return assembly_failure(why) }
             if resolved.is_object() {
                 if resolved.get_view("instances") is .Some(arr) {
@@ -1131,6 +1143,13 @@ priv fn handle_assembly(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys
                                         let ox = jf(el, "x_mm", 0.0)
                                         let oy = jf(el, "y_mm", 0.0)
                                         boxes.push(AsmBox { id, min_x: ox + eb.0, min_y: oy + eb.1, max_x: ox + eb.2, max_y: oy + eb.3 })
+                                    }
+                                } else {
+                                    let src = js(el, "source")
+                                    if !src.is_empty() {
+                                        let full = if p.is_empty() { normalize_path(src) } else { file_from(cut(p).0, src) }
+                                        let ok = std.sys.Fs.exists(full) catch { _ => false }
+                                        if !ok { return assembly_failure("missing source: $src") }
                                     }
                                 }
                             }
@@ -1732,5 +1751,59 @@ test "DeriveBoardStructurePartition derives from live Edge.Cuts and guards activ
         // 4. MoveAssemblyComponent stays unreachable (UNIMPLEMENTED)
         let r_move = run_v1(mut s, Call { kind: "kiapi.backplane.MoveAssemblyComponent", client: "c", actor: "a", arrived: 0, now: 0 }, req_write.view_of())
         assert r_move.code == UNIMPLEMENTED
+    }
+}
+
+test "structure, rigid-flex, and assembly validation errors match KiCad 17.4" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let bpath = "/val_board.kicad_pcb"
+        let pcb = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (layers (0 \"F.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 20 10) (layer \"Edge.Cuts\") (width 0.1))\n)\n"
+        std.sys.write_text(bpath, pcb)?
+        let s = server("test")
+        assert preload(mut s, bpath).is_none()
+        let spec = std.bytes.Bytes.new()
+        put_uint(mut spec, 1, DOC_PCB)
+        put_text(mut spec, 4, "val_board.kicad_pcb")
+
+        // 1. ValidateBoardStructure & SetBoardStructure reject empty and malformed JSON with BAD
+        let req_empty = std.bytes.Bytes.new()
+        put_message(mut req_empty, 1, spec.clone())
+        let rv_empty = run_v1(mut s, Call { kind: "kiapi.backplane.ValidateBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_empty.view_of())
+        assert rv_empty.code == BAD
+        let rs_empty = run_v1(mut s, Call { kind: "kiapi.backplane.SetBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_empty.view_of())
+        assert rs_empty.code == BAD
+        let req_bad = std.bytes.Bytes.new()
+        put_message(mut req_bad, 1, spec.clone())
+        put_text(mut req_bad, 2, "{")
+        let rv_bad = run_v1(mut s, Call { kind: "kiapi.backplane.ValidateBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_bad.view_of())
+        assert rv_bad.code == BAD
+        let rs_bad = run_v1(mut s, Call { kind: "kiapi.backplane.SetBoardStructure", client: "c", actor: "a", arrived: 0, now: 0 }, req_bad.view_of())
+        assert rs_bad.code == BAD
+
+        // 2. DeleteBendLine unknown id & CreateBendLine missing endpoints/angle return BAD
+        let req_del = std.bytes.Bytes.new()
+        put_message(mut req_del, 1, spec.clone())
+        put_text(mut req_del, 2, "no-such-bend")
+        let r_del = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.DeleteBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_del.view_of())
+        assert r_del.code == BAD
+        let req_cb = std.bytes.Bytes.new()
+        put_message(mut req_cb, 1, spec.clone())
+        let bend_empty = std.bytes.Bytes.new()
+        put_text(mut bend_empty, 1, "b1")
+        put_message(mut req_cb, 2, bend_empty)
+        let r_cb = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_cb.code == BAD
+
+        // 3. GetAssembly bad JSON returns CS_FAILED (status=2)
+        let req_ga = std.bytes.Bytes.new()
+        put_text(mut req_ga, 2, "{")
+        let r_ga = run_v1(mut s, Call { kind: "kiapi.backplane.GetAssembly", client: "c", actor: "a", arrived: 0, now: 0 }, req_ga.view_of())
+        assert r_ga.code == OK && uint(r_ga.body.view_of(), 1) == 2
+
+        // 4. CheckAssemblyCollisions missing source returns CS_FAILED (status=2)
+        let req_cc = std.bytes.Bytes.new()
+        put_text(mut req_cc, 2, r#"{"schema":1,"instances":[{"id":"b","source":"/no/such/board.kicad_pcb"}]}"#)
+        let r_cc = run_v1(mut s, Call { kind: "kiapi.backplane.CheckAssemblyCollisions", client: "c", actor: "a", arrived: 0, now: 0 }, req_cc.view_of())
+        assert r_cc.code == OK && uint(r_cc.body.view_of(), 1) == 2 && text(r_cc.body.view_of(), 5).contains("missing source")
     }
 }

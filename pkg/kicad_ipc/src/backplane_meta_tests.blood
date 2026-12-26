@@ -24,12 +24,12 @@ test "structure.proto persists board_structure, viewer state, and construction l
         assert rep.code == OK && uint(rep.body.view_of(), 2) == 1
     }
 
-    // Validate invalid JSON -> valid=false with error
+    // Validate invalid JSON -> BAD (matching KiCad 17.4 AS_BAD_REQUEST)
     let bad = std.bytes.Bytes.new()
     put_text(mut bad, 2, "{bad json")
     let rbad = dispatch_backplane_meta(s, meta_call("kiapi.backplane.ValidateBoardStructure", "human"), bad.view_of())
     if rbad is .Some(rep) {
-        assert rep.code == OK && uint(rep.body.view_of(), 2) == 0 && !text(rep.body.view_of(), 3).is_empty()
+        assert rep.code == BAD && !rep.words.is_empty()
     }
 
     // SetBoardStructure persists to .backplane.json
