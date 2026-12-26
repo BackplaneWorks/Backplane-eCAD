@@ -88,6 +88,12 @@ struct OraState {
     /// Pins of the file that the placed symbols do not have.
     unmapped: Vec<str> = []
     lost: Set<(u64, u64)> = Set.new()
+    /// The names of sheets so far, and what sheets below blocks have for buses and pins.
+    used: Set<str> = Set.new()
+    buses: Map<u64, Vec<(str, str)>> = Map.new()
+    pins: Map<u64, Vec<(str, str)>> = Map.new()
+    /// The pages that are on sheets, as they were named there, and the sheet of each.
+    done: Vec<(OraPage, OraScope, u64)> = []
     source_id: str = ""
 }
 
@@ -717,15 +723,14 @@ fn OraState.place_power(mut st: OraState, g: OraGraphicInst, raw_net: str, spot:
     sh.ora_add(s)?
 }
 
-fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, page_idx: u64, known: Option<OraOccScope>, file: str) -> SchSheet fails { Broken } {
-    let scope = known ?? OraOccScope {}
-    let sh = SchSheet { file: file.clone(), page: "${page_idx + 1}", top: true, items: [] }
+/// What KiCad draws of a page, on sheet `at`.
+fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, at: u64, s: OraScope) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let scope = s.occ
+    let sh = SchSheet { file: "", items: [] }
     sh.ora_frame_settings(page.settings)?
     st.apply_title_block(mut pens, page, mut sh)?
 
-    let occ: Vec<(u64, str)> = []
-    for k in ora_sorted_keys(scope.net_names.keys()) { occ.push((k, scope.net_names.lookup(k) ?? "")) }
-    let nets = OraNets.of(page, st.names, occ)
+    let nets = OraNets.of(page, st.names, s)
     let joints = page.joints()
 
     for q in joints { sh.ora_add("(junction (at ${ora_xy(q.x, q.y)}))")? }
@@ -738,8 +743,8 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, pag
     }
 
     let wiring = nets.wire_up(page, st.lib, st.syms, joints)?
-    wiring.sheet = page_idx
-    wiring.far = nets.far_labels(page, st.lib, st.syms, true)?
+    wiring.sheet = at
+    wiring.far = nets.far_labels(page, st.lib, st.syms, s.top)?
     for w in page.wires {
         let (some, rgb) = ora_color_rgb(w.color)
         let color = if some { " (color $rgb)" } else { "" }
@@ -766,7 +771,7 @@ fn OraState.convert_page(mut st: OraState, mut pens: OraPens, page: OraPage, pag
     for i in 0..page.globals.len() { st.place_power(page.globals[i], wiring.power[i], page.power_spot(page.globals[i], st.syms), mut sh)? }
     st.wirings.push(move wiring)
 
-    move sh
+    sh.items
 }
 
 fn ora_tb_val(props: Map<str, str>, k: str) -> str {
@@ -827,7 +832,8 @@ fn ora_page(move data: Vec<u8>, source: str, lib_bytes: [u8]) -> SchSheet fails 
     let p = ora_parse_full_page(move data, lib.strings)?
     let st = OraState { lib, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {}, source_id: source.clone() }
     let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
-    st.convert_page(mut pens, p, 0, .Some(OraOccScope {}), "")?
+    let items = st.convert_page(mut pens, p, 0, OraScope { known: true })?
+    SchSheet { file: "", page: "1", top: true, items }
 }
 
 fn ora_library(c: Compound) -> bool {
@@ -999,49 +1005,90 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     }
     let hier_links: Map<u64, str> = Map.new()
     ora_collect_occ_links(occ_root, mut hier_links)
-    // Pages below blocks are KiCad's to bring over.
-    for key in folder_pages.keys() { for name in hier_links.values() { if ora_ieq(key, name) && !ora_ieq(key, root_folder) { fail broken("") } } }
+    let tree = OraTree { pages: parsed_pages.clone() }
+    tree.add_room(occ_root, 0, "")
     let spare: Vec<OraPage> = []
     let rest: Vec<(str, str)> = []
-    for f in folders { if f != root_folder { rest.push((ora_lower(f), f.clone())) } }
+    for f in folders { if !ora_ieq(f, root_folder) { rest.push((ora_lower(f), f.clone())) } }
     rest.sort()
-    for f in rest { for q in c.ora_pages(f.1, folder_pages.lookup(f.1) ?? [], lib.strings)? { spare.push(q.clone()) } }
+    for f in rest { 
+        let own = c.ora_pages(f.1, folder_pages.lookup(f.1) ?? [], lib.strings)?
+        if hier_links.values().any({ name => ora_lower(name) == f.0 }) { tree.folders.insert(f.0.clone(), move own) } else { for q in own { spare.push(q.clone()) } }
+    }
 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
     let pens = OraPens.new(lib, places)
     let st = OraState { lib, syms, pkgs, occ_root, hier_links: hier_links.clone(), source_id }
 
-    st.names = OraNames.of(parsed_pages)
-    let occ: Vec<(u64, str)> = []
-    for k in ora_sorted_keys(st.occ_root.net_names.keys()) { occ.push((k, st.occ_root.net_names.lookup(k) ?? "")) }
-    st.names.join(parsed_pages, occ)
-    st.names.rename_power(parsed_pages, occ, st.syms)
+    let every = tree.every_page()
+    st.names = OraNames.of(every)
+    tree.look_over(mut st.names)
 
     let design = SchDesign.new()
     design.warnings = move warnings
-    for p in parsed_pages { for blk in p.blocks { design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.") } }
-
-    let every: Vec<OraPage> = []
-    for p in parsed_pages { every.push(p.clone()) }
-    for p in spare { every.push(p.clone()) }
-    st.prepare(every)?
-
-    // The pages of the design by number, and then those that nothing links to.
-    let row = ora_page_row(parsed_pages)
-    let used: Set<str> = Set.new()
-    for i in 0..row.len() {
-        let p = parsed_pages[row[i].1].clone()
-        if row.len() > 1 { p.source_page_number = i + 1; p.source_page_count = row.len() }
-        let sh = st.convert_page(mut pens, p, i, .Some(st.occ_root.clone()), if i == 0 { "" } else { ora_page_file(i + 1, p.name) })?
-        if row.len() > 1 { sh.name = ora_sheet_name(mut used, row[i].2) }
-        design.sheets.push(move sh)
+    for p in parsed_pages {
+        for blk in p.blocks {
+            let below = ora_lower(if blk.child_name.is_empty() { hier_links.lookup(blk.db_id) ?? "" } else { blk.child_name.clone() })
+            if below.is_empty() || !tree.folders.contains(below) { design.warnings.push("Hierarchical block '${blk.name}' could not be linked to an imported schematic.") }
+        }
     }
+
+    let all: Vec<OraPage> = every.clone()
+    for p in spare { all.push(p.clone()) }
+    st.prepare(all)?
+
+    let count = OraPowerCount {}
+    let top_file = leaf.clone()
+    let walk = OraWalk { native: false }
+    if tree.nests() {
+        walk.native = parsed_pages.len() == 1 && tree.fits(parsed_pages, 0, true)
+        walk.of = tree.pages_below(parsed_pages.len(), 0)
+        if !walk.native { tree.count_power(st.names, parsed_pages, 0, st.syms, mut count); st.names.rename_power(count) }
+        design.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: [ora_screen_id(st.source_id, 0)] })
+        st.place_folder(mut pens, mut tree, mut design, mut walk, parsed_pages, 0, 0, "", Map.new(), Map.new())?
+        if parsed_pages.len() > 1 { top_file = ora_page_file(1, parsed_pages[0].name) }
+    } else {
+        // Every page by itself: those of the design by number, and then those of its blocks.
+        let jobs: Vec<OraJob> = []
+        for p in parsed_pages { jobs.push(OraJob { page: p.clone(), room: 0, scope: tree.scope_of(0) }) }
+        tree.spread(st.names, 0, "", every, mut jobs)
+        tree.join_faces(st.names, jobs, every)
+        for i in 0..jobs.len() {
+            let own = jobs[i].clone()
+            own.scope.faces = tree.rooms[own.room].faces.clone()
+            own.scope.by_part = tree.rooms[own.room].by_part.clone()
+            count.add(st.names, own.page, own.scope, st.syms)
+            jobs[i] = move own
+        }
+        st.names.rename_power(count)
+        let row = ora_page_row(parsed_pages)
+        for i in row.len()..jobs.len() { row.push((0x7fffffff, i, if jobs[i].page.name.is_empty() { "PAGE${i + 1}" } else { jobs[i].page.name.clone() })) }
+        walk.native = true
+        for i in 0..row.len() {
+            let job = jobs[row[i].1].clone()
+            if row.len() > 1 && jobs.len() == parsed_pages.len() { job.page.source_page_number = i + 1; job.page.source_page_count = row.len() }
+            let sh = SchSheet { file: if i == 0 { "" } else { ora_page_file(i + 1, job.page.name) }, page: "${i + 1}", top: true, items: [] }
+            if row.len() > 1 { sh.name = ora_sheet_name(mut st.used, row[i].2) }
+            design.sheets.push(move sh)
+            st.place_page(mut pens, mut design, mut walk, job.page, job.scope, i)?
+        }
+        if row.len() > 1 { top_file = ora_page_file(1, jobs[row[0].1].page.name) }
+    }
+    // Those that nothing links to.
+    walk.native = true
+    let tops: u64 = 0
+    let files: Set<str> = Set.new()
+    for s in design.sheets { if s.top { tops += 1; st.used.insert(ora_lower(s.name)) }; files.insert(ora_lower(s.file)) }
+    let number = tops
     for i in 0..spare.len() {
-        let at = row.len() + i
-        let sh = st.convert_page(mut pens, spare[i], at, .None, ora_page_file(at + 1, spare[i].name))?
-        sh.name = ora_sheet_name(mut used, spare[i].name)
-        for k in 0..sh.items.len() { if sh.items[k].is("symbol") { sh.items[k] = sh.items[k].with("on_board", kicad_sexpr.atoms("on_board", ["no"])) } }
-        design.sheets.push(move sh)
+        let at = design.sheets.len()
+        let file = ""
+        number += 1
+        file = ora_page_file(number, spare[i].name)
+        while !files.insert(ora_lower(file)) { number += 1; file = ora_page_file(number, spare[i].name) }
+        design.sheets.push(SchSheet { file, page: "${tops + i + 1}", name: ora_sheet_name(mut st.used, spare[i].name), top: true, items: [] })
+        st.place_page(mut pens, mut design, mut walk, spare[i], OraScope {}, at)?
+        for k in 0..design.sheets[at].items.len() { let t = design.sheets[at].items[k]; if t.is("symbol") { design.sheets[at].items[k] = t.with("on_board", kicad_sexpr.atoms("on_board", ["no"])) } }
     }
 
     for t in st.warnings { design.warnings.push(t.clone()) }
@@ -1056,10 +1103,10 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     }
 
     for t in design.warnings { told.push(t.clone()) }
-    let files: Vec<str> = []
-    for w in st.wirings { files.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else if row.len() > 1 { ora_page_file(1, row[0].2) } else { leaf.clone() }) }
-    design.ora_wire_sheets(st.wirings, st.source_id, files)?
+    st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
+    let names: Vec<str> = []
+    for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
+    design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
     design.ora_name_items(st.source_id)
-    design.ora_count_renames(parsed_pages, spare, st.occ_root, st.lost)
     move design
 }

@@ -11,7 +11,7 @@ import concurrent.futures, os, random, re, struct, sys, tempfile
 from collections import Counter
 from pathlib import Path
 
-from orcad_design import MARK, Page, body_at, compound, record, streams, word
+from orcad_design import MARK, Occurrences, Page, block, body_at, compound, empty_scope, record, streams, word
 from sch_orcad_cases import KICAD, compare, run
 
 ROOT = ("Views", "SCHEMATIC1")
@@ -92,16 +92,97 @@ def without(page, rng, part):
         setattr(page, name, [r for r in getattr(page, name) if rng.random() < part])
 
 
+def below(tree, strings, rng, source, table, done, some):
+    """Folders for the blocks of the page, which the file does not have: all of them, or only some."""
+    page = Page(source)
+    drawn = [r for r in page.parts if r[0] == 12]
+    keep = rng.sample(drawn, rng.randint(1, len(drawn)))
+    linked = [r for r in keep if not some or rng.random() < .6] or keep[:1]
+    page.parts = [r for r in page.parts if r[0] != 12 or r in keep]
+    numbers = {block(r)[0] for r in drawn}
+    root = table.root
+    ids = {p["id"][1] for p in root["parts"]}
+    folders, parts = {}, [p for p in root["parts"] if p["id"][1] not in numbers]
+    model = next(p for p in root["parts"] if p["id"][1] in numbers) if numbers & ids else root["parts"][0]
+    count = [50000]
+
+    def new(name, pins, deep):
+        pages = []
+        for k in range(rng.choice([1, 1, 1, 2, 3])):
+            p = Page(source)
+            p.name = rng.choice([b"PAGE1", b"Main"]) if k == 0 else b"%d - More" % (k + 1)
+            p.parts = [r for r in p.parts if r[0] != 12]
+            without(p, rng, rng.choice([.15, .4, .8]))
+            if deep and rng.random() < .3:
+                p.parts.append(rng.choice(drawn))
+            known, ends = names(p), []
+            for r in p.wires:
+                q, _ = wire(r)
+                if q[1] in known:
+                    ends += [(q[3], q[4], known[q[1]]), (q[5], q[6], known[q[1]])]
+            for i, called in enumerate(pins):
+                if not ends or rng.random() < .3:
+                    continue
+                x, y, there = next((e for e in ends if called in e[2]), None) or rng.choice(ends)
+                if rng.random() < .5:
+                    p.nets = [(called if n in there else n, i) for n, i in p.nets]
+                port = rng.random() < .8
+                look = rng.choice([b"PORTLEFT-L", b"PORTRIGHT-R", b"PORTBOTH-L"] if port else [b"OFFPAGELEFT-L", b"OFFPAGERIGHT-R"])
+                (p.ports if port else p.offpage).append(connector(23 if port else 38, strings, called, look, x, y, 900000 + 10 * i + k, rng.choice([None, (1, 0)])))
+            pages.append(p)
+        folders[name] = pages
+
+    def used(r, deep, above=()):
+        number, name, pins = block(r)
+        # No folder holds itself.
+        free = [f for f in folders if f not in above]
+        folder = rng.choice(free) if free and rng.random() < .25 else name
+        while folder in above:
+            folder += b"_"
+        if folder not in folders:
+            new(folder, pins, deep)
+        s = empty_scope()
+        s["nets"] = [(i + 1000 * rng.choice([0, 0, 1]), n) for i, n in rng.sample(root["nets"], rng.randint(0, len(root["nets"])))]
+        for p in root["parts"]:
+            if p["id"][1] in numbers or rng.random() < .3:
+                continue
+            count[0] += 1
+            s["parts"].append({**p, "id": (count[0], p["id"][1]), "ref": p["ref"].rstrip(b"0123456789") + b"%d" % count[0], "scope": empty_scope()})
+        for p in folders[folder]:
+            for r in p.parts:
+                if r[0] == 12:
+                    s["parts"].append(used(r, False, (*above, folder)))
+        count[0] += 1
+        return {**model, "id": (count[0], number), "child": folder, "ref": b"", "pins": bytes(2), "scope": s}
+    for r in keep:
+        if r in linked:
+            row = used(r, True)
+            parts.append(row)
+            done.append(f"{block(r)[1].decode()} -> {row['child'].decode()} ({len(folders[row['child']])})")
+    root["parts"] = parts
+    for f, pages in folders.items():
+        for p in pages:
+            tree[("Views", f.decode(), "Pages", p.name.decode())] = p.data()
+        tree[("Views", f.decode(), "Schematic")] = folder(tree[ROOT + ("Schematic",)], [p.name for p in pages], f)
+    return page
+
+
 def build(data, seed, only):
     rng, tree, done = random.Random(seed), streams(data), []
     strings = Strings(tree[("Library",)])
     source = tree[ROOT + ("Pages", "PAGE1")]
     page = Page(source)
-    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare"], rng.choice([1, 1, 2]))
+    kinds = [only] if only else rng.sample(["offpage", "port", "pages", "spare", "block", "part"], rng.choice([1, 1, 2]))
+    if "block" in kinds or "part" in kinds:
+        # With "part" some blocks have no folder, and every page becomes a sheet of its own.
+        table = Occurrences(tree[ROOT + ("Hierarchy", "Hierarchy")])
+        page = below(tree, strings, rng, source, table, done, "part" in kinds)
+        tree[ROOT + ("Hierarchy", "Hierarchy")] = table.data()
     pages = [(b"PAGE1", page)]
     if "pages" in kinds:
         for k in range(rng.randint(1, 3)):
             p = Page(source)
+            p.parts = [r for r in p.parts if r[0] != 12 or not {"block", "part"} & {*kinds}]
             p.name = rng.choice([b"PAGE", b"2 - Power", b"10 - uC", b"PAGE1 (2)", b"Sch 3_a", b"B/C"[:1] + b" %d" % k])
             if p.name == b"PAGE" or p.name in [n for n, _ in pages]:
                 p.name = b"PAGE%d" % (k + 2)
@@ -127,6 +208,7 @@ def build(data, seed, only):
             tree[("Views", f, "Pages", p.name.decode())] = p.data()
             tree[("Views", f, "Schematic")] = folder(tree[ROOT + ("Schematic",)], [p.name], f.encode())
             done.append(f"spare {f} {p.name.decode()}")
+    if len([f for f in tree if len(f) == 3 and f[2] == "Schematic"]) > 1:
         tree[("Views Directory",)] = directory(tree[("Views Directory",)], [f[1] for f in tree if len(f) == 3 and f[0] == "Views" and f[2] == "Schematic"])
     tree[("Library",)] = strings.data()
     return compound(tree), done
@@ -160,7 +242,13 @@ def one(cli, data, seed, only, keep):
         ours = run(cli, source, at / "ours")
         if ours[0] == 2 and not ours[3]:
             return seed, "left", done, "\n".join(ours[2])
-        return (seed, *compare(run(KICAD, source, at / "kicad"), ours, done))
+        theirs = run(KICAD, source, at / "kicad")
+        how, done, bad = compare(theirs, ours, done)
+        said = [" ".join(r[2]).split("'")[0] for r in (theirs, ours)]
+        if how == "differ" and theirs[0] == ours[0] == 3 and said[0] == said[1] and "'" in " ".join(ours[2]):
+            # Which of the nets at fault it names first goes by KiCad's hash tables.
+            how, bad = "same refusal but for the nets it names", ""
+        return seed, how, done, bad
 
 
 def main():

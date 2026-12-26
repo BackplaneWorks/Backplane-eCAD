@@ -26,6 +26,8 @@ pub struct SchSheet {
     pub page: str = ""
     /// The ids of the sheets that lead to it and its own, where its place counts.
     pub way: Vec<str> = []
+    /// Which one of the pages it is, where that is not its number among the sheets.
+    pub order: u64 = 0
     /// `uuid`, `paper`, `title_block` and all that is drawn.
     pub items: Vec<kicad_sexpr.Tree>
     /// The numbers of its symbols, the first in `items` being 0, in the order KiCad comes to them when it makes the library:

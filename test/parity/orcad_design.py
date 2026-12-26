@@ -1,9 +1,10 @@
 """OrCAD Capture designs for tests: takes a compound file apart and puts it together again with other streams, and
 does the same with the records of a schematic page."""
-import struct
+import re, struct
 
 MARK = bytes.fromhex("ffe45c39")
 LONG = {9: 1, 66: 1, 67: 1, 68: 1, 69: 1, 82: 1, 91: 1, 2: 3, 6: 3, 12: 3, 23: 3, 31: 3, 65: 3, 77: 3, 13: 4, 33: 4, 34: 4, 35: 4, 64: 4, 75: 4, 76: 4, 24: 5}
+PIN = re.compile(rb"\x1a(?:\0\0|\xff\xff)" + re.escape(MARK) + rb"\0{4}(..)", re.S)
 FREE, END, FATS = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD
 
 
@@ -189,3 +190,82 @@ class Page:
             at = 9 * i + 1
             struct.pack_into("<I", intro, at, struct.unpack_from("<I", intro, at)[0] + by)
         return bytes(intro) + out + self.after
+
+
+class Occurrences:
+    """The table of a design that says how often each folder is used, and what its nets and parts are called there."""
+    def __init__(self, b):
+        q = 9
+        q += struct.unpack_from("<H", b, q)[0] + 3 + 7
+        n, q = struct.unpack_from("<H", b, q)[0], q + 2
+        for _ in range(n):
+            q = self.header(b, q)[1] + 4
+            q += struct.unpack_from("<H", b, q)[0] + 3
+        self.intro = b[:q]
+        self.root, q = self.scope(b, q)
+        self.rest = b[q:]
+
+    @staticmethod
+    def header(b, q):
+        """The bytes before a record's body, and where that starts."""
+        at, k = q + 10, struct.unpack_from("<h", b, q + 10)[0]
+        at += 2 + 8 * max(k, 0) + 4
+        at += 4 + struct.unpack_from("<I", b, at)[0]
+        return b[q:at], at
+
+    def scope(self, b, q):
+        u16 = lambda at: struct.unpack_from("<H", b, at)[0]
+        nets, n, q = [], u16(q), q + 2
+        for _ in range(n):
+            _, q = self.header(b, q)
+            k = u16(q + 4)
+            nets.append((struct.unpack_from("<I", b, q)[0], b[q + 6:q + 6 + k]))
+            q += k + 7
+        from_ = q
+        n, q = u16(q), q + 2
+        for _ in range(n):
+            q = self.header(b, q)[1] + 8
+        n, q = struct.unpack_from("<I", b, q)[0], q + 4
+        for _ in range(n):
+            q = self.header(b, q)[1] + 8
+        if b[q:q + 4] == MARK:
+            q += 8 + struct.unpack_from("<I", b, q + 4)[0]
+        between, parts, n, q = b[from_:q], [], u16(q), q + 2
+        for _ in range(n):
+            head, q = self.header(b, q)
+            row = {"head": head, "id": struct.unpack_from("<2I", b, q), "mid": b[q + 8:q + 17]}
+            q += 17
+            for key in ("child", "ref"):
+                k = u16(q)
+                row[key], q = b[q + 2:q + 2 + k], q + 3 + k
+            row["unit"], n2 = b[q:q + 4], u16(q + 4)
+            at, q = q + 4, q + 6
+            for _ in range(n2):
+                q = self.header(b, q)[1] + 6
+            row["pins"] = b[at:q]
+            row["scope"], q = self.scope(b, q)
+            parts.append(row)
+        return {"nets": nets, "between": between, "parts": parts}, q
+
+    @classmethod
+    def pack(cls, s):
+        plain = lambda kind: struct.pack("<BIIBH", kind, 11, 0, kind, 0) + MARK + bytes(4)
+        out = struct.pack("<H", len(s["nets"])) + b"".join(plain(0x43) + struct.pack("<I", i) + word(n) for i, n in s["nets"])
+        out += s["between"] + struct.pack("<H", len(s["parts"]))
+        for p in s["parts"]:
+            out += p["head"] + struct.pack("<2I", *p["id"]) + p["mid"] + word(p["child"]) + word(p["ref"]) + p["unit"] + p["pins"] + cls.pack(p["scope"])
+        return out
+
+    def data(self): return self.intro + self.pack(self.root) + self.rest
+
+
+def empty_scope(): return {"nets": [], "between": bytes(6), "parts": []}
+
+
+def block(r):
+    """The number, reference and pins of a drawn block."""
+    ends = [struct.unpack_from("<I", r, 1 + 9 * i)[0] + 9 * (i + 1) for i in range(3)]
+    at = sorted(ends)[1]
+    k = struct.unpack_from("<H", r, at)[0]
+    pins = [r[m.end():m.end() + struct.unpack("<H", m.group(1))[0]] for m in PIN.finditer(r, 0, at)]
+    return struct.unpack_from("<I", r, body_at(r, 0)[0] + 11)[0], r[at + 2:at + 2 + k], pins

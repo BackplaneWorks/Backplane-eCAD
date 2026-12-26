@@ -91,24 +91,98 @@ test "orcad pages get files and sheets of their own" {
     assert ora_sheet_name(mut used, "main") == "main (3)"
 }
 
-fn ora_test_node(kind: u64, x: i64, name: str, sheet: u64) -> OraNode { OraNode { kind, at: pt(x, 0), end: pt(x, 0), key: "", name: name.clone(), sheet } }
+/// Two wires on one sheet, 10 mm apart, whose trial names are `a` and `b`; the third is a wire of the first net again.
+fn ora_test_graph(a: str, b: str) -> (SchDesign, Vec<OraLaid>) {
+    let d = SchDesign.new()
+    d.sheets.push(SchSheet { file: "", page: "1", top: true, items: [], way: ["11111111-0000-0000-0000-000000000000"] })
+    let w = OraWiring { sheet: 0 }
+    let l = OraLaid { w: move w, g: OraGround {}, pieces: [], tags: [], far: [] }
+    for i in 0..3u64 {
+        let y = 100000 * i.to_i64()
+        l.w.lines.push((false, "", i))
+        l.pieces.push(OraPiece { a: pt(0, y), b: pt(100000, y), wire: i, note: false, id: "2222222$i-0000-0000-0000-000000000000" })
+        l.g.wires.push((pt(0, y), pt(100000, y)))
+        l.tags.push(OraTag { text: if i == 1 { b.clone() } else { a.clone() }, at: pt(50000, y), id: "3333333$i-0000-0000-0000-000000000000", given: true })
+    }
+    (d, [move l])
+}
 
-test "orcad nets go from sheet to sheet by wide names and sheet pins only" {
-    let nodes = [ora_test_node(ORA_NODE_LABEL, 0, "A", 0), ora_test_node(ORA_NODE_LABEL, 10, "A", 0), ora_test_node(ORA_NODE_LABEL, 0, "A", 1)]
-    let nets = ora_nets_of(nodes, true)
-    assert nets[0] == nets[1]
-    assert nets[0] != nets[2]
-    let power = ora_test_node(ORA_NODE_PIN, 20, "A", 0)
-    power.wide = true
-    let other = ora_test_node(ORA_NODE_PIN, 20, "A", 1)
-    other.wide = true
-    nets = ora_nets_of([nodes[0].clone(), nodes[2].clone(), power, other], true)
-    assert nets[0] == nets[1]
-    let port = ora_test_node(ORA_NODE_PORT, 0, "IN", 0)
-    port.inner = .Some(1)
-    let inside = ora_test_node(ORA_NODE_LABEL, 50, "IN", 1)
-    inside.inner = .Some(1)
-    nets = ora_nets_of([port, inside, ora_test_node(ORA_NODE_LABEL, 90, "IN", 0)], true)
-    assert nets[0] == nets[1]
-    assert nets[0] != nets[2]
+test "orcad nets that fall apart get their name back, and only there" {
+    let (d, laid) = ora_test_graph("A", "B")
+    let (kept, repairs, _) = d.ora_minimize(laid, "S")?
+    assert kept.is_empty() && repairs.len() == 3
+    let names: Vec<str> = []
+    for r in repairs { names.push(r.1.clone()) }
+    names.sort()
+    assert names[0] == "A" && names[1] == "A" && names[2] == "B"
+    // One name for all: one net.
+    let (one, all) = ora_test_graph("A", "A")
+    let (_, same, _) = one.ora_minimize(all, "S")?
+    assert same.len() == 3 && !same.any({ r => r.1 != "A" })
+}
+
+fn ora_test_page(nets: [(u64, str)]) -> OraPage {
+    let settings = OraPageSettings {
+        create_ts: 0, modify_ts: 0, width: 0, height: 0, pin_to_pin: 0, horiz_count: 0, vert_count: 0, horiz_width: 0, vert_width: 0,
+        horiz_char: false, horiz_asc: false, vert_char: false, vert_asc: false, is_metric: false, border_displayed: false, border_printed: false,
+        grid_ref_displayed: false, grid_ref_printed: false, titleblock_displayed: false, titleblock_printed: false, ansi_grid_refs: false,
+    }
+    let netmap: Map<u64, str> = Map.new()
+    for n in nets { netmap.insert(n.0, n.1.clone()) }
+    OraPage {
+        name: "P", page_size: "A4", settings, props: Map.new(), title_blocks: [], net_groups: [], netmap, net_aliases: Map.new(),
+        wires: [], instances: [], blocks: [], ports: [], globals: [], offpage: [], erc_objects: [], bus_entries: [], graphics: [],
+    }
+}
+
+test "orcad nets that Capture named itself count as renamed once each" {
+    let lost: Set<(u64, u64)> = Set.new()
+    let (d, laid) = ora_test_graph("A", "B")
+    let (_, _, nets) = d.ora_minimize(laid, "S")?
+    // Names of the user are no reason to rename.
+    d.ora_count_renames(laid, nets, [(ora_test_page([(1, "N111"), (2, "CLK")]), OraScope {}, 0)], lost)
+    assert d.renamed == 1 && d.noted.is_empty()
+    // One name for two nets.
+    d.renamed = 0
+    d.ora_count_renames(laid, nets, [(ora_test_page([(1, "N111")]), OraScope {}, 0), (ora_test_page([(2, "N111")]), OraScope {}, 0)], lost)
+    assert d.renamed == 0 && d.noted == ["Ambiguous imported net name 'N111'; board net rename omitted."]
+    // Two names for one net: KiCad says so for each of them.
+    let (one, all) = ora_test_graph("A", "A")
+    let (_, _, same) = one.ora_minimize(all, "S")?
+    one.ora_count_renames(all, same, [(ora_test_page([(1, "N111"), (2, "N222")]), OraScope {}, 0)], lost)
+    assert one.renamed == 0 && one.noted.len() == 2 && one.noted[0].contains("is claimed by more than one source net")
+}
+
+test "orcad buses keep their lines under another name" {
+    let names: Vec<(str, str)> = [("D[3..0]", "DATA[4..7]"), ("A[0..7]", "X[0..3]")]
+    assert ora_bus_line("D3", names) == "DATA4" && ora_bus_line("D0", names) == "DATA7"
+    assert ora_bus_line("D4", names) == "D4"
+    // Another width is another bus.
+    assert ora_bus_line("A1", names) == "A1"
+    assert ora_bus_range("D[2..1]", names) == "DATA[5..6]"
+    assert ora_bus_range("D[9..1]", names) == "D[9..1]"
+    assert ora_scoped_bus("D[3..0]", 12) == "D_ORCAD_12[3..0]" && ora_scoped_bus("CLK", 12) == "CLK"
+    assert OraBus.of("D[-1:2]") is .Some(_)
+    assert OraBus.of("D[1..x]") is .None
+}
+
+test "orcad folders below blocks go by their page number, then name" {
+    let t = OraTree { pages: [ora_test_page([])] }
+    let top = OraOccScope {}
+    for f in ["Zeta", "2 - Power", "Alpha", "1 - Main"] { top.blocks.push(OraOccBlock { target_db_id: 1, child_folder: f.clone(), scope: OraOccScope {} }); t.folders.insert(ora_lower(f), [ora_test_page([]), ora_test_page([])]) }
+    t.add_room(top, 0, "")
+    let l: Vec<str> = []
+    for k in t.in_order(0) { l.push(t.rooms[k].folder.clone()) }
+    assert l == ["1 - Main", "2 - Power", "Alpha", "Zeta"]
+    assert t.pages_below(1, 0) == 9
+}
+
+test "orcad pins are in the net their page lists, and in none that it does not" {
+    let a = OraPinInst { pin_index: 1, x: 10, y: 20, word_a: 5, word_b: 7, display_props: [] }
+    let page = ora_test_page([(7, "N7")])
+    assert page.net_of_pin(a) == [7]
+    // Not a net of the page, and no wire has the number.
+    let b = a.clone()
+    b.word_b = 8
+    assert page.net_of_pin(b).is_empty()
 }
