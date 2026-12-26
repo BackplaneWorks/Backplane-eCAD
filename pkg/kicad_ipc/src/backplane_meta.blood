@@ -69,7 +69,6 @@ priv fn plan_path(board_path: str) -> str {
     "${board_path}.kicad_plan"
 }
 
-@derive(std.Json)
 priv struct CompanionDoc {
     board_structure: str = ""
     viewer_construction_view: bool = false
@@ -77,17 +76,133 @@ priv struct CompanionDoc {
     construction_active_layer: u64 = 0
     construction_vis: Vec<bool> = []
     rigid_flex: RfState = RfState {}
+    extensions: std.json.Value = std.json.Value.Null
+    extra_top: Vec<(str, std.json.Value)> = []
+    has_viewer_state: bool = false
+    has_construction_state: bool = false
+    has_rigid_flex: bool = false
+}
+
+priv fn read_companion_fields(mut doc: CompanionDoc, obj: std.json.Value) {
+    if obj.get_view("board_structure") is .Some(bs) {
+        if bs.is_object() { doc.board_structure = std.json.encode(bs.to_owned()) }
+        else if bs.as_str() is .Some(s) { doc.board_structure = s.clone() }
+    }
+    if obj.get_view("viewer_construction_view") is .Some(v) && v.as_bool() is .Some(b) {
+        doc.viewer_construction_view = b
+        doc.has_viewer_state = true
+    }
+    if obj.get_view("viewer_folded_view") is .Some(v) && v.as_bool() is .Some(b) {
+        doc.viewer_folded_view = b
+        doc.has_viewer_state = true
+    }
+    if obj.get_view("construction_active_layer") is .Some(v) && v.as_u64() is .Some(n) {
+        doc.construction_active_layer = n
+        doc.has_construction_state = true
+    }
+    if obj.get_view("construction_vis") is .Some(v) && v.is_array() {
+        let vis: Vec<bool> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) { vis.push(x.as_bool() ?? false) }
+        }
+        doc.construction_vis = move vis
+        doc.has_construction_state = true
+    }
+    if obj.get_view("rigid_flex") is .Some(v) && v.is_object() {
+        if (try std.json.decode<RfState>(std.json.encode(v.to_owned()))) is .Ok(rf) {
+            doc.rigid_flex = move rf
+            doc.has_rigid_flex = true
+        }
+    }
+}
+
+priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std.sys.Fs } {
+    let path = companion_path(board_path)
+    let .Ok(there) = (try std.sys.Fs.exists(path)) else {
+        return .Err("Cannot check Backplane companion metadata: $path")
+    }
+    if !there { return .Ok(CompanionDoc {}) }
+    let raw = std.sys.Fs.read_text(path) catch { _ => return .Err("Cannot read Backplane companion metadata: $path") }
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { at, .. } => return .Err("Invalid Backplane companion metadata $path: syntax error at byte $at")
+    }
+    if !parsed.is_object() { return .Err("Invalid Backplane companion metadata $path: root must be a JSON object") }
+    let doc = CompanionDoc {}
+    let is_meta = (parsed.get_view("format") is .Some(f) && (f.as_str() ?? "") == "backplane-kicad-metadata")
+    let ver = if parsed.get_view("version") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if is_meta {
+        if ver != 1 && ver != 2 { return .Err("Unsupported Backplane companion metadata version $ver: $path") }
+        let container_key = if ver == 2 { "extensions" } else { "items" }
+        let .Some(cont) = parsed.get_view(container_key) else {
+            return .Err("Invalid Backplane companion metadata $path: missing '$container_key'")
+        }
+        if !cont.is_object() { return .Err("Invalid Backplane companion metadata $path: '$container_key' must be an object") }
+        doc.extensions = cont.to_owned()
+        if cont.get_view("root") is .Some(root) && root.is_object() {
+            read_companion_fields(mut doc, root.to_owned())
+        }
+        if parsed is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k != "format" && k != "version" && k != container_key {
+                    doc.extra_top.push((k.clone(), values[i].clone()))
+                }
+            }
+        }
+        return .Ok(move doc)
+    }
+    // Backwards compatibility: flat Blood companion JSON. Preserve every unknown top-level key.
+    read_companion_fields(mut doc, parsed.clone())
+    if parsed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k != "board_structure" && k != "viewer_construction_view" && k != "viewer_folded_view"
+                && k != "construction_active_layer" && k != "construction_vis" && k != "rigid_flex" {
+                doc.extra_top.push((k.clone(), values[i].clone()))
+            }
+        }
+    }
+    .Ok(move doc)
 }
 
 priv fn read_companion(board_path: str) -> CompanionDoc needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(companion_path(board_path)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return CompanionDoc {} }
-    std.json.decode<CompanionDoc>(raw) catch { std.json.Bad { .. } => CompanionDoc {} }
+    match load_companion(board_path) { .Ok(d) => d, .Err(_) => CompanionDoc {} }
 }
 
-priv fn write_companion(board_path: str, doc: CompanionDoc) -> bool needs { std.sys.Fs } {
-    let out = std.json.encode(doc)
-    kicad_cli.paths.save_bytes(companion_path(board_path), std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return false }
-    true
+priv fn write_companion(board_path: str, doc: CompanionDoc) -> Result<(), str> needs { std.sys.Fs } {
+    let ext = if doc.extensions.is_object() { doc.extensions.clone() } else { std.json.object().finish() }
+    let root = if ext.get_view("root") is .Some(r) && r.is_object() { r.to_owned() } else { std.json.object().finish() }
+    if !doc.board_structure.is_empty() {
+        let bs_val = std.json.Value.parse(doc.board_structure) catch { _ => string_value(doc.board_structure) }
+        root = asm_with(root, "board_structure", bs_val)
+    }
+    if doc.has_viewer_state {
+        root = asm_with(root, "viewer_construction_view", std.json.Value.Bool(doc.viewer_construction_view))
+        root = asm_with(root, "viewer_folded_view", std.json.Value.Bool(doc.viewer_folded_view))
+    }
+    if doc.has_construction_state {
+        root = asm_with(root, "construction_active_layer", std.json.Value.from_u64(doc.construction_active_layer))
+        let arr: Vec<std.json.Value> = []
+        for b in doc.construction_vis { arr.push(std.json.Value.Bool(b)) }
+        root = asm_with(root, "construction_vis", json_list(arr))
+    }
+    if doc.has_rigid_flex {
+        let rf_val = std.json.Value.parse(std.json.encode(doc.rigid_flex)) catch { _ => std.json.object().finish() }
+        root = asm_with(root, "rigid_flex", rf_val)
+    }
+    ext = asm_with(ext, "root", root)
+    let top = std.json.object()
+    top.push("format", string_value("backplane-kicad-metadata"))
+    top.push("version", std.json.Value.from_i64(2))
+    top.push("extensions", ext)
+    for (k, v) in doc.extra_top { top.push(k.clone(), v.clone()) }
+    let out = ""
+    write_json(mut out, top.finish(), 0, false)
+    out.push("\n")
+    kicad_cli.paths.save_bytes(companion_path(board_path), std.bytes.of_str(out)) catch {
+        std.sys.IoError { .. } => return .Err("Cannot write Backplane companion metadata: ${companion_path(board_path)}")
+    }
+    .Ok(())
 }
 
 priv fn resolve_board_path(s: Server, body: [u8], field_num: u64) -> Option<str> {
@@ -144,15 +259,18 @@ priv fn encode_structure_reply(json: str, valid: bool, errs: [str], warns: [str]
 
 priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
-    let comp = read_companion(bpath)
+    if c.kind == "kiapi.backplane.ValidateBoardStructure" {
+        let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
+        return encode_structure_reply(norm, ok, errs, warns)
+    }
+    let comp = match load_companion(bpath) {
+        .Ok(d) => d,
+        .Err(why) => return refuse(INTERNAL, why),
+    }
     match c.kind {
         "kiapi.backplane.GetBoardStructure" => {
             let cur = if comp.board_structure.is_empty() { default_structure_json() } else { comp.board_structure.clone() }
             let (norm, ok, errs, warns) = validate_structure_json(cur)
-            encode_structure_reply(norm, ok, errs, warns)
-        }
-        "kiapi.backplane.ValidateBoardStructure" => {
-            let (norm, ok, errs, warns) = validate_structure_json(text(body, 2))
             encode_structure_reply(norm, ok, errs, warns)
         }
         "kiapi.backplane.SetBoardStructure" | "kiapi.backplane.DeriveBoardStructurePartition" => {
@@ -164,7 +282,7 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
             let (norm, ok, errs, warns) = validate_structure_json(src)
             if ok && !validate_only {
                 comp.board_structure = norm.clone()
-                if !write_companion(bpath, comp) { return refuse(INTERNAL, "failed to write companion file") }
+                if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             }
             encode_structure_reply(norm, ok, errs, warns)
         }
@@ -178,7 +296,8 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
         "kiapi.backplane.SetViewerConstructionState" => {
             comp.viewer_construction_view = uint(body, 2) != 0
             comp.viewer_folded_view = uint(body, 3) != 0
-            let _ = write_companion(bpath, comp)
+            comp.has_viewer_state = true
+            if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             let o = std.bytes.Bytes.new()
             put_bool(mut o, 1, false)
             put_bool(mut o, 2, comp.viewer_construction_view)
@@ -200,7 +319,8 @@ priv fn handle_structure(s: Server, c: Call, body: [u8]) -> Reply needs { std.sy
                 }
                 comp.construction_active_layer = active
                 comp.construction_vis = [vis[0], vis[1], vis[2], vis[3], vis[4]]
-                let _ = write_companion(bpath, comp)
+                comp.has_construction_state = true
+                if write_companion(bpath, comp) is .Err(why) { return refuse(INTERNAL, why) }
             }
             let o = std.bytes.Bytes.new()
             put_uint(mut o, 1, active)
@@ -360,9 +480,10 @@ priv fn encode_rf_bend(b: RfBend) -> std.bytes.Bytes {
     o
 }
 
-priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) needs { std.sys.Fs } {
+priv fn save_rf(bpath: str, mut comp: CompanionDoc, st: RfState) -> Result<(), str> needs { std.sys.Fs } {
     comp.rigid_flex = st.clone()
-    let _ = write_companion(bpath, comp)
+    comp.has_rigid_flex = true
+    write_companion(bpath, comp)
 }
 
 priv fn encode_rf_reply(st: RfState, violations: [RfViolation]) -> Reply {
@@ -421,7 +542,10 @@ priv fn run_rf_drc(st: RfState, min_r_override: f64) -> Vec<RfViolation> {
 
 priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs } {
     let .Some(bpath) = resolve_board_path(s, body, 1) else { return unhandled(c.kind) }
-    let root = read_companion(bpath)
+    let root = match load_companion(bpath) {
+        .Ok(d) => d,
+        .Err(why) => return refuse(INTERNAL, why),
+    }
     let st = root.rigid_flex.clone()
     match c.kind {
         "kiapi.backplane.rigid_flex.GetRigidFlexState"
@@ -429,7 +553,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
         | "kiapi.backplane.rigid_flex.ListBendLines" => encode_rf_reply(st, []),
         "kiapi.backplane.rigid_flex.SetRigidFlexEnabled" => {
             if has(body, 2) { st.enabled = uint(body, 2) != 0 } else { st.enabled = true }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.CreateStackupZone" => {
@@ -438,7 +562,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             st.zones.retain { x => x.id != z.id }
             st.zones.push(z)
             st.enabled = true
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.UpdateStackupZone" => {
@@ -449,13 +573,13 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                 if st.zones[i].id == z.id { st.zones[i] = z.clone(); found = true }
             }
             if !found { return refuse(BAD, "stackup zone '${z.id}' not found") }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.DeleteStackupZone" => {
             let id = text(body, 2)
             st.zones.retain { x => x.id != id }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.CreateBendLine" => {
@@ -464,7 +588,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             st.bends.retain { x => x.id != b.id }
             st.bends.push(b)
             st.enabled = true
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.UpdateBendLine" => {
@@ -475,13 +599,13 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                 if st.bends[i].id == b.id { st.bends[i] = b.clone(); found = true }
             }
             if !found { return refuse(BAD, "bend line '${b.id}' not found") }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.DeleteBendLine" => {
             let id = text(body, 2)
             st.bends.retain { x => x.id != id }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.SetFoldPreview" => {
@@ -501,7 +625,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                     if st.bends[i].id == bid { st.bends[i].preview_angle_deg = ang }
                 }
             }
-            save_rf(bpath, mut root, st)
+            if save_rf(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(st, [])
         }
         "kiapi.backplane.rigid_flex.RunRigidFlexDrc" => {
@@ -1446,4 +1570,48 @@ test "CheckAssemblyCollisions native manifest bounds and rotated transform via m
     assert std.f64.abs(b1.min_y - 5.0) < 1e-6 && std.f64.abs(b1.max_y - 25.0) < 1e-6
     let clr = asm_box_clearance(b0, b1)
     assert clr < 0.0
+}
+
+test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, and refuses corrupt files" {
+    provide { std.sys.MemFs() } {
+        // 1. KiCad v1 items.root format + unknown keys preserved across writes -> written as v2 extensions.root
+        let b1 = "/v1.kicad_pcb"
+        let v1_json = r#"{"format":"backplane-kicad-metadata","version":1,"extra_top":42,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid"}]},"keep_root":"ok"},"item-1":{"note":"keep"}}}"#
+        std.sys.write_text("${b1}.backplane.json", v1_json)?
+        let .Ok(c1) = load_companion(b1) else { assert false; return }
+        assert c1.board_structure.contains("\"rigid\"")
+        c1.viewer_construction_view = true
+        c1.has_viewer_state = true
+        assert write_companion(b1, c1).is_ok()
+        let saved1 = std.json.Value.parse(std.sys.Fs.read_text("${b1}.backplane.json")?)?
+        assert (saved1.get_view("format") ?? std.json.Value.Null).as_str() == .Some("backplane-kicad-metadata")
+        assert (saved1.get_view("version") ?? std.json.Value.Null).as_i64() == .Some(2)
+        assert (saved1.get_view("extra_top") ?? std.json.Value.Null).as_i64() == .Some(42)
+        let ext1 = saved1.get_view("extensions") ?? std.json.Value.Null
+        let root1 = ext1.get_view("root") ?? std.json.Value.Null
+        assert (root1.get_view("keep_root") ?? std.json.Value.Null).as_str() == .Some("ok")
+        assert (root1.get_view("board_structure") ?? std.json.Value.Null).is_object()
+        assert (root1.get_view("viewer_construction_view") ?? std.json.Value.Null).as_bool() == .Some(true)
+        assert ((ext1.get_view("item-1") ?? std.json.Value.Null).get_view("note") ?? std.json.Value.Null).as_str() == .Some("keep")
+        // Re-read v2 file -> board_structure & viewer_construction_view intact
+        let .Ok(c1b) = load_companion(b1) else { assert false; return }
+        assert c1b.board_structure.contains("\"rigid\"") && c1b.viewer_construction_view
+
+        // 2. Legacy flat Blood format still loads and preserves unknown top-level keys
+        let b2 = "/flat.kicad_pcb"
+        let flat_json = r#"{"board_structure":"{\"version\":1,\"regions\":[{\"id\":\"r1\"}]}","viewer_folded_view":true,"legacy_extra":"yes"}"#
+        std.sys.write_text("${b2}.backplane.json", flat_json)?
+        let .Ok(c2) = load_companion(b2) else { assert false; return }
+        assert c2.board_structure.contains("\"r1\"") && c2.viewer_folded_view
+        assert write_companion(b2, c2).is_ok()
+        let saved2 = std.json.Value.parse(std.sys.Fs.read_text("${b2}.backplane.json")?)?
+        assert (saved2.get_view("legacy_extra") ?? std.json.Value.Null).as_str() == .Some("yes")
+        assert ((saved2.get_view("extensions") ?? std.json.Value.Null).get_view("root") ?? std.json.Value.Null).get_view("board_structure").is_some()
+
+        // 3. Corrupt existing companion file is refused (not wiped)
+        let b3 = "/corrupt.kicad_pcb"
+        std.sys.write_text("${b3}.backplane.json", "{not valid json")?
+        assert load_companion(b3).is_err()
+        assert std.sys.Fs.read_text("${b3}.backplane.json")? == "{not valid json"
+    }
 }
