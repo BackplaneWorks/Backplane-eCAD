@@ -5098,6 +5098,7 @@ fn palette(id: &str) -> Option<Entry> {
         "file.export_ipc2581" => return export(ui::ExportFormat::Ipc2581),
         "file.export_ipcd356" => return export(ui::ExportFormat::IpcD356),
         "file.export_gencad" => return export(ui::ExportFormat::GenCad),
+        "file.export_odb" => return export(ui::ExportFormat::Odb),
         "file.export_dxf" => return export(ui::ExportFormat::Dxf),
         "file.export_stats" => return export(ui::ExportFormat::Stats),
         "file.export_stackup" => return export(ui::ExportFormat::Stackup),
@@ -5328,6 +5329,7 @@ fn export_output_target(
         Ipc2581 => ("ipc2581", dir.join(format!("{stem}.xml")), false),
         IpcD356 => ("ipcd356", dir.join(format!("{stem}.d356")), false),
         GenCad => ("gencad", dir.join(format!("{stem}.cad")), false),
+        Odb => ("odb", dir.join(format!("{stem}-odb.zip")), false),
         Pdf => (
             "pdf",
             if domain == "pcb" {
@@ -5405,6 +5407,7 @@ fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&
         ("pcb", "step" | "brep" | "stl" | "ply" | "xao") => vec!["--subst-models"],
         ("pcb", "stats") => vec!["--format", "json"],
         ("pcb", "stackup") => vec!["--format", "csv"],
+        ("pcb", "odb") => vec!["--compression", "zip"],
         ("sch", "netlist") => vec!["--format", "kicadsexpr"],
         _ => vec![],
     }
@@ -5525,6 +5528,7 @@ fn export_format(name: &str) -> Option<ui::ExportFormat> {
         "ipc2581" | "ipc-2581" => Ipc2581,
         "ipcd356" | "ipc-d-356" | "d356" => IpcD356,
         "gencad" | "cad" => GenCad,
+        "odb" | "odb++" | "odbpp" => Odb,
         "pdf" => Pdf,
         "svg" => Svg,
         "dxf" => Dxf,
@@ -6940,6 +6944,13 @@ mod tests {
         );
         assert_eq!(export_cli_extra_args("pcb", "step", layers), vec!["--subst-models"]);
         assert_eq!(export_cli_extra_args("pcb", "brep", layers), vec!["--subst-models"]);
+        assert_eq!(export_cli_extra_args("pcb", "odb", layers), vec!["--compression", "zip"]);
+        assert_eq!(
+            export_output_target(ui::ExportFormat::Odb, "pcb", "demo", Path::new("/out")),
+            ("odb", PathBuf::from("/out/demo-odb.zip"), false)
+        );
+        assert_eq!(export_format("odb"), Some(ui::ExportFormat::Odb));
+        assert_eq!(export_format("odb++"), Some(ui::ExportFormat::Odb));
         for verb in ["drill", "bom", "pos", "ipc2581", "ipcd356", "gencad", "vrml", "glb"] {
             assert!(
                 export_cli_extra_args("pcb", verb, layers).is_empty(),
