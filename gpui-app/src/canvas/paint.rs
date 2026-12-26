@@ -245,6 +245,7 @@ impl Cache {
             && scene.colors == self.scene.colors
             && scene.high_contrast == self.scene.high_contrast
             && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
+            && scene.sketch == self.scene.sketch
     }
     /// Only reuse geometry when its projection, clipping and style are
     /// unchanged. The active cache retains its revision keys until lookup
@@ -648,6 +649,7 @@ fn ensure_mesh(
             colors: scene.colors.clone(),
             high_contrast: scene.high_contrast,
             active_layer: scene.active_layer,
+            sketch: scene.sketch,
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
@@ -670,6 +672,7 @@ fn ensure_mesh(
                 colors: base.colors,
                 high_contrast: base.high_contrast,
                 active_layer: base.active_layer,
+                sketch: base.sketch,
                 ..Scene::default()
             },
             mesh,
@@ -861,14 +864,28 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     }
     if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
         let across = width;
-        let mut wire = |[a, b]: [XY; 2], color, width| {
+        let mut wire = |[a, b]: [XY; 2], color, width, curved| {
             let ([a, b], [c, d]) = (t.project(a), t.project(b));
             if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
-                batch.line(color, [a, b], [c, d], width);
+                if curved {
+                    let (dx, dy) = (c - a, d - b);
+                    let ctrl = [(a + c) * 0.5 - dy * 0.15, (b + d) * 0.5 + dx * 0.15];
+                    let pts = (0..=8).map(|i| {
+                        let u = i as f64 / 8.;
+                        let v = 1. - u;
+                        [
+                            v * v * a + 2. * v * u * ctrl[0] + u * u * c,
+                            v * v * b + 2. * v * u * ctrl[1] + u * u * d,
+                        ]
+                    });
+                    batch.strokes(color, pts, width);
+                } else {
+                    batch.line(color, [a, b], [c, d], width);
+                }
             }
         };
-        scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2));
-        scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2.));
+        scene.airwires.iter().for_each(|w| wire(*w, 0xe6fbffd8, 1.2, scene.curved_ratsnest));
+        scene.guides.iter().for_each(|w| wire(*w, 0xffffffff, 2., false));
     }
     geometry(
         batch,
@@ -1049,7 +1066,7 @@ impl Batch {
             last = Some((a, b));
         }
     }
-    fn pad(&mut self, color: u32, p: XY, [w, h]: XY, angle: f64, r: f64) {
+    fn pad_points(p: XY, [w, h]: XY, angle: f64, r: f64) -> Vec<XY> {
         let rot = (-angle).to_radians().sin_cos();
         let r = r.min(w * 0.5).min(h * 0.5).max(0.);
         let n = if r > 0. { segments(r).div_ceil(4) } else { 1 };
@@ -1070,7 +1087,33 @@ impl Batch {
                 }
             }
         }
+        points
+    }
+    fn pad(&mut self, color: u32, p: XY, size: XY, angle: f64, r: f64) {
+        let points = Self::pad_points(p, size, angle, r);
         self.convex(color, &points);
+    }
+    fn pad_outline(&mut self, color: u32, p: XY, size: XY, angle: f64, r: f64) {
+        let points = Self::pad_points(p, size, angle, r);
+        self.strokes(color, points.last().into_iter().chain(points.iter()).copied(), 1.2);
+    }
+    fn stroke_outline(&mut self, color: u32, a: XY, b: XY, width: f64) {
+        if width <= 2.5 {
+            return self.stroke(color, a, b, width);
+        }
+        let outline = capsule(a, b, width * 0.5);
+        self.strokes(color, outline.last().into_iter().chain(outline.iter()).copied(), 1.2);
+    }
+    fn arc_outline(&mut self, color: u32, p: XY, r: f64, start: f64, sweep: f64, width: f64) {
+        if width <= 2.5 {
+            return self.arc(color, p, r, start, sweep, width);
+        }
+        let inner = (r - width * 0.5).max(0.);
+        let outer = r + width * 0.5;
+        if inner > 0.5 {
+            self.arc(color, p, inner, start, sweep, 1.2);
+        }
+        self.arc(color, p, outer, start, sweep, 1.2);
     }
     pub(super) fn text(&mut self, color: u32, p: XY, text: &str, h: f64, angle: f64) {
         if h < 1.5 {
@@ -1104,6 +1147,41 @@ impl Batch {
                 }
             });
         }
+    }
+}
+
+fn item_class(scene: &Scene, item: &super::Item) -> Option<u16> {
+    let base = scene.items.as_ptr() as usize;
+    let ptr = item as *const super::Item as usize;
+    let stride = std::mem::size_of::<super::Item>();
+    if ptr >= base && ptr < base + scene.items.len() * stride && (ptr - base) % stride == 0 {
+        let idx = (ptr - base) / stride;
+        Some(scene.classes.get(idx).copied().unwrap_or(0))
+    } else {
+        None
+    }
+}
+
+fn item_sketched(scene: &Scene, item: &super::Item) -> bool {
+    if scene.sketch == 0 || item.layer < 0 {
+        return false;
+    }
+    let Some(cls) = item_class(scene, item) else { return false };
+    use super::{class, sketch};
+    if cls & class::TRACKS != 0 {
+        scene.sketch & sketch::TRACKS != 0
+    } else if cls & class::VIAS != 0 {
+        scene.sketch & sketch::VIAS != 0
+    } else if cls & class::PADS != 0 {
+        scene.sketch & sketch::PADS != 0
+    } else if cls & (class::TEXT | class::REFERENCES | class::VALUES) != 0 {
+        scene.sketch & sketch::TEXT != 0
+    } else if cls & class::ZONES != 0 {
+        false
+    } else if matches!(item.shape, Shape::Strokes(..)) {
+        scene.sketch & sketch::TEXT != 0
+    } else {
+        scene.sketch & sketch::GRAPHICS != 0
     }
 }
 
@@ -1161,22 +1239,41 @@ fn shapes<'a>(
                 base
             }
         };
+        let sketched = item_sketched(scene, item);
         match &item.shape {
-            Shape::Line(a, b, w) => batch.stroke(color, t.project(*a), t.project(*b), width(*w)),
+            Shape::Line(a, b, w) => {
+                if sketched {
+                    batch.stroke_outline(color, t.project(*a), t.project(*b), width(*w));
+                } else {
+                    batch.stroke(color, t.project(*a), t.project(*b), width(*w));
+                }
+            }
             Shape::Circle(p, r, w) => {
-                if *w <= 0. {
+                if *w <= 0. && !sketched {
                     batch.disk(color, t.project(*p), r * s)
+                } else if *w <= 0. {
+                    batch.arc(color, t.project(*p), r * s, 0., 360., 1.2)
+                } else if sketched {
+                    batch.arc_outline(color, t.project(*p), r * s, 0., 360., width(*w))
                 } else {
                     batch.arc(color, t.project(*p), r * s, 0., 360., width(*w))
                 }
             }
             Shape::Arc(p, r, a, d, w) => {
                 let (a, d) = if t.flipped { (180. - *a, -*d) } else { (*a, *d) };
-                batch.arc(color, t.project(*p), r * s, a, d, width(*w));
+                if sketched {
+                    batch.arc_outline(color, t.project(*p), r * s, a, d, width(*w));
+                } else {
+                    batch.arc(color, t.project(*p), r * s, a, d, width(*w));
+                }
             }
             Shape::Rect(p, size, angle, r) => {
                 let angle = if t.flipped { -*angle } else { *angle };
-                batch.pad(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+                if sketched {
+                    batch.pad_outline(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+                } else {
+                    batch.pad(color, t.project(*p), size.map(|a| a * s), angle, r * s)
+                }
             }
             Shape::Text(p, text, h, a) => {
                 let a = if t.flipped { -*a } else { *a };
@@ -1185,16 +1282,18 @@ fn shapes<'a>(
             // Letters too small to read are left out.
             Shape::Strokes(_, _, h, _) if h * s < 1.5 => {}
             Shape::Strokes(lines, w, ..) => {
+                let pen = if sketched { 1.0 } else { width(*w) };
                 for line in lines.iter() {
-                    batch.strokes(color, line.iter().map(|&p| t.project(p)), width(*w));
+                    batch.strokes(color, line.iter().map(|&p| t.project(p)), pen);
                 }
             }
             Shape::Polygon(v, w) => {
                 if v.len() < 2 {
                     continue;
                 }
-                if *w > 0. {
-                    batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), width(*w));
+                if *w > 0. || sketched {
+                    let pen = if *w > 0. { width(*w) } else { 1.2 };
+                    batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
                 } else {
                     let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                     batch.area(color, &pts);
@@ -1895,6 +1994,31 @@ fn high_contrast_dims_hides_and_flipped_shapes_survive_culling() {
     scene.high_contrast = HighContrastMode::Hidden;
     assert_eq!(collect_colors(&scene, false), vec![0xc83434ff]);
     assert!(scene.shows(0) && !scene.shows(1));
+}
+
+#[test]
+fn sketch_modes_and_layer_alpha_stepping() {
+    use super::{Item, class, sketch};
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [4., 0.], 1.0) },
+        Item { id: 2, layer: 0, color: 0xc83434ff, shape: Shape::Circle([2., 2.], 0.8, 0.) },
+        Item { id: 3, layer: 0, color: 0xc83434ff, shape: Shape::Rect([5., 2.], [2., 1.], 0., 0.) },
+    ]);
+    scene.classes = std::sync::Arc::from([class::TRACKS, class::VIAS, class::PADS]);
+    assert!(!item_sketched(&scene, &scene.items[0]));
+    scene.sketch = sketch::TRACKS;
+    assert!(item_sketched(&scene, &scene.items[0]) && !item_sketched(&scene, &scene.items[1]));
+    scene.sketch = sketch::VIAS | sketch::PADS;
+    assert!(!item_sketched(&scene, &scene.items[0]) && item_sketched(&scene, &scene.items[1]) && item_sketched(&scene, &scene.items[2]));
+    // Layer alpha stepping clamps to [51, 255] (~20%..100%) in 13-unit (~5%) steps.
+    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, true), 255);
+    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, false), 242);
+    assert_eq!(scene.colors[&0], 0xc83434f2);
+    for _ in 0..30 {
+        scene.step_layer_alpha(0, 0xc83434ff, false);
+    }
+    assert_eq!(scene.colors[&0] & 0xff, 51);
+    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, true), 64);
 }
 
 #[test]

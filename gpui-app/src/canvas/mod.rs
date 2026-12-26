@@ -99,6 +99,15 @@ pub(crate) const PAD_HOLE_LAYER: i32 = i32::MIN + 1;
 /// Its ink. On paper it is dark as well, as the white number goes over it.
 pub(crate) const PAD_HOLE: u32 = 0x0a0e15ff;
 
+/// PCB outline/sketch display flags (`pcbnew.Control.{track,via,pad}DisplayMode`, `{graphic,text}Outlines`).
+pub mod sketch {
+    pub const TRACKS: u8 = 1;
+    pub const VIAS: u8 = 1 << 1;
+    pub const PADS: u8 = 1 << 2;
+    pub const GRAPHICS: u8 = 1 << 3;
+    pub const TEXT: u8 = 1 << 4;
+}
+
 /// What a shape belongs to, for showing and hiding. A pad of a part on the back is both.
 pub mod class {
     pub const TRACKS: u16 = 1;
@@ -274,6 +283,10 @@ pub struct Scene {
     pub high_contrast: HighContrastMode,
     /// Active layer ID for high-contrast dimming/hiding.
     pub active_layer: Option<i32>,
+    /// PCB sketch/outline display bitfield (`canvas::sketch::*`).
+    pub sketch: u8,
+    /// Draw PCB ratsnest airwires as curved lines (`pcbnew.Control.ratsnestLineMode`).
+    pub curved_ratsnest: bool,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -397,6 +410,18 @@ impl Scene {
     fn stands_out(&self, i: usize) -> bool {
         self.items.get(i).is_some_and(|item| self.highlighted.contains(&item.id))
             || !self.lit_nets.is_empty() && self.nets.get(i).is_some_and(|n| *n != 0 && self.lit_nets.contains(n))
+    }
+    /// Adjust a layer's opacity by KiCad's 5% step (`ALPHA_STEP = 0.05`, clamped to `[20%, 100%]`).
+    /// Returns the new alpha byte (`51..=255`).
+    pub fn step_layer_alpha(&mut self, layer: i32, default_color: u32, inc: bool) -> u8 {
+        const STEP: i32 = 13; // ~5% of 255
+        const MIN: i32 = 51;  // 20% of 255 (KiCad ALPHA_MIN = 0.2)
+        const MAX: i32 = 255;
+        let current = self.colors.get(&layer).copied().unwrap_or(default_color);
+        let alpha = (current & 0xff) as i32;
+        let next = if inc { (alpha + STEP).min(MAX) } else { (alpha - STEP).max(MIN) } as u8;
+        self.colors.insert(layer, (current & 0xffffff00) | u32::from(next));
+        next
     }
     /// Whether item `i` is on a visible layer and of a visible class.
     pub(crate) fn shows(&self, i: usize) -> bool {

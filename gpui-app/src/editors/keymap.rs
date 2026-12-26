@@ -196,6 +196,14 @@ pub enum Command {
     ZoomCenter,
     UndoZoom,
     RedoZoom,
+    TrackDisplayMode,
+    ViaDisplayMode,
+    PadDisplayMode,
+    GraphicOutlines,
+    TextOutlines,
+    LayerAlphaInc,
+    LayerAlphaDec,
+    RatsnestLineMode,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
@@ -257,6 +265,9 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "l") if kind == Schematic => GlobalLabel,
         (false, false, false, "h") if kind == Schematic => HierLabel,
         (false, false, false, "h") if kind == Pcb => HighContrastModeCycle,
+        (false, false, false, "k") if kind == Pcb => TrackDisplayMode,
+        (false, _, false, "}") if kind == Pcb => LayerAlphaInc,
+        (false, _, false, "{") if kind == Pcb => LayerAlphaDec,
         (false, false, false, "s") if kind == Schematic => Sheet,
         (false, false, false, "j") if kind == Schematic => Junction,
         (false, false, false, "q") if kind == Schematic => NoConnect,
@@ -379,6 +390,10 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "l"), Some(Command::Label));
         assert_eq!(at(Kind::Pcb, "h"), Some(Command::HighContrastModeCycle));
         assert_eq!(at(Kind::Schematic, "h"), Some(Command::HierLabel));
+        assert_eq!(at(Kind::Pcb, "k"), Some(Command::TrackDisplayMode));
+        assert_eq!(at(Kind::Schematic, "k"), None);
+        assert_eq!(command(Kind::Pcb, "}", false, true, false), Some(Command::LayerAlphaInc));
+        assert_eq!(command(Kind::Pcb, "{", false, true, false), Some(Command::LayerAlphaDec));
         assert_eq!(command(Kind::Pcb, "s", false, true, false), Some(Command::MagneticSnapToggle));
         assert_eq!(command(Kind::Schematic, "s", false, true, false), None);
         assert_eq!(command(Kind::Pcb, "g", true, true, false), Some(Command::ToggleGridOverrides));

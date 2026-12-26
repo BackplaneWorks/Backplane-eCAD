@@ -5600,6 +5600,49 @@ impl KicadBloodPane {
                 sheet.tools.flipped = sheet.view.flipped;
                 self.message = Some(if sheet.view.flipped { "Board view: flipped" } else { "Board view: normal" }.into());
             }
+            TrackDisplayMode | ViaDisplayMode | PadDisplayMode | GraphicOutlines | TextOutlines => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Outline display modes are only in the board editor".into());
+                }
+                let (bit, name) = match command {
+                    TrackDisplayMode => (canvas::sketch::TRACKS, "tracks"),
+                    ViaDisplayMode => (canvas::sketch::VIAS, "vias"),
+                    PadDisplayMode => (canvas::sketch::PADS, "pads"),
+                    GraphicOutlines => (canvas::sketch::GRAPHICS, "graphics"),
+                    _ => (canvas::sketch::TEXT, "text"),
+                };
+                let sheet = self.sheet()?;
+                sheet.scene.sketch ^= bit;
+                let on = sheet.scene.sketch & bit != 0;
+                self.message = Some(format!("Sketch {name}: {}", if on { "on" } else { "off" }));
+            }
+            LayerAlphaInc | LayerAlphaDec => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Layer opacity is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let layer_name = sheet.tools.layer.clone();
+                let layer_id = sheet
+                    .layers
+                    .iter()
+                    .find(|l| l.name == layer_name)
+                    .map(|l| l.id)
+                    .ok_or("No active layer")?;
+                let default_color = (crate::theme::layer_color_u32(&layer_name) << 8) | 0xff;
+                let alpha = sheet.scene.step_layer_alpha(layer_id, default_color, command == LayerAlphaInc);
+                let pct = (u32::from(alpha) * 100 + 127) / 255;
+                self.message = Some(format!("{layer_name} opacity: {pct}%"));
+            }
+            RatsnestLineMode => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Ratsnest line mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.scene.curved_ratsnest = !sheet.scene.curved_ratsnest;
+                self.message = Some(
+                    if sheet.scene.curved_ratsnest { "Ratsnest lines: curved" } else { "Ratsnest lines: straight" }.into(),
+                );
+            }
             ToggleCursor => {
                 let sheet = self.sheet()?;
                 sheet.view.force_cursor = !sheet.view.force_cursor;
@@ -7251,6 +7294,14 @@ fn palette(id: &str) -> Option<Entry> {
         "view.zoom_center" => Command::ZoomCenter,
         "view.undo_zoom" => Command::UndoZoom,
         "view.redo_zoom" => Command::RedoZoom,
+        "view.sketch_tracks" => Command::TrackDisplayMode,
+        "view.sketch_vias" => Command::ViaDisplayMode,
+        "view.sketch_pads" => Command::PadDisplayMode,
+        "view.sketch_graphics" => Command::GraphicOutlines,
+        "view.sketch_text" => Command::TextOutlines,
+        "view.layer_alpha_inc" => Command::LayerAlphaInc,
+        "view.layer_alpha_dec" => Command::LayerAlphaDec,
+        "view.ratsnest_curved" => Command::RatsnestLineMode,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

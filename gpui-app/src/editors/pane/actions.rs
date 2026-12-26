@@ -322,6 +322,14 @@ const BOARD: &[(&str, Does)] = {
         ("Control.layerPrev", Run(LayerPrevious)),
         ("Control.layerToggle", Run(LayerToggle)),
         ("Control.flipBoard", Run(FlipBoard)),
+        ("Control.trackDisplayMode", Run(TrackDisplayMode)),
+        ("Control.viaDisplayMode", Run(ViaDisplayMode)),
+        ("Control.padDisplayMode", Run(PadDisplayMode)),
+        ("Control.graphicOutlines", Run(GraphicOutlines)),
+        ("Control.textOutlines", Run(TextOutlines)),
+        ("Control.layerAlphaInc", Run(LayerAlphaInc)),
+        ("Control.layerAlphaDec", Run(LayerAlphaDec)),
+        ("Control.ratsnestLineMode", Run(RatsnestLineMode)),
         ("Control.showNetInspector", Id("view.nets")),
         ("Convert.convertToArc", Id("shape.to_arc")),
         ("Convert.convertToKeepout", Id("shape.to_rule_area")),
@@ -904,6 +912,14 @@ mod tests {
         // undoZoom / redoZoom are Simulator-only in KiCad 17.4 (simulator_control.cpp:783-784).
         assert_eq!(find("common.Control.undoZoom"), Err(5));
         assert_eq!(find("common.Control.redoZoom"), Err(5));
+        assert_eq!(find("pcbnew.Control.trackDisplayMode"), Ok(Does::Run(Command::TrackDisplayMode)));
+        assert_eq!(find("pcbnew.Control.viaDisplayMode"), Ok(Does::Run(Command::ViaDisplayMode)));
+        assert_eq!(find("pcbnew.Control.padDisplayMode"), Ok(Does::Run(Command::PadDisplayMode)));
+        assert_eq!(find("pcbnew.Control.graphicOutlines"), Ok(Does::Run(Command::GraphicOutlines)));
+        assert_eq!(find("pcbnew.Control.textOutlines"), Ok(Does::Run(Command::TextOutlines)));
+        assert_eq!(find("pcbnew.Control.layerAlphaInc"), Ok(Does::Run(Command::LayerAlphaInc)));
+        assert_eq!(find("pcbnew.Control.layerAlphaDec"), Ok(Does::Run(Command::LayerAlphaDec)));
+        assert_eq!(find("pcbnew.Control.ratsnestLineMode"), Ok(Does::Run(Command::RatsnestLineMode)));
     }
 
     #[test]

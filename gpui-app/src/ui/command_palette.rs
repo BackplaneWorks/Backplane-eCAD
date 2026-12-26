@@ -152,6 +152,14 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.zoom_center", "Center on Cursor", "View", "F4"),
         CommandEntry::new("view.undo_zoom", "Undo Last Zoom", "View", ""),
         CommandEntry::new("view.redo_zoom", "Redo Last Zoom", "View", ""),
+        CommandEntry::new("view.sketch_tracks", "Sketch Tracks (Outline Mode)", "View", "K"),
+        CommandEntry::new("view.sketch_vias", "Sketch Vias (Outline Mode)", "View", ""),
+        CommandEntry::new("view.sketch_pads", "Sketch Pads (Outline Mode)", "View", ""),
+        CommandEntry::new("view.sketch_graphics", "Sketch Graphic Items (Outline Mode)", "View", ""),
+        CommandEntry::new("view.sketch_text", "Sketch Text Items (Line Mode)", "View", ""),
+        CommandEntry::new("view.layer_alpha_inc", "Increase Active Layer Opacity", "View", "}"),
+        CommandEntry::new("view.layer_alpha_dec", "Decrease Active Layer Opacity", "View", "{"),
+        CommandEntry::new("view.ratsnest_curved", "Toggle Curved Ratsnest Lines", "View", ""),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
         CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
         CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
@@ -474,7 +482,16 @@ fn command_icon(id: &str) -> Icon {
         | "view.snap_active_layer"
         | "view.snap_all_layers"
         | "view.snap_toggle" => Icon::Grid,
-        "view.high_contrast" | "view.high_contrast_cycle" => Icon::Contrast,
+        "view.high_contrast"
+        | "view.high_contrast_cycle"
+        | "view.layer_alpha_inc"
+        | "view.layer_alpha_dec" => Icon::Contrast,
+        "view.sketch_tracks"
+        | "view.sketch_vias"
+        | "view.sketch_pads"
+        | "view.sketch_graphics"
+        | "view.sketch_text"
+        | "view.ratsnest_curved" => Icon::Layers,
         "view.flip_board" => Icon::FlipBoard,
         "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,
         "mode.project" => Icon::Project,
