@@ -23,6 +23,11 @@ priv fn followed(mut snap: pcbnew.router.Snapshot,seed: u64,mouse: Vec<Vec<i64>>
     move out
 }
 
+priv fn layer_of(mask: u64) -> str {
+    for i in 0..64u64 { if pcbnew.board.has(mask,i) { return pcbnew.board.layer_name(i) } }
+    "-"
+}
+
 priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
 
 // live_drag push BOARD QUERIES.json: lays the path of each query, one after
@@ -78,7 +83,7 @@ pub fn main() -> u8 {
                 if pcbnew.router.preview_segment_shove(mut snap,seed,way,"","") is .Some(p) {
                     say("$k moved")
                     for id in p.tracks.removed { say("$k - $id") }
-                    for s in p.tracks.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]}") }
+                    for s in p.tracks.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]} ${layer_of(s.trace.layers)}") }
                     for v in p.vias { say("$k v ${v.id} ${v.to.x} ${v.to.y} ${nets[v.net.to_u64()]}") }
                 } else { say("$k same") }
                 k += 1

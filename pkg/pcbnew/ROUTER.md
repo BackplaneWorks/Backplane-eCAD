@@ -367,16 +367,19 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 7 of 7 | |
 
-In KiCad's mode "Shove" the same kinds of boards were dragged, and all
-copper of all nets was compared, pushed vias included (`live_drag.py
-record ... 1`, then `shoves`): 1300 of 1306 the same. In 278 of the drags
-KiCad pushed other copper aside, 273 of these are the same. The other 6:
+In KiCad's mode "Shove" the same kinds of boards were dragged (`live_drag.py
+record ... 1`, then `shoves`). Compared were all tracks, arcs and vias of
+all nets: position, width, layer, net, midpoints of arcs, size, drill and
+layers of vias. In 278 of the 1306 drags KiCad pushed other copper aside.
 
-| Drags that differ | Difference |
+| Drags | Result |
 |---|---|
+| 1288 | The same in all of this, with the mouse as recorded |
+| 3 | The same, but only when the mouse passes other places on its way than the recorded ones |
+| 9 | The same but for one net name: copper of two other nets touched before the drag, and KiCad gives both one net |
 | 1 | One corner is 1 nm away |
 | 1 | A pushed via is 10 nm away |
-| 1 | A via touched a track of another net from the start, and KiCad gives both one net |
+| 1 | A pushed via ends elsewhere; it touched a track of another net before the drag |
 | 3 | Not explained: a pushed track has its corners in another order, a pushed via ends elsewhere, and once KiCad stops the line where ours pushes on |
 
 Drags off the grid are not in these numbers, as KiCad then snaps the
@@ -821,6 +824,13 @@ for each preview in a drag. Discard a refused preview.
   after a fixed number of steps. Arcs are never pushed: KiCad lays tracks
   across an arc of another net and leaves a short, ours refuses. An arc in
   the dragged line stays whole; a drag that would cut one is refused.
+  `pushed_vias(snap, result)` turns a result with moved vias into a
+  `ViaDrag` for `via_drag_delta`; without moved vias use `selection_delta`.
+  Through the C ABI, send `route.drag.preview` or `route.drag.commit` with
+  `"shove":true` and a track as `seed`. `x` and `y` are where the mouse is
+  now; the optional `way`, `[{"x":..,"y":..}]`, has the places it was
+  before, oldest first and at most 1000. Send the same `way` for the commit
+  as for the preview it follows. Without it the drag goes straight there.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.

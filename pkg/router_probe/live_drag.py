@@ -241,6 +241,16 @@ def tracks(text, whole_name=False):
     return {k: sorted(v) for k, v in out.items()}
 
 
+def layers(text):
+    """{uuid: layer} of the tracks and arcs"""
+    return {m[2]: re.search(r'\(layer "([^"]*)"\)', m[1])[1] for m in re.finditer(r'\((?:segment|arc)\s(.*?)\(uuid "([^"]*)"\)', text, re.S)}
+
+
+def barrels(text):
+    """{uuid: size, drill and layers} of the vias"""
+    return {m[2]: ' '.join(re.search(r'\(%s ([^)]*)\)' % k, m[1])[1] for k in ('size', 'drill', 'layers')) for m in re.finditer(r'\(via\s(.*?)\(uuid "([^"]*)"\)', text, re.S)}
+
+
 def vias(text):
     """sorted [(x y net uuid)] in nm"""
     out = []
@@ -553,20 +563,23 @@ def shoves(probe, files):
             t = [(*sorted([tuple(a), tuple(b)]), tuple(m), w, k) for k, v in tracks(text, True).items() for a, b, m, w, u in v]
             return t, [(x, y, name(k)) for x, y, k, u in vias(text)]
         cell = lambda p: int(p[0] // (CW * 1e6)) + COLS * int(p[1] // (CH * 1e6))
-        def cells(ts, vs):
+        def cells(ts, vs, exact=False):
             o = [[] for _ in range(n)]
             for t in ts:
                 k = cell(t[0])
-                if k < n: o[k].append(('t', *t[:2], t[3], name(t[4])))
+                if k < n: o[k].append(('t', *t[:2], t[3], *([t[2], t[5]] if exact else []), name(t[4])))
             for v in vs:
                 k = cell(v)
-                if k < n: o[k].append(('v', *v))
+                if k < n: o[k].append(('v', *v[:2], *([v[3]] if exact else []), v[2]))
             # Where copper of two nets touched from the start KiCad gives both one net: only the dragged one keeps its name here.
+            if exact: return [sorted(c) for c in o]
             return [sorted((*x[:-1], x[-1] if x[-1] == 'n%d' % i else 'other') for x in c) for i, c in enumerate(o)]
-        was_t = {u: (tuple(a), tuple(b), tuple(m), w, name(k)) for k, v in tracks(text, True).items() for a, b, m, w, u in v}; was_v = {u: (x, y, name(k)) for x, y, k, u in vias(text)}
+        # `exact` also takes each net by its own name, layers, midpoints of arcs, and size and drill of vias. Older recordings lack some.
+        lay = layers(text); saved = d.get('layers'); at = {(tuple(a), tuple(b)): lay[u] for v in tracks(text).values() for a, b, m, w, u in v}; L = lambda u: lay[u] if saved else ''; bar = barrels(text); drills = d.get('barrels'); B = lambda u: bar[u] if drills else ''
+        was_t = {u: (tuple(a), tuple(b), tuple(m), w, name(k), L(u)) for k, v in tracks(text, True).items() for a, b, m, w, u in v}; was_v = {u: (x, y, name(k), B(u)) for x, y, k, u in vias(text)}
         old = cells(was_t.values(), was_v.values()); kept = {name(k): v for k, v in tracks(text, True).items()}
         # Arcs that KiCad cut in pieces are whole again, as in `drags`.
-        theirs = cells([(tuple(a), tuple(b), tuple(m), w, k) for k, v in d['tracks'].items() for a, b, m, w, u in whole(v, kept.get(k, []))], [tuple(v[:3]) for v in d['vias']])
+        theirs, strict = (cells([(tuple(a), tuple(b), tuple(m), w, k, (saved.get(u) or at.get((tuple(a), tuple(b)))) if saved else '') for k, v in d['tracks'].items() for a, b, m, w, u in whole(v, kept.get(k, []))], [(*v[:3], drills[v[3]] if drills else '') for v in d['vias']], e) for e in (False, True))
         # As in `drags`: halfway places of the grid either way, and places KiCad passed over; the first is the way as recorded.
         with tempfile.TemporaryDirectory() as t:
             open(t + '/b.kicad_pcb', 'w').write(text); runs = []
@@ -587,14 +600,17 @@ def shoves(probe, files):
                     ts = {u: v for u, v in was_t.items() if u[:8] == uid(i, 0)[:8]}; vs = {u: v for u, v in was_v.items() if u[:8] == uid(i, 0)[:8]}; j = 0
                     for w in rows[i]:
                         if w[0] == '-': del ts[w[1]]
-                        if w[0] == '+': q = list(map(int, w[1:6])); j += 1; ts[j] = (*sorted([(q[0], q[1]), (q[2], q[3])]), (), q[4], w[6])
-                        if w[0] == 'v': vs[w[1]] = (int(w[2]), int(w[3]), name(w[4]))
-                    out.append((cells(ts.values(), vs.values())[i], rows[i][0][0]))
+                        if w[0] == '+': q = list(map(int, w[1:6])); j += 1; ts[j] = (*sorted([(q[0], q[1]), (q[2], q[3])]), (), q[4], w[6], w[7] if saved else '')
+                        if w[0] == 'v': vs[w[1]] = (int(w[2]), int(w[3]), name(w[4]), B(w[1]))
+                    out.append((cells(ts.values(), vs.values())[i], rows[i][0][0], cells(ts.values(), vs.values(), True)[i]))
                 runs.append(out)
         for i, c in enumerate(cases):
             how = 'other copper moved' if [x for x in theirs[i] if x[-1] != 'n%d' % i] != [x for x in old[i] if x[-1] != 'n%d' % i] else 'only the line moved' if theirs[i] != old[i] else 'KiCad left it'
             hit = next((k for k, r in enumerate(runs) if r[i][0] == theirs[i]), None)
-            seen[how, 'same' if hit is not None and hit < 2 else 'same by the way of the mouse' if hit is not None else 'ours refused' if runs[0][i][1] == 'same' else 'different'] += 1
+            seen[how, 'same' if hit == 0 else 'same with halves of the grid the other way' if hit == 1 else 'same by the way of the mouse' if hit is not None else 'ours refused' if runs[0][i][1] == 'same' else 'different'] += 1
+            if hit is not None:
+                exact = runs[hit][i][2] == strict[i]; seen['exact' + ('' if saved and drills else ', no layers recorded'), ('same' if hit == 0 else 'same, mouse not as recorded') if exact else 'different'] += 1
+                if not exact: print('   not exact', i, 'kicad', [x for x in strict[i] if x not in runs[hit][i][2]], 'ours', [x for x in runs[hit][i][2] if x not in strict[i]])
             if hit is None: bad.append((i, c, how, theirs[i], runs[0][i][0], runs[0][i][1]))
         print(f, n, 'cases:', '; '.join('%s: %d %s' % (a, k, b) for (a, b), k in sorted(seen.items())))
         for i, c, how, a, b, w in bad[:int(os.environ.get('MAX', 8))]:
@@ -653,7 +669,7 @@ if __name__ == '__main__':
         cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined)(n)
         if a[4:] and a[4] == '1': cases = [stepped(c) for c in cases]
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
-        json.dump({'cases': cases, 'after': tracks(text), 'mode': int(a[4]) if len(a) > 4 else 2, 'tracks': tracks(text, True), 'vias': vias(text)}, open(a[3], 'w'))
+        json.dump({'cases': cases, 'after': tracks(text), 'mode': int(a[4]) if len(a) > 4 else 2, 'tracks': tracks(text, True), 'vias': vias(text), 'layers': layers(text), 'barrels': barrels(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])
     elif what == 'shoves' and len(a) > 1: shoves(a[0], a[1:])
     elif what == 'curves' and len(a) > 2: curves(a[0], a[1], a[2:])

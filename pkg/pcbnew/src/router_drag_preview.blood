@@ -27,3 +27,27 @@ pub fn preview_segment_shove(mut snap: Snapshot, seed: u64, mouse: [Point], proj
 priv fn shove_configured(mut state: RuleBoard, seed: u64, mouse: [Point]) -> Option<ShoveChanges> {
     shove_segment(mut state.board,mut state.index,seed,mouse)
 }
+
+/// The result of `preview_segment_shove` as edits for `via_drag_delta`:
+/// the first pushed via, the other ones as companions, and all tracks.
+/// None when no via moved; `selection_delta` commits those.
+pub fn pushed_vias(snap: Snapshot, s: ShoveChanges) -> Option<ViaDrag> {
+    if s.vias.is_empty() || s.tracks.changed.is_empty() { return .None }
+    let edits: Vec<pcbnew.coedit.ItemDelta> = []
+    for v in s.vias {
+        let at: Option<u64> = .None
+        for i in 0..snap.board.items.len() { if snap.board.items[i].kind == .Via && snap.board.items[i].uuid == v.id { at = .Some(i); break } }
+        let .Some(k) = at else { return .None }
+        let it = snap.board.items[k]
+        let width = it.width
+        for shape in it.shapes { if (shape.mask & it.layers & pcbnew.board.ALL_CU) != 0 { width = std.num.max(width,shape.size) } }
+        let trace = Trace { net:v.net,width,layers:it.layers & pcbnew.board.ALL_CU }
+        let edit = item_delta(Segment { a:v.to,b:v.to,trace },v.id,"(at ${coord(v.to)})")
+        edit.kind = "move_via"
+        edit.bbox = edit.bbox.union(item_delta(Segment { a:v.from,b:v.from,trace },v.id,"").bbox)
+        edits.push(move edit)
+    }
+    let rest: Vec<pcbnew.coedit.ItemDelta> = []
+    for i in 1..edits.len() { rest.push(edits[i].clone()) }
+    .Some(ViaDrag { via:edits[0].clone(),tracks:s.tracks.clone(),companions:move rest })
+}
