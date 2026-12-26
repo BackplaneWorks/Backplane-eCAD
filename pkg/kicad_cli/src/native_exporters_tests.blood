@@ -55,6 +55,12 @@ test "copper-json has the outline, stackup, nets and vias as KiCad writes them" 
         ] { assert text.contains(want) }
         // The back comes first.
         assert (text.find("\"canonical_name\": \"B.Cu\"") catch { _ => 1 }) < (text.find("\"canonical_name\": \"F.Cu\"") catch { _ => 0 })
+        // After a refill the nets keep the numbers of the board as it was.
+        let again = kicad_plot.board_from(SAMPLE_PCB.clone(), "sample.kicad_pcb", options)?
+        let kept: Map<str, i64> = Map.new()
+        kept.insert("GND", 7)
+        let later = kicad_cli.copper_json.write_board(kicad_cli.copper_json.Request { input: "sample.kicad_pcb" }, SAMPLE_PCB, mut again, "", .Some(move kept))?
+        assert (later.to_str() ?? "").contains("\"net\": \"GND\",\n          \"net_code\": 7,")
     }
 }
 
