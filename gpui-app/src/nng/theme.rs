@@ -85,12 +85,8 @@ pub(crate) fn resolve_theme(
     }
 
     let canvas_preset = match normalized.to_ascii_lowercase().as_str() {
-        "_builtin_default" | "kicad default" => {
-            if mode == 1 {
-                ThemePreset::BackplaneLight
-            } else {
-                ThemePreset::KicadDefaultDark
-            }
+        "_builtin_default" | "kicad default" | "_builtin_classic" | "kicad classic" | "kicad-dark" => {
+            ThemePreset::KicadDefaultDark
         }
         "_builtin_backplane_dark"
         | "american-embedded-dark"
@@ -101,7 +97,6 @@ pub(crate) fn resolve_theme(
         | "american embedded light"
         | "backplane-light"
         | "light" => ThemePreset::BackplaneLight,
-        "_builtin_classic" | "kicad classic" | "kicad-dark" => ThemePreset::KicadDefaultDark,
         _ => return Err(format!("unknown color_theme: {without_ext}")),
     };
     Ok(AppliedTheme {
@@ -213,6 +208,15 @@ mod tests {
         assert_eq!(dark_default.color_theme, "_builtin_default");
         assert_eq!(dark_default.icon_theme, "dark");
         assert_eq!(dark_default.detail, "dark");
+
+        // Explicit _builtin_default keeps the exact same canvas across TM_LIGHT and TM_DARK while chrome flips.
+        let light_default = resolve_theme(1, "_builtin_default", ThemePreset::BackplaneDark).unwrap();
+        let t_light = crate::theme::Theme::with_canvas(light_default.chrome_preset, light_default.canvas_preset);
+        let t_dark = crate::theme::Theme::with_canvas(dark_default.chrome_preset, dark_default.canvas_preset);
+        assert!(t_light.preset.is_light() && !t_dark.preset.is_light());
+        assert_eq!(t_light.canvas_preset, t_dark.canvas_preset);
+        assert_eq!(t_light.canvas_bg, t_dark.canvas_bg);
+        assert_eq!(t_light.canvas_is_light(), t_dark.canvas_is_light());
 
         // TM_KICAD with a light saved preset and dark canvas override keeps light chrome/icon polarity.
         let own_light_dark_canvas =
