@@ -59,26 +59,30 @@ fn read_papers(name: str, text: str, mut out: Vec<Paper>, wanted: [str]) fails {
     let at_line: u64 = 0
     for l in (if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }).split("\n") {
         at_line += 1
-        let cut = (try l.find("||")).ok() ?? continue
-        let end = if l.ends_with("|") { l.len() - 1 } else { l.len() }
-        if end < cut + 2 { continue }
-        let head = std.json.Value.parse(l[0..cut]) catch { _ => fail broken("") }
-        let kind = word3(head, "type")
-        // What belongs to a document that is not needed is not taken apart.
-        if kind != "DOCHEAD" && skip { if !begun { fail broken("Expected DOCHEAD in '$name' at line $at_line") }; continue }
-        begun = true
-        let body = if end == cut + 2 { std.json.Value.Null } else { std.json.Value.parse(l[cut + 2..end]) catch { _ => {
-            let why = pro_json_error(l[cut + 2..end])
+        let trimmed = if l.ends_with("|") { l[0..l.len() - 1] } else { l }
+        let cut = (try trimmed.find("||")).ok() ?? continue
+        let outer_str = trimmed[0..cut]
+        let inner_str = trimmed[cut + 2..trimmed.len()]
+        let head = std.json.Value.parse(outer_str) catch { _ => {
+            let why = pro_json_error(outer_str)
+            fail broken(if why.is_empty() { "" } else { "JSON error in '$name' at line $at_line: $why" })
+        } }
+        let body = if inner_str.is_empty() { std.json.Value.Null } else { std.json.Value.parse(inner_str) catch { _ => {
+            let why = pro_json_error(inner_str)
             fail broken(if why.is_empty() { "" } else { "JSON error in '$name' at line $at_line: $why" })
         } } }
+        let kind = word3(head, "type")
         if kind == "DOCHEAD" {
             let (what, id) = (word3(body, "docType"), word3(body, "uuid"))
-            if what.is_empty() || id.is_empty() { fail broken("") }
+            if what.is_empty() || id.is_empty() { fail broken("Invalid DOCHEAD in '$name' at line $at_line") }
+            begun = true
             skip = !wanted.any({ w => w == what })
             places = Map.new()
             if !skip { out.push(Paper { kind: what, id, rows: [] }) }
             continue
         }
+        if !begun { fail broken("Expected DOCHEAD in '$name' at line $at_line") }
+        if skip { continue }
         let at = out.len() - 1
         let one = Item3 { kind, id: word3(head, "id"), ticket: int3(head, "ticket"), body }
         if !one.id.is_empty() { if places.lookup(one.id) is .Some(k) {
@@ -477,6 +481,17 @@ test "of several rows with one name the newest counts, and rows of other documen
     assert out.len() == 1 && out[0].rows.len() == 1 && real3(out[0].rows[0].body, "width") == 7.5
     let early = (try read_papers("x.epru", line.replace("TICKET", "1").replace("BODY", "{}"), mut out, ["PCB"])).is_err()
     assert early
+    // Broken JSON inside a skipped document must still fail (matching KiCad's ParseEpruStream)
+    let bad_skipped = "${head.replace("KIND", "OTHER")}\n${line.replace("TICKET", "1").replace("BODY", "{\"a\":")}"
+    let mut_out2: Vec<Paper> = []
+    assert (try read_papers("x.epru", bad_skipped, mut mut_out2, ["PCB"])).is_err()
+    // Missing docType/uuid reports Invalid DOCHEAD
+    let bad_head = r#"{"type":"DOCHEAD"}||{"docType":"PCB"}|"#
+    assert (try read_papers("x.epru", bad_head, mut mut_out2, ["PCB"])).is_err()
+    // Trailing '|' is stripped before finding '||' (SplitEpruLine)
+    let mut_out3: Vec<Paper> = []
+    read_papers("x.epru", r#"{"type":"DOCHEAD"}||"#, mut mut_out3, ["PCB"])?
+    assert mut_out3.is_empty()
 }
 
 test "a pad says its shape and hole in words" {
