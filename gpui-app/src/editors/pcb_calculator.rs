@@ -298,7 +298,9 @@ pub fn solve_coplanar_width(
             _ => hi = mid,
         }
     }
-    Some(0.5 * (lo + hi))
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_z0).abs() / target_z0 <= 1e-3).then_some(w)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -475,7 +477,9 @@ pub fn solve_transline_width(
             None => hi = mid,
         }
     }
-    Some(0.5 * (lo + hi))
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_z0).abs() / target_z0 <= 1e-3).then_some(w)
 }
 
 pub fn solve_transline(
@@ -4408,5 +4412,10 @@ mod tests {
         // Very thin substrate / large ratio does not NaN in CPW sinh branch
         let (z_wide, er_wide) = coplanar_z0(10.0, 2.0, 0.01, 0.0, 4.5, false).unwrap();
         assert!(z_wide.is_finite() && er_wide.is_finite());
+        // CPWG cutoff guard: unreachable low target Z0 (5 Ω, 2 Ω) must return None rather than tanh cutoff
+        let w50_t0 = solve_coplanar_width(50.0, 0.20, 0.20, 0.0, 4.5, true).unwrap();
+        assert!((w50_t0 - 0.353597).abs() < 1e-4);
+        assert!(solve_coplanar_width(5.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
+        assert!(solve_coplanar_width(2.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
     }
 }
