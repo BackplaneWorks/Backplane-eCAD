@@ -174,11 +174,74 @@ def compare_files(k_path, b_path):
     return diffs
 
 
+def run_options(cli):
+    from pathlib import Path
+    ref = Path(__file__).resolve().parents[2] / ".ref/Backplane_KiCad"
+    if not ref.exists():
+        ref = Path(__file__).resolve().parents[4] / ".ref/Backplane_KiCad"
+    pcb = str((ref / "demos/complex_hierarchy/complex_hierarchy.kicad_pcb").resolve())
+    open_pcb = str((ref / "qa/data/pcbnew/edgecuts-circles-only.kicad_pcb").resolve())
+    env = {k: v for k, v in os.environ.items() if k != "BLOOD_KICAD_BRIDGE"}
+    env["BLOOD_KICAD_NO_BRIDGE"] = "1"
+    cases = [
+        ("default_name", [pcb], "complex_hierarchy.dsn"),
+        ("rel_out", ["-o", "out.dsn", pcb], "out.dsn"),
+        ("eq_out", ["--output=eq.dsn", pcb], "eq.dsn"),
+        ("proj_var", ["-o", "${PROJECTNAME}.dsn", pcb], "complex_hierarchy.dsn"),
+        ("define_var", ["-D", "FOO=bar", "-o", "${FOO}.dsn", pcb], "bar.dsn"),
+        ("dir_out", ["-o", ".", pcb], None),
+        ("blocked_dir", ["-o", "blocked/a.dsn", pcb], None),
+        ("unknown_flag", ["--bogus", pcb], None),
+        ("missing_input", [], None),
+        ("missing_file", ["/nonexistent/a.kicad_pcb"], None),
+    ]
+    if os.path.exists(open_pcb):
+        cases.append(("malformed_outline", ["-o", "open.dsn", open_pcb], "open.dsn"))
+    passed = 0
+    failed = []
+    with tempfile.TemporaryDirectory(dir=TMP) as td:
+        for name, args, expected in cases:
+            rd = os.path.join(td, f"r_{name}")
+            gd = os.path.join(td, f"g_{name}")
+            os.makedirs(rd); os.makedirs(gd)
+            if name == "blocked_dir":
+                open(os.path.join(rd, "blocked"), "w").write("x")
+                open(os.path.join(gd, "blocked"), "w").write("x")
+            r = subprocess.run([KICAD, "pcb", "export", "specctra", *args], cwd=rd, capture_output=True, text=True, env=env)
+            g = subprocess.run([cli, "pcb", "export", "specctra", *args], cwd=gd, capture_output=True, text=True, env=env)
+            ok = r.returncode == g.returncode
+            detail = f"rc {r.returncode}/{g.returncode}"
+            if ok and expected is not None:
+                rf = os.path.join(rd, expected)
+                gf = os.path.join(gd, expected)
+                if not os.path.exists(rf) or not os.path.exists(gf):
+                    ok = False; detail = f"missing {expected}"
+                elif r.stdout.strip() != g.stdout.strip():
+                    ok = False; detail = f"stdout ref={r.stdout!r} got={g.stdout!r}"
+                else:
+                    diffs = compare_files(rf, gf)
+                    if diffs:
+                        ok = False; detail = "; ".join(diffs[:3])
+            if ok:
+                passed += 1
+            else:
+                failed.append((name, detail))
+    print(f"options: {passed}/{passed + len(failed)} passed")
+    for name, detail in failed:
+        print(f"OPT FAIL {name}: {detail}")
+    return len(failed)
+
+
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     cli = os.path.abspath(sys.argv[1])
-    boards = sys.argv[2:]
+    rest = sys.argv[2:]
+    if rest == ["--options"]:
+        sys.exit(1 if run_options(cli) else 0)
+    if len(rest) < 1:
+        sys.exit(__doc__)
+    boards = rest
     env = {**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1"}
     failed = 0
     with tempfile.TemporaryDirectory(dir=TMP) as td:
