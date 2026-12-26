@@ -124,7 +124,8 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     let (input, output, force) = library_args(args)?
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Symbol library does not exist or is not accessible"); return 3 }
     if !input.ends_with(".kicad_sym") && output.is_empty() { return needs_output() }
-    if !output.is_empty() && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
+    let out_is_dir = !output.is_empty() && (try std.sys.Fs.stat(output)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
+    if !output.is_empty() && !out_is_dir && (std.sys.Fs.exists(output) ?? false) { std.sys.Stdio.eprintln("Output path must not conflict with existing path"); return 4 }
     if input.lower().ends_with(".lib") { return run_legacy(input, output)? }
     if !input.ends_with(".kicad_sym") { fail NoUpgrade { what: "library that is not a .kicad_sym file" } }
     let src = std.sys.Fs.read_text(input) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
@@ -132,6 +133,15 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     if !force && whole.value("version", 0) == SCHEMATIC_FORMAT { std.sys.Stdio.eprintln("Symbol library was not updated"); return 0 }
     let text = upgrade_symbols(src)?
     std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
+    if out_is_dir {
+        let entries = eeschema.symbol_format.read(text) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+        for e in entries {
+            let one = eeschema.symbol_format.write([e.clone()])
+            let dest = kicad_cli.paths.join(output, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym")
+            kicad_cli.paths.save_bytes(dest, std.bytes.of_str(one)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+        }
+        return 0
+    }
     if output.is_empty() { output = input }
     kicad_cli.paths.save_bytes(output, std.bytes.of_str(text)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
     0

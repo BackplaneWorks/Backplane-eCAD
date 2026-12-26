@@ -497,7 +497,8 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     for i in 0..drawn.len() { put_on(mut drawn[i], r.paper, false) }
     let stem = kicad_plot.base_name(r.input)
     if stem.ends_with(".kicad_sch") { stem = stem[0..(stem.len() - 10)].clone() }
-    let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
+    let out_dir = !r.out.is_empty() && !folder && (try std.sys.Fs.stat(r.out)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
+    let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if out_dir { kicad_cli.paths.join(r.out, "$stem.pdf") } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
     let now = timestamp()
     let info = kicad_plot.PdfInfo {
         creator: "Eeschema-PDF", title: drawn[0].title.title.clone()
@@ -1097,7 +1098,10 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             name: kicad_plot.base_name(p.0), creator: "PCBNEW", date: date.clone(), view, boxed: r.fit, digits: r.digits
             across: b.w.to_i64() * 25400, down: b.h.to_i64() * 25400, head: if r.frame { .Some(b.frame_view()) } else { .None }
         }
-        if !save(p.0, b.svg(p.1, page)) { return 2 }
+        if !save(p.0, b.svg(p.1, page)) {
+            let _ = try std.sys.Stdio.write_out("Done.\n")
+            return 2
+        }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")
@@ -1254,7 +1258,10 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     for f in files {
         let dir = std.path.parent(f.0) catch { _ => "" }
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => {} } }
-        if !save(f.0, f.1.clone()) { return 2 }
+        if !save(f.0, f.1.clone()) {
+            let _ = try std.sys.Stdio.write_out("Done.\n")
+            return 2
+        }
     }
     for n in b.notes { std.sys.Stdio.eprintln("warning: $n") }
     let _ = try std.sys.Stdio.write_out("Done.\n")

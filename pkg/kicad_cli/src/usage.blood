@@ -229,7 +229,7 @@ fn value_trouble(cmd: str, a: Arg, v: str) -> str {
         for row in DECIMAL { if row.split("|")[0] == n && has_command(row, cmd) { return decimal_trouble(v) } }
     }
     if cmd == "sch export hpgl" && a.names.contains("--origin") {
-        let said = whole_trouble("1$v")
+        let said = whole_trouble(v)
         if !said.is_empty() { return "pattern '$v' ${if digit_at(v, 0) { "does not match to the end" } else { "not found" }}" }
     }
     ""

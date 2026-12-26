@@ -413,7 +413,7 @@ fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectS
     let empty: Vec<ProjectSheet> = []
     let a = kicad_cli.import_job.read_args(args)
     if a.file.is_empty() { return (254, empty, kicad_import.SchProject {}) }
-    if a.format != "auto" && !KINDS.any({ k => k.0 == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty, kicad_import.SchProject {}) }
+    if a.format != "auto" && (a.format.is_empty() || !KINDS.any({ k => k.0 == a.format })) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return (1, empty, kicad_import.SchProject {}) }
     if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return (1, empty, kicad_import.SchProject {}) }
     let path = full_path(kicad_cli.paths.portable(a.file))
     let there = (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir

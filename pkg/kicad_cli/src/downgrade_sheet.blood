@@ -794,7 +794,7 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
         }
     }
     let made = Made {}
-    if !made.create(from_root(output), true) { made.undo(); std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
+    if !made.create(from_root(output), true) { made.undo(); std.sys.Stdio.eprintln("The output path already exists or is inaccessible. Choose a new destination."); return BAD_ARGS }
     let wrong = beside.save(mut made)
     if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
     for f in files {
