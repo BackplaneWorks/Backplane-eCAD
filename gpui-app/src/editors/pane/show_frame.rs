@@ -550,36 +550,29 @@ impl KicadBloodPane {
         if frame.modified {
             modified_frames.push(frame.clone());
         }
-        // Engine-only modified schematic children (e.g. lazy subsheets edited via EndCommit without a GPUI tab).
-        let engine_only_modified: Vec<(PathBuf, String)> = if mode == EditorMode::Schematic {
-            let root_dir = self
+        // Check every schematic root being closed on this pane (active + parked trees) via Blood's
+        // exact hierarchy check (`GetDocumentModifiedState`) so lazy modified subsheets (including
+        // `../shared/Child`) are detected without leaking into unrelated projects in the same folder.
+        let mut dirty_roots: Vec<PathBuf> = Vec::new();
+        if mode == EditorMode::Schematic {
+            let mut roots: Vec<PathBuf> = self
                 .schematic_root_path()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .map(|d| crate::engine::agents::canonical_path(&d).unwrap_or(d));
-            let open_paths: Vec<PathBuf> = self
-                .sheets
-                .get(&EditorMode::Schematic)
                 .into_iter()
-                .chain(self.parked_schematics.values())
-                .map(|s| crate::engine::agents::canonical_path(s.doc.path()).unwrap_or_else(|_| s.doc.path().to_path_buf()))
+                .chain(self.hierarchy.trees().map(|t| t.root_file.clone()))
                 .collect();
-            engine_docs
-                .modified_docs()
-                .iter()
-                .filter(|d| {
-                    if !d.modified || d.kind != "sch" {
-                        return false;
+            let mut seen = std::collections::HashSet::new();
+            roots.retain(|p| seen.insert(crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.clone())));
+            for root in roots {
+                match crate::engine::agents::schematic_root_modified(&root) {
+                    Ok(true) => dirty_roots.push(root),
+                    Ok(false) => {}
+                    Err(_) => {
+                        return Some(Err((7, "KiCad did not close (a save failed or a frame is busy)".into())));
                     }
-                    let canon = crate::engine::agents::canonical_path(&d.path).unwrap_or_else(|_| d.path.clone());
-                    !open_paths.iter().any(|p| *p == canon)
-                        && root_dir.as_ref().is_some_and(|dir| canon.starts_with(dir))
-                })
-                .map(|d| (d.path.clone(), d.kind.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !engine_only_modified.is_empty() && modified_frames.is_empty() {
+                }
+            }
+        }
+        if !dirty_roots.is_empty() && modified_frames.is_empty() {
             let mut f = frame.clone();
             f.modified = true;
             modified_frames.push(f);
@@ -638,8 +631,8 @@ impl KicadBloodPane {
                         .make_sheets()
                         .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc)))
                         .and_then(|()| {
-                            for (p, k) in &engine_only_modified {
-                                crate::engine::agents::save_engine_document(p, k)?;
+                            for root in &dirty_roots {
+                                crate::engine::agents::save_schematic_root(root)?;
                             }
                             Ok(())
                         }),
@@ -813,6 +806,19 @@ impl KicadBloodPane {
                 }
             }
             // Include any engine-only modified documents (e.g. lazy schematic children edited via EndCommit).
+            let mut dirty_roots: Vec<PathBuf> = self
+                .schematic_root_path()
+                .into_iter()
+                .chain(self.hierarchy.trees().map(|t| t.root_file.clone()))
+                .collect();
+            for peer in self.other_panes() {
+                peer.update(cx, |p, _| {
+                    dirty_roots.extend(p.schematic_root_path());
+                    dirty_roots.extend(p.hierarchy.trees().map(|t| t.root_file.clone()));
+                });
+            }
+            let mut seen_roots = std::collections::HashSet::new();
+            dirty_roots.retain(|p| seen_roots.insert(crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.clone())));
             let mut engine_only_modified = Vec::new();
             for d in engine_docs.modified_docs() {
                 if !d.modified {
@@ -863,8 +869,20 @@ impl KicadBloodPane {
                         (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
                     );
                 }
+                for root in &dirty_roots {
+                    if let Ok(true) = crate::engine::agents::schematic_root_modified(root)
+                        && let Err(why) = crate::engine::agents::save_schematic_root(root)
+                    {
+                        return refuse(
+                            request,
+                            (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),
+                        );
+                    }
+                }
                 for (p, k) in &engine_only_modified {
-                    if let Err(why) = crate::engine::agents::save_engine_document(p, k) {
+                    if k != "sch"
+                        && let Err(why) = crate::engine::agents::save_engine_document(p, k)
+                    {
                         return refuse(
                             request,
                             (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),

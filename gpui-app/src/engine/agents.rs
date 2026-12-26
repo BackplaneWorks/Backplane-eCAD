@@ -148,41 +148,39 @@ pub(crate) struct EngineDoc {
 }
 
 /// Snapshot of engine documents under the caller's turn.
-/// `Unsupported` is returned ONLY when no agent server has started (`server == 0`) or a
-/// successful `ListDocuments` reply came from an older `libkicad_blood` omitting `open_commits`.
+/// `has_open_commits` is `false` ONLY when `server == 0` or a successful `ListDocuments` reply
+/// came from an older `libkicad_blood` omitting `open_commits` — `docs` is still preserved for
+/// `modified` checks even on older libraries.
 #[derive(Clone, Debug)]
-pub(crate) enum EngineDocs {
-    Docs(Vec<EngineDoc>),
-    Unsupported,
+pub(crate) struct EngineDocs {
+    docs: Vec<EngineDoc>,
+    has_open_commits: bool,
 }
 
 impl EngineDocs {
     pub(crate) fn has_any_open_commit(&self) -> bool {
-        match self {
-            EngineDocs::Docs(docs) => docs.iter().any(|d| d.open_commits > 0),
-            EngineDocs::Unsupported => !lock(&DESK).open_commits.is_empty(),
+        if self.has_open_commits {
+            self.docs.iter().any(|d| d.open_commits > 0)
+        } else {
+            !lock(&DESK).open_commits.is_empty()
         }
     }
     pub(crate) fn has_open_commit(&self, path: &Path) -> bool {
-        match self {
-            EngineDocs::Docs(docs) => {
-                let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-                docs.iter().any(|d| {
-                    d.open_commits > 0
-                        && canonical_path(&d.path).unwrap_or_else(|_| d.path.clone()) == canon
-                })
-            }
-            EngineDocs::Unsupported => lock(&DESK)
+        if self.has_open_commits {
+            let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+            self.docs.iter().any(|d| {
+                d.open_commits > 0
+                    && canonical_path(&d.path).unwrap_or_else(|_| d.path.clone()) == canon
+            })
+        } else {
+            lock(&DESK)
                 .open_commits
                 .iter()
-                .any(|c| commit_matches_path(c, path)),
+                .any(|c| commit_matches_path(c, path))
         }
     }
     pub(crate) fn modified_docs(&self) -> &[EngineDoc] {
-        match self {
-            EngineDocs::Docs(docs) => docs,
-            EngineDocs::Unsupported => &[],
-        }
+        &self.docs
     }
 }
 
@@ -192,7 +190,7 @@ impl EngineDocs {
 pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
     let server = lock(&DESK).server;
     if server == 0 {
-        return Ok(EngineDocs::Unsupported);
+        return Ok(EngineDocs { docs: Vec::new(), has_open_commits: false });
     }
     let a = library()?;
     if !prepare(a, true)? {
@@ -214,60 +212,102 @@ pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
         return Err("engine returned malformed ListDocuments".into());
     };
     let val: Value = serde_json::from_slice(json_bytes).map_err(|e| e.to_string())?;
-    let Some(docs) = val["documents"].as_array() else {
+    let Some(raw_docs) = val["documents"].as_array() else {
         return Err("engine returned malformed ListDocuments".into());
     };
-    if docs.is_empty() {
-        return Ok(EngineDocs::Docs(Vec::new()));
-    }
-    if !docs.iter().any(|d| d.get("open_commits").is_some()) {
-        return Ok(EngineDocs::Unsupported);
-    }
-    Ok(EngineDocs::Docs(
-        docs.iter()
-            .filter_map(|d| {
-                Some(EngineDoc {
-                    path: PathBuf::from(d["doc_id"].as_str()?),
-                    kind: d["kind"].as_str().unwrap_or_default().to_owned(),
-                    modified: d["modified"].as_bool().unwrap_or(false),
-                    open_commits: d["open_commits"].as_u64().unwrap_or(0),
-                })
+    let has_open_commits = raw_docs.is_empty()
+        || raw_docs.iter().any(|d| d.get("open_commits").is_some());
+    let docs = raw_docs
+        .iter()
+        .filter_map(|d| {
+            Some(EngineDoc {
+                path: PathBuf::from(d["doc_id"].as_str()?),
+                kind: d["kind"].as_str().unwrap_or_default().to_owned(),
+                modified: d["modified"].as_bool().unwrap_or(false),
+                open_commits: d["open_commits"].as_u64().unwrap_or(0),
             })
-            .collect(),
-    ))
+        })
+        .collect();
+    Ok(EngineDocs { docs, has_open_commits })
 }
 
-/// Save an engine-only modified document (such as a lazy schematic child edited via `EndCommit`
-/// without an open GPUI tab) under the caller's turn.
+fn schematic_root_spec(root: &Path) -> Option<Vec<u8>> {
+    let canon = canonical_path(root).unwrap_or_else(|_| root.to_path_buf());
+    let s = canon.to_str()?;
+    // `type = DOCTYPE_SCHEMATIC (1)`, absolute root `doc_id` in field 4, no `sheet_path` (field 3)
+    // so Blood resolves that exact root and walks its true hierarchy (`sch_sheets.blood:385-419`).
+    Some([vec![8, 1], field(4, s.as_bytes())].concat())
+}
+
+/// True if `root` or any lazy-opened descendant in its hierarchy is modified in the engine.
+/// Usable under the caller's turn from `Close`, window close, tab close, or `unsaved_here`.
+pub(crate) fn schematic_root_modified(root: &Path) -> Result<bool, String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(false);
+    }
+    let Some(spec) = schematic_root_spec(root) else {
+        return Ok(false);
+    };
+    let a = library()?;
+    let req = call("", "kiapi.common.commands.GetDocumentModifiedState", &field(1, &spec));
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            let state = part(&bytes, 3)
+                .and_then(|any| part(any, 2))
+                .map(|body| number(body, 1))
+                .unwrap_or(0);
+            Ok(state == 2)
+        }
+        // Not attached in the engine (e.g. never served to agents): no engine-only edits.
+        Some(Answer::Reply(_)) => Ok(false),
+        _ => Err("engine is busy".into()),
+    }
+}
+
+/// Save `root` and all dirty lazy-opened descendants in its hierarchy via `SaveDocument`
+/// (`sch_sheets.blood::save_schematic_target`), checking external stamps first.
+pub(crate) fn save_schematic_root(root: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let Some(spec) = schematic_root_spec(root) else {
+        return Ok(());
+    };
+    let a = library()?;
+    let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
+    match dispatch(a, server, &req, Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
+            remember_api_saves(a);
+            Ok(())
+        }
+        Some(Answer::Reply(bytes)) => {
+            let msg = part(&bytes, 2)
+                .and_then(|s| part(s, 2))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("SaveDocument failed");
+            Err(msg.to_owned())
+        }
+        _ => Err("engine is busy".into()),
+    }
+}
+
+/// Save an engine-only modified document under the caller's turn.
 pub(crate) fn save_engine_document(path: &Path, kind_word: &str) -> Result<(), String> {
+    if kind_word == "sch" {
+        return save_schematic_root(path);
+    }
     let server = lock(&DESK).server;
     if server == 0 {
         return Ok(());
     }
     let a = library()?;
-    let parent = path
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or_default();
-    let spec = if kind_word == "sch" {
-        let mut s = vec![8, 1];
-        if let Some(name) = path.to_str() {
-            s.extend(field(3, &field(2, name.as_bytes())));
-        }
-        if !parent.is_empty() {
-            s.extend(field(5, &field(2, parent.as_bytes())));
-        }
-        s
-    } else {
-        let mut s = vec![8, 3];
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            s.extend(field(4, name.as_bytes()));
-        }
-        if !parent.is_empty() {
-            s.extend(field(5, &field(2, parent.as_bytes())));
-        }
-        s
-    };
+    let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut spec = vec![8, 3];
+    if let Some(s) = canon.to_str() {
+        spec.extend(field(4, s.as_bytes()));
+    }
     let req = call("", "kiapi.common.commands.SaveDocument", &field(1, &spec));
     match dispatch(a, server, &req, Duration::ZERO)? {
         Some(Answer::Reply(bytes)) if part(&bytes, 2).is_some_and(|s| number(s, 1) == 1) => {
