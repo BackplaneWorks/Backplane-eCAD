@@ -187,13 +187,24 @@ priv fn end_held(b: pcbnew.board.Board,idx: BoardIndex,at: Point,r: Rope) -> boo
     false
 }
 
+priv fn before_arc(b: pcbnew.board.Board,links: Vec<Link>) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for l in links { if b.items[l.item].kind == .Arc { break }; out.push(l) }
+    move out
+}
+
 // NODE::AssembleLine. None where it has an arc in it: KiCad passes tracks
 // over arcs, and here they are not pushed.
-priv fn assembled(b: pcbnew.board.Board,idx: BoardIndex,seed: u64) -> Option<Rope> {
+// With `short` only as far as the first rounded corner either way.
+priv fn assembled(b: pcbnew.board.Board,idx: BoardIndex,seed: u64,short: bool = false) -> Option<Rope> {
     let seen: Set<u64> = Set.new()
     let _ = seen.insert(seed)
     let left = follow_line(b,idx,seed,true,mut seen)
     let right = follow_line(b,idx,seed,false,mut seen)
+    if short {
+        left = before_arc(b,left)
+        right = before_arc(b,right)
+    }
     let r = Rope { line:[],trace:track_trace(b.items[seed]),like:seed }
     let chain: Vec<Link> = []
     for i in 0..left.len() { chain.push(left[left.len()-1-i]) }

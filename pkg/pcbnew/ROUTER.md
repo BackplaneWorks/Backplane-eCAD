@@ -406,7 +406,9 @@ not explained yet.
 
 `route.drag.preview` and `route.drag.commit` drag a via this way when it
 has a net, no backdrill or countersink, no other via at its place and no
-arc at it. `shove` picks the mode, `way` holds the places of the mouse
+arc at it. A rounded corner further along its track stays, and the track is
+laid anew up to there; this was not compared with the editor.
+`shove` picks the mode, `way` holds the places of the mouse
 before the last one; without it the via goes straight from its own place.
 Any other via takes the older search, which was not compared with the
 editor.

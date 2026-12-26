@@ -115,3 +115,14 @@ test "which vias follow the mouse" {
         assert !via_follows(snap,9)
     }
 }
+
+test "a rounded corner on the way to the via stays" {
+    let copper = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5 5) (end 5 7) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (arc (start 5 7) (mid 5.292893 7.707107) (end 6 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 6 8) (end 9 8) (width 0.25) (layer "F.Cu") (net 1) (uuid "67"))"#
+    for shove in [false,true] {
+        assert followed_as(copper,[spot(5000000,5000000),spot(4500000,5000000)],shove,
+            "4500000,5000000 5000000,5500000; 5000000,5500000 5000000,7000000; 6000000,8000000 9000000,8000000; via 4500000,5000000")
+    }
+}

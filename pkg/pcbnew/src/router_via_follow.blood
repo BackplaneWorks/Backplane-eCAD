@@ -245,7 +245,8 @@ priv fn leads_at(b: pcbnew.board.Board,idx: BoardIndex,via: u64) -> Option<Vec<R
     for k in joint(b,idx,at,it.net,it.layers & pcbnew.board.ALL_CU) {
         if b.items[k].kind == .Arc { return .None }
         if b.items[k].kind != .Track { continue }
-        let .Some(r) = assembled(b,idx,k) else { return .None }
+        // A rounded corner on the way stays, and the track is laid from there.
+        let .Some(r) = assembled(b,idx,k,true) else { return .None }
         if r.line[0] != at && r.line[r.line.len()-1] != at { return .None }
         out.push(move r)
     }
