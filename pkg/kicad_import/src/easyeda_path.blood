@@ -22,13 +22,65 @@ fn easy_number(s: str) -> f64 fails { Broken } {
         }
     }
     let value = std.num.parse_f64(text) ?? fail broken("Failed to parse number from '$s'")
-    if !std.f64.is_finite(value) { fail broken("Failed to parse number from '$s'") }
+    if !std.f64.is_finite(value) || easy_underflow(text, value) { fail broken("Failed to parse number from '$s'") }
     value
+}
+
+// ToCDouble checks ERANGE. A tiny result is an error only if rounding
+// lost precision. An all-zero significand stays zero for every exponent.
+fn easy_underflow(text: str, value: f64) -> bool {
+    let bits = std.f64.abs(value).to_bits()
+    let normal: u64 = 1 << 52
+    if bits > normal { return false }
+    let digits: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 'e' || c == 'E' { break }
+        if !digit(c) || (c == '0' && digits.is_empty()) { continue }
+        if bits == 0 { return true }
+        digits.push(c - '0')
+    }
+    if bits == 0 { return false }
+    // Subnormals are bits * 2^-1074. Even the shortest exact one
+    // (2^-1023) has over 700 significant decimal digits.
+    if bits < normal && digits.len() < 700 { return true }
+    // At the normal boundary, glibc tests tininess at full precision
+    // before reducing to subnormal precision. The cutoff is the midpoint
+    // 2^-1022 - 2^-1076. Compare decimal digits without rounding again.
+    let n = if bits == normal { (normal << 2) - 1 } else { bits }
+    let power: u64 = if bits == normal { 1076 } else { 1074 }
+    // n * 2^-power = n * 5^power * 10^-power, least significant digit first.
+    let exact: Vec<u64> = []
+    while n > 0 { exact.push(n % 10); n /= 10 }
+    // Multiply by up to 5^24 at a time. Ten times that fits in u64.
+    while power > 0 {
+        let factor: u64 = 1
+        let step = std.num.min(power, 24)
+        for _ in 0..step { factor *= 5 }
+        power -= step
+        let carry: u64 = 0
+        for j in 0..exact.len() {
+            let d = exact[j] * factor + carry
+            exact[j] = d % 10
+            carry = d / 10
+        }
+        while carry != 0 { exact.push(carry % 10); carry /= 10 }
+    }
+    // The input rounds to this value, so an exact match of significant
+    // digits cannot be off by a factor of ten. Pad either side with zeros.
+    for i in 0..std.num.max(digits.len(), exact.len()) {
+        let got: u64 = if i < digits.len() { digits[i].to_u64() } else { 0 }
+        let want: u64 = if i < exact.len() { exact[exact.len() - i - 1] } else { 0 }
+        if got != want { return bits < normal || got < want }
+    }
+    false
 }
 
 test "EasyEDA numbers accept leading whitespace and report malformed fields intact" {
     assert easy_number(" \t\r\n1.5")? == 1.5
-    for bad in ["", "1x", "1e", "-", ".", "1 ", "1\t", " 1e+", "1e999"] {
+    assert easy_number("0e-999")? == 0.0 && easy_number("-0.00E-310")? == 0.0
+    assert easy_number("2.2250738585072013e-308")? > 0.0
+    for bad in ["1e-999", "-1e-320", "1e-308", "2.2250738585072012e-308", "", "1x", "1e", "-", ".", "1 ", "1\t", " 1e+", "1e999"] {
         let reason = ""
         let parsed: f64 = easy_number(bad) catch { Broken { what } => { reason = what; 0.0 } }
         assert parsed == 0.0 && reason == "Failed to parse number from '$bad'"

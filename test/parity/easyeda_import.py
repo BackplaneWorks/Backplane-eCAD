@@ -73,6 +73,13 @@ open(D + 'broken.json', 'w').write('{"head":'); open(D + 'other.json', 'w').writ
 f('badnum', BOX + ['TRACK~wide~1~GND~4010 3010 4050 3010~a~0']); f('badpath', BOX + ['SOLIDREGION~1~~Q 1 2~solid~r']); f('short', BOX + ['PAD~RECT~1', 'VIA', 'LIB~1', 'TEXT~L', 'WHAT~1', '']); f('badshape', {'a': 1}); f('nolayers', BOX, layers=[])
 for i, width in enumerate(['\t1', '\r1', '\n1', '\v1', '\f1', ' 1', '1 ', '1\t', '1x', '1e', '-', '.', '1e+', '+1', '.5', '1.', '1e-1', '1.2.3', '1e999']):
     f(f'width_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
+# Exact subnormals are accepted. A rounded result near zero can signal ERANGE.
+tiny = ['1e-999', '1e-320', '1e-310', '1e-308', '0e-999', '-0.000E-321', '+1e-307',
+        '2.2250738585072014e-308', '2.2250738585072013e-308', '2.2250738585072012e-308',
+        '2.225073858507201e-308', '-1e-315', '0.' + '0' * 325 + '1', '0e999',
+        f'{5**1074}e-1074', f'{5**1023}e-1023', f'{(2**54-1)*5**1076}e-1076']
+for i, width in enumerate(tiny):
+    f(f'tiny_{i}', BOX + [f'TRACK~{width}~1~GND~4010 3010 4050 3010~a~0'])
 def z(name, *members):
     with zipfile.ZipFile(D + name + '.zip', 'w', zipfile.ZIP_DEFLATED) as a:
         for n, d in members: a.writestr(n, d)
