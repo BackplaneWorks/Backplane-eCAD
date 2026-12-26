@@ -3306,6 +3306,7 @@ impl KicadBloodPane {
         sheet.tools.flipped = sheet.view.flipped;
         sheet.view.mil = self.ui.status_bar.use_mils;
         sheet.view.use_inches = self.ui.status_bar.use_inches;
+        sheet.view.polar_coords = self.ui.status_bar.polar_coords;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
         let turn = sheet.doc.turn_now();
@@ -5383,7 +5384,7 @@ impl KicadBloodPane {
                     sheet.view.fast_grid_2 = 0.635;
                 } else {
                     sheet.view.fast_grid_1 = 0.5;
-                    sheet.view.fast_grid_2 = 0.1;
+                    sheet.view.fast_grid_2 = 0.25;
                 }
                 let next = match command {
                     GridFast1 => sheet.view.set_fast_grid_1(),
@@ -5400,6 +5401,27 @@ impl KicadBloodPane {
                 let sheet = self.sheet()?;
                 sheet.view.grid_overrides = !sheet.view.grid_overrides;
                 self.message = Some(if sheet.view.grid_overrides { "Grid overrides: on" } else { "Grid overrides: off" }.into());
+            }
+            TogglePolarCoords => {
+                self.ui.status_bar.polar_coords = !self.ui.status_bar.polar_coords;
+                self.message = Some(
+                    if self.ui.status_bar.polar_coords { "Coordinates: polar" } else { "Coordinates: cartesian" }.into(),
+                );
+            }
+            ZoomCenter => {
+                if !self.sheet()?.view.center_on_cursor() {
+                    self.message = Some("Move pointer over the canvas first".into());
+                }
+            }
+            UndoZoom => {
+                if !self.sheet()?.view.undo_zoom() {
+                    self.message = Some("No previous zoom".into());
+                }
+            }
+            RedoZoom => {
+                if !self.sheet()?.view.redo_zoom() {
+                    self.message = Some("No zoom to redo".into());
+                }
             }
             MagneticSnapActiveLayer | MagneticSnapAllLayers | MagneticSnapToggle => {
                 if self.mode() != EditorMode::Pcb {
@@ -7201,6 +7223,10 @@ fn palette(id: &str) -> Option<Entry> {
         "view.snap_active_layer" => Command::MagneticSnapActiveLayer,
         "view.snap_all_layers" => Command::MagneticSnapAllLayers,
         "view.snap_toggle" => Command::MagneticSnapToggle,
+        "view.polar_coords" => Command::TogglePolarCoords,
+        "view.zoom_center" => Command::ZoomCenter,
+        "view.undo_zoom" => Command::UndoZoom,
+        "view.redo_zoom" => Command::RedoZoom,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

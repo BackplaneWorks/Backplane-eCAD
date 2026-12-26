@@ -66,6 +66,11 @@ pub struct Viewport {
     /// Fast grid presets (`common.Control.gridFast1`, `gridFast2`, `gridFastCycle`).
     pub fast_grid_1: f64,
     pub fast_grid_2: f64,
+    /// Display relative coordinates as polar `(d, θ)` (`common.Control.togglePolarCoords`).
+    pub polar_coords: bool,
+    /// Camera history for `common.Control.undoZoom` / `redoZoom`.
+    zoom_undo: Vec<(XY, f64)>,
+    zoom_redo: Vec<(XY, f64)>,
 }
 
 impl Default for Viewport {
@@ -96,7 +101,10 @@ impl Default for Viewport {
             grid_overrides: false,
             grid_override_mm: None,
             fast_grid_1: 0.5,
-            fast_grid_2: 0.1,
+            fast_grid_2: 0.25,
+            polar_coords: false,
+            zoom_undo: Vec::new(),
+            zoom_redo: Vec::new(),
         }
     }
 }
@@ -283,8 +291,55 @@ impl Viewport {
             p
         }
     }
+    /// Record the current camera before a discrete zoom/fit/center change.
+    pub fn record_zoom(&mut self) {
+        let now = self.camera();
+        let same = self.zoom_undo.last().is_some_and(|&(c, s)| {
+            (c[0] - now.0[0]).abs() < 1e-6 && (c[1] - now.0[1]).abs() < 1e-6 && (s - now.1).abs() < 1e-6
+        });
+        if !same {
+            if self.zoom_undo.len() >= 64 {
+                self.zoom_undo.remove(0);
+            }
+            self.zoom_undo.push(now);
+            self.zoom_redo.clear();
+        }
+    }
+    /// Center the viewport on the current cursor position (`common.Control.zoomCenter`), keeping scale.
+    pub fn center_on_cursor(&mut self) -> bool {
+        let Some(at) = self.cursor else { return false };
+        let (_, s) = self.camera();
+        self.record_zoom();
+        self.auto_fit = None;
+        self.center = at;
+        self.scale = s;
+        true
+    }
+    /// Return to the previous camera in the zoom history (`common.Control.undoZoom`).
+    pub fn undo_zoom(&mut self) -> bool {
+        let Some((center, scale)) = self.zoom_undo.pop() else { return false };
+        let now = self.camera();
+        self.zoom_redo.push(now);
+        self.auto_fit = None;
+        self.center = center;
+        self.scale = scale;
+        true
+    }
+    /// Re-apply an undone camera in the zoom history (`common.Control.redoZoom`).
+    pub fn redo_zoom(&mut self) -> bool {
+        let Some((center, scale)) = self.zoom_redo.pop() else { return false };
+        let now = self.camera();
+        self.zoom_undo.push(now);
+        self.auto_fit = None;
+        self.center = center;
+        self.scale = scale;
+        true
+    }
     pub fn fit(&mut self, bounds: Rect) {
         if bounds.iter().all(|v| v.is_finite()) {
+            if self.size_px().is_some() {
+                self.record_zoom();
+            }
             self.auto_fit = Some(bounds);
             self.cursor = None;
         }
@@ -300,6 +355,7 @@ impl Viewport {
         if !factor.is_finite() || factor <= 0. {
             return;
         }
+        self.record_zoom();
         let anchor = self.world(p);
         let (c, s) = self.camera();
         self.auto_fit = None;
@@ -316,15 +372,30 @@ impl Viewport {
             ("mm", 1.)
         };
         let [x, y] = self.cursor.unwrap_or(self.origin);
-        format!(
-            "X {:.3}   Y {:.3}    ΔX {:.3}   ΔY {:.3}    Grid {:.4} {}",
-            x * k,
-            y * k,
-            (x - self.origin[0]) * k,
-            (y - self.origin[1]) * k,
-            self.active_grid_mm() * k,
-            unit
-        )
+        let [dx, dy] = [x - self.origin[0], y - self.origin[1]];
+        if self.polar_coords {
+            let ro = dx.hypot(dy);
+            let theta = (-dy).atan2(dx).to_degrees();
+            format!(
+                "X {:.3}   Y {:.3}    d {:.3}   θ {:.3}°    Grid {:.4} {}",
+                x * k,
+                y * k,
+                ro * k,
+                theta,
+                self.active_grid_mm() * k,
+                unit
+            )
+        } else {
+            format!(
+                "X {:.3}   Y {:.3}    ΔX {:.3}   ΔY {:.3}    Grid {:.4} {}",
+                x * k,
+                y * k,
+                dx * k,
+                dy * k,
+                self.active_grid_mm() * k,
+                unit
+            )
+        }
     }
     // Keep the displayed lattice nested in the actual snap grid at any zoom.
     pub(super) fn grid_step(&self) -> Option<f64> {
@@ -424,8 +495,39 @@ mod tests {
         assert_eq!(v.cycle_fast_grid(), 0.5);
         assert_eq!(v.set_fast_grid_2(), 0.1);
         assert_eq!(v.set_fast_grid_1(), 0.5);
+        // Polar coordinates match KiCad's atan2(-dy, dx) convention.
+        v.origin = [0., 0.];
+        v.cursor = Some([3., -4.]);
+        v.polar_coords = true;
+        let polar = v.status();
+        assert!(polar.contains("d 5.000") && polar.contains("θ 53.130°"), "{polar}");
+        v.polar_coords = false;
         v.grid_mm = 0.;
         assert_eq!(v.grid_step(), None);
+    }
+
+    #[test]
+    fn zoom_center_and_zoom_history_undo_redo() {
+        let mut v = Viewport::default();
+        v.measure([0., 0., 800., 600.]);
+        v.set_camera([10., 20.], 10.);
+        assert!(!v.undo_zoom());
+        assert!(!v.center_on_cursor());
+        v.cursor = Some([25., 35.]);
+        assert!(v.center_on_cursor());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        v.zoom(point(px(400.), px(300.)), 2.);
+        assert_eq!(v.camera(), ([25., 35.], 20.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([10., 20.], 10.));
+        assert!(!v.undo_zoom());
+        assert!(v.redo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 10.));
+        assert!(v.redo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 20.));
+        assert!(!v.redo_zoom());
     }
 }
 

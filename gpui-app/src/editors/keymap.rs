@@ -184,6 +184,10 @@ pub enum Command {
     GridFast2,
     GridFastCycle,
     ImperialUnits,
+    TogglePolarCoords,
+    ZoomCenter,
+    UndoZoom,
+    RedoZoom,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
@@ -282,6 +286,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "f1") if kind == Schematic && cfg!(target_os = "macos") => RepeatLast,
         (false, _, false, "f1") | (true, _, false, "=" | "+") => ZoomIn,
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
+        (false, false, false, "f4") => ZoomCenter,
         (false, false, false, "n") => GridNext,
         (false, true, false, "n") => GridPrevious,
         (true, true, false, "g") => ToggleGridOverrides,
@@ -361,6 +366,8 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "s", false, true, false), None);
         assert_eq!(command(Kind::Pcb, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
+        assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
+        assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "u"), None);
         // One zooms, the other changes the layer.
         assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));

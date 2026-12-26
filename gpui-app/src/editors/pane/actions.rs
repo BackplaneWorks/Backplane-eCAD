@@ -147,6 +147,8 @@ const COMMON: &[(&str, Does)] = {
         ("Control.metricUnits", Mils(false)),
         ("Control.mils", Mils(true)),
         ("Control.imperialUnits", Run(ImperialUnits)),
+        ("Control.togglePolarCoords", Run(TogglePolarCoords)),
+        ("Control.zoomCenter", Run(ZoomCenter)),
         ("Control.gridFast1", Run(GridFast1)),
         ("Control.gridFast2", Run(GridFast2)),
         ("Control.gridFastCycle", Run(GridFastCycle)),
@@ -895,6 +897,11 @@ mod tests {
         assert_eq!(find("common.Control.magneticSnapActiveLayer"), Ok(Does::Run(Command::MagneticSnapActiveLayer)));
         assert_eq!(find("common.Control.magneticSnapAllLayers"), Ok(Does::Run(Command::MagneticSnapAllLayers)));
         assert_eq!(find("common.Control.magneticSnapToggle"), Ok(Does::Run(Command::MagneticSnapToggle)));
+        assert_eq!(find("common.Control.togglePolarCoords"), Ok(Does::Run(Command::TogglePolarCoords)));
+        assert_eq!(find("common.Control.zoomCenter"), Ok(Does::Run(Command::ZoomCenter)));
+        // undoZoom / redoZoom are Simulator-only in KiCad 17.4 (simulator_control.cpp:783-784).
+        assert_eq!(find("common.Control.undoZoom"), Err(5));
+        assert_eq!(find("common.Control.redoZoom"), Err(5));
     }
 
     #[test]

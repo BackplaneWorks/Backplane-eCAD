@@ -119,6 +119,7 @@ pub struct StatusBarState {
     pub grid_style: GridStyle,
     pub use_mils: bool,
     pub use_inches: bool,
+    pub polar_coords: bool,
     pub zoom_pct: f64,
     /// Connections still to be made on the board on screen.
     pub unrouted: Option<usize>,
@@ -144,6 +145,7 @@ impl Default for StatusBarState {
             grid_style: GridStyle::Dots,
             use_mils: false,
             use_inches: false,
+            polar_coords: false,
             zoom_pct: 100.0,
             unrouted: None,
             active_layer: "F.Cu".to_string(),
@@ -230,6 +232,16 @@ pub(crate) fn status_bar(
         } else {
             format!("X {x:.3}  Y {y:.3}")
         }
+    } else if state.polar_coords {
+        let ro = dx.hypot(dy);
+        let theta = (-dy).atan2(dx).to_degrees();
+        format!(
+            "X {}  Y {}   d {}  θ {:.3}°",
+            format_coord_unit(x, state.use_mils, state.use_inches),
+            format_coord_unit(y, state.use_mils, state.use_inches),
+            format_coord_unit(ro, state.use_mils, state.use_inches),
+            theta,
+        )
     } else {
         format!(
             "X {}  Y {}   dx {}  dy {}",
