@@ -580,7 +580,11 @@ fn draw_body_text(mut c: Canvas, b: BodyText, text: str, t: Turn, at: P, look: L
     let lines = text.split("\n")
     // A last line without letters is none.
     if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
-    if lines.is_empty() { return }
+    // It picks its pen all the same.
+    if lines.is_empty() {
+        c.touch(width)
+        return
+    }
     let pitch = pitch_of(b.fx.h, b.fx.face, b.fx.spacing)
     let p = plus(t.at(b.at), at)
     let n = lines.len().to_i64() - 1
@@ -659,27 +663,8 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     let number = std.text.replace(pin.number, " ", "_")
     let size = pin.number_size
     let (first, count) = stack_facts(number)
-    let brief = (pin.show is .FirstIcon || pin.show is .FirstCount || pin.show is .Icon) && count > 1
-    if number.starts_with("[") && number.ends_with("]") && !brief {
-        if pin.show is .First && count > 0 { number = first.clone() } else {
-            let part = stacked_items(number[1..(number.len() - 1)].clone())
-            let one = "["
-            for i in 0..part.len() {
-                if i > 0 { one.push(",") }
-                one.push(part[i].trim())
-            }
-            one.push("]")
-            if font.usual_size(one, size).x > high(pin.length, 12700) && b.show_numbers {
-                one = "["
-                for i in 0..part.len() {
-                    if i > 0 { one.push("\n") }
-                    one.push(part[i].trim())
-                }
-                one.push("]")
-            }
-            number = one
-        }
-    }
+    let brief = is_brief(pin, count)
+    if !brief { number = stack_shown(mut font, number, size, pin, b.show_numbers) }
     let with_name = b.show_names && !name.is_empty() && pin.name_size != 0
     let with_number = b.show_numbers && (!number.is_empty() && pin.number_size != 0 || brief)
     let shown = std.text.replace(name, " ", "_")
@@ -717,10 +702,8 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
     let spot = if under { below } else { above }
     let side = if under { LOW } else { HIGH }
     if brief {
-        let head = if pin.show is .Icon { "" } else { first }
-        let tail = if pin.show is .FirstCount { "$count" } else { "" }
-        let tall = low(if mw > 0 { mw } else if nw > 0 { nw } else { 12700 }, 15000)
-        draw_brief(mut c, mut font, head, tail, spot, flat, side, d.x < 0 || d.y > 0, pin.length, mw, tall, number_color, look.usual)
+        let all = brief_of(mut font, pin, first, count)
+        draw_brief(mut c, mut font, all, spot, flat, side, d.x < 0 || d.y > 0, mw, number_color, look.usual)
         return
     }
     if !number.contains("\n") {
@@ -737,6 +720,80 @@ fn draw_pin(mut c: Canvas, mut font: Font, b: Body, pin: BodyPin, name: str, kin
         }
     }
     draw_stack(mut c, mut font, number[1..(number.len() - 1)].clone(), spot, flat, side, mw, number_color, look.usual)
+}
+
+/// The number of a pin as it is drawn: a stack is broken into lines where it is longer than the pin.
+fn stack_shown(mut font: Font, number: str, size: i64, pin: BodyPin, broken: bool) -> str {
+    if !number.starts_with("[") || !number.ends_with("]") { return number.clone() }
+    if pin.show is .First {
+        let (first, count) = stack_facts(number)
+        if count > 0 { return first }
+    }
+    let part = stacked_items(number[1..(number.len() - 1)].clone())
+    let one = "["
+    for i in 0..part.len() {
+        if i > 0 { one.push(",") }
+        one.push(part[i].trim())
+    }
+    one.push("]")
+    if font.usual_size(one, size).x > high(pin.length, 12700) && broken {
+        one = "["
+        for i in 0..part.len() {
+            if i > 0 { one.push("\n") }
+            one.push(part[i].trim())
+        }
+        one.push("]")
+    }
+    one
+}
+
+/// A stack shown by its first number, the bars that stand for the others, and how many there are.
+struct Brief {
+    head: str
+    tail: str
+    /// The size of the bars and of the letters of the count.
+    tall: i64
+    small: i64
+    /// How far the bars are from the start, how much lower the count is, and the room it all takes.
+    before: i64
+    drop: i64
+    room: P
+    /// How much it sticks out of the pin at the far end.
+    shift: i64
+}
+
+fn is_brief(pin: BodyPin, count: u64) -> bool { (pin.show is .FirstIcon || pin.show is .FirstCount || pin.show is .Icon) && count > 1 }
+
+fn icon_room(tall: i64) -> P { P { x: tall * 4 / 5, y: 2 * (tall * 3 / 10) + high(tall / 8, 1) } }
+
+/// LayoutStackedPinSummary.
+fn brief_of(mut font: Font, pin: BodyPin, first: str, count: u64) -> Brief {
+    let size = pin.number_size
+    let head = if pin.show is .Icon { "" } else { first.clone() }
+    let tail = if pin.show is .FirstCount { "$count" } else { "" }
+    let tall = low(if size > 0 { size } else if pin.name_size > 0 { pin.name_size } else { 12700 }, 15000)
+    let small = high(size * 3 / 5, 0)
+    let none = P { x: 0, y: 0 }
+    let a = if head.is_empty() || size <= 0 { none } else { font.usual_size(head, size) }
+    let z = if tail.is_empty() || small <= 0 { none } else { font.usual_size(tail, small) }
+    let icon = icon_room(tall)
+    let before = if a.x > 0 { a.x + tall / 4 } else { 0 }
+    let width = before + icon.x + (if z.x > 0 { z.x + tall / 8 } else { 0 })
+    let drop = if z.x > 0 { size / 5 } else { 0 }
+    let y = high(high(a.y, icon.y), high(size, if z.x > 0 { 2 * (drop + z.y / 2) } else { 0 }))
+    Brief { head, tail, tall, small: if z.x > 0 { small } else { 0 }, before, drop, room: P { x: width, y }, shift: high((width - pin.length) / 2, 0) }
+}
+
+/// The room a pin's number takes, with the braces around the lines of a stack.
+fn number_room(mut font: Font, shown: str, size: i64) -> P {
+    if !shown.starts_with("[") || !shown.ends_with("]") || !shown.contains("\n") { return font.usual_size(shown, size) }
+    let widest: i64 = 0
+    let n: i64 = 0
+    for line in shown[1..(shown.len() - 1)].clone().split("\n") {
+        widest = high(widest, font.usual_size(line.trim().clone(), size).x)
+        n += 1
+    }
+    P { x: widest + size / 3 * 4, y: size + (n - 1) * near(size.to_f64() * 1.3) + size / 3 }
 }
 
 /// The items of a stack as they are shown. A backslash takes the meaning from a bracket, a comma,
@@ -782,36 +839,28 @@ fn stack_bars(mut c: Canvas, at: P, size: i64, up: bool, color: Color) {
     c.pen.color = color
     for k in [-1i64, 0, 1] {
         let (w, h) = if up { (thick, long) } else { (long, thick) }
-        let from = P { x: at.x + (if up { k * step } else { 0 }) - w / 2, y: at.y + (if up { 0 } else { k * step }) - h / 2 }
+        let from = P { x: at.x + (if up { k * step } else { 0 }) - (w + 1) / 2, y: at.y + (if up { 0 } else { k * step }) - (h + 1) / 2 }
         c.rect(from, P { x: from.x + w, y: from.y + h }, true, 0)
     }
 }
 
 /// One number of a stack, the bars, and how many there are: LayoutStackedPinSummary.
 fn draw_brief(
-    mut c: Canvas, mut font: Font, head: str, tail: str, at: P, flat: bool, side: i64, ahead: bool, length: i64, size: i64, tall: i64, color: Color, pen: i64
+    mut c: Canvas, mut font: Font, b: Brief, at: P, flat: bool, side: i64, ahead: bool, size: i64, color: Color, pen: i64
 ) {
     let face = font.usual_face(false, false)
-    let small = high(size * 3 / 5, 0)
-    let none = P { x: 0, y: 0 }
-    let a = if head.is_empty() || size <= 0 { none } else { font.usual_size(head, size) }
-    let z = if tail.is_empty() || small <= 0 { none } else { font.usual_size(tail, small) }
-    let icon = P { x: tall * 4 / 5, y: 2 * (tall * 3 / 10) + high(tall / 8, 1) }
-    let before = if a.x > 0 { a.x + tall / 4 } else { 0 }
-    let width = before + icon.x + (if z.x > 0 { z.x + tall / 8 } else { 0 })
-    let drop = if z.x > 0 { size / 5 } else { 0 }
-    let high_as = high(high(a.y, icon.y), high(size, if z.x > 0 { 2 * (drop + z.y / 2) } else { 0 }))
-    let from = -width / 2
-    let shift = high((width - length) / 2, 0)
-    if !ahead { shift = -shift }
-    let across = if side == HIGH { -high_as / 2 } else { high_as / 2 }
+    let (head, tail, tall, before, drop) = (b.head.clone(), b.tail.clone(), b.tall, b.before, b.drop)
+    let icon = icon_room(tall)
+    let from = -b.room.x / 2
+    let shift = if ahead { b.shift } else { -b.shift }
+    let across = if side == HIGH { -b.room.y / 2 } else { b.room.y / 2 }
     for part in 0..3 {
         let along = shift + (if part == 0 { from } else if part == 1 { from + before + icon.x + tall / 8 } else { from + before + icon.x / 2 })
         let down = across + (if part == 1 { drop } else { 0 })
         let spot = if flat { P { x: at.x + along, y: at.y + down } } else { P { x: at.x + down, y: at.y - along } }
         if part == 2 { stack_bars(mut c, spot, tall, !flat, color) } else {
             let text = if part == 0 { head } else { tail }
-            let h = if part == 0 { size } else if z.x > 0 { small } else { 0 }
+            let h = if part == 0 { size } else { b.small }
             if size <= 0 || text.is_empty() { continue }
             c.text(Label { text: text.clone(), at: spot, angle: if flat { 0.0 } else { 90.0 }, w: h, h, hjust: LOW, vjust: MID, face }, color, pen)
         }
@@ -908,7 +957,8 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
         all.push(box_of(p, q))
     }
     for p in b.pins {
-        if p.hidden || !applies(p.unit, p.style, unit, style) { continue }
+        // GetUnitBoundingBox counts hidden pins too, but not their labels.
+        if p.hidden && !library_unit || !applies(p.unit, p.style, unit, style) { continue }
         let plain = Turn { x1: 1, y1: 0, x2: 0, y2: 1 }
         let d = pin_way(plain, p.way)
         let root = P { x: p.at.x + d.x * p.length, y: p.at.y + d.y * p.length }
@@ -930,19 +980,38 @@ fn Body.box(b: Body, mut font: Font, unit: u64, style: u64, pins: bool, look: Lo
         if s == "non_logic" { r = r.join(box_of(P { x: at - o, y: -o }, P { x: at + o, y: o })) }
         // GetUnitBoundingBox includes the pin labels. Measure in the right-facing
         // frame before the same transform as the pin drawing.
-        if library_unit {
+        if library_unit && !p.hidden {
+            let number = std.text.replace(p.number, " ", "_")
+            let (first, count) = stack_facts(number)
             let named = b.show_names && !p.name.is_empty() && p.name_size > 0
             if named {
-                let size = font.usual_size(p.name, p.name_size)
+                let size = font.usual_size(std.text.replace(p.name, " ", "_"), p.name_size)
+                // BOX2I::ByCenter rounds a half up, and moving it by half its size cuts one.
                 let inside = b.name_offset > 0
-                let x = if inside { at + b.name_offset } else { at / 2 - size.x / 2 }
-                let y = if inside { -size.y / 2 } else { -look.text_gap - 2 * (size.y / 2) }
-                r = r.join(Box { x, y, w: size.x, h: size.y })
+                let x = if inside { at + b.name_offset + size.x / 2 - (size.x + 1) / 2 } else { at / 2 - (size.x + 1) / 2 }
+                let y = if inside { -((size.y + 1) / 2) } else { -look.text_gap - size.y / 2 - (size.y + 1) / 2 }
+                let name_box = Box { x, y, w: size.x, h: size.y }
+                r = r.join(name_box)
+                if p.icon && count > 1 {
+                    let tall = low(p.name_size, 15000)
+                    let reach = tall * 3 / 4
+                    let icon = icon_room(tall)
+                    let mid = P { x: if inside { name_box.right() + reach } else { x - reach }, y: (y + name_box.bottom()) / 2 }
+                    r = r.join(Box { x: mid.x - (icon.x + 1) / 2, y: mid.y - (icon.y + 1) / 2, w: icon.x, h: icon.y })
+                }
             }
-            if b.show_numbers && !p.number.is_empty() && p.number_size > 0 {
-                let size = font.usual_size(p.number, p.number_size)
-                let y = if named && b.name_offset == 0 { look.text_gap } else { -look.text_gap - 2 * (size.y / 2) }
-                r = r.join(Box { x: at / 2 - size.x / 2, y, w: size.x, h: size.y })
+            let brief = is_brief(p, count)
+            if b.show_numbers && !p.number.is_empty() && (p.number_size > 0 || brief) {
+                let size = P { x: 0, y: 0 }
+                let shift: i64 = 0
+                if brief {
+                    let all = brief_of(mut font, p, first, count)
+                    size = all.room
+                    shift = all.shift
+                } else { size = number_room(mut font, stack_shown(mut font, number, p.number_size, p, true), p.number_size) }
+                let away = look.text_gap + size.y / 2
+                let y = (if named && b.name_offset == 0 { away } else { -away }) - (size.y + 1) / 2
+                r = r.join(Box { x: at / 2 - shift - (size.x + 1) / 2, y, w: size.x, h: size.y })
             }
         }
         if p.way == 1 { r = box_of(P { x: r.y, y: -r.x }, P { x: r.bottom(), y: -r.right() }) }

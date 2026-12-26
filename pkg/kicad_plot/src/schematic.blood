@@ -45,6 +45,8 @@ pub struct SchematicOptions {
     /// A single untransformed library unit, with fields at their library anchors.
     pub library_unit: bool = false
     pub library_hidden_fields: bool = false
+    /// Hidden pins are drawn too. They count towards the size either way, without their labels.
+    pub library_hidden_pins: bool = false
     pub default_hop: u64 = 2
     pub background: bool = true
     pub frame: bool = true
@@ -220,6 +222,7 @@ struct Placed {
 struct Plotter {
     library_unit: bool = false
     library_hidden_fields: bool = false
+    library_hidden_pins: bool = false
     library_box: Option<Box> = .None
     links: bool
     popups: bool
@@ -328,6 +331,9 @@ fn Plotter.net(mut p: Plotter, id: str, model: eeschema.erc.Model) -> (NetLook, 
     (p.d.found[i].clone(), bundle)
 }
 
+// Whether nothing is drawn of a field: one that shows its name does so with nothing after it too.
+fn says_nothing(f: kicad_sexpr.Tree, says: str) -> bool { says.is_empty() && !has_word(f, "show_name") }
+
 // The field for a net class of a label has another name than its file gives it.
 fn Plotter.read_field(p: Plotter, x: kicad_sexpr.Tree, shown: str, color: Color, of_label: bool = false) -> Option<DrawnField> fails { Unsupported } {
     let shift: u64 = if x.arg(0) == "private" { 1 } else { 0 }
@@ -357,6 +363,8 @@ fn Plotter.field_box(mut p: Plotter, f: DrawnField, s: Placed) -> Box {
 fn field_pen(f: DrawnField, look: Look) -> i64 { low(high(f.fx.pen(look.line), look.thin), low(f.fx.w, f.fx.h) / 4) }
 
 fn Plotter.symbol_fields(mut p: Plotter, s: Placed) {
+    // LIB_SYMBOL::PlotFields picks the colour of fields before each field picks its own.
+    if p.library_unit && !p.look.mono { p.c.turns.push(p.c.ops.len()) }
     for f in s.fields {
         // An empty field shows nothing, though it counts towards the symbol's box.
         if f.bounds_only || f.text.is_empty() { continue }
@@ -415,6 +423,7 @@ fn Plotter.symbol_pins(mut p: Plotter, s: Placed) fails { Unsupported } {
     for i in 0..p.bodies[k].pins.len() {
         let pin = p.bodies[k].pins[i].clone()
         if !applies(pin.unit, pin.style, s.unit, s.style) { continue }
+        if p.library_hidden_pins { pin.hidden = false }
         let name = pin.name.clone()
         let kind = pin.kind.clone()
         let shape = pin.shape.clone()
@@ -1060,14 +1069,14 @@ fn Plotter.label_fields(mut p: Plotter, x: kicad_sexpr.Tree, look: NetLook, by: 
         if p.unplaced(x)? is .Some(h) { spots = .Some(p.field_spots(x, h, model)?) }
     }
     for f in items {
-        if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() { continue }
+        if f is .Atom(_) || f.head() != "property" || says_nothing(f, f.arg(1)) { continue }
         let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
         // Shown or not by a project setting, whatever the file says.
         if is_refs(f) { continue }
         let says = p.field_text(eeschema.erc.lower(x.value("uuid", 0)), f, model)?
         check_words(x, f.arg(1), says)?
-        if says.is_empty() { continue }
+        if says_nothing(f, says) { continue }
         // On a net label these two have the color of a flag.
         let layer = if x.head() == "label" && (f.arg(0) == "Netclass" || f.arg(0) == "Component Class") { p.t.class_flag } else { p.t.field }
         let .Some(d) = p.read_field(f, says, layer, true)? else { continue }
@@ -2205,6 +2214,7 @@ fn plot_model(
     let drawing_line = drawing.line
     let p = Plotter {
         library_unit: options.library_unit,
+        library_hidden_pins: options.library_hidden_pins,
         library_hidden_fields: options.library_unit && options.library_hidden_fields,
         c: Canvas.new(10000.0), font: std.mem.replace(mut font, Font.new()), d: drawing, t: theme_now, look, sheet: 0, old: false, version: 0, facts: Map.new(), spots: Map.new(), ready: Map.new(), texts: Map.new()
         bodies: [], body_at: Map.new(), runs: [], taps: [], file: "", first_said: Map.new(), held: Map.new(), sheets: [], footprints: Map.new(), root_name: base_name(path), world: world.clone(), links: options.links, popups: options.popups

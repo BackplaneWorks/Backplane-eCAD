@@ -152,6 +152,7 @@ fn Plotter.label_room(mut p: Plotter, x: kicad_sexpr.Tree, kind: str, model: ees
 fn Plotter.with_fields(mut p: Plotter, x: kicad_sexpr.Tree, first: Box, by: P, model: eeschema.erc.Model) -> Box fails { Unsupported } {
     let area = first
     for f in x.items() {
+        // SCH_LABEL_BASE::GetBoundingBox leaves out an empty field, even one that is drawn with its name.
         if f is .Atom(_) || f.head() != "property" || f.arg(1).is_empty() || is_refs(f) { continue }
         let e = effects_of(f, p.version, p.font)?
         if e.hide || has_word(f, "hide") { continue }
