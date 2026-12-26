@@ -697,6 +697,47 @@ fn matches_source(path: &Path, text: &str) -> std::io::Result<bool> {
     Ok(file.read(&mut buf[..1])? == 0)
 }
 
+/// Writes a board with unsaved edits to `copy`, with its project beside it: the project holds the
+/// text variables. Both still name the folder of `source` where they say `${KIPRJMOD}`.
+fn stage_unsaved(source: &Path, text: &str, copy: &Path) -> Result<()> {
+    const HERE: &str = "${KIPRJMOD}";
+    let parent = model_directory(
+        source.parent().context("Missing project directory")?,
+        cfg!(windows),
+    )?;
+    // KiCad looks for a model with a plain relative path in the project's folder.
+    const MODEL: &str = "(model \"";
+    let folder = source.parent().unwrap_or(Path::new(""));
+    let mut board = String::with_capacity(text.len() + 4096);
+    let mut parts = text.split(MODEL);
+    board.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        board.push_str(MODEL);
+        let name = part.split('"').next().unwrap_or_default();
+        if !name.is_empty() && !name.contains(['$', '\\']) && Path::new(name).is_relative()
+            && folder.join(name).is_file()
+        {
+            board.push_str(&parent);
+            board.push('/');
+        }
+        board.push_str(part);
+    }
+    if board.contains(HERE) {
+        board = board.replace(HERE, &parent);
+    }
+    fs::write(copy, board)?;
+    match fs::read_to_string(source.with_extension("kicad_pro")) {
+        // JSON and board files escape a path in the same way.
+        Ok(project) => fs::write(
+            copy.with_extension("kicad_pro"),
+            project.replace(HERE, &parent),
+        )?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("Reading the board's project"),
+    }
+    Ok(())
+}
+
 impl Scene {
     pub fn prepare(board: &Board3dSummary, bridge: SexcrandrBridge) -> Result<Self> {
         Self::prepare_with_progress(board, bridge, None, |_| {})
@@ -753,19 +794,12 @@ impl Scene {
         let pcb = if saved {
             source.clone()
         } else {
-            dir.path().join("board.kicad_pcb")
+            // The board's own name: `${FILENAME}` and `${PROJECTNAME}` may be printed on it.
+            dir.path().join(source.file_name().context("Missing board name")?)
         };
         // Never save the editor's working document to prepare an unsaved revision.
         if !saved {
-            let parent = model_directory(
-                source.parent().context("Missing project directory")?,
-                cfg!(windows),
-            )?;
-            if board.text.contains("${KIPRJMOD}") {
-                fs::write(&pcb, board.text.replace("${KIPRJMOD}", &parent))?;
-            } else {
-                fs::write(&pcb, board.text.as_bytes())?;
-            }
+            stage_unsaved(&source, &board.text, &pcb)?;
         }
         let cached = SCENES
             .lock()
@@ -1538,6 +1572,33 @@ PY
         );
         assert!(!out.exists());
     }
+    #[test]
+    fn an_unsaved_board_is_staged_with_its_project() {
+        let (home, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = home.path().join("carrier.kicad_pcb");
+        let copy = out.path().join("carrier.kicad_pcb");
+        stage_unsaved(&source, "(kicad_pcb)", &copy).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "(kicad_pcb)");
+        assert!(!copy.with_extension("kicad_pro").exists());
+        fs::write(
+            source.with_extension("kicad_pro"),
+            r#"{"text_variables": {"REV": "B", "HOME": "${KIPRJMOD}/x"}}"#,
+        )
+        .unwrap();
+        stage_unsaved(&source, r#"(kicad_pcb (model "${KIPRJMOD}/a.step"))"#, &copy).unwrap();
+        let dir = model_directory(home.path(), cfg!(windows)).unwrap();
+        assert!(fs::read_to_string(&copy).unwrap().contains(&format!("\"{dir}/a.step\"")));
+        fs::write(home.path().join("r.step"), "").unwrap();
+        let models = r#"(model "r.step") (model "gone.step") (model "${X}/r.step") (model "/r.step")"#;
+        stage_unsaved(&source, models, &copy).unwrap();
+        let want = models.replacen("r.step", &format!("{dir}/r.step"), 1);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), want);
+        let project: Value =
+            serde_json::from_slice(&fs::read(copy.with_extension("kicad_pro")).unwrap()).unwrap();
+        assert_eq!(project["text_variables"]["REV"], "B");
+        assert!(!project["text_variables"]["HOME"].as_str().unwrap().contains("KIPRJMOD"));
+    }
+
     #[test]
     fn source_match_checks_length_and_late_edits() {
         let dir = tempfile::tempdir().unwrap();

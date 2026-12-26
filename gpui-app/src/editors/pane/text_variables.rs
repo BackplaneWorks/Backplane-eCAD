@@ -200,7 +200,16 @@ impl KicadBloodPane {
         if matches!(action, Action::Save) {
             self.message = Some("Text variables saved to the project".into());
             self.project_written(cx);
+            self.redraw_3d(cx);
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.redraw_3d(cx))));
             self.sync();
+        }
+    }
+    /// The board's own text is the same, so the 3D view has to be told.
+    fn redraw_3d(&self, cx: &mut Context<Self>) {
+        if let Some(viewer) = &self.viewer {
+            viewer.update(cx, |v, cx| v.refresh(cx));
         }
     }
     /// Draws again what the project file says, in all that is open.
