@@ -694,6 +694,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let board_files: Vec<str> = []
     let sch_sheets: Vec<kicad_cli.sch_import.ProjectSheet> = []
     let sch_look = kicad_import.SchProject {}
+    let board_pro = kicad_import.ProSettings {}
     let ret: u8 = 0
 
     for idx in 0..inputs.len() {
@@ -732,9 +733,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                                 let pargs: Vec<str> = ["-o", out_path]
                                 if !layer_map.is_empty() { pargs.push("--layer-map"); pargs.push(layer_map.clone()) }
                                 pargs.push(raw_in.clone())
-                                let prc = kicad_cli.import_job.run_pcb_id(pargs.view_of(), pcb_id, multi)
+                                let (prc, ppro) = kicad_cli.import_job.run_pcb_with_pro(pargs.view_of(), pcb_id, multi)
                                 if prc == 254 { return 254 }
                                 if prc != 0 { ret = prc; break }
+                                if !multi { board_pro = move ppro }
                                 board_files.push(out_leaf)
                                 have_board = true
                             }
@@ -789,7 +791,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         break
     }
 
-    let board_pro = kicad_import.ProSettings {}
     if ret == 0 && !board_input.is_empty() {
         let pargs: Vec<str> = ["-o", pcb_path.clone()]
         if !layer_map.is_empty() { pargs.push("--layer-map"); pargs.push(layer_map.clone()) }

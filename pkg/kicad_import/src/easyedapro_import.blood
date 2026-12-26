@@ -223,15 +223,62 @@ fn read_profiles(rows: [std.json.Value]) -> Profiles fails { Broken } {
     out
 }
 
+/// Populates `.kicad_pro` clearance and edge-clearance rules from EasyEDA Pro's `safeSpacing` table.
+fn Pro.apply_pro_spacing(mut p: Pro, s: Spacing) {
+    let track_clear = s.first(0)
+    if track_clear > 0.0 {
+        let c = pro_size(track_clear)
+        p.board.pro.min_clearance = c
+        p.board.pro.has_rules = true
+        if p.board.pro.classes.is_empty() {
+            p.board.pro.classes.push(ProNetClass { name: "Default", clearance: c })
+        } else {
+            p.board.pro.classes[0].clearance = c
+        }
+    }
+    if s.rows.len() > 11 {
+        let min_edge: f64 = 0.0
+        for ov in s.rows[11] {
+            if ov is .Some(v) && v > 0.0 && (min_edge == 0.0 || v < min_edge) { min_edge = v }
+        }
+        if min_edge > 0.0 {
+            p.board.pro.min_copper_edge_clearance = pro_size(min_edge)
+            p.board.pro.has_rules = true
+        }
+    }
+}
+
 fn Pro.read_row(mut p: Pro, mut all: Foot, r: std.json.Value, own: Profiles) fails { Broken } {
     match cell_text(r, 0)? {
         "LAYER" => { let name = cell_text(r, 3)?; if cell_int(r, 4)? != 0 { p.use_layer(cell_int(r, 1)?, name) } }
         "NET" => { let _ = p.add_net(cell_text(r, 1)?) }
         "RULE" => {
-            if cell_int(r, 3)? != 0 && cell_text(r, 1)? == "1" {
-                let table = cell(cell(r, 4)?, 1)?
-                if is_row(table) { p.spacing = spacing_of(table)? }
-                p.set_spacing(p.spacing)
+            if cell_int(r, 3)? != 0 {
+                let kind = cell_text(r, 1)?
+                if kind == "1" {
+                    let table = cell(cell(r, 4)?, 1)?
+                    if is_row(table) { p.spacing = spacing_of(table)? }
+                    p.set_spacing(p.spacing)
+                    p.apply_pro_spacing(p.spacing)
+                } else if kind == "3" {
+                    let data = cell(r, 4)?
+                    if cells(data) > 1 {
+                        let v1 = cell(data, 1)?
+                        if v1.as_f64() is .Some(min_w) {
+                            p.board.pro.min_track_width = pro_size(min_w)
+                            p.board.pro.has_rules = true
+                        } else if v1 is .Object { keys, values } {
+                            for i in 0..values.len() {
+                                if values[i] is .List { items } && items.len() > 0 {
+                                    if items[0].as_f64() is .Some(min_w) {
+                                        p.board.pro.min_track_width = pro_size(min_w)
+                                        p.board.pro.has_rules = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         "POURED" => { if cell(r, 2)? is .Str { value: id } {

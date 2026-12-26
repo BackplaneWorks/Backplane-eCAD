@@ -233,7 +233,24 @@ fn Pro.read_item(mut p: Pro, mut all: Foot, r: Item3) fails { Broken } {
             if name.is_empty() { p.board.enabled.put(pro_layer(n)) } else { p.use_layer(n, name) }
         }
         "NET" => { let id = id_parts(r.id); if id.len() > 1 { let _ = p.add_net(id[1]) } }
-        "RULE" => { if safe_table(r)? is .Some(t) { p.set_spacing(t) } }
+        "RULE" => {
+            if safe_table(r)? is .Some(t) {
+                p.set_spacing(t)
+                p.apply_pro_spacing(t)
+            } else if word3(r.body, "ruleState") == "DEFAULT" {
+                let id = id_parts(r.id)
+                if id.len() >= 2 && id[1] == "TRACK" {
+                    if r.body.get_view("ruleContext") is .Some(ctx) {
+                        if ctx.get_view("track") is .Some(tr) {
+                            if tr.get_view("content") is .Some(.List { items }) && items.len() > 0 {
+                                p.board.pro.min_track_width = pro_size(real3(items[0], "stroMin"))
+                                p.board.pro.has_rules = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
         "VIA" => p.via(net, real3(v, "centerX"), real3(v, "centerY"), real3(v, "holeDiameter"), real3(v, "viaDiameter")),
         "LINE" => p.straight(net, layer3(v), from, to, real3(v, "width")),
         "ARC" => p.bow(net, layer3(v), from, to, real3(v, "angle"), real3(v, "width"))?,
