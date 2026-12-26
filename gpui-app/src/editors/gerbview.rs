@@ -2772,7 +2772,7 @@ impl GerbView {
             let frame = crate::nng::events::Frame {
                 kind: 7,
                 document: self.path.display().to_string(),
-                title: self.title(),
+                title: format!("{} — Gerber Viewer", self.title()),
                 modified: false,
                 shown: true,
             };
