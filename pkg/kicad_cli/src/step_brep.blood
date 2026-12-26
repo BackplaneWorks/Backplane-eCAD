@@ -538,6 +538,7 @@ struct Drawing {
     mm: f64 = 1.0, turn: f64 = 1.0,
     ribs: Vec<Rib> = [], rib_at: Map<u64, u64> = Map.new(),
     /// Edges cut in two so that a seam can end on them, and whether one was just now.
+    crossings: Map<u64, bool> = Map.new(),
     halves: Map<u64, (u64, u64)> = Map.new(), again: bool = false,
     spots: Vec<([f64; 3], f64)> = [], joined: Map<u64, u64> = Map.new(), spot_at: Map<u64, u64> = Map.new(),
     /// What the shapes of a product consist of, and what it is made up of with the places of those.
@@ -761,9 +762,13 @@ fn Drawing.outline(mut d: Drawing, bound: u64) -> Vec<(u64, bool)> fails { NotDr
         let (o, k) = d.r.arguments(w[i].id, "ORIENTED_EDGE") ?? fail bad
         let rib = d.rib(o[k[3]].id)?
         if d.ribs[rib].short { continue }
-        d.pieces(rib, (is_true(d.r, o[k[4]]) == d.ribs[rib].ahead) == kept, mut out)
+        d.pieces(rib, is_true(d.r, o[k[4]]) == d.ribs[rib].ahead, mut out)
     }
-    if !kept { out.reverse() }
+    // Reverse the expanded wire once, including the order of the pieces within each edge.
+    if !kept {
+        out.reverse()
+        for i in 0..out.len() { out[i].1 = !out[i].1 }
+    }
     if !d.linked(out) { if d.relinked(out) is .Some(better) { out = better } }
     // Where one edge is missing its two corners become one between them, as in KiCad.
     let (gaps, wide) = (0u64, 0.001f64)
@@ -1167,7 +1172,54 @@ priv fn turned_rings(rings: [Vec<(f64, f64)>], same: bool) -> Vec<u64> {
     out
 }
 
-fn Drawing.panel(mut d: Drawing, id: u64) -> Option<Panel> fails { NotDrawn } {
+/// Two straight sides can cross just before a bevel. Keep both pieces of
+/// each side so the neighbouring faces still share their edges.
+priv fn crossed_lines(a: [f64; 3], u: [f64; 3], b: [f64; 3], v: [f64; 3]) -> Option<(f64, f64)> {
+    let normal = cross3(u, v)
+    let den = dot3(normal, normal)
+    if den < 1e-12 { return .None }
+    let delta = plus(b, a, -1.0)
+    .Some((dot3(cross3(delta, v), normal) / den, dot3(cross3(delta, u), normal) / den))
+}
+
+fn Drawing.bevels(mut d: Drawing, mut steps: Vec<(u64, bool)>, surface: u64, same: bool, mut panels: Vec<Panel>) {
+    let i = 0u64
+    while steps.len() >= 5 && i < steps.len() {
+        let first = steps[i]
+        let middle = steps[(i + 1) % steps.len()]
+        let last = steps[(i + 2) % steps.len()]
+        i += 1
+        if d.ribs[middle.0].line.kind != 1 || d.ribs[first.0].line.kind != 1 || d.ribs[last.0].line.kind != 1 { continue }
+        let start = d.ends_of(first).0
+        if start == d.ends_of(last).1 && d.crossings.lookup(start).is_some() && steps.len() >= 6 {
+            // This triangular lobe winds opposite to the rest of the face.
+            let ring: Vec<Pace> = []
+            for (rib, ahead) in [first, middle, last] { ring.push(Pace { rib, ahead }) }
+            panels.push(Panel { surface, same: !same, rings: [ring] })
+            let left = begun_at(steps, (i + 2) % steps.len())
+            left.truncate(steps.len() - 3)
+            steps = left
+            i = 0
+            continue
+        }
+        let (a, b) = (d.ribs[first.0].clone(), d.ribs[last.0].clone())
+        let .Some((x, y)) = crossed_lines(a.line.f.at, a.line.f.z, b.line.f.at, b.line.f.z) else { continue }
+        if x <= a.from + 1e-7 || x >= a.to - 1e-7 || y <= b.from + 1e-7 || y >= b.to - 1e-7 { continue }
+        if far3(a.line.at(x), b.line.at(y)) > 1e-8 { continue }
+        let corner = d.new_spot(a.line.at(x))
+        d.crossings.insert(corner, true)
+        for (k, at) in [(first.0, x), (last.0, y)] {
+            let r = d.ribs[k].clone()
+            d.ribs.push(Rib { to: at, b: corner, pictures: "", ..r.clone() })
+            d.ribs.push(Rib { from: at, a: corner, pictures: "", ..r.clone() })
+            d.halves.insert(k, (d.ribs.len() - 2, d.ribs.len() - 1))
+        }
+        d.again = true
+        return
+    }
+}
+
+fn Drawing.panel(mut d: Drawing, id: u64, mut panels: Vec<Panel>) -> Option<Panel> fails { NotDrawn } {
     let kind = d.r.kind_of(id)
     let (v, a) = d.r.arguments(id, kind) ?? fail NotDrawn { why: "a face of an unknown kind" }
     if a.len() != 4 { fail NotDrawn { why: "a $kind" } }
@@ -1185,6 +1237,7 @@ fn Drawing.panel(mut d: Drawing, id: u64) -> Option<Panel> fails { NotDrawn } {
         if !steps.is_empty() { lists.push(steps) }
     }
     if skin.kind == 1 {
+        for i in 0..lists.len() { d.bevels(mut lists[i], surface, same, mut panels) }
         d.touching(lists)
         for steps in lists {
             let ring: Vec<Pace> = []
@@ -1404,7 +1457,7 @@ fn Drawing.solids(mut d: Drawing, items: [u64]) -> Vec<str> fails { NotDrawn } {
             for s in all {
                 let (faces, shut, way) = d.shell_faces(s)?
                 let panels: Vec<Panel> = []
-                for f in faces { if d.panel(f)? is .Some(p) { panels.push(p) } }
+                for f in faces { if d.panel(f, mut panels)? is .Some(p) { panels.push(p) } }
                 if shut { panels = one_way(panels, d.ribs.len()) }
                 own.push((panels, shut, way))
             }
@@ -1596,4 +1649,26 @@ pub fn step_brep(text: str) -> str fails { NotDrawn } {
     let _ = d.w.add_ts(whole)
     d.w.places = d.places.clone()
     d.w.finish()
+}
+
+test "BREP crossed bevel shares both split sides with its neighbours" {
+    let d = Drawing { r: records(""), w: kicad_cli.brep.BrepWriter {} }
+    let pts: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [2.001, 0.0, 0.0], [2.0, -0.001, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    let steps: Vec<(u64, bool)> = []
+    let panels: Vec<Panel> = []
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len()
+        let axis = unit3(plus(pts[j], pts[i], -1.0))
+        let line = Stroke { kind: 1, f: Frame { at: pts[i], x: [0.0, 0.0, 1.0], y: [axis[1], -axis[0], 0.0], z: axis } }
+        d.spots.push((pts[i], 1e-7))
+        d.ribs.push(Rib { line, a: i, b: j, ahead: true, from: 0.0, to: far3(pts[i], pts[j]), off: 1e-7 })
+        steps.push((i, true))
+    }
+    d.bevels(mut steps, 1, true, mut panels)
+    assert d.again && d.spots.len() == 6
+    let expanded: Vec<(u64, bool)> = []
+    for (k, ahead) in steps { d.pieces(k, ahead, mut expanded) }
+    d.bevels(mut expanded, 1, true, mut panels)
+    assert expanded.len() == 4 && panels.len() == 1 && panels[0].rings[0].len() == 3
+    assert !panels[0].same && d.linked(expanded)
 }
