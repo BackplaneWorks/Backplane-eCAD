@@ -314,7 +314,11 @@ impl KicadBloodPane {
             self.clear_live_probe(cx);
         }
         let gone = self.goes_with(at).cloned();
-        self.tabs.all.remove(at);
+        let removed = self.tabs.all.remove(at);
+        if removed.mode == EditorMode::Viewer3D {
+            self.viewer = None;
+            self.viewer_3d_opened = None;
+        }
         if let Some(path) = gone {
             self.tabs.shown.remove(&path);
             // What is being read again for this tab does not bring it back.
@@ -339,11 +343,21 @@ impl KicadBloodPane {
                     self.viewer = None;
                     self.viewer_3d_opened = None;
                 }
-                if mode == EditorMode::Schematic
-                    && self.schematic_root_path().as_deref() != self.spice_sim_hidden.as_deref()
-                {
-                    self.spice_sim_hidden = None;
-                }
+            }
+        }
+        if removed.mode == EditorMode::Schematic
+            && let Some(hidden_root) = self.spice_sim_hidden.clone()
+        {
+            let still_open = self.tabs.all.iter().any(|t| {
+                t.mode == EditorMode::Schematic
+                    && (is_file(&t.path, &hidden_root)
+                        || self.hierarchy.trees().any(|tree| {
+                            is_file(&tree.root_file, &hidden_root)
+                                && tree.nodes.iter().any(|n| is_file(&n.file, &t.path))
+                        }))
+            });
+            if !still_open {
+                self.spice_sim_hidden = None;
             }
         }
         let was = self.tabs.at;

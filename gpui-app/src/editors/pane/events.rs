@@ -35,7 +35,8 @@ impl KicadBloodPane {
             out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: on == EditorMode::Viewer3D, ..Default::default() });
         }
         out.extend(self.em_frame(cx));
-        if let Some(root) = self.schematic_root_path()
+        if self.sheets.contains_key(&EditorMode::Schematic)
+            && let Some(root) = self.schematic_root_path()
             && (self.spice_sim.is_open || self.spice_sim_hidden.as_deref() == Some(root.as_path()))
         {
             out.push(Frame { kind: 8, document: root.display().to_string(), title: title(&file(&root), false, "SPICE Simulator"), modified: false, shown: self.spice_sim.is_open && on == EditorMode::Schematic, ..Default::default() });

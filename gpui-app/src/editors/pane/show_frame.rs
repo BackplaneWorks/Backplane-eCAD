@@ -338,6 +338,9 @@ impl KicadBloodPane {
     fn hide_local(&mut self, kind: u64, cx: &mut Context<Self>) -> bool {
         let Some(mode) = page(kind) else { return false };
         if kind == 8 {
+            if !self.sheets.contains_key(&EditorMode::Schematic) {
+                return false;
+            }
             let Some(root) = self.schematic_root_path() else { return false };
             if !self.spice_sim.is_open && self.spice_sim_hidden.as_deref() != Some(root.as_path()) {
                 return false;
