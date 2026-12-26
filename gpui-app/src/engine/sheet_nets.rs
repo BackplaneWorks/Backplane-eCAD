@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 #[path = "sheet_buses.rs"]
 mod sheet_buses;
+pub(super) use sheet_buses::{Buses, on};
 
 /// The revision and the copy that nets were read for, the sheets of the project as they were on disk, and the
 /// other open ones: a document opened anew can be at the same revision as one before.
@@ -45,7 +46,7 @@ impl SheetNets {
 }
 
 /// Every symbol as it is in one copy only, so that a wire has one net and not one for each copy.
-fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
+pub(super) fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
     for symbol in tree.items_mut().iter_mut().filter(|n| n.key() == "symbol") {
         let Some(own) = instances::reference(symbol, project, here) else { continue };
         symbol.items_mut().retain(|n| n.key() != "instances");
@@ -166,6 +167,28 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
     let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0)).collect();
     tree.items_mut().extend(found.into_iter().filter(|alias| known.insert(alias.arg(0))));
     sources
+}
+
+/// Every sheet of a project with the bus aliases of all of them, or with those that its settings list.
+pub(super) fn with_aliases(mut sheets: Vec<(PathBuf, Sexpr)>, settings: &Value) -> Vec<(PathBuf, Sexpr)> {
+    let named = |name: &str, members: &[String]| {
+        let members = std::iter::once(sexpr::atom("members")).chain(members.iter().map(|m| sexpr::quote(m))).collect();
+        sexpr::list("bus_alias", [sexpr::quote(name.trim()), Sexpr::List(members)])
+    };
+    let mut known = HashSet::new();
+    let all: Vec<Sexpr> = match project_aliases(settings) {
+        Some(listed) => listed.iter().map(|(name, members)| named(name, members)).collect(),
+        None => {
+            let written = sheets.iter().flat_map(|s| s.1.all("bus_alias"));
+            let texts = |a: &Sexpr| a.get("members").map(|m| m.items().iter().skip(1).map(Sexpr::text).collect::<Vec<_>>()).unwrap_or_default();
+            written.map(|a| named(&a.arg(0), &texts(a))).filter(|a| known.insert(a.arg(0))).collect()
+        }
+    };
+    for (_, sheet) in &mut sheets {
+        sheet.items_mut().retain(|n| n.key() != "bus_alias");
+        sheet.items_mut().extend(all.iter().cloned());
+    }
+    sheets
 }
 
 #[test]
@@ -335,14 +358,14 @@ fn a_bus_has_one_pattern() {
 
 /// What the project calls its nets, and the name of this copy of the sheet as it stands in them.
 #[derive(Default)]
-struct Project {
+pub(super) struct Project {
     nets: HashSet<String>,
-    sheet: Option<String>,
+    pub(super) sheet: Option<String>,
     /// The nets that go into a sheet on this one as part of a bus, with that sheet's name.
     in_buses: HashMap<String, Vec<String>>,
 }
 impl Project {
-    fn new(netlist: &Sexpr, tree: &Sexpr, here: Option<&str>) -> Self {
+    pub(super) fn new(netlist: &Sexpr, tree: &Sexpr, here: Option<&str>) -> Self {
         let nets = netlist.get("nets").into_iter().flat_map(|n| n.all("net"));
         // Without the root's UUID, which the netlist leaves out.
         let place = here.map(|h| h.trim_matches('/').split_once('/').map_or("", |(_, inside)| inside));
@@ -365,7 +388,7 @@ impl Project {
         Self { in_buses, nets: nets.filter_map(|n| n.get("name")).map(|n| n.arg(0)).collect(), sheet }
     }
     /// The net meant by a label or sheet pin that leads to no part on this sheet.
-    fn meant(&self, name: &str) -> Option<String> {
+    pub(super) fn meant(&self, name: &str) -> Option<String> {
         let within = |name: &str| self.sheet.as_ref().map(|s| format!("{}/{name}", s.trim_end_matches('/')));
         if let Some(net) = within(name).into_iter().chain([name.to_owned()]).find(|n| self.nets.contains(n)) {
             return Some(net);
@@ -379,7 +402,7 @@ impl Project {
 
 /// The one net of each item. An item is under its label's name too, which on a sheet inside is not
 /// the name the project gives the net. A bus is on none.
-fn one_each<'a>(sheet: &'a SheetConnectivity, project: Option<&Project>) -> HashMap<&'a str, String> {
+pub(super) fn one_each<'a>(sheet: &'a SheetConnectivity, project: Option<&Project>) -> HashMap<&'a str, String> {
     let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
     for (name, uuids) in &sheet.net_uuids {
         for uuid in uuids {

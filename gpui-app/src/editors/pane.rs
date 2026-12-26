@@ -63,6 +63,7 @@ mod routing;
 
 mod retrack;
 mod unseen;
+mod net_tree;
 pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
@@ -1796,6 +1797,7 @@ pub struct KicadBloodPane {
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
     found: find::Found,
+    navigator: net_tree::Navigator,
     ipc: IpcBridge,
     /// The hosts on the socket are told by this, also of a pane beside the main one.
     events: crate::nng::events::Teller,
@@ -2136,6 +2138,7 @@ impl KicadBloodPane {
             viewer: None,
             prompt: None,
             found: Default::default(),
+            navigator: Default::default(),
             events: crate::nng::events::Teller::new(ipc.events()),
             chosen: HashMap::new(),
             outside: HashMap::new(),
@@ -5367,6 +5370,7 @@ impl KicadBloodPane {
             || self.ui.command_palette.is_open
             || self.symbol_browser.is_open
             || (self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb)
+            || (self.navigator.typing() && self.mode() == EditorMode::Schematic)
             || self.fields.is_some()
             || self.assign.is_some()
             || self.printing.is_some()
@@ -5397,6 +5401,8 @@ impl KicadBloodPane {
                 self.symbol_browser_key("", Some(s), window, cx);
             } else if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb {
                 let _ = self.ui.nets.key("", Some(&s));
+            } else if self.navigator.typing() && self.mode() == EditorMode::Schematic {
+                let _ = self.navigator.key("", Some(&s));
             } else if self.fields.is_some() {
                 self.fields_key("", false, false, Some(&s), cx);
             } else if self.assign.is_some() {
@@ -5471,6 +5477,9 @@ impl KicadBloodPane {
             return self.symbol_browser_key(&k.key, typed, window, cx);
         }
         if self.ui.nets.is_open && self.ui.nets.typing && self.mode() == EditorMode::Pcb && self.ui.nets.key(&k.key, typed.as_deref()) {
+            return;
+        }
+        if self.navigator.typing() && self.mode() == EditorMode::Schematic && self.navigator.key(&k.key, typed.as_deref()) {
             return;
         }
         if self.annotate_dialog.is_open {
@@ -5873,6 +5882,9 @@ impl KicadBloodPane {
             ViaTo(sort) => self.ask_via(sort)?,
             PasteSpecial if self.sheet()?.tools.routing() => self.stack_at_end()?,
             PasteSpecial => self.open_special(cx)?,
+            NetNavigator => self.toggle_net_tree()?,
+            FindNet => self.find_net()?,
+            NetItem(forward) => self.net_item(forward, cx)?,
             StackHere => self.stack_at_end()?,
             StackPlace => self.place_stack()?,
             StackFrom => self.stack_from()?,
@@ -7862,6 +7874,10 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.copy_text" => Command::CopyText,
         "edit.paste" => Command::Paste,
         "edit.paste_special" => Command::PasteSpecial,
+        "view.net_navigator" => Command::NetNavigator,
+        "view.find_net" => Command::FindNet,
+        "view.next_net_item" => Command::NetItem(true),
+        "view.previous_net_item" => Command::NetItem(false),
         "select.group" => Command::SelectGroup,
         "select.connection" => Command::SelectConnection,
         "select.net" => Command::SelectNet,
@@ -8366,6 +8382,7 @@ impl KicadBloodPane {
         });
         let tab_row = self.tab_row(cx);
         let tab_row_hidden = self.tab_count() == 0 && !self.group.is_split();
+        let net_tree = (self.navigator.open && self.mode() == EditorMode::Schematic).then(|| self.net_tree_panel(cx));
         let theme = &self.theme;
         let mode = self.mode();
         let strip = |text: String, color: Rgba| {
@@ -8710,6 +8727,7 @@ impl KicadBloodPane {
                 let lit = self.ui.layers.highlighted_net.as_deref();
                 d.child(ui::net_inspector::render_net_inspector(&self.ui.nets, lit, mils, theme, &cb))
             })
+            .children(net_tree)
             .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })

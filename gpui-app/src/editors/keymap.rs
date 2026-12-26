@@ -27,6 +27,10 @@ pub enum Command {
     CopyText,
     Paste,
     PasteSpecial,
+    NetNavigator,
+    FindNet,
+    /// The next item on the net that stands out, or the one before.
+    NetItem(bool),
     Rotate,
     RotateBack,
     /// To any angle, with the pointer or typed.
@@ -256,6 +260,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "enter" | "end") => Finish,
         (false, false, false, "backspace") => StepBack,
         (false, false, false, "tab") if kind == Pcb => Skip,
+        (false, shift, false, "tab") if kind == Schematic => NetItem(!shift),
         (false, false, false, "delete") => Delete,
         (false, false, false, "m") => Move,
         (false, false, false, "g") if kind == Schematic => Drag,

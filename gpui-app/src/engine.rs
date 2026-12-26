@@ -2195,6 +2195,7 @@ mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
+pub use blood::net_tree;
 pub use blood::paste_special::References;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;

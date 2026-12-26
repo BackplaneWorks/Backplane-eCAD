@@ -160,6 +160,8 @@ pub mod units;
 mod unseen;
 #[path = "paste_special.rs"]
 pub mod paste_special;
+#[path = "net_tree.rs"]
+pub mod net_tree;
 #[path = "sheet_fields.rs"]
 mod sheet_fields;
 #[path = "sheet_settings.rs"]

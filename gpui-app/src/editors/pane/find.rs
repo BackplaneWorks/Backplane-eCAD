@@ -11,7 +11,7 @@ use crate::editors::{
 pub(super) const GAP: &str = "   ";
 
 #[derive(Clone, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     /// UUIDs, and the sheet with the copy of it they are on.
     Items(Option<(PathBuf, String)>, Vec<String>),
     Net(String),
@@ -203,7 +203,7 @@ impl KicadBloodPane {
         self.message = Some(note);
         Ok(())
     }
-    fn go_to_place(&mut self, place: Place, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(super) fn go_to_place(&mut self, place: Place, cx: &mut Context<Self>) -> Result<(), String> {
         let mode = self.mode();
         match place {
             Place::Net(net) => {
