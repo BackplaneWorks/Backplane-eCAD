@@ -660,6 +660,8 @@ pub struct SchematicProject {
     pub sheets_by_file: Map<str, SchematicSheet>
     pub erc_settings: ErcSettings
     pub bus_aliases: Vec<BusAlias> = []
+    /// Whether the project has a table of bus aliases, be it empty: those in the sheets do not count then.
+    pub bus_table: bool = false
 }
 
 // ============================================================================
@@ -1898,18 +1900,52 @@ priv fn project_json(path: str) -> std.json.Value needs { std.sys.Fs } {
     std.json.Value.parse(raw) ?? .Null
 }
 
+/// `rows` by their names without the space around them. Of two that are one then, KiCad keeps the first in the order of the keys.
+pub fn alias_names(rows: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let keys = rows.keys()
+    keys.sort()
+    let out: Map<str, Vec<str>> = Map.new()
+    for k in keys {
+        let name = k.trim()
+        if !name.is_empty() && !out.contains(name) { out.insert(name.clone(), rows.lookup(k) ?? []) }
+    }
+    out
+}
+
+/// Whether a project has a table of bus aliases. An empty one counts from version 4 on: older KiCad wrote it without looking
+/// at the sheets, so 17.4 drops it (PROJECT_FILE::migrateSchema3To4). One that says no version is not migrated.
+pub fn has_bus_table(root: std.json.Value) -> bool {
+    let .Some(sch) = root.get_view("schematic") else { return false }
+    let .Some(all) = sch.get_view("bus_aliases") else { return false }
+    let .Object { keys, values } = all else { return false }
+    if keys.len() > 0 { return true }
+    let .Some(meta) = root.get_view("meta") else { return true }
+    let .Some(version) = meta.get_view("version") else { return true }
+    !old_project(version.as_i64())
+}
+
+/// Whether KiCad migrates a project file of this version to its fourth.
+pub fn old_project(version: Option<i64>) -> bool { version is .Some(v) && v >= 1 && v < 4 }
+
 pub fn project_bus_aliases(root: std.json.Value) -> Vec<BusAlias> {
     let out: Vec<BusAlias> = []
     let .Some(sch) = root.get_view("schematic") else { return out }
     let .Some(all) = sch.get_view("bus_aliases") else { return out }
     if all is .Object { keys, values } {
+        let rows: Map<str, Vec<str>> = Map.new()
         for i in 0..keys.len() {
+            let _ = rows.remove(keys[i])
+            if !values[i].is_array() { continue }
             let members: Vec<str> = []
             for j in 0..values[i].len() {
-                if values[i].at_view(j) is .Some(v) && v.as_str() is .Some(name) { members.push(move name) }
+                if values[i].at_view(j) is .Some(v) && v.as_str() is .Some(name) && !name.trim().is_empty() { members.push(name.trim().clone()) }
             }
-            if !members.is_empty() { out.push(BusAlias { name:keys[i].clone(),members:move members }) }
+            rows.insert(keys[i].clone(), members)
         }
+        let named = alias_names(rows)
+        let names = named.keys()
+        names.sort()
+        for n in names { out.push(BusAlias { name: n.clone(), members: named.lookup(n) ?? [] }) }
     }
     move out
 }
@@ -2040,6 +2076,7 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
         sheets_by_file
         erc_settings: project_erc(root)
         bus_aliases: project_bus_aliases(root)
+        bus_table: has_bus_table(root)
     }
     out.settle_rule_areas(Map.new())
     out

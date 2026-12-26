@@ -1885,7 +1885,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     w.apply_areas(children, old)
     let aliases: Map<str, Vec<str>> = Map.new()
     for n in settings.bus_aliases.keys() { aliases.insert(n.clone(), settings.bus_aliases.lookup(n) ?? []) }
-    for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } }
+    if !settings.bus_table { for s in w.screens { for a in s.aliases { aliases.insert(a.0.trim(), a.1.clone()) } } }
 
     let m = Model.new()
     if w.settings.drawn.is_empty() { m.asks_units = w.unit_questions() }

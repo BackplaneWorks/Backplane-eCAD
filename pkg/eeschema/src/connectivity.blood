@@ -564,11 +564,12 @@ pub fn solve(proj: eeschema.schematic.SchematicProject) -> ConnectivityResult {
 }
 
 pub fn solve_with_refs(proj: eeschema.schematic.SchematicProject, refs: ProjectRefs) -> ConnectivityResult {
-    // Legacy sheet definitions take precedence over project aliases.
+    // A project with a table of its own, be it empty, makes KiCad pass over the aliases in the sheets.
     // Both ends of a hierarchical bus must expand the same member names.
     let aliases: Map<str,Vec<str>> = Map.new()
     for a in proj.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
     for path in proj.sheets_by_file.keys_view() {
+        if proj.bus_table { break }
         if proj.sheets_by_file.get_view(path) is .Some(sheet) {
             for a in sheet.bus_aliases { aliases.insert(a.name.trim(),a.members.clone()) }
         }

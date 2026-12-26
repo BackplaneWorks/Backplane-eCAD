@@ -43,9 +43,11 @@ priv fn live_hierarchy(s: Server, index: u64, c: Call, rpc: str, v: std.json.Val
     let symbols = !tree || !v.get_view("include_symbols").is_some() || jb(v,"include_symbols")
     let d = s.docs[index]
     let path = normalize_path(d.path)
+    let said = std.json.Value.parse((try std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro")).ok() ?? "{}") ?? .Null
     let project = eeschema.schematic.SchematicProject {
         root_path: path.clone(), root_uuid: "", project_name: d.project.clone(), sheets_by_file: Map.new()
         erc_settings: eeschema.schematic.load_erc_settings_from_pro("${d.dir}${d.project}.kicad_pro")
+        bus_aliases: eeschema.schematic.project_bus_aliases(said), bus_table: eeschema.schematic.has_bus_table(said)
     }
     let visiting: Set<str> = Set.new()
     gather_sheet(s,path,mut project,mut visiting) catch { e => return refuse(BAD,e.why) }

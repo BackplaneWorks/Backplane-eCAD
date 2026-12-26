@@ -451,6 +451,31 @@ test "project bus aliases join named members across hierarchical sheet pins" {
     assert after.instances[0].pins[0].net_id != after.instances[0].pins[1].net_id
 }
 
+test "a project's table of bus aliases, be it empty, stands in for those in the sheets" {
+    let sheet = r#"(kicad_sch (version 20261130) (uuid "UUID") (bus_alias "DATA" (members "D0" "D1"))
+      (lib_symbols (symbol "x:P" (symbol "P_1_1" (pin passive line (at 0 0 0) (length 0) (name "A") (number "1")))))
+      (symbol (lib_id "x:P") (at 0 0 0) (unit 1) (uuid "UUID-p") (property "Reference" "REF" (at 0 0 0)) (property "Value" "P" (at 0 0 0)))
+      (label "M.D0" (at 0 0 0) (uuid "UUID-l")) MORE)"#
+    let root = sheet.replace("UUID", "root").replace("REF", "J1").replace("MORE", r#"(label "M{DATA}" (at 20 25 0) (uuid "b")) (bus (pts (xy 20 25) (xy 10 25)) (uuid "w"))
+      (sheet (at 20 20) (size 10 10) (uuid "s") (property "Sheetname" "sub" (at 20 19 0)) (property "Sheetfile" "sub.kicad_sch" (at 20 31 0)) (pin "M{DATA}" bidirectional (at 20 25 180) (uuid "k")))"#)
+    let child = sheet.replace("UUID", "sub").replace("REF", "J2").replace("MORE", r#"(hierarchical_label "M{DATA}" (shape bidirectional) (at 0 5 0) (uuid "h"))"#)
+    for (text, joined) in [(r#"{"schematic":{"bus_aliases":{}}}"#, false), (r#"{"meta":{"version":4},"schematic":{"bus_aliases":{}}}"#, false), (r#"{"meta":{"version":3},"schematic":{"bus_aliases":{}}}"#, true), (r#"{"meta":{"version":3},"schematic":{"bus_aliases":{"CLK":["C"]}}}"#, false), (r#"{"meta":{"version":3},"schematic":{"bus_aliases":{"DATA":"D0"}}}"#, false), (r#"{"schematic":{}}"#, true), (r#"{"schematic":{"bus_aliases":null}}"#, true), (r#"{"schematic":{"bus_aliases":{"CLK":["C"]}}}"#, false), (r#"{"schematic":{"bus_aliases":{" DATA ":["D0 ",7]}}}"#, true)] {
+        let files: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
+        files.insert("root.kicad_sch", eeschema.schematic.parse_schematic_str(root, "root.kicad_sch")?)
+        files.insert("sub.kicad_sch", eeschema.schematic.parse_schematic_str(child, "sub.kicad_sch")?)
+        let said = std.json.Value.parse(text)?
+        let proj = eeschema.schematic.SchematicProject {
+            root_path: "root.kicad_sch", project_name: "root", root_uuid: "root", sheets_by_file: move files, erc_settings: eeschema.schematic.default_erc_settings()
+            bus_aliases: eeschema.schematic.project_bus_aliases(said), bus_table: eeschema.schematic.has_bus_table(said)
+        }
+        let got = eeschema.connectivity.solve(proj)
+        assert got.instances.len() == 2
+        assert (got.instances[0].pins[0].net_id == got.instances[1].pins[0].net_id) == joined
+        let s = eeschema.erc.Settings.parse(text)?
+        assert s.bus_table == proj.bus_table && s.bus_aliases.len() == proj.bus_aliases.len()
+    }
+}
+
 test "nested bus aliases expand alongside literal members and reject cycles" {
     let aliases: Vec<eeschema.schematic.BusAlias> = [
         eeschema.schematic.BusAlias { name:"PORT",members:["USB","ID"] },

@@ -758,16 +758,18 @@ pub fn upgrade_schematic_at(path: str, src: str) -> str needs { std.sys.Fs } fai
     let stem = path[0..path.len() - 10]
     let beside = std.sys.Fs.exists("$stem.kicad_pro") catch { _ => false }
     let aliases: Map<str, Vec<str>> = Map.new()
+    let (tables, silent) = (false, false)
     let folder = kicad_cli.paths.parent(path)
     if src.contains("(bus_alias") {
         for e in (try std.sys.Fs.list(if folder.is_empty() { "." } else { folder.clone() })).ok() ?? [] {
             if !e.name.ends_with(".kicad_pro") { continue }
             let text = std.sys.Fs.read_text(kicad_cli.paths.join(folder, e.name)) catch { _ => continue }
             let s = eeschema.erc.Settings.parse(text) catch { _ => continue }
+            if s.bus_table { tables = true } else { silent = true }
             for name in s.bus_aliases.keys() { aliases.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
         }
     }
-    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases)?
+    upgrade_schematic(src, if beside { kicad_cli.paths.leaf(stem) } else { "" }, aliases, true, "", tables && !silent)?
 }
 
 /// A bus alias with its overbars as they are written now.
@@ -788,11 +790,12 @@ priv fn alias_recorded(t: kicad_sexpr.Tree, aliases: Map<str, Vec<str>>) -> bool
 }
 
 /// The schematic `src` in KiCad's newest format. `project` is the name of the project
-/// file beside it, empty without one; `aliases` are the bus aliases projects there hold.
+/// file beside it, empty without one; `aliases` are the bus aliases projects there hold. When those have a `table` of them,
+/// the ones in the sheet mean nothing already and nothing is lost with them.
 /// Without `rename` the places of symbols and sheets keep the project names they have,
 /// and variants that change nothing stay and the lists of the root sheet are dropped, as `sch downgrade` does.
 /// `seed` is given for a sheet that was only just made; the ids it lacks come from it.
-pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "") -> str fails { NoUpgrade } {
+pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = Map.new(), rename: bool = true, seed: str = "", table: bool = false) -> str fails { NoUpgrade } {
     let whole = kicad_sexpr.tree(src) catch { _ => fail NoUpgrade { what: "a file that cannot be read" } }
     let version = whole.value("version", 0)
     if whole.head() != "kicad_sch" { fail NoUpgrade { what: "a file that is no schematic" } }
@@ -807,7 +810,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
             "host" | "page" => {}
             // Standalone upgrade loses even chains with both terminals.
             "net_chain" => fail NoUpgrade { what: "a net chain which KiCad would lose" },
-            "bus_alias" => if !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
+            "bus_alias" => if !table && !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
             "sheet_instances" => {
                 if rename { for p in x.parts() { if is_list(p, "path") && kicad_sexpr.unquote(p.parts()[1].raw()) != "/" && (kicad_sexpr.unquote(p.parts()[1].raw()) != "/${on.root}" || p.value("page", 0) != "1") { fail NoUpgrade { what: "page numbers that KiCad would lose" } } } }
                 if version >= PAGES_READ { rows.push(sheet_item(x, "kicad_sch", on)?) }
