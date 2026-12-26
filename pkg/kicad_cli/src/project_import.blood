@@ -277,9 +277,9 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
 }
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
-    if !ps.has_rules && !ps.omit_meta_filename && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
+    if !ps.has_rules && !ps.omit_meta_filename && ps.via_dimensions.is_empty() && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
     let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
-    if ps.has_rules {
+    if ps.has_rules || !ps.via_dimensions.is_empty() {
         if root.get_view("board") is .Some(brd) {
             let ds_opt = brd.get_view("design_settings")
             if ds_opt is .None {
@@ -294,21 +294,32 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
         }
         if root.get_view("board") is .Some(brd) {
             if brd.get_view("design_settings") is .Some(ds) {
-                if ds.get_view("rules") is .Some(rules) {
-                    let r = rules.clone()
-                    if ps.min_clearance >= 0 { r = obj_set(r, "min_clearance", nm_to_json(ps.min_clearance)) }
-                    if ps.min_copper_edge_clearance >= 0 { r = obj_set(r, "min_copper_edge_clearance", nm_to_json(ps.min_copper_edge_clearance)) }
-                    if ps.min_hole_clearance >= 0 { r = obj_set(r, "min_hole_clearance", nm_to_json(ps.min_hole_clearance)) }
-                    if ps.min_hole_to_hole >= 0 { r = obj_set(r, "min_hole_to_hole", nm_to_json(ps.min_hole_to_hole)) }
-                    if ps.min_through_hole_diameter >= 0 { r = obj_set(r, "min_through_hole_diameter", nm_to_json(ps.min_through_hole_diameter)) }
-                    if ps.min_track_width >= 0 { r = obj_set(r, "min_track_width", nm_to_json(ps.min_track_width)) }
-                    if ps.has_min_via_annular_width || ps.min_via_annular_width >= 0 { r = obj_set(r, "min_via_annular_width", nm_to_json(ps.min_via_annular_width)) }
-                    if ps.min_via_diameter >= 0 { r = obj_set(r, "min_via_diameter", nm_to_json(ps.min_via_diameter)) }
-                    if ps.solder_mask_to_copper_clearance >= 0 { r = obj_set(r, "solder_mask_to_copper_clearance", nm_to_json(ps.solder_mask_to_copper_clearance)) }
-                    let ds2 = obj_set(ds.clone(), "rules", r)
-                    let brd2 = obj_set(brd.clone(), "design_settings", ds2)
-                    root = obj_set(root, "board", brd2)
+                let ds2 = ds.clone()
+                if ps.has_rules {
+                    if ds2.get_view("rules") is .Some(rules) {
+                        let r = rules.clone()
+                        if ps.min_clearance >= 0 { r = obj_set(r, "min_clearance", nm_to_json(ps.min_clearance)) }
+                        if ps.min_copper_edge_clearance >= 0 { r = obj_set(r, "min_copper_edge_clearance", nm_to_json(ps.min_copper_edge_clearance)) }
+                        if ps.min_hole_clearance >= 0 { r = obj_set(r, "min_hole_clearance", nm_to_json(ps.min_hole_clearance)) }
+                        if ps.min_hole_to_hole >= 0 { r = obj_set(r, "min_hole_to_hole", nm_to_json(ps.min_hole_to_hole)) }
+                        if ps.min_silk_clearance >= 0 { r = obj_set(r, "min_silk_clearance", nm_to_json(ps.min_silk_clearance)) }
+                        if ps.min_through_hole_diameter >= 0 { r = obj_set(r, "min_through_hole_diameter", nm_to_json(ps.min_through_hole_diameter)) }
+                        if ps.min_track_width >= 0 { r = obj_set(r, "min_track_width", nm_to_json(ps.min_track_width)) }
+                        if ps.has_min_via_annular_width || ps.min_via_annular_width >= 0 { r = obj_set(r, "min_via_annular_width", nm_to_json(ps.min_via_annular_width)) }
+                        if ps.min_via_diameter >= 0 { r = obj_set(r, "min_via_diameter", nm_to_json(ps.min_via_diameter)) }
+                        if ps.solder_mask_to_copper_clearance >= 0 { r = obj_set(r, "solder_mask_to_copper_clearance", nm_to_json(ps.solder_mask_to_copper_clearance)) }
+                        ds2 = obj_set(ds2, "rules", r)
+                    }
                 }
+                if !ps.via_dimensions.is_empty() {
+                    let varr = std.buf.new<std.json.Value>()
+                    for (dia, drill) in ps.via_dimensions {
+                        varr.push(jobj([("diameter", nm_to_json(dia)), ("drill", nm_to_json(drill))]))
+                    }
+                    ds2 = obj_set(ds2, "via_dimensions", std.json.Value.List { items: varr })
+                }
+                let brd2 = obj_set(brd.clone(), "design_settings", ds2)
+                root = obj_set(root, "board", brd2)
             }
         }
     }

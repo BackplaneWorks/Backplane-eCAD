@@ -27,8 +27,9 @@ pub struct ProSettings {
     omit_meta_filename: bool = false
     has_min_via_annular_width: bool = false
     min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
-    min_hole_to_hole: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
+    min_hole_to_hole: i64 = -1, min_silk_clearance: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
     min_via_annular_width: i64 = -1, min_via_diameter: i64 = -1, solder_mask_to_copper_clearance: i64 = -1
+    via_dimensions: Vec<(i64, i64)> = []
     classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = [], text_variables: Vec<(str, str)> = []
 }
 

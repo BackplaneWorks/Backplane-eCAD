@@ -63,7 +63,8 @@ fn Pads.read(mut p: Pads) fails { Broken } {
         else if l.starts_with("*PARTTYPE*") { p.read_kinds() }
         else if l.starts_with("*REUSE*") { p.read_blocks() }
         else if l.starts_with("*CLUSTER*") { p.read_clusters() }
-        else if l.starts_with("*JUMPER*") || l.starts_with("*NETCLASS*") || l.starts_with("*NETDEF*") { p.lines.skip() }
+        else if l.starts_with("*JUMPER*") { p.lines.skip() }
+        else if l.starts_with("*NETCLASS*") || l.starts_with("*NETDEF*") { p.read_netclasses() }
         else if l.starts_with("*TESTPOINT*") { p.read_test_points() }
         else if l.starts_with("*DIFFPAIR*") || l.starts_with("*DIFFPAIRS*") { p.read_pairs() }
         else if l.starts_with("LAYER MILS") || l.starts_with("LAYER METRIC") { p.read_tiers() }
@@ -109,7 +110,17 @@ fn Pads.read_setup(mut p: Pads) {
             "THERLINEWID" => { p.spoke = s.real(p.spoke) }
             "STMINCLEAR" => { p.relief = s.real(p.relief) }
             "VIAPSHVIA" => { let w = s.word(); if !w.is_empty() { p.signal_via = w } }
-            "MASKCLEAR" => { p.mask = .Some(s.real(p.mask ?? 3.0)) }
+            "MINCLEAR" => { p.rules.min_clearance = .Some(s.real(0.0)) }
+            "DEFAULTCLEAR" => { p.rules.default_clearance = .Some(s.real(0.0)) }
+            "MINTRACKWID" => { p.rules.min_track_width = .Some(s.real(0.0)) }
+            "DEFAULTTRACKWID" => { p.rules.default_track_width = .Some(s.real(0.0)) }
+            "MINVIASIZE" => { p.rules.min_via_size = .Some(s.real(0.0)) }
+            "DEFAULTVIASIZE" => { p.rules.default_via_size = .Some(s.real(0.0)) }
+            "MINVIADRILL" => { p.rules.min_via_drill = .Some(s.real(0.0)) }
+            "DEFAULTVIADRILL" => { p.rules.default_via_drill = .Some(s.real(0.0)) }
+            "HOLEHOLE" => { p.rules.hole_to_hole = .Some(s.real(0.0)) }
+            "SILKCLEAR" => { p.rules.silk_clearance = .Some(s.real(0.0)) }
+            "MASKCLEAR" => { let v = s.real(p.mask ?? 3.0); p.mask = .Some(v); p.rules.mask_clearance = .Some(v) }
             _ => {},
         }
     }
