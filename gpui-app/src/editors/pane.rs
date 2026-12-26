@@ -1057,6 +1057,9 @@ pub struct KicadBloodPane {
     refocus: bool,
     /// A host brings an editor up here and keeps the keyboard.
     keep_focus: bool,
+    /// Optional exit callback installed by the standalone app (`main.rs`) for `Close(FK_UNKNOWN)`.
+    /// Left `None` in embedded panes so whole-app `Close` never quits the host application.
+    on_exit: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     /// UTF-16 length of the active IME preedit/composition string (0 when not composing).
     ime_marked_utf16: usize,
     watching_plan: bool,
@@ -1393,6 +1396,7 @@ impl KicadBloodPane {
             project,
             refocus: false,
             keep_focus: false,
+            on_exit: None,
             ime_marked_utf16: 0,
             watching_plan: false,
             plan_hand: None,
@@ -1485,6 +1489,11 @@ impl KicadBloodPane {
     /// Calls the editor directly, for a host in the same process.
     pub fn client(&self) -> IpcClient {
         self.ipc.in_process_client()
+    }
+    /// Installs an explicit exit handler for `kiapi.backplane.embed.Close(FK_UNKNOWN)`.
+    /// Only the standalone app (or an embedder that handles its own close) should set this.
+    pub fn set_exit_handler(&mut self, handler: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_exit = Some(Rc::new(handler));
     }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()

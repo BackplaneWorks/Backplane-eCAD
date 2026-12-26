@@ -569,6 +569,14 @@ impl KicadBloodPane {
             return refuse(request, (3, "no such frame".into()));
         }
         if kind == 0 {
+            // Only the standalone app (or an embedder that explicitly opts in) can exit via Close(FK_UNKNOWN).
+            // Refuse before saving, stopping EM sims, or mutating any state when embedded without an exit handler.
+            let Some(exit) = self.on_exit.clone() else {
+                return refuse(
+                    request,
+                    (5, "Close(FK_UNKNOWN) is not supported in an embedded pane".into()),
+                );
+            };
             // Close everything and exit after replying.
             let mut modified = self.collect_modified_frames(cx);
             let mut busy = self.at_work(EditorMode::Pcb) || self.at_work(EditorMode::Schematic);
@@ -620,7 +628,12 @@ impl KicadBloodPane {
                 em.read(cx).stop();
             }
             request.reply_ok(json!({"status": 0, "modified": modified, "exiting": true}));
-            window.defer(cx, |_, cx| cx.quit());
+            // Give the NNG worker thread a brief window to flush CloseResponse on the socket before quitting.
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let _ = this.update_in(cx, |_, window, cx| exit(window, cx));
+            })
+            .detach();
             return;
         }
         if kind == 7 {
