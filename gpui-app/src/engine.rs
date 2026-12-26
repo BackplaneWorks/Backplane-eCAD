@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, PadSettings, PushPadFilter, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, PadSettings, PushPadFilter, SymbolAttr, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -713,6 +713,16 @@ trait Session {
     }
     fn is_power_symbol(&mut self, _id: u64) -> Result<bool, String> {
         Ok(false)
+    }
+    fn toggle_symbol_attr(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _attr: SymbolAttr,
+        _sheet_path: Option<&str>,
+        _active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        Err("Symbol attribute toggle is not supported by this engine".into())
     }
     fn copy_pad_settings(&mut self, _pad_id: u64) -> Result<PadSettings, String> {
         Err("Pad settings are not supported by this engine".into())
@@ -2092,6 +2102,18 @@ impl Document {
     pub(crate) fn is_power_symbol(&mut self, id: u64) -> Result<bool, String> {
         let _turn = self.turn()?;
         self.engine.is_power_symbol(id)
+    }
+    pub(crate) fn toggle_symbol_attr(
+        &mut self,
+        ids: &[u64],
+        attr: SymbolAttr,
+        sheet_path: Option<&str>,
+        active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.toggle_symbol_attr(actor, ids, attr, sheet_path, active_variant)
+        })
     }
     pub(crate) fn copy_pad_settings(&mut self, pad_id: u64) -> Result<PadSettings, String> {
         let _turn = self.turn()?;

@@ -125,7 +125,7 @@ pub(crate) mod pad_tools;
 pub(crate) mod swap_pad_nets;
 pub(crate) use group_edits::GroupOp;
 pub(crate) use pad_tools::{PadSettings, PushPadFilter};
-pub(crate) use quick_edits::FootprintAttr;
+pub(crate) use quick_edits::{FootprintAttr, SymbolAttr};
 pub(crate) use select_tools::BoardSelectOp;
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
@@ -2251,6 +2251,16 @@ impl Session for Doc {
     }
     fn is_power_symbol(&mut self, id: u64) -> R<bool> {
         Doc::is_power_symbol(self, id)
+    }
+    fn toggle_symbol_attr(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        attr: SymbolAttr,
+        sheet_path: Option<&str>,
+        active_variant: Option<&str>,
+    ) -> R<bool> {
+        Doc::toggle_symbol_attr(self, actor, ids, attr, sheet_path, active_variant)
     }
     fn copy_pad_settings(&mut self, pad_id: u64) -> R<PadSettings> {
         Doc::copy_pad_settings(self, pad_id)

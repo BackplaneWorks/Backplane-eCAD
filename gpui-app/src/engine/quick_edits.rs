@@ -329,6 +329,309 @@ pub(crate) fn plan_cycle_body_style(
     Ok(Some((next, updated)))
 }
 
+/// Schematic attribute flags toggled by `eeschema.EditorControl.{setDNP,setExcludeFromBOM,
+/// setExcludeFromBoard,setExcludeFromSimulation,setExcludeFromPosFiles}` (`sch_edit_tool.cpp:4028-4120`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolAttr {
+    Dnp,
+    ExcludeFromBom,
+    ExcludeFromBoard,
+    ExcludeFromSim,
+    ExcludeFromPosFiles,
+}
+
+impl SymbolAttr {
+    /// S-expression key in `.kicad_sch` (`sch_writer_v10.cpp:980-984, 1286-1289, 1538-1541`).
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Dnp => "dnp",
+            Self::ExcludeFromBom => "in_bom",
+            Self::ExcludeFromBoard => "on_board",
+            Self::ExcludeFromSim => "exclude_from_sim",
+            Self::ExcludeFromPosFiles => "in_pos_files",
+        }
+    }
+
+    /// True when the `.kicad_sch` flag is stored inverted (`in_bom`, `on_board`, `in_pos_files`
+    /// default to `yes` when included and `no` when excluded).
+    pub(crate) fn inverted(self) -> bool {
+        matches!(self, Self::ExcludeFromBom | Self::ExcludeFromBoard | Self::ExcludeFromPosFiles)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Dnp => "Do Not Populate",
+            Self::ExcludeFromBom => "Exclude from BOM",
+            Self::ExcludeFromBoard => "Exclude from Board",
+            Self::ExcludeFromSim => "Exclude from Simulation",
+            Self::ExcludeFromPosFiles => "Exclude from Position Files",
+        }
+    }
+
+    fn accepts_key(self, key: &str) -> bool {
+        match self {
+            Self::ExcludeFromPosFiles => key == "symbol",
+            _ => matches!(key, "symbol" | "sheet" | "rule_area"),
+        }
+    }
+
+    /// Whether `item_key` stores per-variant overrides for `self` in KiCad 17.4
+    /// (`sch_symbol.cpp:2325`, `sch_sheet.h:513-523`, `sch_rule_area.h:141-151`,
+    /// `sch_writer_v10.cpp:1169-1181, 1406-1412`).
+    fn uses_variant_on(self, item_key: &str) -> bool {
+        match item_key {
+            "symbol" => true,
+            "sheet" => matches!(self, Self::Dnp | Self::ExcludeFromBom | Self::ExcludeFromSim),
+            _ => false, // `rule_area` always edits base
+        }
+    }
+}
+
+pub(crate) fn has_symbol_attr(item: &Sexpr, attr: SymbolAttr) -> bool {
+    let raw = item.get(attr.key()).map(|n| n.arg(0));
+    if attr.inverted() {
+        // Absent defaults to `yes` (included), so excluded iff explicitly `"no"`.
+        raw.as_deref() == Some("no")
+    } else {
+        // Absent defaults to `no` (not excluded/DNP), so enabled iff explicitly `"yes"`.
+        raw.as_deref() == Some("yes")
+    }
+}
+
+fn find_instance_path<'a>(item: &'a Sexpr, sheet_path: Option<&str>) -> Option<&'a Sexpr> {
+    let inst = item.get("instances")?;
+    let mut first = None;
+    for proj in inst.all("project") {
+        for p in proj.all("path") {
+            if first.is_none() {
+                first = Some(p);
+            }
+            if let Some(want) = sheet_path
+                && p.arg(0) == want
+            {
+                return Some(p);
+            }
+        }
+    }
+    first
+}
+
+fn find_instance_path_mut<'a>(item: &'a mut Sexpr, sheet_path: Option<&str>) -> Option<&'a mut Sexpr> {
+    let inst = item.get_mut("instances")?;
+    let mut found: Option<(usize, usize)> = None;
+    for (pi, proj) in inst.items().iter().enumerate() {
+        if proj.key() != "project" {
+            continue;
+        }
+        for (ki, p) in proj.items().iter().enumerate() {
+            if p.key() != "path" {
+                continue;
+            }
+            if found.is_none() {
+                found = Some((pi, ki));
+            }
+            if let Some(want) = sheet_path
+                && p.arg(0) == want
+            {
+                found = Some((pi, ki));
+                break;
+            }
+        }
+    }
+    let (pi, ki) = found?;
+    Some(&mut inst.items_mut()[pi].items_mut()[ki])
+}
+
+pub(crate) fn effective_symbol_attr(
+    item: &Sexpr,
+    attr: SymbolAttr,
+    sheet_path: Option<&str>,
+    active_variant: Option<&str>,
+) -> bool {
+    if let Some(vname) = active_variant.filter(|s| !s.is_empty())
+        && attr.uses_variant_on(item.key())
+        && let Some(path_node) = find_instance_path(item, sheet_path)
+        && let Some(v) = path_node
+            .all("variant")
+            .find(|v| variant_name(v).as_deref() == Some(vname))
+        && let Some(entry) = v.get(attr.key())
+    {
+        return if attr.inverted() {
+            entry.arg(0) == "no"
+        } else {
+            entry.arg(0) == "yes"
+        };
+    }
+    has_symbol_attr(item, attr)
+}
+
+fn set_symbol_attr(item: &mut Sexpr, attr: SymbolAttr, excluded: bool) -> bool {
+    let want_val = if attr.inverted() {
+        if excluded { "no" } else { "yes" }
+    } else if excluded {
+        "yes"
+    } else {
+        "no"
+    };
+    if item.get(attr.key()).is_some_and(|n| n.arg(0) == want_val) {
+        return false;
+    }
+    let node = list(attr.key(), [atom(want_val)]);
+    if item.get(attr.key()).is_some() {
+        item.set(node);
+    } else {
+        let pos = item
+            .items()
+            .iter()
+            .position(|c| matches!(c.key(), "property" | "pin" | "instances" | "uuid"))
+            .unwrap_or(item.items().len());
+        item.items_mut().insert(pos, node);
+    }
+    true
+}
+
+fn set_symbol_variant_attr(
+    item: &mut Sexpr,
+    attr: SymbolAttr,
+    sheet_path: Option<&str>,
+    vname: &str,
+    excluded: bool,
+) -> bool {
+    if !attr.uses_variant_on(item.key()) {
+        return set_symbol_attr(item, attr, excluded);
+    }
+    let base = has_symbol_attr(item, attr);
+    let Some(path_node) = find_instance_path_mut(item, sheet_path) else {
+        return set_symbol_attr(item, attr, excluded);
+    };
+    let want_val = if attr.inverted() {
+        if excluded { "no" } else { "yes" }
+    } else if excluded {
+        "yes"
+    } else {
+        "no"
+    };
+    if let Some(v_idx) = path_node
+        .items()
+        .iter()
+        .position(|c| c.key() == "variant" && variant_name(c).as_deref() == Some(vname))
+    {
+        if excluded == base {
+            let v = &mut path_node.items_mut()[v_idx];
+            let before = v.items().len();
+            v.items_mut().retain(|c| c.key() != attr.key());
+            if v.items().len() == before {
+                return false;
+            }
+            if v.items().len() <= 2 {
+                path_node.items_mut().remove(v_idx);
+            }
+            return true;
+        }
+        let v = &mut path_node.items_mut()[v_idx];
+        if v.get(attr.key()).is_some_and(|e| e.arg(0) == want_val) {
+            return false;
+        }
+        v.set(list(attr.key(), [atom(want_val)]));
+        return true;
+    }
+    if excluded == base {
+        return false;
+    }
+    path_node.items_mut().push(list(
+        "variant",
+        [
+            list("name", [crate::editors::sexpr::quote(vname)]),
+            list(attr.key(), [atom(want_val)]),
+        ],
+    ));
+    true
+}
+
+fn symbol_ref(sym: &Sexpr) -> String {
+    for p in sym.all("property") {
+        if p.arg(0) == "Reference" {
+            return p.arg(1);
+        }
+    }
+    String::new()
+}
+
+fn symbol_unit(sym: &Sexpr) -> u32 {
+    sym.get("unit")
+        .and_then(|u| u.arg(0).parse::<u32>().ok())
+        .unwrap_or(1)
+}
+
+fn is_annotated_ref(r: &str) -> bool {
+    !r.is_empty() && !r.ends_with('?')
+}
+
+/// Pure planner for `SCH_EDIT_TOOL::SetAttribute` (`sch_edit_tool.cpp:4028-4120`):
+/// - Collects eligible selected items (`symbol`, `sheet`, `rule_area`; or `symbol` only for
+///   `ExcludeFromPosFiles`).
+/// - Syncs sibling units on the same sheet for annotated non-power symbols sharing
+///   `(Reference, lib_id)` with a DIFFERENT `unit` (`sch_collectors.cpp:219-237`).
+/// - Follows KiCad's `any(!effective_symbol_attr)` rule: enables on all if any lacks it, else clears all.
+pub(crate) fn plan_toggle_symbol_attr(
+    sheet_root: Option<&Sexpr>,
+    sheet_items: &[Sexpr],
+    selected_indices: &[usize],
+    attr: SymbolAttr,
+    sheet_path: Option<&str>,
+    active_variant: Option<&str>,
+) -> R<(bool, Vec<Sexpr>)> {
+    let active_variant = active_variant.filter(|s| !s.is_empty());
+    let mut collected: Vec<usize> = Vec::new();
+    for &idx in selected_indices {
+        let Some(item) = sheet_items.get(idx) else { continue };
+        if !attr.accepts_key(item.key()) {
+            continue;
+        }
+        if !collected.contains(&idx) {
+            collected.push(idx);
+        }
+        if item.key() == "symbol" {
+            let is_pwr = sheet_root.is_some_and(|root| is_power_symbol(root, item));
+            let r = symbol_ref(item);
+            let u = symbol_unit(item);
+            let lib_id = item.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+            if !is_pwr && is_annotated_ref(&r) && !lib_id.is_empty() {
+                for (j, other) in sheet_items.iter().enumerate() {
+                    if j != idx
+                        && other.key() == "symbol"
+                        && symbol_ref(other) == r
+                        && symbol_unit(other) != u
+                        && other.get("lib_id").map(|n| n.arg(0)).unwrap_or_default() == lib_id
+                        && !sheet_root.is_some_and(|root| is_power_symbol(root, other))
+                        && !collected.contains(&j)
+                    {
+                        collected.push(j);
+                    }
+                }
+            }
+        }
+    }
+    if collected.is_empty() {
+        return Err(format!("{}: select a schematic symbol", attr.label()));
+    }
+    let new_state = collected
+        .iter()
+        .any(|&i| !effective_symbol_attr(&sheet_items[i], attr, sheet_path, active_variant));
+    let mut updated = Vec::new();
+    for idx in collected {
+        let mut copy = sheet_items[idx].clone();
+        let changed = match active_variant {
+            Some(vname) => set_symbol_variant_attr(&mut copy, attr, sheet_path, vname, new_state),
+            None => set_symbol_attr(&mut copy, attr, new_state),
+        };
+        if changed {
+            updated.push(copy);
+        }
+    }
+    Ok((new_state, updated))
+}
+
 impl Doc {
     pub(super) fn toggle_footprint_attr(
         &mut self,
@@ -376,6 +679,52 @@ impl Doc {
         let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let root = sexpr::parse(&text).map_err(|e| e.to_string())?;
         Ok(is_power_symbol(&root, &sym))
+    }
+
+    pub(super) fn toggle_symbol_attr(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        attr: SymbolAttr,
+        sheet_path: Option<&str>,
+        active_variant: Option<&str>,
+    ) -> R<bool> {
+        let bytes = self.written_out()?;
+        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let root = sexpr::parse(&text).map_err(|e| e.to_string())?;
+        let mut sheet_items = Vec::new();
+        let mut id_to_idx = std::collections::HashMap::new();
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent != KB_NONE {
+                continue;
+            }
+            let Ok(expr) = self.expression(t) else { continue };
+            if matches!(expr.key(), "symbol" | "sheet" | "rule_area") {
+                id_to_idx.insert(self.ids[i], sheet_items.len());
+                sheet_items.push(expr);
+            }
+        }
+        let mut selected_indices = Vec::new();
+        for &id in ids {
+            if let Some(&idx) = id_to_idx.get(&id)
+                && !selected_indices.contains(&idx)
+            {
+                selected_indices.push(idx);
+            }
+        }
+        let (new_state, put) = plan_toggle_symbol_attr(
+            Some(&root),
+            &sheet_items,
+            &selected_indices,
+            attr,
+            sheet_path,
+            active_variant,
+        )?;
+        if !put.is_empty() {
+            let batch = Batch { put, ..Batch::default() };
+            self.commit_batch(actor, "Toggle Attribute", batch)?;
+        }
+        Ok(new_state)
     }
 }
 
@@ -572,6 +921,79 @@ mod tests {
         let sym_b = parse(r#"(symbol (lib_name "P_PLAIN") (lib_id "P_BASE") (unit 1) (body_style 1))"#).unwrap();
         assert!(!is_power_symbol(&sch_ln, &sym_b));
         assert!(plan_cycle_body_style(&sch_ln, &sym_b).unwrap().is_none());
+    }
+
+    #[test]
+    fn toggle_symbol_attr_handles_inverted_flags_multi_unit_sync_and_pos_files_scope() {
+        let u1a = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (in_bom yes) (on_board yes) (dnp yes) (property "Reference" "U1") (instances (project "p" (path "/r" (reference "U1")))))"#).unwrap();
+        let u1b = parse(r#"(symbol (lib_id "Amp:LM358") (unit 2) (in_bom yes) (on_board yes) (dnp no) (property "Reference" "U1") (instances (project "p" (path "/r" (reference "U1")))))"#).unwrap();
+        let u1a_dup = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (in_bom yes) (on_board yes) (dnp no) (property "Reference" "U1"))"#).unwrap();
+        let uq1 = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (property "Reference" "U?"))"#).unwrap();
+        let uq2 = parse(r#"(symbol (lib_id "Amp:LM358") (unit 2) (property "Reference" "U?"))"#).unwrap();
+        let sheet_node = parse(r#"(sheet (at 0 0) (size 10 10) (in_bom yes) (on_board yes) (dnp no) (instances (project "p" (path "/r" (page "2")))))"#).unwrap();
+        let area = parse(r#"(rule_area (in_bom yes) (on_board yes) (dnp no))"#).unwrap();
+        let items = vec![u1a, u1b, u1a_dup, uq1, uq2, sheet_node, area];
+
+        // Selecting DNP U1A alone collects U1B (different unit, skips same-unit u1a_dup) BEFORE deciding:
+        // first toggle sets BOTH to DNP=yes (only U1B changes since U1A is already yes);
+        // next toggle clears BOTH to DNP=no!
+        let (dnp_on, dnp_put) = plan_toggle_symbol_attr(None, &items, &[0], SymbolAttr::Dnp, None, None).unwrap();
+        assert!(dnp_on);
+        assert_eq!(dnp_put.len(), 1);
+        assert_eq!(dnp_put[0].get("unit").unwrap().arg(0), "2");
+        assert_eq!(dnp_put[0].get("dnp").unwrap().arg(0), "yes");
+        let mut items_both_dnp = items.clone();
+        items_both_dnp[1] = dnp_put[0].clone();
+        let (dnp_off, dnp_put2) = plan_toggle_symbol_attr(None, &items_both_dnp, &[0], SymbolAttr::Dnp, None, None).unwrap();
+        assert!(!dnp_off);
+        assert_eq!(dnp_put2.len(), 2);
+        assert_eq!(dnp_put2[0].get("dnp").unwrap().arg(0), "no");
+        assert_eq!(dnp_put2[1].get("dnp").unwrap().arg(0), "no");
+
+        let (bom_ex, bom_put) = plan_toggle_symbol_attr(None, &items, &[0], SymbolAttr::ExcludeFromBom, None, None).unwrap();
+        assert!(bom_ex);
+        assert_eq!(bom_put.len(), 2);
+        assert_eq!(bom_put[0].get("in_bom").unwrap().arg(0), "no");
+        assert_eq!(bom_put[1].get("in_bom").unwrap().arg(0), "no");
+
+        let (pos_ex, pos_put) = plan_toggle_symbol_attr(None, &items, &[0], SymbolAttr::ExcludeFromPosFiles, None, None).unwrap();
+        assert!(pos_ex);
+        assert_eq!(pos_put.len(), 2);
+        assert_eq!(pos_put[0].get("in_pos_files").unwrap().arg(0), "no");
+
+        // Unannotated `U?` does NOT sync to another `U?`.
+        let (uq_sim, uq_put) = plan_toggle_symbol_attr(None, &items, &[3], SymbolAttr::ExcludeFromSim, None, None).unwrap();
+        assert!(uq_sim);
+        assert_eq!(uq_put.len(), 1);
+        assert_eq!(uq_put[0].get("exclude_from_sim").unwrap().arg(0), "yes");
+
+        // `ExcludeFromPosFiles` rejects sheet and rule_area, while `Dnp` accepts both.
+        assert!(plan_toggle_symbol_attr(None, &items, &[5, 6], SymbolAttr::ExcludeFromPosFiles, None, None).is_err());
+        let (sa_dnp, sa_put) = plan_toggle_symbol_attr(None, &items, &[5, 6], SymbolAttr::Dnp, None, None).unwrap();
+        assert!(sa_dnp);
+        assert_eq!(sa_put.len(), 2);
+
+        // With variant "A" active, `setExcludeFromBoard` on symbol + sheet + rule_area:
+        // ONLY the symbol uses its instance's variant "A" (base `on_board` untouched);
+        // sheet and rule_area ALWAYS change base `on_board` (`sch_symbol.cpp:2325`, `sch_sheet.h:513`).
+        let (vb_on, vb_put) = plan_toggle_symbol_attr(
+            None,
+            &items,
+            &[0, 5, 6],
+            SymbolAttr::ExcludeFromBoard,
+            Some("/r"),
+            Some("A"),
+        )
+        .unwrap();
+        assert!(vb_on);
+        assert_eq!(vb_put.len(), 4); // U1A, U1B, sheet, rule_area
+        // Symbol U1A base `on_board` is still `yes`, variant "A" has `on_board no`.
+        assert_eq!(vb_put[0].get("on_board").unwrap().arg(0), "yes");
+        assert!(effective_symbol_attr(&vb_put[0], SymbolAttr::ExcludeFromBoard, Some("/r"), Some("A")));
+        assert!(!effective_symbol_attr(&vb_put[0], SymbolAttr::ExcludeFromBoard, Some("/r"), None));
+        // Sheet & rule_area changed base `on_board` to `no`.
+        assert_eq!(vb_put[2].get("on_board").unwrap().arg(0), "no");
+        assert_eq!(vb_put[3].get("on_board").unwrap().arg(0), "no");
     }
 
     #[test]

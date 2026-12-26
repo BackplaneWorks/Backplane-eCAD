@@ -3276,6 +3276,42 @@ impl KicadBloodPane {
             QuickAction::SwapPadNets => {
                 self.run_swap_pad_nets()?;
             }
+            QuickAction::ToggleSymAttr(attr) => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err(format!("{} is available on schematics only", attr.label()));
+                }
+                let active_sheet = self.active_kicad_sheet_path().0;
+                let sheet_path = (!active_sheet.is_empty()).then_some(active_sheet.as_str());
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let raw_ids = if !sheet.tools.selection.is_empty() {
+                    sheet.tools.ordered()
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at()).into_iter().collect()
+                };
+                let mut target_ids = Vec::new();
+                for id in raw_ids {
+                    let resolved = if crate::engine::is_piece(id) {
+                        sheet.doc.owner(id).unwrap_or(id)
+                    } else {
+                        id
+                    };
+                    if !target_ids.contains(&resolved) {
+                        target_ids.push(resolved);
+                    }
+                }
+                let new_state = sheet.doc.toggle_symbol_attr(&target_ids, attr, sheet_path, None)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!(
+                    "{}: {}",
+                    attr.label(),
+                    if new_state { "on" } else { "off" }
+                ));
+            }
         }
         Ok(())
     }
@@ -7713,6 +7749,7 @@ enum QuickAction {
     ApplyPadSettings,
     PushPadSettings,
     SwapPadNets,
+    ToggleSymAttr(crate::engine::SymbolAttr),
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -7896,6 +7933,31 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.apply_pad_settings" => return Some(Entry::QuickEdit(QuickAction::ApplyPadSettings)),
         "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
         "edit.swap_pad_nets" => return Some(Entry::QuickEdit(QuickAction::SwapPadNets)),
+        "edit.sch_toggle_dnp" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::Dnp,
+            )));
+        }
+        "edit.sch_toggle_exclude_bom" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromBom,
+            )));
+        }
+        "edit.sch_toggle_exclude_board" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromBoard,
+            )));
+        }
+        "edit.sch_toggle_exclude_sim" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromSim,
+            )));
+        }
+        "edit.sch_toggle_exclude_pos" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
+                crate::engine::SymbolAttr::ExcludeFromPosFiles,
+            )));
+        }
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,

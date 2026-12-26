@@ -285,6 +285,11 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("PointEditor.addCorner", Run(AddCorner)),
         ("PointEditor.removeCorner", Run(RemoveCorner)),
         ("EditorControl.showSimulator", Id("tools.spice")),
+        ("EditorControl.setDNP", Id("edit.sch_toggle_dnp")),
+        ("EditorControl.setExcludeFromBOM", Id("edit.sch_toggle_exclude_bom")),
+        ("EditorControl.setExcludeFromBoard", Id("edit.sch_toggle_exclude_board")),
+        ("EditorControl.setExcludeFromSimulation", Id("edit.sch_toggle_exclude_sim")),
+        ("EditorControl.setExcludeFromPosFiles", Id("edit.sch_toggle_exclude_pos")),
         ("InteractiveDrawing.drawCircle", Shape(GraphicKind::Circle)),
         ("InteractiveDrawing.drawRectangle", Shape(GraphicKind::Rect)),
         ("InteractiveDrawing.drawArc", Shape(GraphicKind::Arc)),
@@ -975,6 +980,11 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromPosFiles"), Ok(Does::Id("edit.toggle_exclude_pos")));
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromSim"), Ok(Does::Id("edit.toggle_exclude_sim")));
         assert_eq!(find("pcbnew.InteractiveEdit.swapPadNets"), Ok(Does::Id("edit.swap_pad_nets")));
+        assert_eq!(find("eeschema.EditorControl.setDNP"), Ok(Does::Id("edit.sch_toggle_dnp")));
+        assert_eq!(find("eeschema.EditorControl.setExcludeFromBOM"), Ok(Does::Id("edit.sch_toggle_exclude_bom")));
+        assert_eq!(find("eeschema.EditorControl.setExcludeFromBoard"), Ok(Does::Id("edit.sch_toggle_exclude_board")));
+        assert_eq!(find("eeschema.EditorControl.setExcludeFromSimulation"), Ok(Does::Id("edit.sch_toggle_exclude_sim")));
+        assert_eq!(find("eeschema.EditorControl.setExcludeFromPosFiles"), Ok(Does::Id("edit.sch_toggle_exclude_pos")));
         assert_eq!(find("pcbnew.PadTool.CopyPadSettings"), Ok(Does::Id("edit.copy_pad_settings")));
         assert_eq!(find("pcbnew.PadTool.ApplyPadSettings"), Ok(Does::Id("edit.apply_pad_settings")));
         assert_eq!(find("pcbnew.PadTool.PushPadSettings"), Ok(Does::Id("edit.push_pad_settings")));
