@@ -814,6 +814,7 @@ pub fn solve_rect_waveguide(
         0.5 * C_MM_GHZ * kc_over_pi / sqrt_er
     };
     let fc10_ghz = fc(1, 0);
+    let is_at_cutoff = |f_c: f64| (freq_ghz - f_c).abs() <= 1e-9 * f_c;
 
     let mut te = Vec::new();
     let mut tm = Vec::new();
@@ -822,7 +823,8 @@ pub fn solve_rect_waveguide(
             if m == 0 && n == 0 {
                 continue;
             }
-            if freq_ghz >= fc(m, n) {
+            let f_c = fc(m, n);
+            if freq_ghz > f_c || is_at_cutoff(f_c) {
                 te.push(format!("H({m},{n})"));
                 if m >= 1 && n >= 1 {
                     tm.push(format!("E({m},{n})"));
@@ -834,7 +836,7 @@ pub fn solve_rect_waveguide(
     let tm_modes = if tm.is_empty() { "none".into() } else { tm.join(" ") };
 
     let (propagating, at_cutoff, z0_ohm, lambda_g_mm, er_eff, alpha_cutoff_db_per_mm) =
-        if (freq_ghz - fc10_ghz).abs() <= 1e-9 * fc10_ghz {
+        if is_at_cutoff(fc10_ghz) {
             (false, true, None, None, 0.0, None)
         } else if freq_ghz > fc10_ghz {
             let ratio_sq = (fc10_ghz / freq_ghz).powi(2);
@@ -4968,8 +4970,10 @@ mod tests {
 
         // Exact cutoff control (a = 1 mm, b = 0.5 mm, er = 1, fc10 = 149.896229 GHz)
         let cut = solve_rect_waveguide(1.0, 0.5, 149.896_229, 1.0, 500.0).unwrap();
-        assert!(cut.at_cutoff && !cut.propagating);
+        assert!(cut.at_cutoff && !cut.propagating && cut.te_modes == "H(1,0)");
         assert!(cut.z0_ohm.is_none() && cut.lambda_g_mm.is_none() && cut.alpha_cutoff_db_per_mm.is_none());
+        let cut_lo = solve_rect_waveguide(1.0, 0.5, 149.896_228_95, 1.0, 500.0).unwrap();
+        assert!(cut_lo.at_cutoff && !cut_lo.propagating && cut_lo.te_modes == "H(1,0)");
         let below = solve_rect_waveguide(1.0, 0.5, 149.89, 1.0, 500.0).unwrap();
         assert!(!below.at_cutoff && !below.propagating && below.alpha_cutoff_db_per_mm.unwrap() > 0.0);
         let above = solve_rect_waveguide(1.0, 0.5, 149.90, 1.0, 500.0).unwrap();
