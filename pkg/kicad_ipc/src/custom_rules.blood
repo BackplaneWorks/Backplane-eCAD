@@ -10,8 +10,8 @@ priv const RULE_KIND: [str; 42] = [
     "min_resolved_spokes", "solder_mask_expansion", "solder_paste_abs_margin", "solder_paste_rel_margin",
     "disallow", "via_diameter", "length", "skew", "diff_pair_gap", "diff_pair_uncoupled", "diff_pair_intra_skew",
     "via_count", "physical_clearance", "physical_hole_clearance", "assertion", "connection_width", "track_angle",
-    "via_dangling", "bridged_mask", "solder_mask_sliver", "net_chain_length", "net_chain_stub_length",
-    "net_chain_return_path", "microvia_stack_depth", "hole_aspect_ratio",
+    "via_dangling", "bridged_mask", "solder_mask_sliver", "net_chain_length", "stub_length",
+    "return_path", "microvia_stack_depth", "hole_aspect_ratio",
 ]
 priv const SEVERITIES: [str; 9] = ["", "warning", "error", "exclusion", "ignore", "info", "action", "debug", "undefined"]
 priv const DISALLOW: [str; 12] = ["", "through_via", "micro_via", "blind_via", "buried_via", "track", "pad", "zone", "text", "graphic", "hole", "footprint"]
@@ -30,19 +30,52 @@ priv fn position_of(names: [str], key: str) -> u64 fails { Unsupported } {
     fail Unsupported { what: "unsupported rule value '$key'" }
 }
 
-priv fn dimension(kind: u64) -> bool {
-    kind != 17 && kind != 28 && kind != 40
+priv fn is_count(kind: u64) -> bool {
+    kind == 17 || kind == 28 || kind == 34 || kind == 35 || kind == 40
+}
+
+priv fn allows_time_domain(kind: u64) -> bool {
+    kind == 23 || kind == 24 || kind == 27 || kind == 37 || kind == 38
+}
+
+priv fn format_ratio(value: i64) -> str {
+    let neg = value < 0
+    let abs: u64 = if neg { (0i64 - value).to_u64() } else { value.to_u64() }
+    let whole = abs / 1000
+    let frac = abs % 1000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "$sign$whole" }
+    let f = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    while f.ends_with("0") { f = f[0..f.len() - 1].clone() }
+    "$sign$whole.$f"
+}
+
+priv fn parse_ratio(raw: str) -> i64 fails { Unsupported } {
+    let v = std.num.parse_f64(raw) catch { _ => fail Unsupported { what: "unsupported ratio $raw" } }
+    let scaled = v * 1000.0
+    (if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }).to_i64()
 }
 
 priv fn supported_rule(kind: u64) fails { Unsupported } {
-    need(kind > 0 && kind < RULE_KIND.len() && kind != 20 && kind != 33 && kind != 39 && kind != 41, "unsupported constraint type $kind")?
+    need(kind > 0 && kind < RULE_KIND.len(), "unsupported constraint type $kind")?
 }
 
 priv fn format_constraint(b: [u8]) -> str fails { Unsupported } {
     let k = uint(b, 1)
     supported_rule(k)?
-    need(!has(b, 2) && !has(b, 100) && only(b, [1, 3, 4, 5, 6]), "unsupported constraint fields")?
-    let out = "(constraint ${RULE_KIND[k]}"
+    need(!has(b, 2) && only(b, [1, 3, 4, 5, 6, 7, 100]), "unsupported constraint fields")?
+    let within_diff_pairs = k == 27
+    let time_domain = false
+    for opt in uints(b, 100) {
+        if opt == 1 { within_diff_pairs = true }
+        else if opt == 2 {}
+        else if opt == 3 { time_domain = true }
+        else { fail Unsupported { what: "unsupported constraint option $opt" } }
+    }
+    if within_diff_pairs { need(k == 24 || k == 27, "within_diff_pairs option invalid for constraint type")? }
+    if time_domain { need(allows_time_domain(k), "time domain option invalid for constraint type")? }
+    let tok = if k == 27 { "skew" } else { RULE_KIND[k] }
+    let out = "(constraint $tok"
     if k == 31 {
         need(has(b, 6), "assertion needs an expression")?
         out.push(" ${quoted(text(b, 6))}")
@@ -57,6 +90,19 @@ priv fn format_constraint(b: [u8]) -> str fails { Unsupported } {
         let id = uint(b, 5)
         need(id >= 2 && id < CONNECTION.len(), "unknown zone connection")?
         out.push(" ${CONNECTION[id]}")
+    } else if k == 39 {
+        let rp = part(b, 7)
+        need(only(rp, [1, 2]), "unknown return_path fields")?
+        let rl = text(rp, 1)
+        let rn = text(rp, 2)
+        if !rl.is_empty() { out.push(" (layer ${quoted(rl)})") }
+        if !rn.is_empty() { out.push(" (net ${quoted(rn)})") }
+    } else if k == 17 {
+        let limits = part(b, 3)
+        need(has(limits, 1), "min_resolved_spokes requires min")?
+        let value = int(limits, 1)
+        need(value >= -2147483648 && value <= 2147483647, "limit outside int32")?
+        out.push(" $value")
     } else {
         let limits = part(b, 3)
         need(limits.len() > 0 && only(limits, [1, 2, 3]), "expected numeric limits")?
@@ -64,10 +110,15 @@ priv fn format_constraint(b: [u8]) -> str fails { Unsupported } {
             if !has(limits, i) { continue }
             let value = int(limits, i)
             need(value >= -2147483648 && value <= 2147483647, "limit outside int32")?
-            let unit = if dimension(k) { "${kicad_scene.millimetres(value)}mm" } else { "$value" }
+            let unit = if k == 33 { "${value}deg" }
+                       else if k == 41 { format_ratio(value) }
+                       else if is_count(k) { "$value" }
+                       else if time_domain { "${kicad_scene.millimetres(value)}ps" }
+                       else { "${kicad_scene.millimetres(value)}mm" }
             out.push(" (${LIMITS[i]} $unit)")
         }
     }
+    if within_diff_pairs { out.push(" (within_diff_pairs)") }
     "$out)"
 }
 
@@ -101,8 +152,17 @@ priv fn format_rule(b: [u8]) -> str fails { Unsupported } {
 }
 
 priv fn parse_constraint(r: Reader, at: u64) -> std.bytes.Bytes fails { Unsupported } {
-    let key = word(r, at, 0)
-    let k = position_of(RULE_KIND, if key == "text_thickness" { "line_width" } else { key })?
+    let raw_key = word(r, at, 0)
+    let key = match raw_key {
+        "text_thickness" => "line_width"
+        "mechanical_clearance" => "physical_clearance"
+        "mechanical_hole_clearance" => "physical_hole_clearance"
+        "hole" => "hole_size"
+        "net_chain_stub_length" => "stub_length"
+        "net_chain_return_path" => "return_path"
+        _ => raw_key
+    }
+    let k = position_of(RULE_KIND, key)?
     supported_rule(k)?
     let m = std.bytes.Bytes.new()
     put_uint(mut m, 1, k)
@@ -116,25 +176,80 @@ priv fn parse_constraint(r: Reader, at: u64) -> std.bytes.Bytes fails { Unsuppor
         let dis = std.bytes.Bytes.new()
         put_message(mut dis, 1, packed)
         put_message(mut m, 4, dis)
-    } else {
-        let values = std.bytes.Bytes.new()
+    } else if k == 39 {
+        let rl = ""
+        let rn = ""
         let j = at + 3
         while j < r.nodes[at].after {
-            let _ = position_of(LIMITS, head(r.text, r.nodes, j))?
+            let h = head(r.text, r.nodes, j)
+            if h == "layer" { rl = word(r, j, 0) }
+            else if h == "net" { rn = word(r, j, 0) }
+            j = r.nodes[j].after
+        }
+        let rp = std.bytes.Bytes.new()
+        if !rl.is_empty() { put_text(mut rp, 1, rl) }
+        if !rn.is_empty() { put_text(mut rp, 2, rn) }
+        put_message(mut m, 7, rp)
+    } else if k == 17 && at + 3 < r.nodes[at].after && !r.nodes[at + 3].list {
+        let raw = atom(r.text, r.nodes, at + 3)
+        let value = std.num.parse_i64(raw) catch { _ => fail Unsupported { what: "expected count $raw" } }
+        let values = std.bytes.Bytes.new()
+        push_varint(mut values, 1u64 << 3)
+        push_varint(mut values, unsigned(value))
+        put_message(mut m, 3, values)
+    } else {
+        let values = std.bytes.Bytes.new()
+        let within_diff_pairs = false
+        let saw_time = false
+        let saw_space = false
+        let j = at + 3
+        while j < r.nodes[at].after {
+            let h = head(r.text, r.nodes, j)
+            if h == "within_diff_pairs" {
+                need(k == 24, "within_diff_pairs option invalid for constraint type")?
+                within_diff_pairs = true
+            } else {
+                let _ = position_of(LIMITS, h)?
+            }
             j = r.nodes[j].after
         }
         for field in 1u64..4 {
             if kicad_sexpr.child(r.text, r.nodes, at, LIMITS[field]) is .Some(i) {
                 let raw = word(r, i, 0)
-                let number = if raw.ends_with("mm") { raw[0..raw.len() - 2].clone() } else { raw.clone() }
-                let _ = std.num.parse_f64(number) catch { _ => fail Unsupported { what: "unsupported limit $raw" } }
-                let value = if dimension(k) { kicad_scene.nano(number) } else { std.num.parse_i64(number) catch { _ => fail Unsupported { what: "expected count" } } }
+                let value: i64 = if k == 33 {
+                    let num = if raw.ends_with("deg") { raw[0..raw.len() - 3].clone() } else { raw.clone() }
+                    let v = std.num.parse_f64(num) catch { _ => fail Unsupported { what: "unsupported angle $raw" } }
+                    (if v >= 0.0 { v + 0.5 } else { v - 0.5 }).to_i64()
+                } else if k == 41 {
+                    parse_ratio(raw)?
+                } else if is_count(k) {
+                    std.num.parse_i64(raw) catch { _ => fail Unsupported { what: "expected count $raw" } }
+                } else if raw.ends_with("ps") {
+                    need(allows_time_domain(k), "time based units not allowed for constraint type")?
+                    let num = raw[0..raw.len() - 2].clone()
+                    let _ = std.num.parse_f64(num) catch { _ => fail Unsupported { what: "unsupported limit $raw" } }
+                    saw_time = true
+                    kicad_scene.nano(num)
+                } else {
+                    let num = if raw.ends_with("mm") { raw[0..raw.len() - 2].clone() } else { raw.clone() }
+                    let _ = std.num.parse_f64(num) catch { _ => fail Unsupported { what: "unsupported limit $raw" } }
+                    if allows_time_domain(k) { saw_space = true }
+                    kicad_scene.nano(num)
+                }
                 // These are optional int32s. An explicit zero is significant.
                 push_varint(mut values, field << 3)
                 push_varint(mut values, unsigned(value))
             }
         }
+        need(!(saw_time && saw_space), "mixed units for constraint values")?
         if values.len() > 0 { put_message(mut m, 3, values) }
+        if within_diff_pairs || saw_space || saw_time {
+            let opts = std.bytes.Bytes.new()
+            if within_diff_pairs { push_varint(mut opts, 1) }
+            if saw_space { push_varint(mut opts, 2) }
+            if saw_time { push_varint(mut opts, 3) }
+            put_message(mut m, 100, opts)
+        }
     }
     m
 }
@@ -245,4 +360,78 @@ priv fn custom_rules(mut d: Open, c: Call, body: [u8]) -> Reply needs { std.sys.
     }
     d.rules_base.insert(c.client.clone(), move belief)
     reply
+}
+
+test "custom_rules formats and parses advanced constraints and options" {
+    // 1. CRCT_SOLDER_PASTE_REL_MARGIN (20)
+    let c20 = std.bytes.Bytes.new()
+    put_uint(mut c20, 1, 20)
+    let lim20 = std.bytes.Bytes.new()
+    push_varint(mut lim20, 1u64 << 3)
+    push_varint(mut lim20, unsigned(100000))
+    put_message(mut c20, 3, lim20)
+    let s20 = format_constraint(c20.view_of()) catch { _ => { assert false; "" } }
+    assert s20 == "(constraint solder_paste_rel_margin (min 0.1mm))"
+
+    // 2. CRCT_TRACK_ANGLE (33)
+    let c33 = std.bytes.Bytes.new()
+    put_uint(mut c33, 1, 33)
+    let lim33 = std.bytes.Bytes.new()
+    push_varint(mut lim33, 1u64 << 3)
+    push_varint(mut lim33, unsigned(450))
+    put_message(mut c33, 3, lim33)
+    let s33 = format_constraint(c33.view_of()) catch { _ => { assert false; "" } }
+    assert s33 == "(constraint track_angle (min 450deg))"
+
+    // 3. CRCT_NET_CHAIN_RETURN_PATH (39)
+    let c39 = std.bytes.Bytes.new()
+    put_uint(mut c39, 1, 39)
+    let rp = std.bytes.Bytes.new()
+    put_text(mut rp, 1, "In1.Cu")
+    put_text(mut rp, 2, "GND")
+    put_message(mut c39, 7, rp)
+    let s39 = format_constraint(c39.view_of()) catch { _ => { assert false; "" } }
+    assert s39 == "(constraint return_path (layer \"In1.Cu\") (net \"GND\"))"
+
+    // 4. CRCT_HOLE_ASPECT_RATIO (41)
+    let c41 = std.bytes.Bytes.new()
+    put_uint(mut c41, 1, 41)
+    let lim41 = std.bytes.Bytes.new()
+    push_varint(mut lim41, 3u64 << 3)
+    push_varint(mut lim41, unsigned(1500))
+    put_message(mut c41, 3, lim41)
+    let s41 = format_constraint(c41.view_of()) catch { _ => { assert false; "" } }
+    assert s41 == "(constraint hole_aspect_ratio (max 1.5))"
+
+    // 5. CRCT_SKEW (24) with CRCO_SKEW_WITHIN_DIFF_PAIRS (1) and CRCO_TIME_DOMAIN (3)
+    let c24 = std.bytes.Bytes.new()
+    put_uint(mut c24, 1, 24)
+    let lim24 = std.bytes.Bytes.new()
+    push_varint(mut lim24, 3u64 << 3)
+    push_varint(mut lim24, unsigned(5000000))
+    put_message(mut c24, 3, lim24)
+    let opts = std.bytes.Bytes.new()
+    push_varint(mut opts, 1)
+    push_varint(mut opts, 3)
+    put_message(mut c24, 100, opts)
+    let s24 = format_constraint(c24.view_of()) catch { _ => { assert false; "" } }
+    assert s24 == "(constraint skew (max 5ps) (within_diff_pairs))"
+
+    // Round-trip via parse_rule
+    let rule_src = "(rule \"adv\"\n\t(condition \"A.Type == 'Track'\")\n\t$s20\n\t$s33\n\t$s39\n\t$s41\n\t$s24\n)\n"
+    let parsed = parse_rule(rule_src) catch { _ => { assert false; std.bytes.Bytes.new() } }
+    let items = every(parsed.view_of(), 2)
+    assert items.len() == 5
+    let p39 = parsed.view_of()[items[2].from..items[2].to]
+    assert uint(p39, 1) == 39
+    assert text(part(p39, 7), 1) == "In1.Cu"
+    assert text(part(p39, 7), 2) == "GND"
+    let p41 = parsed.view_of()[items[3].from..items[3].to]
+    assert uint(p41, 1) == 41
+    assert int(part(p41, 3), 3) == 1500
+    let p24 = parsed.view_of()[items[4].from..items[4].to]
+    assert uint(p24, 1) == 24
+    assert int(part(p24, 3), 3) == 5000000
+    let p24_opts = uints(p24, 100)
+    assert p24_opts.len() == 2 && p24_opts[0] == 1 && p24_opts[1] == 3
 }

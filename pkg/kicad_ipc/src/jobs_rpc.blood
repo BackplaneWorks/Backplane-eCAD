@@ -735,7 +735,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
                 return .Some(good(t.result_kind, t.result_body.clone()))
             }
         }
-        return .Some(refuse(INTERNAL, "unknown task token: $tok"))
+        return .Some(refuse(BAD, "unknown task token: $tok"))
     }
     if c.kind == "kiapi.board.tasks.StartRefillZonesTask" {
         let doc = part(body, 1)
@@ -755,7 +755,7 @@ priv fn dispatch_jobs_tasks(mut s: Server, c: Call, body: [u8]) -> Option<Reply>
     }
     if c.kind == "kiapi.board.tasks.StartDrcTask" {
         let doc = part(body, 1)
-        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(unhandled(c.kind)) }
+        let .Some(idx) = job_doc_index(s, doc, DOC_PCB) else { return .Some(missing_pcb_doc(s, doc, c.kind)) }
         let done = run_drc_for_doc(s, idx, uint(body, 2) != 0, uint(body, 3) != 0, uint(body, 4) != 0)
         return .Some(checked_task(mut s, "drc", "kiapi.board.tasks.DrcTaskResult", done))
     }
