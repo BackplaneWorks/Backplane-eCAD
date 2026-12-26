@@ -1407,17 +1407,17 @@ impl LibraryEditor {
         }
         let k = &e.keystroke;
         let (ctrl, shift) = (k.modifiers.secondary(), k.modifiers.shift);
-        if k.modifiers.alt {
-            return;
-        }
         if self.menu.is_none() && self.array.is_none() && self.outset.is_none() && self.import.is_none()
             && let Some(forwarder) = &self.key_forwarder
         {
+            let stem = self.doc.path.file_stem().unwrap_or_default().to_string_lossy();
+            let editor = if self.doc.symbols { "Symbol Editor" } else { "Footprint Editor" };
+            let modified = self.dirty();
             let frame = crate::nng::events::Frame {
                 kind: if self.doc.symbols { 3 } else { 4 },
                 document: self.doc.path.display().to_string(),
-                title: self.title(),
-                modified: self.dirty(),
+                title: format!("{}{stem} — {editor}", if modified { "*" } else { "" }),
+                modified,
                 shown: true,
             };
             if forwarder.forward(
@@ -1431,6 +1431,9 @@ impl LibraryEditor {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if k.modifiers.alt {
+            return;
         }
         let g = self.view.grid_mm;
         match (ctrl, k.key.as_str()) {
