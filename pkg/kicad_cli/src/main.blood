@@ -1207,7 +1207,7 @@ pub fn main() -> u8 {
                 if !a.err.is_empty() { std.sys.Stdio.eprintln(a.err) }
                 return a.code
             }
-            args = kicad_cli.usage.spelled(args)
+            args = kicad_cli.usage.settled(kicad_cli.usage.spelled(args))
             if kicad_cli.usage.refused(args) is .Some(code) { return code }
         }
         provide { kicad_cli.kicad_text.AsKiCad() } { run_cli(args) }

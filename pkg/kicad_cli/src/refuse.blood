@@ -180,8 +180,7 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
         return .Some(3)
     }
     let to = given(p, words, "--output") ?? return .None
-    // Its variables are filled in later.
-    if to.is_empty() || to.contains("$") { return .None }
+    if to.is_empty() { return .None }
     let out = kicad_cli.paths.portable(to)
     let folder = false
     for w in words { if w == "--mode-multi" { folder = true } }

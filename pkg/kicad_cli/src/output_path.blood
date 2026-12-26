@@ -1,0 +1,93 @@
+/// The output path of a command with its variables filled in, once and before anything looks at it, as KiCad's jobs do
+/// (JOB::ResolveOutputPath): what `-D` says, the title block, the project, then the environment. What no one knows stays.
+namespace kicad_cli.usage
+
+// KiCad leaves the output path of this one without the variables of `-D`.
+const NO_DEFINES: str = "pcb export pdf"
+
+/// Whether `out` has anything to fill in.
+fn has_names(out: str) -> bool { out.contains("$") || out.contains("@{") || out.starts_with("~") || std.path.host_flavor() is .Windows && out.contains("%") }
+
+/// What the names in the output path of a command about `file` stand for. `defines` are `NAME=value`.
+fn names_for(out: str, file: str, defines: [str]) -> kicad_cli.job_paths.Names needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let whole = kicad_cli.paths.from_root(file)
+    let dir = kicad_cli.paths.parent(whole)
+    let leaf = kicad_cli.paths.leaf(whole)
+    let stem = leaf[0..leaf.rfind(".") ?? leaf.len()].clone()
+    let names = kicad_cli.job_paths.Names { working: false, home: kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")) }
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() catch { _ => continue }
+        names.env.insert(key.clone(), e.value.to_str() catch { _ => continue })
+    }
+    names.env.insert("KIPRJMOD", dir.clone())
+    let about = "$dir/$stem.kicad_pro"
+    let project = std.sys.Fs.read_text(about) ?? ""
+    // Asking version control takes a while, so only when a name does.
+    kicad_cli.plot.add_world_words(mut names.project, kicad_cli.plot.world_here(), about, out.contains("VCS") || project.contains("VCS"))
+    let own: Map<str, str> = Map.new()
+    if project.is_empty() { kicad_cli.board_vars.old_project_vars(std.sys.Fs.read_text("$dir/$stem.pro") ?? "", mut own) } else {
+        let set = std.json.Value.parse(project) catch { _ => std.json.Value.Null }
+        if set.get_view("text_variables") is .Some(v) && v is .Object { keys, values } {
+            for k in 0..keys.len() { if values[k].as_str() is .Some(s) { own.insert(keys[k].clone(), s.clone()) } }
+        }
+    }
+    for k in own.keys() { if !names.project.contains(k) { names.project.insert(k.clone(), own.lookup(k) ?? "") } }
+    names.project.insert("PROJECTNAME", stem.clone())
+    names.title = kicad_cli.job_paths.title_of(std.sys.Fs.read_text(file) ?? "")
+    for d in defines {
+        let eq = d.find("=") ?? continue
+        names.title.insert(d[0..eq].clone(), d[eq + 1..d.len()].clone())
+    }
+    names
+}
+
+/// `args`, which are `spelled`, with the names in the output path filled in.
+pub fn settled(args: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let all: Vec<str> = args.to_vec()
+    let (cmd, n) = command_of(args)
+    if !(cmd.starts_with("pcb export ") || cmd.starts_with("sch export ") || cmd == "pcb drc" || cmd == "pcb render" || cmd == "sch erc") { return all }
+    let p = parser_of(cmd)
+    let to = p.find("--output") ?? return all
+    let words = args[n..args.len()]
+    let about = file_of(p, words) ?? return all
+    let defines: Vec<str> = []
+    let outs: Vec<u64> = []
+    let i: u64 = 0
+    while i < words.len() {
+        if p.find(words[i]) is .Some(k) && !p.options[k].flag {
+            i += 1
+            if i < words.len() {
+                if k == to { outs.push(i) }
+                if cmd != NO_DEFINES && p.options[k].names.contains("--define-var") { defines.push(words[i].clone()) }
+            }
+        }
+        i += 1
+    }
+    for at in outs {
+        let out = words[at].clone()
+        if !has_names(out) { continue }
+        // KiCad's own folders that are not set are left as they stand.
+        all[n + at] = kicad_cli.job_paths.path(out, names_for(out, kicad_cli.paths.portable(about), defines)) ?? out.clone()
+    }
+    all
+}
+
+test "the names in an output path are filled in once, and an unknown one stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HERE", "e")
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (title_block (title "T") (comment 1 "c${MINE}")))"#))?
+        std.sys.Fs.write("/p/a.kicad_pro", std.bytes.of_str(r#"{"text_variables":{"MINE":"m","OUTER":"o-${MINE}"}}"#))?
+        let tried: Vec<(str, str)> = [
+            (r"${PROJECTNAME}/${TITLE}-${COMMENT1}", "a/T-cm"), (r"${OUTER}", "o-m"), (r"${NOPE}/x", r"${NOPE}/x"), (r"$HERE/$(HERE)/${HERE}", "e/e/e")
+            (r"${KIPRJMOD}/x", "/p/x"), (r"${FOO}", "1m2"), (r"x-${VARIANT}", r"x-${VARIANT}"), ("~/x", "/home/me/x"), ("plain", "plain")
+        ]
+        for t in tried {
+            let args = settled(["pcb", "export", "step", "-D", r"FOO=1${MINE}2", "-o", t.0.clone(), "/p/a.kicad_pcb"])
+            assert args[6] == t.1 && args[4] == r"FOO=1${MINE}2"
+        }
+        assert settled(["pcb", "export", "pdf", "-D", "FOO=1", "-o", r"${FOO}", "/p/a.kicad_pcb"])[6] == r"${FOO}"
+        assert settled(["pcb", "upgrade", r"$HERE"])[2] == r"$HERE"
+    }
+}

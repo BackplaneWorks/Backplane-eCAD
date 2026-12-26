@@ -983,7 +983,7 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
             _ => return .None
         }
     }
-    if r.input.is_empty() || !r.input.ends_with(ending) || r.out.replace(VARIANT, "").contains(r"${") { return .None }
+    if r.input.is_empty() || !r.input.ends_with(ending) { return .None }
     .Some(move r)
 }
 

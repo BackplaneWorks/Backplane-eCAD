@@ -506,9 +506,7 @@ pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         let pairs: Vec<(str, str)> = []
         for key in defined.keys() { pairs.push((key.clone(), defined.lookup(key) ?? "")) }
         if kicad_cli.board_vars.filled_with(raw, input_path, pairs, ("", "")) is .Some(filled) { raw = filled }
-        out_path = kicad_sexpr.expand(out_path, defined)
     }
-    out_path = kicad_cli.board_vars.output_path(out_path, raw, input_path)
     let base = if out_path.is_empty() { stem } else { output_base(out_path) }
     let emn_path = "$base.emn"
     let emp_path = "$base.emp"

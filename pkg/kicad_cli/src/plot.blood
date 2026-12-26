@@ -933,16 +933,6 @@ priv fn with_values(s: str, vars: Map<str, str>) -> str {
     out.into_str_lossy()
 }
 
-/// Fills in the path of the output. False when a name in it is one that KiCad has a value for and this has not.
-priv fn settle_out(mut r: BoardRequest, b: kicad_plot.BoardPlot) -> bool needs { std.sys.Env } {
-    if !r.out.contains("$${") { return true }
-    let all = link_vars(b.variables())
-    for k in r.defines.keys() { all.insert(k.clone(), r.defines.lookup(k.clone()) ?? "") }
-    r.out = with_values(r.out, all)
-    for word in ["PROJECTNAME", "CURRENT_", "VCS", "KI", "TITLE", "REVISION", "ISSUE_DATE", "COMPANY", "COMMENT"] { if r.out.contains("$${$word") { return false } }
-    true
-}
-
 // Says what is wrong with the options.
 priv fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
     if !why.is_empty() { std.sys.Stdio.eprintln(why) }
@@ -1057,7 +1047,6 @@ pub fn board_svg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1112,7 +1101,6 @@ pub fn board_ps(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     if !many { for k in ["LAYER", "SHEETNAME", "SHEETPATH"] { if r.defines.contains(k) { return give_up("the variable $k of a single file") } } }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1160,7 +1148,6 @@ pub fn board_png(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     if !good_dots(r.dpi) { return 1 }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     for layer in all {
@@ -1213,7 +1200,7 @@ fn write_board_pdf(args: [str], numbered: bool) -> u8 needs { std.sys.Fs, std.sy
     if !r.many && r.out.ends_with("/") { return BRIDGE }
     if no_board(r.input) { return 3 }
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
+    r.out = with_values(r.out, r.defines)
     let .Some((all, common)) = picked(b, r) else { return 1 }
     let runs: Vec<Vec<u64>> = []
     if r.many || r.pages {

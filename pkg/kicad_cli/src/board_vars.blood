@@ -210,7 +210,7 @@ priv fn is_own(s: str) -> bool {
 }
 
 /// The variables of a project from before KiCad 6: `1=NAME:what it reads` under their heading.
-priv fn old_project_vars(text: str, mut vars: Map<str, str>) {
+pub fn old_project_vars(text: str, mut vars: Map<str, str>) {
     let inside = false
     for row in text.split("\n") {
         let line = row.trim()

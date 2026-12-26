@@ -325,7 +325,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, st
         }
         .Unknown => return kicad_cli.plot.BRIDGE
     }
-    if w.out.contains("$$") { return kicad_cli.plot.BRIDGE }
     let path = kicad_cli.paths.portable(w.input)
     if !(std.sys.Fs.exists(path) ?? false) {
         std.sys.Stdio.eprintln("Board file does not exist or is not accessible")

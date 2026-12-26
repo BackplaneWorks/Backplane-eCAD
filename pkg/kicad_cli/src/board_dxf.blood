@@ -341,7 +341,6 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     r.board.pdf = false
     r.board.popups = false
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
-    if !settle_out(mut r, b) { return give_up("this output path") }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     // Copper the board lacks has no file or part of one, but is drawn where it is a common layer.
     let runs: Vec<Vec<u64>> = []
