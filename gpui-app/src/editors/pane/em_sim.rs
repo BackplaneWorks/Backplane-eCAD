@@ -360,6 +360,9 @@ impl EmSim {
     fn sync(&mut self, chosen: bool, cx: &mut Context<Self>) {
         cx.notify();
         if self.is_running() { return }
+        // An answer still on its way is about an older setup, also when nothing new can be asked below.
+        self.asked += 1;
+        self.reading = false;
         let board = self.board.clone();
         let pane = self.pane.upgrade().or_else(|| self.main.upgrade());
         let found = pane.map_or_else(|| Err("The editor is closed".into()), |p| p.update(cx, |p, cx| p.em_board(&board, chosen, cx)));
@@ -382,7 +385,6 @@ impl EmSim {
             self.run_next = false;
             return self.say(format!("{} cannot be read. Load another setup.", self.path().display()), true);
         };
-        self.asked += 1;
         self.reading = true;
         let q = Question { board: text, path: self.board.display().to_string(), setup: setup.to_string(), chosen: self.chosen.clone() };
         let asked = self.asked;
