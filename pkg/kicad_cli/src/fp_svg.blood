@@ -427,7 +427,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     if !out_dir.is_empty() && out_dir != "." {
         std.sys.Fs.make_dir_all(out_dir) catch { _ => {
             std.sys.Stdio.eprintln("Failed to create output directory")
-            return 2
+            return 4
         } }
     }
 
@@ -526,5 +526,9 @@ test "fp export svg validates footprint syntax and CLI flags" {
         assert run(["fp", "export", "svg", "--bogus"]) == 1
         assert run(["fp", "export", "svg", "-D", "NOEQ", "lib.pretty"]) == 1
         assert run(["fp", "export", "svg", "missing.pretty"]) == 3
+        std.sys.Fs.make_dir_all("/own.pretty") ?? ()
+        std.sys.Fs.write("/own.pretty/R.kicad_mod", std.bytes.of_str("(footprint \"R\" (layer \"F.Cu\"))")) ?? ()
+        std.sys.Fs.write("/file", std.bytes.of_str("x")) ?? ()
+        assert run(["fp", "export", "svg", "-o", "/file/x", "/own.pretty"]) == 4
     }
 }
