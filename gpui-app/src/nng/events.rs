@@ -85,6 +85,10 @@ pub struct Frame {
     pub shown: bool,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Internal guest entity identity (omitted from wire/JSON) so multiple `GerbView`
+    /// entities sharing the same document path stay distinct in `GetFrames` and `NextEvents`.
+    #[serde(skip)]
+    pub guest_id: u64,
 }
 
 /// What is chosen, KiCad's `ItemNames`.
@@ -454,7 +458,14 @@ impl Teller {
         if had == now {
             return;
         }
-        let same = |a: &Frame, b: &Frame| a.kind == b.kind && (a.kind != GERBVIEW || a.document == b.document);
+        let same = |a: &Frame, b: &Frame| {
+            a.kind == b.kind
+                && if a.guest_id != 0 || b.guest_id != 0 {
+                    a.guest_id == b.guest_id
+                } else {
+                    a.kind != GERBVIEW || a.document == b.document
+                }
+        };
         // Update existing frames in place, drop closed ones, and append only newly opened frames
         // so registration order matches KiCad's `backplane_embed.cpp:803`.
         state.frames.retain(|(pane, f)| *pane != self.pane || now.iter().any(|n| same(n, f)));
@@ -478,6 +489,7 @@ impl Teller {
                 modified: frame.modified,
                 shown: false,
                 files: frame.files.clone(),
+                guest_id: frame.guest_id,
             };
             let old = had.iter().find(|f| same(f, frame)).unwrap_or_else(|| {
                 state.push_for(Some(self.pane), Kind::Opened, Some(&new), "", &[]);
@@ -610,7 +622,7 @@ mod tests {
     use super::*;
 
     fn frame(kind: u8, title: &str, shown: bool) -> Frame {
-        Frame { kind, document: format!("/p/{title}"), title: title.into(), modified: false, shown, files: vec![] }
+        Frame { kind, document: format!("/p/{title}"), title: title.into(), modified: false, shown, files: vec![], guest_id: 0 }
     }
     fn ask(name: &str, data: &[u8]) -> Vec<u8> {
         field(2, &[field(1, name.as_bytes()), field(2, data)].concat())
@@ -979,5 +991,55 @@ mod tests {
         pane_b.frames(vec![frame(1, "board_b", false)]);
         assert_eq!(titles(), ["sch_a", "board_b", "board_a"]);
         assert_eq!(pane_a.first_pane_for(1), Some(pane_b.pane_id()));
+    }
+
+    #[test]
+    fn gerbview_entities_sharing_same_document_stay_distinct_in_frames_and_events() {
+        let queue = Arc::new(Queue::default());
+        let main = Teller::new(queue.clone());
+        let g = |id: u64, doc: &str, title: &str, shown: bool, files: &[&str]| Frame {
+            kind: GERBVIEW,
+            document: doc.into(),
+            title: title.into(),
+            modified: false,
+            shown,
+            files: files.iter().map(|s| (*s).into()).collect(),
+            guest_id: id,
+        };
+        let b_plain = g(202, "/p/b.gbr", "b.gbr", true, &["/p/b.gbr"]);
+        // Initial: parked A (101) and shown B (202).
+        main.frames(vec![
+            g(101, "/p/a.gbr", "a.gbr", false, &["/p/a.gbr"]),
+            b_plain.clone(),
+        ]);
+        let after_open = read(&queue.next(0, Duration::ZERO, 64)).1;
+
+        // OpenGerbers([b.gbr, drill.drl], show=false) replaces parked A's path with b.gbr:
+        // both entries survive in GetFrames with distinct files.
+        let b_with_drill_hidden = g(101, "/p/b.gbr", "b.gbr", false, &["/p/b.gbr", "/p/drill.drl"]);
+        main.frames(vec![b_with_drill_hidden.clone(), b_plain.clone()]);
+        let mut frame_files: Vec<Vec<String>> = Vec::new();
+        plan::fields(&queue.frames(), |key, _, data| {
+            if key == 10 {
+                let mut files = Vec::new();
+                let _ = plan::fields(data, |k, _, d| if k == (13 << 3) | 2 {
+                    files.push(String::from_utf8_lossy(d).into_owned());
+                });
+                frame_files.push(files);
+            }
+        }).unwrap();
+        assert_eq!(frame_files, vec![vec!["/p/b.gbr", "/p/drill.drl"], vec!["/p/b.gbr"]]);
+        let after_replace = read(&queue.next(after_open, Duration::ZERO, 64)).1;
+
+        // Showing the hidden B+drill entity emits exactly one Shown event (not two).
+        let b_with_drill_shown = g(101, "/p/b.gbr", "b.gbr", true, &["/p/b.gbr", "/p/drill.drl"]);
+        main.frames(vec![b_with_drill_shown, b_plain.clone()]);
+        let (evs, after_show, _) = read(&queue.next(after_replace, Duration::ZERO, 64));
+        assert_eq!(evs.iter().filter(|e| e.1 == Kind::Shown as u64).count(), 1);
+
+        // Closing the first entity while the second remains emits exactly one Closed event.
+        main.frames(vec![b_plain]);
+        let (evs, _, _) = read(&queue.next(after_show, Duration::ZERO, 64));
+        assert_eq!(evs.iter().filter(|e| e.1 == Kind::Closed as u64).count(), 1);
     }
 }

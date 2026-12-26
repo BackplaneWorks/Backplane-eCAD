@@ -547,6 +547,14 @@ impl Group {
     }
     /// Puts a pane beside or below another, or at the far side of all.
     pub fn put(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, cx: &mut App) {
+        self.put_inner(at, down, new, true, cx);
+    }
+    /// Restores an already-registered guest entity (e.g. a parked `GerbView` or `EmSim`) by ID
+    /// without deduplicating against another guest that happens to share the same path.
+    pub fn restore_guest(self: &Rc<Self>, at: EntityId, down: bool, guest: Rc<dyn Guest>, cx: &mut App) {
+        self.put_inner(at, down, Leaf::Guest(guest), false, cx);
+    }
+    fn put_inner(self: &Rc<Self>, at: EntityId, down: bool, new: Leaf, dedup_by_path: bool, cx: &mut App) {
         // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
         // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
@@ -557,10 +565,18 @@ impl Group {
             if new.as_gerbview().is_some() || new.view().downcast::<EmSim>().is_ok() {
                 self.remember_guest_order(new.id());
             }
+            let was_parked = self.parked_gerbviews.borrow().iter().any(|g| g.entity_id() == new.id())
+                || self.parked_em_sims.borrow().iter().any(|v| v.entity_id() == new.id());
             self.parked_gerbviews.borrow_mut().retain(|g| g.entity_id() != new.id());
             self.parked_em_sims.borrow_mut().retain(|v| v.entity_id() != new.id());
+            if self.shows(new.id()) {
+                self.active.set(new.id());
+                return cx.notify(self.main.entity_id());
+            }
             let path = new.path(cx);
-            if !path.as_os_str().is_empty()
+            if dedup_by_path
+                && !was_parked
+                && !path.as_os_str().is_empty()
                 && let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path))
             {
                 self.active.set(old.id());

@@ -95,6 +95,7 @@ mod tests {
             modified: false,
             shown: true,
             files: vec!["/p/a.gbr".into(), "/p/b.drl".into()],
+            ..Default::default()
         };
         let sent_frame = frame.clone();
         let req_payload = [field(1, b"/p/a.gbr"), field(1, b"/p/missing.gbr"), vec![16, 1]].concat();

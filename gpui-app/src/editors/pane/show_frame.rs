@@ -234,7 +234,7 @@ impl KicadBloodPane {
     /// The one Gerber view to be shown: the first there is (shown or parked).
     fn gerbers(&self, cx: &App) -> Option<(Entity<GerbView>, bool, Frame)> {
         self.group.gerbview().map(|(view, shown)| {
-            let frame = gerber_frame(view.read(cx), shown);
+            let frame = gerber_frame(view.read(cx), view.entity_id(), shown);
             (view, shown, frame)
         })
     }
@@ -261,17 +261,16 @@ impl KicadBloodPane {
                     let id = view.entity_id();
                     if !already_shown {
                         let at = group.active.get();
-                        let leaf = Leaf::Guest(Rc::new(view.clone()));
+                        let guest: Rc<dyn crate::editors::split::Guest> = Rc::new(view.clone());
                         window.defer(cx, move |window, cx| {
-                            group.unpark_gerbview(id);
-                            group.put(at, false, leaf, cx);
+                            group.restore_guest(at, false, guest, cx);
                             group.focus(id, window, cx);
                         });
                     } else {
                         window.defer(cx, move |window, cx| group.focus(id, window, cx));
                     }
                 }
-                (gerber_frame(view.read(cx), now_shown), loaded, errors)
+                (gerber_frame(view.read(cx), view.entity_id(), now_shown), loaded, errors)
             }
             None => {
                 let (view, loaded, errors) = GerbView::open_files_entity(&files, cx);
@@ -294,7 +293,7 @@ impl KicadBloodPane {
                 } else {
                     self.group.park_gerbview(view.clone(), cx);
                 }
-                (gerber_frame(view.read(cx), show), loaded, errors)
+                (gerber_frame(view.read(cx), view.entity_id(), show), loaded, errors)
             }
         };
         cx.notify();
@@ -453,10 +452,9 @@ impl KicadBloodPane {
             let id = view.entity_id();
             if !shown {
                 let at = group.active.get();
-                let leaf = Leaf::Guest(Rc::new(view));
+                let guest: Rc<dyn crate::editors::split::Guest> = Rc::new(view);
                 window.defer(cx, move |window, cx| {
-                    group.unpark_gerbview(id);
-                    group.put(at, false, leaf, cx);
+                    group.restore_guest(at, false, guest, cx);
                     if focus {
                         group.focus(id, window, cx);
                     }
@@ -800,9 +798,9 @@ impl KicadBloodPane {
 
 /// Of an editor that is not open, or has no file.
 fn blank(kind: u64) -> Frame {
-    Frame { kind: kind as u8, document: String::new(), title: String::new(), modified: false, shown: false, files: vec![] }
+    Frame { kind: kind as u8, document: String::new(), title: String::new(), modified: false, shown: false, files: vec![], guest_id: 0 }
 }
-pub(super) fn gerber_frame(view: &GerbView, shown: bool) -> Frame {
+pub(super) fn gerber_frame(view: &GerbView, id: EntityId, shown: bool) -> Frame {
     let path = view.path();
     let document = if path.as_os_str().is_empty() { String::new() } else { path.display().to_string() };
     Frame {
@@ -812,6 +810,7 @@ pub(super) fn gerber_frame(view: &GerbView, shown: bool) -> Frame {
         modified: false,
         shown,
         files: view.loaded_files(),
+        guest_id: id.as_u64(),
     }
 }
 

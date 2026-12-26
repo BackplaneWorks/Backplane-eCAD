@@ -3189,6 +3189,7 @@ impl GerbView {
                 modified: false,
                 shown: true,
                 files: self.loaded_files(),
+                ..Default::default()
             };
             if forwarder.forward(Some(&frame), &e.keystroke.key, m.control, m.alt, m.shift, m.platform) {
                 cx.stop_propagation();

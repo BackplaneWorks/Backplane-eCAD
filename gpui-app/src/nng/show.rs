@@ -200,7 +200,7 @@ mod tests {
             assert_eq!(status(&serve(&ask(name, data), probe.clone(), &client)), code);
         }
         let frame = events::Frame { kind: 5, document: "/a.kicad_pcb".into(), title: "a".into(), modified: false, shown: true, ..Default::default() };
-        let hidden = events::Frame { kind: 7, document: "/a.gbr".into(), title: "a.gbr — Gerber Viewer".into(), modified: false, shown: false, files: vec!["/a.gbr".into()] };
+        let hidden = events::Frame { kind: 7, document: "/a.gbr".into(), title: "a.gbr — Gerber Viewer".into(), modified: false, shown: false, files: vec!["/a.gbr".into()], ..Default::default() };
         let untouched_pcb = events::Frame { kind: 1, document: "/a.kicad_pcb".into(), title: "a — PCB Editor".into(), modified: false, shown: true, ..Default::default() };
         let teller = events::Teller::new(bridge.events().clone());
         teller.frames(vec![untouched_pcb.clone(), hidden.clone()]);
