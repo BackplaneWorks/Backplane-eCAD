@@ -105,7 +105,7 @@ def load(cli, file, side):
     n = os.path.basename(file)[:-4]; d = f'{ROOT}/{side}/{n}'; os.makedirs(d, exist_ok=True)
     r = subprocess.run([cli, 'pcb', 'import', file, '-o', f'{side}/{n}/{n}.kicad_pcb', '--report-format', 'json', '--report-file', f'{side}/{n}/r.json'],
                        cwd=ROOT, env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True, timeout=300)
-    said = re.sub(r'\[name=[^\]]*\]', '', (r.stdout + r.stderr).replace(f"'{side}/", "'"))
+    said = re.sub(r'(?m)^\d{1,2}:\d\d:\d\d(?: [AP]M)?: ', '', re.sub(r'\[name=[^\]]*\]', '', (r.stdout + r.stderr).replace(f"'{side}/", "'")))
     beside = [open(d + '/' + f).read() if os.path.exists(d + '/' + f) else None for f in ('r.json', n + '.kicad_dru')]
     return r.returncode, said, beside, f'{d}/{n}.kicad_pcb'
 
