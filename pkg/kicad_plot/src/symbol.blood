@@ -155,8 +155,8 @@ fn read_figure(t: kicad_sexpr.Tree, up: bool, version: u64) -> Option<Figure> fa
     } else if kind == "polyline" {
         f.pts = read_points(t, up)?
         let n = f.pts.len()
-        // A filled outline that ends on a repeated point is closed there instead.
-        if up && f.fill != 'n' && n >= 3 && is_at(f.pts[n - 1], f.pts[n - 2]) { f.pts[n - 1] = f.pts[0] }
+        // A filled outline that ends on a repeated point is closed there instead, but not one KiCad read from a `.lib`.
+        if up && t.find("open_end").is_none() && f.fill != 'n' && n >= 3 && is_at(f.pts[n - 1], f.pts[n - 2]) { f.pts[n - 1] = f.pts[0] }
     } else if kind == "rectangle" {
         f.kind = 'r'
         f.pts = [point(t, "start"), point(t, "end")]

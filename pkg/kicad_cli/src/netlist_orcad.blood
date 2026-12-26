@@ -57,7 +57,7 @@ priv fn orcad_text(model: eeschema.erc.Model, more: Extras, drawn: Map<str, Vec<
     for k in by_uuid(model) {
         let sym = model.symbols[k]
         let reference = sym.reference
-        if sym.power || reference.starts_with("#") || reference.is_empty() || !sym.on_board { continue }
+        if reference.starts_with("#") || reference.is_empty() || !sym.on_board { continue }
         if sym.units.len() > 1 && eeschema.erc.owned_elsewhere(model, k, away) { continue }
         if !seen.insert(reference.clone()) && sym.units.len() > 1 { continue }
         let prefix = sheet_tstamps(model.sheets[sym.sheet].uuid_path)

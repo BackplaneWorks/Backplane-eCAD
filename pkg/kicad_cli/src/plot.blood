@@ -329,7 +329,7 @@ priv fn is_only_a_child(path: str) -> bool needs { std.sys.Fs } {
 
 // Whether the project beside the file has it as a top sheet.
 priv fn is_named_root(path: str) -> bool needs { std.sys.Fs } {
-    let stem = if path.ends_with(".kicad_sch") { path[0..path.len() - 10].clone() } else { path.clone() }
+    let stem = eeschema.erc.sheet_stem(path)
     let pro = std.json.Value.parse(std.sys.Fs.read_text("$stem.kicad_pro") ?? "") catch { _ => return false }
     let .Some(set) = pro.get_view("schematic") else { return false }
     let .Some(tops) = set.get_view("top_level_sheets") else { return false }
@@ -495,8 +495,7 @@ pub fn schematic_pdf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if drawn.is_empty() { return no_sheets() }
     for i in 0..drawn.len() { put_on(mut drawn[i], r.paper, false) }
-    let stem = kicad_plot.base_name(r.input)
-    if stem.ends_with(".kicad_sch") { stem = stem[0..(stem.len() - 10)].clone() }
+    let stem = eeschema.erc.sheet_stem(kicad_plot.base_name(r.input))
     let out_dir = !r.out.is_empty() && !folder && (try std.sys.Fs.stat(r.out)) is .Ok(st) && st.kind == std.sys.FileKind.Dir
     let path = if folder { "${r.out}${drawn[0].root}${sheet_tail(drawn[0].below)}.pdf" } else if out_dir { kicad_cli.paths.join(r.out, "$stem.pdf") } else if r.out.is_empty() { "$stem.pdf" } else { r.out.clone() }
     let now = timestamp()

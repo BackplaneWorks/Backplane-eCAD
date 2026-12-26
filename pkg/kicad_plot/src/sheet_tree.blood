@@ -2,6 +2,9 @@
 /// the file, then taken out and put back whenever their boxes may have changed.
 namespace kicad_plot
 
+/// What a sheet says it was written by when it was read from a file of KiCad 5 or before.
+pub const OLD_SHEET: str = "eeschema_legacy"
+
 /// The number of a dot among KiCad's kinds.
 const DOT: i64 = 7
 
@@ -323,7 +326,8 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
         }
         if kind == "group" { groups.push(x.clone()) } else if p.item_room(p.seen(x), model, true, false)? is .Some(r) { let _ = t.put(x, r) }
     }
-    p.symbols_again(mut t, model)?
+    let legacy = root.value("generator", 0) == OLD_SHEET
+    if !legacy { p.symbols_again(mut t, model)? }
     p.bare = false
     for i in t.shelf.items() {
         if !p.faces { break }
@@ -331,7 +335,7 @@ fn Plotter.loaded(mut p: Plotter, root: kicad_sexpr.Tree, model: eeschema.erc.Mo
         if p.item_room(t.items[i].clone(), model, false, false)? is .Some(r) { t.renew(i, r) }
     }
     for x in groups { if p.item_room(x, model, true, false)? is .Some(r) { let _ = t.put(x, r) } }
-    p.symbols_again(mut t, model)?
+    if legacy { p.symbols_at_once(mut t, model)? } else { p.symbols_again(mut t, model)? }
     p.early = false
     if opening { p.loading = false; return t }
     let ends = p.pin_ends(items, model)?
@@ -416,6 +420,20 @@ fn Plotter.symbols_again(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.M
             t.known.insert(key, r.clone())
             t.renew(i, r)
         }
+    }
+}
+
+/// Takes all symbols of an old sheet out before it puts any back, when KiCad has found what they look like.
+fn Plotter.symbols_at_once(mut p: Plotter, mut t: SheetTree, model: eeschema.erc.Model) fails { Unsupported } {
+    let all: Vec<u64> = []
+    for i in t.shelf.items() { if t.items[i].head() == "symbol" { all.push(i) } }
+    for i in all { t.take_out(i) }
+    for i in all {
+        if p.item_room(t.items[i].clone(), model, false, false)? is .Some(r) {
+            t.known.insert("$i", r.clone())
+            t.rooms[i] = r
+        }
+        t.shelf.add(t.rooms[i], i)
     }
 }
 

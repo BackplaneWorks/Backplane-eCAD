@@ -106,11 +106,7 @@ priv struct Loaded { model: eeschema.erc.Model, settings: eeschema.erc.Settings,
 /// model then has on those sheets. `day` is what `${CURRENT_DATE}` shows, `varied` what variants make of parts
 /// that texts ask about, and `defined` the variables of the command line.
 priv fn load(path: str, texts: Map<str, str>, variant: (str, str), asked: Map<str, Vec<str>> = Map.new(), day: str = "", varied: Map<str, eeschema.erc.InVariant> = Map.new(), defined: Vec<(str, str)> = [], drawn: Map<str, Vec<str>> = Map.new(), nets: Option<Map<str, eeschema.erc.NetSaid>> = .None) -> Loaded needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
-    let pro_path = if path.ends_with(".kicad_sch") {
-        "${path[0..path.len() - 10]}.kicad_pro"
-    } else {
-        "$path.kicad_pro"
-    }
+    let pro_path = "${eeschema.erc.sheet_stem(path)}.kicad_pro"
     let name = file_stem(path)
     let settings = eeschema.erc.Settings.new()
     let pro = ""

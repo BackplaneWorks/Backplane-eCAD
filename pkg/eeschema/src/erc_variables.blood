@@ -521,7 +521,7 @@ fn World.of_sheet(w: World, sheet: u64, token: str, level: u64) -> Option<str> {
         }
         if w.sheet_fields[up].is_empty() {
             let root = w.screens[sh.screen].root
-            if token == "SHEETNAME" { return .Some(if !w.sheet_names[up].is_empty() { w.sheet_names[up].clone() } else if root.file.is_empty() { leaf(w.screens[sh.screen].file).replace(".kicad_sch", "") } else { root.name.clone() }) }
+            if token == "SHEETNAME" { return .Some(if !w.sheet_names[up].is_empty() { w.sheet_names[up].clone() } else if root.file.is_empty() { sheet_stem(leaf(w.screens[sh.screen].file)) } else { root.name.clone() }) }
             if token == "SHEETFILE" { return .Some(if root.file.is_empty() { leaf(w.screens[sh.screen].file) } else { root.file.clone() }) }
         }
         let t = sh.title_block

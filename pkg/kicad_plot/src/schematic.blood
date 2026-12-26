@@ -2058,7 +2058,7 @@ pub fn plot_schematic(path: str, options: SchematicOptions) -> Vec<Plotted> need
 
 /// The file name without its ending, the project file, and what it sets.
 fn project_of(path: str, options: SchematicOptions) -> (str, str, eeschema.erc.Settings, Drawing) needs { std.sys.Fs } fails { Unsupported } {
-    let stem = if path.ends_with(".kicad_sch") { path[0..(path.len() - 10)].clone() } else { path.clone() }
+    let stem = eeschema.erc.sheet_stem(path)
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     // KiCad takes its defaults where it can't read the file.
     if (try std.json.Value.parse(pro)).is_err() { pro = "" }
@@ -2381,13 +2381,16 @@ fn plot_model(
         while model.sheets[top].parent < model.sheets.len() { top = model.sheets[top].parent }
         // The names of the sheets below it, which name its file.
         let below = "/"
+        let first = true
         for n in written_names(model, i) {
             let one = std.text.replace(std.text.replace(n, "/", "_"), "\\", "_")
-            below = if below == "/" { "/$one" } else { "$below-$one" }
+            // A name may be empty.
+            below = if first { "/$one" } else { "$below-$one" }
+            first = false
         }
-        if below != "/" { below = "$below/" }
+        if !first { below = "$below/" }
         let root_file = base_name(model.sheets[top].file)
-        if root_file.ends_with(".kicad_sch") { root_file = root_file[0..(root_file.len() - 10)].clone() }
+        root_file = eeschema.erc.sheet_stem(root_file)
         out.push(Plotted {
             library_box: std.mem.replace(mut p.library_box, .None),
             path: shown_path(model, i), root: root_file, below, name: kicad_doc.text_vars.unescaped(if steps.len() > 0 { steps[steps.len() - 1].clone() } else { top_name(model, i) })

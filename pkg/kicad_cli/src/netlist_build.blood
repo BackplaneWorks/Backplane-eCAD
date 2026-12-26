@@ -83,7 +83,7 @@ priv fn parts_of(model: eeschema.erc.Model, gone: Set<u64> = Set.new()) -> Vec<P
     let whole: Map<str, u64> = Map.new()
     for i in 0..model.symbols.len() {
         let sym = model.symbols[i]
-        if sym.reference.is_empty() || sym.reference.starts_with("#") || sym.power || gone.contains(i) { continue }
+        if sym.reference.is_empty() || sym.reference.starts_with("#") || gone.contains(i) { continue }
         let several = sym.units.len() > 1
         if several && eeschema.erc.owned_elsewhere(model, i, gone) { continue }
         let key = "${sym.sheet} ${sym.reference}"
@@ -448,7 +448,7 @@ priv fn component_doc(model: eeschema.erc.Model, more: Extras, part: Part, proje
     }
     c.kids.push(fields)
 
-    let (lib, name) = lib_part(shape)
+    let (lib, name) = if shape.asked.is_empty() { lib_part(shape) } else { split_lib_id(shape.asked) }
     c.kids.push(doc("libsource", [("lib", lib), ("part", name), ("description", model.symbols[voice].description.clone())]))
     for f in own_fields(model, more, [voice]) { c.kids.push(property_doc(f.0, f.1)) }
 

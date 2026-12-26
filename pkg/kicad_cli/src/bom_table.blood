@@ -154,7 +154,7 @@ fn Item.unnumbered(i: Item) -> bool { i.number == "?" }
 
 /// Reads a schematic with all its sheets.
 pub fn open(path: str, project: str, defined: [(str, str)], home: Option<eeschema.erc.LibraryHome>, world: kicad_doc.text_math.World = kicad_doc.text_math.World {}) -> Table needs { std.sys.Fs } fails { Unsupported } {
-    let stem = path[0..path.len() - 10].clone()
+    let stem = eeschema.erc.sheet_stem(path)
     let base = if (try stem.rfind("/")).ok() is .Some(k) { stem[k + 1..stem.len()].clone() } else { stem.clone() }
     let settings = eeschema.erc.Settings.parse(project) catch { _ => eeschema.erc.Settings.new() }
     settings.world = world.clone()
@@ -983,7 +983,7 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
             _ => return .None
         }
     }
-    if r.input.is_empty() || !r.input.ends_with(ending) { return .None }
+    if r.input.is_empty() || !r.input.ends_with(ending) && !(ending == ".kicad_sch" && r.input.ends_with(".sch")) { return .None }
     .Some(move r)
 }
 
@@ -1028,7 +1028,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         for w in why { std.sys.Stdio.eprintln(w) }
         return 3
     }
-    let project = std.sys.Fs.read_text("${path[0..path.len() - 10]}.kicad_pro") ?? ""
+    let project = std.sys.Fs.read_text("${eeschema.erc.sheet_stem(path)}.kicad_pro") ?? ""
     let texts: Vec<str> = []
     try {
         let t = open(path, project, r.defined, .Some(kicad_cli.erc.packaged_home()), kicad_cli.drc.world_here())?
@@ -1067,7 +1067,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
         if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
-    publish_all(r.out, "${kicad_plot.base_name(path[0..path.len() - 10])}.csv", names, texts)
+    publish_all(r.out, "${kicad_plot.base_name(eeschema.erc.sheet_stem(path))}.csv", names, texts)
 }
 
 /// Writes each variant's table to its own file.

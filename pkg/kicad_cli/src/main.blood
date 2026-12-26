@@ -1222,6 +1222,14 @@ pub fn main() -> u8 {
             args = kicad_cli.usage.settled(kicad_cli.usage.spelled(args))
             if kicad_cli.usage.refused(args) is .Some(code) { return code }
         }
-        provide { kicad_cli.kicad_text.AsKiCad() } { run_cli(args, lossy) }
+        provide { kicad_cli.kicad_text.AsKiCad() } {
+            match kicad_cli.upgrade.old_input(args) {
+                .Go => return run_cli(args, lossy)
+                .Stop(rc) => return rc
+                .Leave(why) => return bridge_reason(args, why)
+                // The commands get the sheets of an old schematic as they would be today.
+                .Read(sheets) => { let made = sheets.clone(); provide { kicad_cli.upgrade.OldSheets(move made) } { return run_cli(args, lossy) } }
+            }
+        }
     }
 }

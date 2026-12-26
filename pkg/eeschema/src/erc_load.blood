@@ -1088,12 +1088,23 @@ pub struct RootSheet {
     pub projectless: bool = false
 }
 
+/// The path of a schematic without its ending, `.sch` for those of KiCad 5 and before.
+pub fn sheet_stem(path: str) -> str {
+    for end in [".kicad_sch", ".sch"] { if path.ends_with(end) { return path[0..path.len() - end.len()].clone() } }
+    path.clone()
+}
+
 /// The project file names the root sheet. One that lists no sheets, or files that are gone, stands for a sheet with the
 /// project's own name. KiCad falls back to `Root`, and without a project file it gives the path from the working directory.
 fn root_sheet(path: str, settings: Settings) -> RootSheet needs { std.sys.Fs } {
     let file = leaf(path)
-    let stem = file.replace(".kicad_sch", "")
-    let text = (try std.sys.Fs.read_text("${path.replace(".kicad_sch", "")}.kicad_pro")).ok()
+    if file.ends_with(".sch") {
+        // KiCad keeps the whole path of such a root.
+        let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
+        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { std.path.normalize("$here/$path") } }
+    }
+    let stem = sheet_stem(file)
+    let text = (try std.sys.Fs.read_text("${sheet_stem(path)}.kicad_pro")).ok()
     let .Some(pro) = text else {
         let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
         return RootSheet { name: "Root", file: if here.starts_with("/") && path.starts_with("/") { way_to(here, path) } else { path.clone() }, projectless: true }

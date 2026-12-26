@@ -1,0 +1,72 @@
+namespace kicad_cli.upgrade;
+
+priv const OLD_LIB: str = "EESchema-LIBRARY Version 2.3\nDEF R R 0 0 N Y 1 F N\nF0 \"R\" 80 0 50 V V C CNN\nF1 \"R\" 0 0 50 V V C CNN\nF2 \"\" -70 0 50 V V C CNN\nF3 \"\" 0 0 50 H V C CNN\nDRAW\nS -40 -100 40 100 0 1 10 N\nX ~ 1 0 150 50 D 50 50 1 1 P\nX ~ 2 0 -150 50 U 50 50 1 1 P\nENDDRAW\nENDDEF\n#\nDEF +3.3V #PWR 0 0 Y Y 1 F P\nF0 \"#PWR\" 0 -150 50 H I C CNN\nF1 \"+3.3V\" 0 140 50 H V C CNN\nDRAW\nX VCC 1 0 0 0 U 50 50 1 1 W N\nENDDRAW\nENDDEF\n#\n#End Library\n"
+
+priv const OLD_HEAD: str = "EESchema Schematic File Version 2\nLIBS:a-cache\nEELAYER 25 0\nEELAYER END\n$$Descr A4 11693 8268\nencoding utf-8\nSheet 1 2\nTitle \"One\"\n$$EndDescr\n"
+
+priv fn old_part(name: str, reference: str, id: str, more: str) -> str {
+    "$$Comp\nL $name $reference\nU 1 1 $id\nP 3000 2000\n${more}F 0 \"$reference\" V 3080 2000 50  0000 C CNN\nF 1 \"10k\" V 3000 2000 50  0000 C CNN\n\t1    3000 2000\n\t1    0    0    -1  \n$$EndComp\n"
+}
+
+test "an old schematic and its sheets take the place of their files" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        let child = "$$Sheet\nS 5000 2000 1000 500\nU 5CD2B001\nF0 \"low\" 50\nF1 \"b.sch\" 50\nF2 \"IN\" I L 5000 2100 50\n$$EndSheet\n"
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}${old_part("+3.3V", "#PWR01", "5CD2AFB2", "")}$child$$EndSCHEMATC\n"))?
+        std.sys.Fs.write("/b.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R2", "5CD2AFB3", "AR Path=\"/5CD2B001/5CD2AFB3\" Ref=\"R7\"  Part=\"1\" \n")}Text HLabel 1000 1000 0    50   Input ~ 0\nIN\n$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let made = old_schematic("/a.sch", none) catch { NotOpened {} => { assert false; none.clone() }, NoUpgrade { what } => { assert what == ""; none.clone() } }
+        assert made.contains("/a.sch") && made.contains("/b.sch")
+        provide { OldSheets(made.clone()) } {
+            let text = std.sys.Fs.read_text("/a.sch")?
+            assert text.starts_with("(kicad_sch") && text.contains("(title \"One\")") && text.contains("(reference \"R1\")")
+            // The hidden pin of a power symbol names its net.
+            assert text.contains("(property \"Value\" \"VCC\"") && text.contains("00000000-0000-0000-0000-00005cd2b001")
+            let below = std.sys.Fs.read_text("/b.sch")?
+            assert below.contains("(reference \"R7\")") && !below.contains("(reference \"R2\")") && below.contains("(hierarchical_label \"IN\"")
+            assert std.sys.Fs.read_text("/a-cache.lib")?.starts_with("EESchema-LIBRARY")
+        }
+        // Without its library KiCad does not open it.
+        std.sys.Fs.write("/q.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
+        let refused = false
+        let _ = old_schematic("/q.sch", none) catch { NotOpened {} => { refused = true; none.clone() }, NoUpgrade { .. } => none.clone() }
+        assert refused
+    }
+}
+
+priv fn spot_in(text: str, word: str) -> u64 { (try std.text.find(text, word)).ok() ?? 0 }
+
+test "damaged parts of an old schematic are read as KiCad reads them" {
+    assert prefix_of("R12") == "R" && prefix_of("#PWR01") == "#PWR" && prefix_of("IC?") == "IC" && prefix_of("12") == "U"
+    assert old_id("5CD2AFB1") is .Some(_) && old_id("5E68E19") is .None && old_id("5CD2AFBx") is .None && old_id("00000000") is .None
+    let c = Cursor { s: "-1 C 1F", at: 0, line: 1 }
+    assert c.hex()? == 1 && c.letter()? == 'C' && c.hex()? == 31
+    let tree = kicad_sexpr.tree("(symbol \"R\" (symbol \"R_0_1\" (polyline (pts (xy 0 0) (xy 1 0) (xy 1 0))) (polyline (pts (xy 0 0) (xy 1 0) (xy 2 0)))))")?
+    let text = ends_open(tree).pretty()
+    assert text.contains("open_end") && (try std.text.find(text, "open_end")).ok() == (try std.text.rfind(text, "open_end")).ok()
+}
+
+test "the sheets of an old schematic keep the order of its lines, and parts without a reference get one" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        let bare = "$$Comp\nL R R5\nU 1 1 5CD2AFB9\nP 1000 1000\nF 1 \"1k\" V 1000 1000 50  0000 C CNN\n\t1    1000 1000\n\t1    0    0    -1  \n$$EndComp\n"
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}Connection ~ 1000 1000\n$bare$$EndSCHEMATC\n"))?
+        let none: Map<str, str> = Map.new()
+        let made = old_schematic("/a.sch", none) catch { _ => none.clone() }
+        let text = made.lookup("/a.sch") ?? ""
+        assert spot_in(text, "5cd2afb1") > 0 && spot_in(text, "5cd2afb1") < spot_in(text, "(junction") && spot_in(text, "(junction") < spot_in(text, "5cd2afb9")
+        assert text.contains("(reference \"R?\")") && text.contains(kicad_plot.OLD_SHEET)
+    }
+}
+
+test "a command for an old schematic gets its sheets as they would be today" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Stdio.Capture() } {
+        std.sys.Fs.write("/a-cache.lib", std.bytes.of_str(OLD_LIB))?
+        std.sys.Fs.write("/a.sch", std.bytes.of_str("$OLD_HEAD${old_part("R", "R1", "5CD2AFB1", "")}$$EndSCHEMATC\n"))?
+        std.sys.Fs.write("/no.sch", std.bytes.of_str("v 20130925 2\n"))?
+        assert old_input(["sch", "erc", "/a.sch"]) is .Read(_)
+        assert old_input(["sch", "upgrade", "/a.sch"]) is .Stop(2)
+        assert old_input(["sch", "export", "pdf", "/no.sch"]) is .Stop(3)
+        assert old_input(["sch", "erc", "/a.kicad_sch"]) is .Go && old_input(["pcb", "drc", "/a.sch"]) is .Go
+    }
+}

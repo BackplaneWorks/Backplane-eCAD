@@ -107,7 +107,8 @@ fn braces(s: str, i: u64) -> Option<(Node, u64)> {
         if braces(s, j) is .Some(hit) {
             let (kid, after) = hit
             if j > from { kids.push(Node { kind: 't', text: s[from..j].clone(), kids: [] }) }
-            kids.push(kid)
+            // KiCad drops marks with nothing in them.
+            if !kid.kids.is_empty() { kids.push(kid) }
             j = after
             from = j
             continue
@@ -145,7 +146,7 @@ fn markup(s: str) -> Vec<Node> {
         if braces(s, i) is .Some(hit) {
             let (kid, after) = hit
             if i > from { out.push(Node { kind: 't', text: s[from..i].clone(), kids: [] }) }
-            out.push(kid)
+            if !kid.kids.is_empty() { out.push(kid) }
             i = after
             from = i
         } else if link_at(s, i) {
@@ -431,6 +432,12 @@ pub fn text_pen(thick: i64, w: i64, h: i64, bold: bool, fallback: i64) -> i64 {
         pen = near(pen.to_f64() * 1.6)
     }
     clamp_pen(pen, w, h)
+}
+
+test "marks with nothing in them draw nothing" {
+    assert markup("~{}").is_empty() && markup("~{_{}^{}}").is_empty()
+    let all = markup("a~{}b~{c}")
+    assert all.len() == 3 && all[1].text == "b" && all[2].kind == '~'
 }
 
 test "markup nests and falls back to plain text" {

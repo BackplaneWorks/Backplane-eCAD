@@ -316,3 +316,20 @@ test "sch export python-bom uses GNL_OPT_BOM exclusions, default -bom.xml name, 
         assert bad_said == ["Schematic file does not exist or is not accessible"]
     }
 }
+
+test "a power symbol whose reference has no # is a part of the netlist" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let sheet = r#"(kicad_sch (version 20260306) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001")
+  (lib_symbols (symbol "p:GND" (power) (in_bom yes) (on_board yes) (property "Reference" "P" (at 0 0 0)) (property "Value" "GND" (at 0 0 0))
+    (symbol "GND_1_1" (pin power_in line (at 0 0 270) (length 0) (name "GND" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))
+  (symbol (lib_id "p:GND") (at 25.4 25.4 0) (unit 1) (in_bom yes) (on_board yes) (uuid "00000000-0000-4000-8000-000000000010")
+    (property "Reference" "REF" (at 0 0 0)) (property "Value" "GND" (at 0 0 0))
+    (instances (project "a" (path "/00000000-0000-4000-8000-000000000001" (reference "REF") (unit 1))))))"#
+        for reference in ["U77", "#PWR01"] {
+            std.sys.Fs.write("/a.kicad_sch", std.bytes.of_str(sheet.replace("REF", reference)))?
+            for format in ["kicadsexpr", "kicadxml", "cadstar", "orcadpcb2", "pads"] {
+                assert export_netlist("/a.kicad_sch", format, Map.new(), .None)?.contains(reference) == (reference == "U77")
+            }
+        }
+    }
+}
