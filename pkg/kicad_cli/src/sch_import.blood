@@ -9,12 +9,12 @@ const KINDS: [(str, str); 14] = [
 ]
 
 /// What a reader gets: the file as it was asked for, its full path, what is in it, the name of the schematic to be made, and where fonts are.
-struct Source { path: str, data: Vec<u8>, stem: str, fonts: kicad_plot.FontPlaces }
+struct Source { path: str, data: Vec<u8>, stem: str, fonts: kicad_plot.FontPlaces, others: Vec<str> = [] }
 
 /// The design in a file of format `kind`. A failure without words leaves the file to KiCad; `told` has what was said before one.
 fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.SchDesign needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { kicad_import.Broken } {
     match kind {
-        "Altium" => kicad_import.read_altium_sch(s.data, s.path, s.stem)?,
+        "Altium" => kicad_import.read_altium_roots(s.data, s.path, s.stem, s.others.view_of())?,
         "CADSTAR Schematic Archive" => kicad_import.read_cadstar_sch(s.data, s.path, s.stem)?,
         "DipTrace" => kicad_import.read_diptrace_sch(s.data, s.path, s.stem)?,
         "LTspice" => kicad_import.read_ltspice(s.data, kicad_cli.paths.parent(s.path), kicad_cli.import_job.stem_of(s.path), s.stem)?,
@@ -329,15 +329,15 @@ fn sheet_uuid_of(text: str) -> str {
 
 /// 254 leaves the file to KiCad; nothing was written or said then.
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
-    run_inner(args, false).0
+    run_inner(args, false, []).0
 }
 
 /// Like `run`, but suppresses the standalone multi-root warning and returns written sheet metadata.
-pub fn run_project(args: [str]) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
-    run_inner(args, true)
+pub fn run_project(args: [str], others: [str]) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    run_inner(args, true, others)
 }
 
-fn run_inner(args: [str], for_project: bool) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn run_inner(args: [str], for_project: bool, others: [str]) -> (u8, Vec<ProjectSheet>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let empty: Vec<ProjectSheet> = []
     let a = kicad_cli.import_job.read_args(args)
     if a.file.is_empty() { return (254, empty) }
@@ -360,7 +360,7 @@ fn run_inner(args: [str], for_project: bool) -> (u8, Vec<ProjectSheet>) needs { 
     let stem = kicad_cli.import_job.stem_of(out)
     let start = "Importing '$path' using $kind format...\n"
     let told: Vec<str> = []
-    let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here() }, mut told) catch { kicad_import.Broken { what } => {
+    let d = read_design(kind, Source { path: path.clone(), data, stem: stem.clone(), fonts: kicad_cli.plot.places_here(), others: others.to_vec() }, mut told) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return (254, empty) }
         kicad_cli.import_job.say(start)
         for t in told { kicad_cli.import_job.say("$t\n") }

@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -159,6 +160,44 @@ def compare_merge(blood_cli, kicad_cli, pcb, sch):
         return diffs
 
 
+def check_altium_roots(cli, qa):
+    """Blood extension. KiCad 17.4 itself refuses the second schematic."""
+    data = Path(qa).resolve()
+    sch = data / "eeschema/plugins/altium"
+    ticket = sch / "ticket1303"
+    cover = sch / "issue22943/1_cover.SchDoc"
+    board = data / "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc"
+    overview = ticket / "overview.SchDoc"
+    children = [ticket / "pagea.SchDoc", ticket / "pageb.SchDoc"]
+    for inputs in ([overview, cover], [board, *children, overview, cover], [overview, cover, *children, board]):
+        with tempfile.TemporaryDirectory(prefix="altium_roots_") as td:
+            out = Path(td)
+            result = run_one(cli, dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"), td,
+                             ["-o", "demo", *map(str, inputs)])
+            assert result.returncode == 0, (inputs, result.stdout, result.stderr)
+            project = json.loads((out / "demo.kicad_pro").read_text())
+            roots = project["schematic"]["top_level_sheets"]
+            assert [r["filename"] for r in roots] == ["demo.kicad_sch", "1_cover.kicad_sch"], roots
+            assert [r["name"] for r in roots] == ["overview", "1_cover"], roots
+            sheets = dict(project["sheets"])
+            # Independent 17.4 imports write two files for overview (stacked
+            # pages A+B) and eight for cover (seven child sheet references).
+            expected = {"demo", "pagea", "1_cover", "2_cubesat_bus", "3_mpcie", "4_mcu",
+                        "5_rf_path", "6_power", "7_power_prot_mon", "8_ports"}
+            assert len(sheets) == len(project["sheets"]) == len(expected), sheets
+            assert {f.stem for f in out.glob("*.kicad_sch")} == expected
+            for stem in expected:
+                text = (out / (stem + ".kicad_sch")).read_text()
+                assert re.search(r'\(uuid "([^"]+)"', text)[1] in sheets, stem
+            for root in roots:
+                assert sheets[root["uuid"]] == root["name"]
+                assert root["uuid"] in (out / root["filename"]).read_text()
+            child = (out / "pagea.kicad_sch").read_text()
+            assert "ONLY_A" in child and "ONLY_B" in child
+            assert "pagea.kicad_sch" in (out / "demo.kicad_sch").read_text()
+            assert bool(project["boards"]) == (board in inputs) == (out / "demo.kicad_pcb").is_file()
+
+
 def main():
     if len(sys.argv) < 3:
         print("Usage: project_import_diff.py <BLOOD_KICAD_CLI> <QA_DATA_DIR> [KICAD_CLI]", file=sys.stderr)
@@ -194,6 +233,8 @@ def main():
         ("err_extra_3rd", lambda d: ["-o", os.path.join(d, "x"), pcb_geda, sch_geda, sch_geda]),
     ]
 
+    check_altium_roots(blood_cli, qa)
+    print("PASS    Altium multiple roots (Blood extension, 3 cases)")
     failed = 0
     total = len(cases) + 1
     for name, fn in cases:

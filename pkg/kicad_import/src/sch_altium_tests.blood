@@ -123,3 +123,20 @@ test "literal Altium variables take no space for the escape and avoid lookup" {
     assert m.shown(alt_plain("@{1+2}"), .List([])) == "@{1+2}"
     assert m.shown(r"${Z}", .List([])) == "resolved"
 }
+
+test "Altium project lists a child before its parent and a second root" {
+    provide { std.sys.MemFs() } {
+        let child = alt_test_page("Title")
+        std.sys.Fs.write("/child.SchDoc", child.clone()) ?? ()
+        std.sys.Fs.write("/other.SchDoc", alt_test_page("Revision")) ?? ()
+        std.sys.Fs.write("/top.SchDoc", alt_test_file([
+            "|RECORD=31|FontIdCount=1|Size1=10|FontName1=Arial|SheetStyle=0",
+            "|RECORD=15|OwnerPartId=-1|Location.X=100|Location.Y=300|XSize=100|YSize=100",
+            "|RECORD=33|OwnerIndex=1|OwnerPartId=-1|Text=child.SchDoc",
+        ])) ?? ()
+        let d = read_altium_roots(child, "/child.SchDoc", "demo", ["/top.SchDoc", "/other.SchDoc"])?
+        assert d.sheets.len() == 3 && d.sheets[0].name == "top"
+        assert d.sheets[1].file == "child.kicad_sch" && !d.sheets[1].top
+        assert d.sheets[2].top && d.sheets[2].name == "other"
+    }
+}

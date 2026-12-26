@@ -37,6 +37,12 @@ fn AltState.tell(mut a: AltState, text: str, weight: i64) {
 /// The design in a `.SchDoc`: `d` is the file at `path`, and `stem` the name of the schematic to be made.
 /// A failure without words leaves the file to KiCad.
 pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    read_altium_roots(d, path, stem, [])?
+}
+
+/// Project import can receive all documents in a PrjPcb, including children
+/// before their parent. Load into one symbol cache and one filename namespace.
+pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let a = AltState {
         stem: stem.clone(), folder: "", offset: pt(0, 0), notes: Map.new(), powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(),
         boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(),
@@ -45,7 +51,38 @@ pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { st
     a.source = path.clone()
     a.pages.push(AltPage { file: "$stem.kicad_sch" })
     a.read_file(alt_path("/", path), d)?
-    a.number_channels()?
+    let roots: Vec<u64> = [0]
+    let sources: Vec<str> = [alt_path("/", path)]
+    let numbers: Vec<str> = [a.page.clone()]
+    for f in others {
+        if sources.contains(f) || a.loaded.contains("$f\n") { continue }
+        let data = std.sys.Fs.read(f) catch { _ => fail broken("Cannot read $f") }
+        let file = a.claim(alt_name_parts(alt_leaf(f)).0)
+        a.now = a.pages.len()
+        roots.push(a.now)
+        sources.push(f.clone())
+        a.pages.push(AltPage { file })
+        a.page = "#"
+        a.stored = []
+        a.read_file(f, data)?
+        numbers.push(a.page.clone())
+    }
+    if !others.is_empty() {
+        // A later sheet may reference an earlier input. Rebuild once using
+        // only actual roots, including for semicolon-separated stacked pages.
+        let children: Set<str> = Set.new()
+        for key in a.loaded.keys() { for f in key.split("\n") { children.insert(f.clone()) } }
+        let tops: Vec<str> = []
+        for f in sources { if !children.contains(f) { tops.push(f.clone()) } }
+        if tops.is_empty() { fail broken("No top-level Altium schematic") }
+        if tops.len() < sources.len() {
+            let first = std.sys.Fs.read(tops[0]) catch { _ => fail broken("Cannot read ${tops[0]}") }
+            return read_altium_roots(first, tops[0], stem, tops[1..tops.len()])?
+        }
+        a.now = 0
+        a.page = numbers[0].clone()
+    }
+    a.number_channels(roots.view_of())?
     a.drop_unknown_values()
     let orders: Vec<Vec<u64>> = []
     let boxes: Vec<Vec<u64>> = []
@@ -66,9 +103,19 @@ pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { st
     let out = SchDesign.new()
     out.shared = true
     out.numbered_once = true
-    a.visit(0, boxes, mut out.sheet_order)
+    for root in roots { a.visit(root, boxes, mut out.sheet_order) }
     for i in 0..a.looks.len() { out.looks.insert("look/$i", alt_tree(a.looks[i].text())?) }
-    for i in 0..a.pages.len() { out.sheets.push(SchSheet { file: a.pages[i].file.clone(), page: if i == 0 { a.page.clone() } else { "" }, items: a.pages[i].items("page-$i", a.looks)?, library_order: orders[i].clone() }) }
+    for i in 0..a.pages.len() {
+        let page = ""
+        let name = ""
+        for k in 0..roots.len() {
+            if roots[k] != i { continue }
+            page = numbers[k].clone()
+            if roots.len() > 1 { name = alt_name_parts(alt_leaf(sources[k])).0 }
+        }
+        out.sheets.push(SchSheet { file: a.pages[i].file.clone(), name, top: i != 0 && roots.contains(i),
+            page, items: a.pages[i].items("page-$i", a.looks)?, library_order: orders[i].clone() })
+    }
     for n in alt_hashed(a.note_order) { if a.notes.lookup(n) == .Some(1) { out.warnings.push(n.clone()) } else { out.errors.push(n.clone()) } }
     out
 }
@@ -907,10 +954,10 @@ fn alt_number(s: str) -> i64 {
 
 /// Suffixes that hold only for some of a sheet's places switch KiCad's suffixes off; that is left to KiCad.
 /// NormalizeRepeatedSheetInstances: one sheet drawn several times gets numbers in a row, and a suffix for its parts.
-fn AltState.number_channels(mut a: AltState) fails { Broken } {
+fn AltState.number_channels(mut a: AltState, roots: [u64]) fails { Broken } {
     let ways: Vec<u64> = []
     for _ in a.pages { ways.push(0) }
-    a.walk(0, 0, mut ways)?
+    for root in roots { a.walk(root, 0, mut ways)? }
     let used: Set<str> = Set.new()
     let shared: Set<u64> = Set.new()
     for s in 0..a.pages.len() {
@@ -948,14 +995,14 @@ fn AltState.number_channels(mut a: AltState) fails { Broken } {
             // The file has every reference with its suffix.
             let to = a.pages[s].boxes[row[0].2].to
             shared.insert(to)
-            if s != 0 || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
+            if !roots.any({ r => r == s }) || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
             for k in 0..a.pages[to].parts.len() {
                 let p = a.pages[to].parts[k]
                 let name = p.fields[0].text.clone()
                 let text = "(instances (project ${kicad_sexpr.quote(a.stem)}"
                 for r in row {
                     let b = a.pages[s].boxes[r.2]
-                    text.push("(path \"/page-0/${b.word}\" (reference ${kicad_sexpr.quote(if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" })})(unit ${p.unit}))")
+                    text.push("(path \"/page-$s/${b.word}\" (reference ${kicad_sexpr.quote(if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" })})(unit ${p.unit}))")
                 }
                 a.pages[to].parts[k].ways = "$text))"
             }

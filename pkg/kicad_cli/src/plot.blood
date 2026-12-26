@@ -730,7 +730,7 @@ priv fn home_dir() -> str needs { std.sys.Env } {
 }
 
 // KiCad 17.4 uses choice 2 (four line widths) in a fresh profile.
-priv fn schematic_hop() -> u64 needs { std.sys.Fs, std.sys.Env } {
+pub fn schematic_hop() -> u64 needs { std.sys.Fs, std.sys.Env } {
     let folder = settings_folder()
     if folder.is_empty() { return 2 }
     let raw = std.sys.Fs.read_text("$folder/eeschema.json") ?? ""
