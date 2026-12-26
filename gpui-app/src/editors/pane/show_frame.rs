@@ -498,24 +498,46 @@ impl KicadBloodPane {
         out
     }
 
-    fn all_pane_roots(&self, cx: &App) -> Vec<(u64, std::collections::HashSet<PathBuf>)> {
+    /// Canonical root paths of schematic trees that still have at least one live (open or parked)
+    /// sheet on this pane (ignoring stale cached `hierarchy.trees()` after a pane's schematic closed).
+    fn live_schematic_roots(&self) -> std::collections::HashSet<PathBuf> {
+        let mut out = std::collections::HashSet::new();
         let canon_of = |p: &Path| {
             crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
         };
-        let roots_of = |p: &Self| {
-            let mut set = std::collections::HashSet::new();
-            if let Some(r) = p.schematic_root_path() {
-                set.insert(canon_of(&r));
+        let live_paths: Vec<PathBuf> = self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .into_iter()
+            .chain(self.parked_schematics.values())
+            .map(|s| canon_of(s.doc.path()))
+            .collect();
+        if live_paths.is_empty() {
+            return out;
+        }
+        for tree in self.hierarchy.trees() {
+            let root = canon_of(&tree.root_file);
+            let backed = live_paths.iter().any(|lp| {
+                *lp == root || tree.nodes.iter().any(|n| canon_of(&n.file) == *lp)
+            });
+            if backed {
+                out.insert(root);
             }
-            for tree in p.hierarchy.trees() {
-                set.insert(canon_of(&tree.root_file));
-            }
-            set
-        };
-        let mut out = vec![(self.events.pane_id(), roots_of(self))];
+        }
+        if out.is_empty()
+            && self.sheets.contains_key(&EditorMode::Schematic)
+            && let Some(r) = self.schematic_root_path()
+        {
+            out.insert(canon_of(&r));
+        }
+        out
+    }
+
+    fn all_pane_roots(&self, cx: &App) -> Vec<(u64, std::collections::HashSet<PathBuf>)> {
+        let mut out = vec![(self.events.pane_id(), self.live_schematic_roots())];
         for peer in self.other_panes() {
             let p = peer.read(cx);
-            out.push((p.events.pane_id(), roots_of(p)));
+            out.push((p.events.pane_id(), p.live_schematic_roots()));
         }
         out
     }
@@ -597,18 +619,7 @@ impl KicadBloodPane {
         // GPUI's `unsaved_now()` SavePoint check so edit->undo stays clean) with the union of
         // hierarchies being closed on this pane (`../shared/Child` included, unrelated projects excluded).
         let closing_roots: Vec<PathBuf> = if mode == EditorMode::Schematic {
-            let mut roots: Vec<PathBuf> = self
-                .schematic_root_path()
-                .into_iter()
-                .chain(self.hierarchy.trees().map(|t| t.root_file.clone()))
-                .collect();
-            let mut seen = std::collections::HashSet::new();
-            roots.retain(|p| {
-                seen.insert(
-                    crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.clone()),
-                )
-            });
-            roots
+            self.live_schematic_roots().into_iter().collect()
         } else {
             Vec::new()
         };
@@ -616,12 +627,17 @@ impl KicadBloodPane {
             let canon_of = |p: &Path| {
                 crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
             };
+            let live_root_set: std::collections::HashSet<PathBuf> =
+                closing_roots.iter().cloned().collect();
             let mut hierarchy_files: std::collections::HashSet<PathBuf> =
                 std::collections::HashSet::new();
             for tree in self.hierarchy.trees() {
-                hierarchy_files.insert(canon_of(&tree.root_file));
-                for node in &tree.nodes {
-                    hierarchy_files.insert(canon_of(&node.file));
+                let root = canon_of(&tree.root_file);
+                if live_root_set.contains(&root) {
+                    hierarchy_files.insert(root);
+                    for node in &tree.nodes {
+                        hierarchy_files.insert(canon_of(&node.file));
+                    }
                 }
             }
             let fallback_dir = hierarchy_files.is_empty().then(|| {
