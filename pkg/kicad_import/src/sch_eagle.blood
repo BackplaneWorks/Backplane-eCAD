@@ -30,8 +30,14 @@ fn EagleSheets.read(mut e: EagleSheets, drawing: Tag) fails { Broken } {
         if g.name != "libraries" { continue }
         for l in g.kids { if l.name == "library" { let n = shelf_name(l, "urn"); if !e.libraries.contains(n) { names.push(n.clone()) }; e.libraries.insert(n, l.clone()) } }
     }
+    let vdefs: Vec<str> = []
+    for v in e.top.named("variantdefs", "variantdef")? {
+        let _ = v.yes("current")?
+        vdefs.push(v.need("name")?)
+    }
     let sheets = e.top.sheets_in()
     if sheets.is_empty() { e.out.sheets.push(SchSheet { file: "${e.stem}.kicad_sch", top: true, page: "1", items: [kicad_sexpr.strings("uuid", ["page-1"]), kicad_sexpr.strings("paper", ["A4"])] }); return }
+    e.out.project.variants = move vdefs
     names.sort()
     for n in names { if e.libraries.lookup(n) is .Some(l) { e.library(l, n)? } }
     e.count_nets(sheets)?
@@ -40,7 +46,8 @@ fn EagleSheets.read(mut e: EagleSheets, drawing: Tag) fails { Broken } {
         let page = "page-${e.index}"
         let slot = e.out.sheets.len()
         let name = file_words("${e.source}_${e.index}")
-        e.out.sheets.push(SchSheet { file: "$name.kicad_sch", top: true, page: "${e.index}", items: [] })
+        let page_name = if s.kid("description") is .Some(desc) { desc.text.clone() } else { "${e.source}_${e.index}" }
+        e.out.sheets.push(SchSheet { file: "$name.kicad_sch", top: true, page: "${e.index}", name: page_name, items: [] })
         let w = fresh_page("/$page", "")
         e.sheet(s, mut w)?
         e.finish(w, slot, page)
@@ -413,4 +420,17 @@ test "an Eagle sheet with a part, a wire and a module" {
     let own = ""
     for x in d.sheets[1].items { if x.is("symbol") { own = property_of(x, "Reference") } }
     assert own == "M2:#R9" && d.said.len() == 3 && d.said[0].contains("'#R1 1k'")
+    let vtext = text.replace("<parts>", "<variantdefs><variantdef name=\"V_BETA\" current=\"yes\"/><variantdef name=\"V_ALPHA\"/><variantdef name=\"V_UNUSED\"/><variantdef name=\"\"/></variantdefs><parts>")
+    let vd = read_eagle_sheets(read_markup(vtext)?, "out", "in", "in.sch")?
+    assert vd.project.variants == ["", "V_ALPHA", "V_BETA", "V_UNUSED"] && vd.sheets[0].name == "in_1"
+    let dtext = vtext.replace("<sheets><sheet>", "<sheets><sheet><description>Sheet1</description>")
+    assert read_eagle_sheets(read_markup(dtext)?, "out", "in", "in.sch")?.sheets[0].name == "Sheet1"
+    let empty_sh = "<eagle version=\"9\"><drawing><layers><layer number=\"91\"/></layers><schematic><variantdefs><variantdef name=\"A\"/></variantdefs><sheets/></schematic></drawing></eagle>"
+    assert read_eagle_sheets(read_markup(empty_sh)?, "out", "in", "in.sch")?.project.variants.is_empty()
+    let failed = false
+    let _ = read_eagle_sheets(read_markup(empty_sh.replace("name=\"A\"", "current=\"yes\""))?, "out", "in", "in.sch") catch { _ => { failed = true; SchDesign.new() } }
+    assert failed
+    failed = false
+    let _ = read_eagle_sheets(read_markup(empty_sh.replace("name=\"A\"", "name=\"A\" current=\"maybe\""))?, "out", "in", "in.sch") catch { _ => { failed = true; SchDesign.new() } }
+    assert failed
 }
