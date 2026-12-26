@@ -1324,6 +1324,128 @@ mod tests {
         assert!(done.get(), "the check did not finish");
     }
 
+    /// Project Q in a folder of project P, each in a pane of its own, with a sheet of the same name in both and one
+    /// that they share. Agents change sheets that nobody has open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn two_projects_keep_to_their_own_sheets() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let sheet = |id: u32, file: &str, root: u32| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "{id}")))))"#, u(id), u(root));
+        // Ten labels in each, for an agent to delete one at a time.
+        let labels = |first: u32| (first..first + 10).map(|id| format!(r#"(label "L{id}" (at 50 {id} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id))).collect::<Vec<_>>().join(" ");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for (id, name, body) in [
+            (1, "p.kicad_sch", format!("{} {}", sheet(11, "mid.kicad_sch", 1), sheet(12, "shared.kicad_sch", 1))),
+            (2, "mid.kicad_sch", labels(20)),
+            (3, "shared.kicad_sch", labels(40)),
+            (4, "sub/q.kicad_sch", format!("{} {}", sheet(13, "mid.kicad_sch", 4), sheet(14, "../shared.kicad_sch", 4))),
+            (5, "sub/mid.kicad_sch", labels(60)),
+        ] {
+            std::fs::write(dir.join(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+        }
+        for name in ["p.kicad_pro", "sub/q.kicad_pro"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            let mut open = |name: &str| {
+                let path = Some(dir.join(name));
+                let mut pane = None;
+                let window = cx.open_window(WindowOptions::default(), |window, cx| {
+                    let options = Options { started: Instant::now(), path, socket: None, timings: false };
+                    pane = Some(cx.new(|cx| KicadBloodPane::new(options, window, cx)));
+                    cx.new(|_| EmptyView)
+                }).unwrap();
+                (window, pane.unwrap())
+            };
+            let ((_, p), (q_window, q)) = (open("p.kicad_sch"), open("sub/q.kicad_sch"));
+            cx.spawn(async move |cx| {
+                for pane in [&p, &q] {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                }
+                let files = ["mid.kicad_sch", "shared.kicad_sch", "sub/mid.kicad_sch"].map(|f| dir.join(f));
+                let [p_mid, shared, q_mid] = files.clone();
+                let disk = || files.clone().map(|f| std::fs::read_to_string(f).unwrap());
+                let delete = |root: &str, file: &str, id: u32| {
+                    let document = [vec![8, 1], field(3, &field(2, file.as_bytes())), field(4, dir.join(root).to_str().unwrap().as_bytes())].concat();
+                    let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                    let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                    let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                    agents::answer(&request, Duration::from_secs(5)).unwrap();
+                };
+                let apart = || {
+                    let mut all = crate::engine::unsaved_apart().unwrap();
+                    all.sort();
+                    all
+                };
+                let of = |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp| {
+                    let mut all = pane.update(cx, |p, cx| p.unsaved(cx)).unwrap();
+                    all.sort();
+                    all
+                };
+                let idle = |pane: &Entity<KicadBloodPane>, cx: &mut gpui::AsyncApp| pane.update(cx, |p, cx| p.prepare_idle_release(cx)).unwrap();
+                assert!(idle(&p, cx) && idle(&q, cx), "nothing is changed");
+
+                delete("p.kicad_sch", "mid.kicad_sch", 20);
+                delete("sub/q.kicad_sch", "mid.kicad_sch", 60);
+                delete("sub/q.kicad_sch", "../shared.kicad_sch", 40);
+                assert_eq!(apart(), files, "three sheets, each by its own path");
+                // Q's sheets are in P's folder, so P tells of them too. It is not asked the other way round.
+                assert_eq!((of(&p, cx), of(&q, cx)), (files.to_vec(), vec![shared.clone(), q_mid.clone()]));
+                assert!(!idle(&p, cx) && !idle(&q, cx), "released with unsaved changes");
+
+                // Ctrl+S in P leaves Q's own sheet alone.
+                let was = disk();
+                p.update(cx, |p, _| p.save()).unwrap().unwrap();
+                let now = disk();
+                assert_eq!([0, 1, 2].map(|i| now[i] != was[i]), [true, true, false]);
+                assert_eq!(apart(), [q_mid.clone()]);
+
+                // Discard in Q takes back only what it was asked for.
+                delete("p.kicad_sch", "mid.kicad_sch", 21);
+                delete("p.kicad_sch", "shared.kicad_sch", 41);
+                q.update(cx, |q, _| q.drop_apart(&[q_mid.clone(), p_mid.clone()])).unwrap();
+                assert_eq!(apart(), [p_mid.clone(), shared.clone()]);
+                assert_eq!(disk(), now, "nothing was written");
+
+                // Ctrl+S in Q writes the shared sheet with the change made through P, not P's own.
+                q.update(cx, |q, _| q.save()).unwrap().unwrap();
+                let now = disk();
+                assert!(!now[1].contains(&u(41)) && now[0].contains(&u(21)) && now[2].contains(&u(60)));
+                assert_eq!(apart(), [p_mid.clone()]);
+
+                // Q has nothing unsaved and goes. P's change stays, and so does what is changed in the shared sheet later.
+                assert!(idle(&q, cx) && !idle(&p, cx));
+                q_window.update(cx, |_, window, _| window.remove_window()).unwrap();
+                let gone = q.downgrade();
+                drop(q);
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                assert!(gone.upgrade().is_none(), "Q is still held");
+                assert_eq!(apart(), [p_mid.clone()], "P's change went with Q");
+                delete("p.kicad_sch", "shared.kicad_sch", 42);
+                p.update(cx, |p, _| p.save()).unwrap().unwrap();
+                let now = disk();
+                assert!(!now[0].contains(&u(21)) && !now[1].contains(&u(42)) && now[2].contains(&u(60)));
+                assert!(apart().is_empty() && idle(&p, cx));
+                ended.set(true);
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert!(done.get(), "the check did not finish");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_hierarchy_names_a_sheet_only_by_its_own_path() {
