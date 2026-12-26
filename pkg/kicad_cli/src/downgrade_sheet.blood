@@ -260,6 +260,22 @@ priv fn library_part(w: Lower, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { 
     made
 }
 
+/// KiCad 9 writes the size of a sheet of its own with six digits in all.
+fn short_paper(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.arg(0) != "User" { return t.clone() }
+    let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User")]
+    for i in 1..3 {
+        let v = std.num.parse_f64(t.arg(i)) ?? 0.0
+        let digits: u64 = 5
+        let high = 10.0
+        while v >= high && digits > 0 { digits -= 1; high *= 10.0 }
+        let scale: f64 = 1.0
+        for _ in 0..digits { scale *= 10.0 }
+        row.push(kicad_sexpr.atom(kicad_sexpr.unfixed((v * scale + 0.5).to_i64(), digits)))
+    }
+    .List(move row)
+}
+
 /// The whole sheet file. `aliases` are written into every sheet for KiCad 9, in the order of `names`.
 priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases: Map<str, Vec<str>>, names: [str], root: bool) -> str fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
@@ -268,6 +284,7 @@ priv fn Lower.sheet_file(w: Lower, t: kicad_sexpr.Tree, target: Target, aliases:
             "version" => out.push(node("version", target.sheet)),
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
             "embedded_files" => {}
+            "paper" => out.push(if w.v9 { short_paper(x) } else { w.plain(x, "kicad_sch", false) }),
             "group" => if !w.v9 { out.push(w.plain(x, "kicad_sch", false)) },
             "lib_symbols" => {
                 out.push(w.plain(x, "kicad_sch", true))
@@ -311,7 +328,7 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         }
         let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
         if newer_text(src, v9) { h.newer = true }
-        let whole = h.given.lookup(path) ?? kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
+        let whole = h.given.lookup(path) ?? own_sheet(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") })
         for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
         let early: Map<str, u64> = Map.new()
         src = early_sheet(whole.without(["net_chain"]), v9, h.omit, h.usual, mut early)?.pretty()
@@ -517,7 +534,7 @@ priv fn alias_order(path: str, original: Vec<str>, aliases: Map<str, Vec<str>>) 
 
 /// The files of a schematic for an older version, by their names in its folder, or a code and why there are none.
 /// `counted` once `losses` are complete. `aliases` are those KiCad reads, `project` what it would write.
-priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<str> = [], sheets: Vec<(str, str)> = [], realiased: bool = false }
+priv struct Sheets { code: u8 = 0, said: Vec<str> = [], files: Vec<(str, str)> = [], counted: bool = false, project: str = "", roots: Vec<str> = [], sheets: Vec<(str, str)> = [], realiased: bool = false, joined: bool = false }
 
 /// The schematic `input` and all sheets below it.
 priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) -> Sheets needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
@@ -550,6 +567,7 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     let aliases = project.aliases.clone()
     let names = aliases.keys()
     names.sort()
+    let joins: Vec<(str, std.json.Value)> = []
     let queue: Vec<str> = []
     for i in 0..others.len() { queue.push(others[others.len() - 1 - i].0.clone()) }
     queue.push(path.clone())
@@ -559,8 +577,10 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         if seen.contains(file) { continue }
         seen.insert(file.clone(), true)
         if !(std.sys.Fs.exists(file) ?? false) { continue }
-        check_companion(file)?
+        let beside = if a.alone { Companion {} } else { read_beside(file) }
+        if !beside.said.is_empty() { out.said.push("Error loading schematic: ${beside.said}"); out.code = BAD_INPUT; return out }
         let src = std.sys.Fs.read_text(file) catch { _ => fail refuse("a sheet file that cannot be read") }
+        if !(beside.items is .Null) { joins.push((file.clone(), beside.items.clone())) }
         if !project.defined { sheet_aliases(src, mut aliases, mut names)? }
         let below: Vec<str> = []
         for word in ["(property \"Sheetfile\" \"", "(property \"Sheet file\" \""] {
@@ -583,11 +603,17 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
         conflict = baked.bake(a.variant, path, a.home)?
     }
     let given: Map<str, kicad_sexpr.Tree> = Map.new()
-    for f in baked.files { given.insert(f.0.clone(), f.1.clone()) }
+    for f in baked.files { given.insert(f.0.clone(), own_sheet(f.1)) }
+    for f in joins {
+        let t = given.lookup(f.0) ?? own_sheet(kicad_sexpr.tree(std.sys.Fs.read_text(f.0) ?? "") catch { _ => fail refuse("a file that cannot be read") })
+        let j = Join { items: f.1.clone(), board: false }
+        let new = j.sheet(t)
+        if !j.said.is_empty() { out.said.push("Error loading schematic: ${j.said}"); out.code = BAD_INPUT; return out }
+        if new is .Some(x) { out.joined = true; given.insert(f.0.clone(), x.clone()) }
+    }
     let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
     h.table = project.defined
     h.load(path, "", "1", aliases, v9)?
-    if !own.is_empty() && own != h.spots[0].ids { fail refuse("a root sheet with an id of its own") }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
     h.own_page(0)
     // Once a sheet is missing the other root sheets are not read any more.
@@ -684,6 +710,8 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if !v9 {
         out.project = project.text(aliases)
         out.realiased = !same_aliases(project.aliases, aliases)
+        // A list that is not one, such as a null, is written anew as well.
+        if member(member(project.json, "schematic") ?? .Null, "bus_aliases") is .Some(v) { if v is .Object { .. } {} else { out.realiased = true } }
     }
     out
 }

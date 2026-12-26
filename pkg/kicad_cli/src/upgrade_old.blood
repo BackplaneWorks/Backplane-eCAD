@@ -474,7 +474,22 @@ priv fn set_down(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     t.with("gr_text", text.with("at", kicad_sexpr.atoms("at", [kicad_sexpr.unfixed(p.x, 6), kicad_sexpr.unfixed(p.y, 6), place_deg(deg)])))
 }
 
-priv fn place_deg(deg: f64) -> str { kicad_sexpr.unfixed(nearest(deg * 1000000.0), 6) }
+/// An angle from 0 up to 360 with ten digits in all, as KiCad writes that of a text.
+priv fn place_deg(deg: f64) -> str {
+    let v = deg
+    while v < 0.0 { v += 360.0 }
+    while v >= 360.0 { v -= 360.0 }
+    if v < 0.0000001 { return "0" }
+    let digits: u64 = 7
+    let scale = 10000000.0
+    while v * scale < 999999999.5 && digits < 16 { digits += 1; scale *= 10.0 }
+    kicad_sexpr.unfixed(nearest(v * scale), digits)
+}
+
+test "the angle of a dimension's text has ten digits" {
+    assert place_deg(-45.0) == "315" && place_deg(5.389311760049) == "5.38931176" && place_deg(303.23171114) == "303.2317111"
+    assert place_deg(0.0076274066131) == "0.007627406613" && place_deg(-0.0) == "0" && place_deg(90.0) == "90"
+}
 
 priv fn renewed_text(src: str) -> str { upgrade_board(src) catch { _ => "" } }
 

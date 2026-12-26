@@ -177,6 +177,9 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
             continue
         }
         if name == "effects" && x.parts().len() == 1 { continue }
+        // KiCad reads a polyline of two points as a line, which has no fill.
+        if name == "fill" && head == "polyline" && parent == "kicad_sch" { if t.find("pts") is .Some(p) { if p.parts().len() == 3 { continue } } }
+        if name == "lib_name" && head == "symbol" && x.arg(0).replace("{slash}", "/") == t.value("lib_id", 0).replace("{slash}", "/") { continue }
         if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
         if (name == "fields_autoplaced" || name == "hide") && x.parts().len() == 1 { children.push(flag(name)); continue }
         if name == "at" && head == "text" && parent == "kicad_sch" && !on.fresh && (number(x.arg(2)) == 180.0 || number(x.arg(2)) == 270.0) {
@@ -204,11 +207,9 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if on.tilde_empty && head == "name" && words.len() == 2 && words[1].raw() == "\"~\"" { words[1] = kicad_sexpr.quoted("") }
     if head == "property" && words.len() == 3 {
         if on.tilde_empty && words[2].raw() == "\"~\"" { words[2] = kicad_sexpr.quoted("") }
-        if words[1].raw() == "\"ki_description\"" { words[1] = kicad_sexpr.quoted("Description") }
         if words[1].raw() == "\"Sheet name\"" { words[1] = kicad_sexpr.quoted("Sheetname") }
         if words[1].raw() == "\"Sheet file\"" { words[1] = kicad_sexpr.quoted("Sheetfile") }
         if words[1].raw() == "\"Intersheet References\"" { words[1] = kicad_sexpr.quoted("Intersheetrefs") }
-        if words[1].raw() == "\"ki_fp_filters\"" { words[2] = kicad_sexpr.quoted(kicad_sexpr.unquote(words[2].raw()).replace("\n", " ")) }
         // KiCad once named the net class of a label in the language of the person who drew it.
         if parent == "label" || parent == "global_label" || parent == "hierarchical_label" || parent == "directive_label" || parent == "netclass_flag" {
             let name = kicad_sexpr.unquote(words[1].raw())
@@ -613,6 +614,8 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, 
     let more: Vec<kicad_sexpr.Tree> = []
     let seen: Map<str, bool> = Map.new()
     let lost: u64 = 0
+    let about: Vec<str> = ["", "", ""]
+    let locked = false
     for x in items {
         if part && is_list(x, "symbol") {
             let kept: Vec<kicad_sexpr.Tree> = []
@@ -625,16 +628,25 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, 
         // A field may say that it is private before its name.
         let at: u64 = if x.parts()[1].raw() == "private" { 1 } else { 0 }
         for n in names { if x.arg(at).lower() == n.lower() { own = n.clone() } }
-        if !own.is_empty() && !fixed.contains(own) {
+        // KiCad 7 kept the description as a word about the symbol, as the keywords and filters still are.
+        if part && !fresh && x.arg(at) == "ki_description" {
+            fixed.insert("Description", named(fixed.lookup("Description") ?? unseen_field("Description"), "Description", x.arg(at + 1)))
+            continue
+        }
+        if part && !fresh && x.arg(at) == "ki_locked" { locked = true; continue }
+        if part && !fresh && x.arg(at) == "ki_keywords" { about[1] = x.arg(at + 1); continue }
+        if part && !fresh && x.arg(at) == "ki_fp_filters" { about[2] = words_apart(x.arg(at + 1)); continue }
+        // Of two that every symbol has, a library symbol keeps the later one.
+        if !own.is_empty() && (!fixed.contains(own) || (part && !fresh)) {
             fixed.insert(own.clone(), named(x, own, x.arg(at + 1).trim()))
             continue
         }
-        if !own.is_empty() && part && !fresh { fail NoUpgrade { what: "a library symbol with two $own fields" } }
         if fresh && fixed.is_empty() { out.push(x.clone()); continue }
         let name = x.arg(at)
-        if part && (name == "ki_keywords" || name == "ki_fp_filters") && x.arg(at + 1).trim().is_empty() { continue }
+        if part && fresh && (name == "ki_keywords" || name == "ki_fp_filters") && x.arg(at + 1).trim().is_empty() { continue }
         let n: u64 = 0
         while !fresh && (seen.contains(name) || (!own.is_empty() && n == 0)) { n += 1; name = "${x.arg(at)}_$n" }
+        if part && n > 9 { continue }
         seen.insert(name.clone(), true)
         more.push(if n == 0 { x.clone() } else { named(x, name, x.arg(at + 1)) })
     }
@@ -655,6 +667,28 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, 
         out.push(.List(move p))
     }
     for x in more { out.push(x.clone()) }
+    for i in 0..3 {
+        if if i == 0 { locked } else { !about[i].is_empty() } {
+            let row = named(unseen_field(""), ["ki_locked", "ki_keywords", "ki_fp_filters"][i], about[i])
+            out.push(if i == 0 { row.without(["hide"]) } else { move row })
+        }
+    }
+    out
+}
+
+/// An empty hidden field of a library symbol, as KiCad makes one.
+priv fn unseen_field(name: str) -> kicad_sexpr.Tree {
+    .List([kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+        node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()])
+}
+
+/// The words of `s` with one space between them.
+priv fn words_apart(s: str) -> str {
+    let out = ""
+    for w in s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if w.is_empty() { continue }
+        out = if out.is_empty() { w.clone() } else { "$out $w" }
+    }
     out
 }
 
@@ -719,7 +753,7 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
     let kind: u64 = match t.head() {
         "version" => 0, "generator" => 1, "generator_version" => 2, "uuid" => 3, "paper" => 4, "title_block" => 5, "lib_symbols" => 6,
         "arc" | "bezier" | "circle" | "rectangle" => 10,
-        "polyline" => if corners == 2 && t.find("fill") is .None { 16 } else { 10 },
+        "polyline" => if corners == 2 { 16 } else { 10 },
         "text" => 11, "text_box" => 12, "junction" => 13, "no_connect" => 14, "bus_entry" => 15, "wire" | "bus" => 16,
         "image" => 17, "table" => 18, "label" => 19, "global_label" => 20, "hierarchical_label" => 21, "rule_area" => 22, "netclass_flag" => 23,
         "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, "embedded_files" => 28, _ => 99,

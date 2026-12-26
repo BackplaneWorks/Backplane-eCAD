@@ -118,6 +118,25 @@ priv fn Early.drawing(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> Ve
     [as_polygon(bare, e.corners(kicad_plot.sheet_oval(t, e.up)))]
 }
 
+/// `t` without line endings where only a companion file can put them: on wires, text boxes, cells and rule areas.
+priv fn Early.bare_ends(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree {
+    if t.is("table") {
+        let out: Vec<kicad_sexpr.Tree> = []
+        for x in t.items() {
+            if !x.is("cells") { out.push(x.clone()); continue }
+            let cells: Vec<kicad_sexpr.Tree> = []
+            for c in x.items() { cells.push(e.bare_ends(c, mut n)) }
+            out.push(.List(move cells))
+        }
+        return .List(move out)
+    }
+    if !has(["wire", "bus", "text_box", "table_cell", "rule_area"], t.head()) || !has_ending(t) { return t.clone() }
+    add(mut n, "Line endings")
+    // Wires carry nets, which a polygon cannot. The others are closed.
+    if !e.omit && has(["wire", "bus"], t.head()) { add(mut n, STYLED) }
+    t.without(["start_shape", "end_shape"])
+}
+
 /// `t` without locks and properties of its own, however deep.
 priv fn unlocked(t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree {
     let .List(items) = t else { return t.clone() }
@@ -125,8 +144,7 @@ priv fn unlocked(t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree 
     let out: Vec<kicad_sexpr.Tree> = []
     for x in items {
         if x is .List(_) {
-            // Those of the pins of a placed symbol are lost already when KiCad reads the sheet.
-            if x.is("custom_property") { if !t.is("pin") || t.find("at").is_some() { add(mut n, "Custom user properties") }; continue }
+            if x.is("custom_property") { add(mut n, "Custom user properties"); continue }
             if x.is("locked") { if x.arg(0) == "yes" { add(mut n, "Locked items") }; continue }
         }
         out.push(unlocked(x, mut n))
@@ -293,8 +311,8 @@ priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, mut n
             out.push(unmapped(x))
         } else if x.is("rule_area") {
             if area_varies(x) { add(mut n, "Rule area variants") }
-            out.push(x.without(["instances"]))
-        } else { out.push(move x) }
+            out.push(on.bare_ends(x.without(["instances"]), mut n))
+        } else { out.push(on.bare_ends(x, mut n)) }
     }
     let kept: Vec<kicad_sexpr.Tree> = []
     for i in 0..out.len() {

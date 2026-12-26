@@ -23,6 +23,8 @@ pub struct Ask {
     pub report: str = ""
     pub json: str = ""
     pub variant: str = ""
+    /// Leaves the files of Backplane's beside the drawings aside.
+    pub alone: bool = false
     /// Where the libraries of the installation are, for the alternate symbols of a variant.
     pub home: Option<eeschema.erc.LibraryHome> = .None
     pub libraries: str = ""
@@ -163,10 +165,11 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     if !a.variant.is_empty() && target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { kicad_cli.paths.parent(from_root(output)) })
     if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
-    check_companion(input)?
     let src = std.sys.Fs.read_text(input) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
     let stem = if input.ends_with(".kicad_pcb") { input[0..input.len() - 10].clone() } else { input.clone() }
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
+    let closed = join_board(mut src, input)
+    if !closed.is_empty() { std.sys.Stdio.eprintln("Error exporting '${a.input}'.\n$closed"); return REFUSED }
     let message = board_choice(mut src, a.variant)?
     if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
     let at = reading_here(input, own_project(input))

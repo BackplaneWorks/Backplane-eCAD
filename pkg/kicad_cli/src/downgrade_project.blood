@@ -106,25 +106,6 @@ priv fn companion_of(file: str) -> Option<str> {
     .None
 }
 
-/// Whether a companion file says nothing of the drawing itself: only version 2 does, and it must be well formed.
-priv fn plain_companion(text: str) -> bool {
-    let doc = std.json.Value.parse(text) catch { _ => return false }
-    let format = doc.get("format") catch { _ => return false }
-    let version = doc.get("version") catch { _ => return false }
-    let more = doc.get("extensions") catch { _ => return false }
-    if format.as_str() != .Some("backplane-kicad-metadata") || version.as_i64() != .Some(2) { return false }
-    let .Object { values } = more else { return false }
-    for i in 0..values.len() { if !values[i].is_object() { return false } }
-    true
-}
-
-/// Refuses a drawing whose companion file changes it, or cannot be read.
-priv fn check_companion(path: str) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
-    let beside = "$path.backplane.json"
-    if !(std.sys.Fs.exists(beside) ?? false) { return }
-    if !plain_companion(std.sys.Fs.read_text(beside) ?? "") { fail refuse("a companion file that changes the drawing") }
-}
-
 priv struct TableRow { parts: Map<str, str>, disabled: bool = false, hidden: bool = false }
 
 /// Reads a library table as strictly as KiCad does.
@@ -297,12 +278,23 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     let made: Map<str, str> = Map.new()
     let here = reading_here("${if a.dry { dir } else { to }}/$pcb", "${if a.dry { dir } else { to }}/$stem.kicad_pro")
     if has_board {
-        check_companion("$dir/$pcb")?
         let board = read_file("$dir/$pcb")?
-        let message = board_choice(mut board, a.variant)?
+        let bare = board.clone()
+        let message = join_board(mut board, "$dir/$pcb")
+        while message.ends_with(" ") { message = message[0..message.len() - 1].clone() }
+        if !message.is_empty() { message = "Error exporting '$dir/$pcb'.\n$message" } else {
+            message = board_choice(mut bare, a.variant)?
+            if message.is_empty() || message == BASE_BOARD { message = board_choice(mut board, a.variant)? }
+        }
         if !message.is_empty() && message != BASE_BOARD { out.said = "Could not read the board to check compatibility.\n\n$message"; return out }
         out.fills = kicad_cli.upgrade.read_warning(board, "$dir/$pcb")
         let done = downgrade_board(board, project, target, a.omit, a.dry, here)?
+        // The report counts what the companion file says. The copy is converted without it, as that file comes last.
+        if board != bare {
+            let losses = done.losses.clone()
+            done = downgrade_board(bare, project, target, a.omit, a.dry, here)?
+            done.losses = move losses
+        }
         // KiCad only tells of a file of its own that it could not remove; this tells why.
         if !done.why.is_empty() { out.late = "Error: ${done.why}" } else if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
         merge_losses(mut out.losses, done.losses)
@@ -315,7 +307,13 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     }
     if has_sheets {
         let losses: Vec<Loss> = []
-        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone(), home: a.home.clone(), at: here.clone() }, "$dir/$sch", target, mut losses)?
+        let wish = Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone(), home: a.home.clone(), at: here.clone() }
+        let done = lower_sheets(wish, "$dir/$sch", target, mut losses)?
+        if done.joined && done.counted && done.code == 0 {
+            wish.alone = true
+            let unused: Vec<Loss> = []
+            done = lower_sheets(wish, "$dir/$sch", target, mut unused)?
+        }
         merge_losses(mut out.losses, losses)
         if !done.counted {
             out.said = "Could not read the schematic to check compatibility.\n"
@@ -451,11 +449,4 @@ test "library tables are written again for the older version" {
     let new = lower_table(src, "/p/sym-lib-table", ten, "/p", "", mut bad) catch { _ => "" }
     assert new.contains("(uri \"/p/lib/a.kicad_sym\")") && new.contains("(descr \"x\\y\")") && bad.is_empty()
     assert table_rows("(sym_lib_table (lib ))") is .None && table_rows("(fp_lib_table)") is .Some(_)
-}
-
-test "only a companion that leaves the drawing alone is passed on" {
-    let head = "{\"format\": \"backplane-kicad-metadata\", "
-    assert plain_companion("$head\"version\": 2, \"extensions\": {\"a\": {\"b\": 1}}}")
-    assert !plain_companion("$head\"version\": 2, \"extensions\": {\"a\": 1}}") && !plain_companion("$head\"version\": 1, \"items\": {}}")
-    assert !plain_companion("{}") && !plain_companion("")
 }

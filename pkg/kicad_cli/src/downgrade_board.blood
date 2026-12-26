@@ -104,7 +104,10 @@ priv fn tally(t: kicad_sexpr.Tree, parent: str, mut n: Map<str, u64>) {
     let head = t.head()
     if head == "pts" || head == "data" || head == "render_cache" || head == "effects" || head == "filled_polygon" || head == "net" || head == "uuid" { return }
     let shape = head.starts_with("gr_") || head.starts_with("fp_")
-    if t.find("custom_property") is .Some(_) { add(mut n, "Custom properties") }
+    // A dimension and its text are one item.
+    let own = t.find("custom_property").is_some()
+    if head == "dimension" { for x in t.parts() { if (x.is("gr_text") || x.is("fp_text")) && x.find("custom_property").is_some() { own = true } } }
+    if own && parent != "dimension" { add(mut n, "Custom properties") }
     if head.ends_with("_ellipse") || head.ends_with("_ellipse_arc") { add(mut n, "Ellipse graphics") }
     if head.ends_with("_rect") && t.find("radius") is .Some(_) { add(mut n, "Rounded rectangles") }
     if shape && parent != "primitives" {
@@ -495,7 +498,7 @@ priv fn sides(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 priv fn Work.table(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    let whole = first(w.plain(t), ["column_count", "uuid", "locked", "layer"])
+    let whole = first(w.plain(if t.value("locked", 0) == "no" { t.without(["locked"]) } else { t.clone() }), ["column_count", "uuid", "locked", "layer"])
     if w.v9 { whole.without(["uuid"]) } else { whole }
 }
 
@@ -743,7 +746,7 @@ priv fn Work.footprint(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
         if name == "transform" {
             let turn = x.value("rotate", 0)
             let place: Vec<str> = [x.value("translate", 0), x.value("translate", 1)]
-            if turn != "0" { place.push(move turn) }
+            if turn != "0" && turn != "-0" { place.push(move turn) }
             out.push(kicad_sexpr.atoms("at", place))
             continue
         }
@@ -976,6 +979,7 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         match name {
             "version" => out.push(node("version", target.board)),
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
+            "paper" => out.push(if v9 { short_paper(x) } else { x.clone() }),
             "layers" => out.push(if v9 { plain_layers(x) } else { x.clone() }),
             "setup" => out.push(w.setup(x)),
             "footprint" => out.push(w.footprint(x)),
