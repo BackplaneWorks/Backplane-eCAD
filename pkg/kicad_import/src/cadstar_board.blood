@@ -233,6 +233,7 @@ fn CadBoard.layer_set(o: CadBoard, id: str) -> Layers fails { Broken } {
     match o.kind(id) {
         "ALLDOC" => docs, "ALLELEC" => copper,
         "ALLLAYER" => copper.either(docs).either(layers_of([F_MASK, B_MASK, F_SILK, B_SILK, F_ADHES, B_ADHES, F_PASTE, B_PASTE])),
+        "NOLAYER" => layers_of([]),
         _ => layers_of([o.layer(id)?]),
     }
 }
