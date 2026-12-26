@@ -125,6 +125,7 @@ fn BoardPlot.bare_box(mut b: BoardPlot, i: u64, part: u64) -> Box fails { Unsupp
     let kind = b.d.name(i).to_owned()
     let form = if kind.starts_with("fp_") || kind.starts_with("gr_") { kind[3..kind.len()].clone() } else { kind.clone() }
     if kind == "dimension" { return b.dimension_box(i)? }
+    if kind == "target" { return b.point_box(i, part) }
     if kind == "barcode" { return b.barcode_box(i, part)? }
     if kind == "table" || kind == "drill_chart" || kind == "stackup_table" {
         let all: Vec<P> = []
@@ -666,4 +667,14 @@ test "an arc that is one point, and one whose center the file gives" {
     // The center told is taken as it is, one off the one the points have.
     let c = arc_box_from(P { x: 1000, y: 0 }, P { x: 0, y: 1000 }, P { x: -1000, y: 0 }, false, .Some(P { x: 0, y: 1 }))
     assert c.bottom() == 1001
+}
+
+test "a fitted DXF page uses the target size without its stroke" {
+    provide { std.sys.MemFs() } {
+        let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal) (25 \"Edge.Cuts\" user))
+            (target plus (at 10 12) (size 5) (width 0.15) (layer \"Edge.Cuts\")))"
+        let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+        let box = b.shape_box(b.drawings[0].node, NOWHERE_AT_ALL)?
+        assert box.x == 7500000 && box.y == 9500000 && box.w == 5000000 && box.h == 5000000
+    }
 }
