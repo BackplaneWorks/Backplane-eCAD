@@ -5,7 +5,11 @@
 //! `cx.subscribe(&pane, |host, pane, key: &CommentKey, cx| …)` on the pane it made, also when the
 //! person is in another pane beside it. Without a subscriber the key does nothing. A text field
 //! or a dialog keeps `;` for itself, so the host should not reserve it.
+//!
+//! The standalone app is its own host (`ask_for_notes`). As in a standalone KiCad the key asks for
+//! a note there, which goes to whoever polls the events socket.
 use super::*;
+use crate::nng::events::Frame;
 use serde::Serialize;
 
 /// KiCad's `COMMENT_KEY_INDEX`, which is never one of the host's reserved chords.
@@ -69,6 +73,36 @@ pub struct CommentItem {
 }
 
 impl EventEmitter<CommentKey> for KicadBloodPane {}
+
+/// A comment that waits for its note: what was chosen when the key was pressed.
+#[derive(Clone, Debug)]
+pub(super) struct Draft {
+    key: CommentKey,
+    scene: canvas::Scene,
+    frame: Frame,
+    socket: PathBuf,
+}
+impl PartialEq for Draft {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Draft {
+    /// KiCad's `BackplaneCommentSummary`: up to four names, and how many items.
+    pub(super) fn about(&self) -> String {
+        let key = &self.key;
+        if key.empty_selection {
+            return "Nothing is selected: the comment is about the area in view".into();
+        }
+        let names: Vec<&str> = key.references.iter().chain(&key.pins).chain(&key.nets).map(String::as_str).collect();
+        let items = match key.items.len() { 1 => "1 item".to_owned(), n => format!("{n} items") };
+        if names.is_empty() {
+            return format!("{items} selected");
+        }
+        let more = if names.len() > 4 { format!(" and {} more", names.len() - 4) } else { String::new() };
+        format!("{}{more} ({items})", names[..names.len().min(4)].join(", "))
+    }
+}
 
 fn once(list: &mut Vec<String>, name: &str) {
     if !name.is_empty() && !list.iter().any(|n| n == name) {
@@ -220,6 +254,13 @@ fn framed(key: &CommentKey) -> Option<(Rect, u32, u32)> {
     scale.is_finite().then(|| ([x, y, r, b], side(r - x), side(b - y)))
 }
 
+/// `drawn` in a file of its own, as the socket tells of it. As in KiCad a comment without one is still a comment.
+fn kept(drawn: Option<CommentPicture>, socket: &Path) -> Option<Value> {
+    let (drawn, path) = (drawn?, new_picture(socket).ok()?);
+    std::fs::write(&path, &drawn.png).ok()?;
+    Some(json!({"path": path, "area": drawn.area, "width": drawn.width, "height": drawn.height}))
+}
+
 fn draw(scene: &canvas::Scene, key: &CommentKey) -> Option<CommentPicture> {
     let (area, width, height) = framed(key)?;
     let camera = ([(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.], f64::from(width.max(height)) / (area[2] - area[0]).max(area[3] - area[1]));
@@ -268,13 +309,20 @@ impl KicadBloodPane {
         Ok(CommentKey { sheet_path: path, ..collect(sheet) })
     }
 
+    /// Something of the main pane, which has the socket.
+    fn of_main<T>(&self, cx: &App, of: impl FnOnce(&Self) -> T) -> Option<T> {
+        if self.group.main.entity_id() == self.id() { Some(of(self)) } else { self.group.main.upgrade().map(|p| of(p.read(cx))) }
+    }
+    fn comment_frame(&mut self, mode: EditorMode, cx: &App) -> Frame {
+        let kind = if mode == EditorMode::Schematic { 2 } else { 1 };
+        self.frames(cx).into_iter().find(|f| f.kind == kind).unwrap_or_default()
+    }
+
     /// `CommentSelection`. `Ok({"status": …})` is a refusal by KiCad's `ApiStatusCode`.
     pub(super) fn route_comment(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
         let mode = if params["kind"] == 2 { EditorMode::Schematic } else { EditorMode::Pcb };
-        // The main pane has the socket.
-        let socket = if self.group.main.entity_id() == self.id() { self.ipc.socket_path().map(Path::to_owned) }
-            else { self.group.main.upgrade().and_then(|p| p.read(cx).ipc.socket_path().map(Path::to_owned)) };
+        let socket = self.of_main(cx, |main| main.ipc.socket_path().map(Path::to_owned)).flatten();
         match self.pane_with(mode, cx) {
             None => request.reply_ok(json!({"status": 5, "error": ""})),
             Some(None) => self.answer_comment(request, mode, socket, cx),
@@ -290,16 +338,10 @@ impl KicadBloodPane {
             Ok(key) => key,
             Err(e) => return request.reply_err(e),
         };
-        let kind = if mode == EditorMode::Schematic { 2 } else { 1 };
-        let frame = self.frames(cx).into_iter().find(|f| f.kind == kind);
+        let frame = self.comment_frame(mode, cx);
         let scene = self.sheets[&mode].scene.clone();
         cx.background_executor().spawn(async move {
-            // As in KiCad a comment without a picture is still one.
-            let picture = socket.zip(draw(&scene, &key)).and_then(|(socket, drawn)| {
-                let path = new_picture(&socket).ok()?;
-                std::fs::write(&path, &drawn.png).ok()?;
-                Some(json!({"path": path, "area": drawn.area, "width": drawn.width, "height": drawn.height}))
-            });
+            let picture = socket.and_then(|socket| kept(draw(&scene, &key), &socket));
             request.reply_ok(json!({"status": 0, "comment": key, "picture": picture, "frame": frame}));
         }).detach();
     }
@@ -309,6 +351,14 @@ impl KicadBloodPane {
         let mode = self.mode();
         let mut key = self.comment(mode)?;
         let scene = self.sheets[&mode].scene.clone();
+        if self.group.notes.get() {
+            let Some(socket) = self.of_main(cx, |main| main.ipc.socket_path().map(Path::to_owned)).flatten() else {
+                return Err("Comments go to Backplane, which is not connected".into());
+            };
+            let frame = self.comment_frame(mode, cx);
+            self.ask(Ask::Comment(Box::new(Draft { key, scene, frame, socket })), "");
+            return Ok(());
+        }
         // The host knows only the pane it made.
         let main = self.group.main.clone();
         let drawn = cx.background_executor().spawn(async move {
@@ -318,6 +368,20 @@ impl KicadBloodPane {
         cx.spawn(async move |_, cx| {
             let key = drawn.await;
             let _ = main.update(cx, |_, cx| cx.emit(key));
+        }).detach();
+        Ok(())
+    }
+
+    /// For the standalone app: no host opens a window of its own for the comment key.
+    pub fn ask_for_notes(&self) {
+        self.group.notes.set(true);
+    }
+    pub(super) fn send_comment(&mut self, draft: Draft, note: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let queue = self.of_main(cx, |main| main.ipc.events()).ok_or("The editor with the socket is closed")?;
+        self.message = Some("Comment sent".into());
+        cx.background_executor().spawn(async move {
+            let picture = kept(draw(&draft.scene, &draft.key), &draft.socket);
+            crate::nng::comment::tell(&queue, &draft.frame, &note, &json!(draft.key), &json!(picture));
         }).detach();
         Ok(())
     }
@@ -350,6 +414,19 @@ mod tests {
         assert_eq!(framed(&key([0., 0., 40., 80.], true)), Some(([0., 0., 40., 80.], 400, 800)));
         assert_eq!(framed(&key([0.; 4], true)), None);
         assert_eq!(framed(&CommentKey::default()), None);
+    }
+
+    #[test]
+    fn a_note_is_asked_for_with_what_it_is_about() {
+        let about = |references: &[&str], nets: &[&str], items: usize| {
+            let [references, nets] = [references, nets].map(|all| all.iter().map(|n| n.to_string()).collect());
+            let key = CommentKey { references, nets, items: vec![CommentItem::default(); items], empty_selection: items == 0, ..Default::default() };
+            Draft { key, scene: canvas::Scene::new(vec![]), frame: Frame::default(), socket: PathBuf::new() }.about()
+        };
+        assert_eq!(about(&["R1"], &[], 1), "R1 (1 item)");
+        assert_eq!(about(&["R1", "R2", "R3"], &["GND", "VCC", "A"], 9), "R1, R2, R3, GND and 2 more (9 items)");
+        assert_eq!(about(&[], &[], 2), "2 items selected");
+        assert_eq!(about(&[], &[], 0), "Nothing is selected: the comment is about the area in view");
     }
 
     #[test]

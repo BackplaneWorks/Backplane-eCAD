@@ -55,7 +55,7 @@ fn names(comment: &Value) -> Vec<u8> {
     [("references", 1), ("nets", 2), ("pins", 3)].iter().flat_map(|(key, n)| list(comment, key).flat_map(|v| text(*n, v))).collect()
 }
 
-fn encode(note: &str, comment: &Value, picture: &Value) -> Vec<u8> {
+fn encode(note: &str, api: bool, comment: &Value, picture: &Value) -> Vec<u8> {
     let mut out = [text(1, &json!(note)), field(2, &names(comment))].concat();
     for item in list(comment, "items") {
         let at = |i: usize| item["at"][i].as_f64().unwrap_or(0.);
@@ -70,10 +70,14 @@ fn encode(note: &str, comment: &Value, picture: &Value) -> Vec<u8> {
         count(4, on("truncated")), boxed(5, &comment["bounds"]), count(6, on("empty_selection")), text(7, &comment["sheet_path"]),
         text(8, &picture["path"]), boxed(9, &picture["area"]),
         count(10, picture["width"].as_u64().unwrap_or(0)), count(11, picture["height"].as_u64().unwrap_or(0)),
-        // Asked for over the API.
-        count(12, 1),
+        count(12, api.into()),
     ].concat());
     out
+}
+
+/// Tells the hosts of a comment that the person made. `about` and `picture` are as the pane answers them.
+pub(crate) fn tell(queue: &events::Queue, frame: &events::Frame, note: &str, about: &Value, picture: &Value) -> u64 {
+    queue.comment(frame, note, &names(about), &encode(note, false, about, picture))
 }
 
 /// `probe` is the engine's answer to a harmless question by the same client: its refusal stands.
@@ -93,7 +97,7 @@ pub(super) fn select(request: &[u8], probe: Vec<u8>, client: &IpcClient) -> Vec<
     match client.call_with(raw, IpcContext::default(), Duration::from_secs(10)) {
         Ok(answer) => match answer["status"].as_u64() {
             Some(0) => {
-                let comment = encode(&note, &answer["comment"], &answer["picture"]);
+                let comment = encode(&note, true, &answer["comment"], &answer["picture"]);
                 // No number for a capture, which makes no event.
                 let seq = if only { 0 } else {
                     let frame = serde_json::from_value(answer["frame"].clone()).unwrap_or_default();

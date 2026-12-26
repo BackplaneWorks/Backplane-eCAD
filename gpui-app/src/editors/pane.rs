@@ -877,6 +877,8 @@ enum Ask {
     PlanNets { layer: String, path: Vec<XY> },
     PlanNet { layer: String, outline: Vec<XY> },
     PlanNote { layer: String, at: XY, target: String },
+    /// The note of a comment to Backplane. It may have several lines.
+    Comment(Box<comment::Draft>),
     PlanSplit { id: String },
     /// How large the corners become.
     Corner(super::tools::Corner),
@@ -2864,6 +2866,10 @@ impl KicadBloodPane {
         let mode = match ask {
             Ask::Label(kind) => Mode::Label { text: value, kind },
             Ask::Text => Mode::Text(value),
+            Ask::Comment(draft) => {
+                let result = self.send_comment(*draft, value, cx);
+                return self.say(result);
+            }
             Ask::ClassNets { .. } => return self.ask_class_name(value),
             Ask::ClassName { pattern } => {
                 let result = self.assign_class(&pattern, &value);
@@ -3114,7 +3120,10 @@ impl KicadBloodPane {
         if self.bulk.is_some() {
             return self.bulk_key(&k.key, cmd, m.shift, typed.as_deref(), cx);
         }
-        if self.prompt.is_some() {
+        if let Some(prompt) = &mut self.prompt {
+            if k.key == "enter" && m.shift && matches!(prompt.ask, Ask::Comment(_)) {
+                return prompt.value.push('\n');
+            }
             return self.prompt_key(&k.key, typed, window, cx);
         }
         if self.ui.command_palette.is_open {
@@ -5528,6 +5537,7 @@ impl KicadBloodPane {
                 Ask::ViaTo { sort, .. } => format!("{} to layer", sort.name()),
                 Ask::Mend(how) => reshape::mend_asks(*how).to_string(),
                 Ask::PlanNote { .. } => "Note for the agent".to_string(),
+                Ask::Comment(draft) => format!("Comment to Backplane · {}. Enter sends, Shift+Enter starts a new line", draft.about()),
                 Ask::PlanSplit { .. } => "Nets for a corridor of their own, like *_N".to_string(),
             };
             let (found, chosen) = (prompt.matches(), prompt.choice());
@@ -5583,11 +5593,16 @@ impl KicadBloodPane {
                 });
             top = top.child(
                 div().occlude().px_2().pt_2().child(
-                    strip(String::new(), theme.text())
-                        .flex()
-                        .gap_2()
-                        .child(div().text_color(theme.dim()).child(title))
-                        .child(format!("{}|", prompt.said(&prompt.value))),
+                    if matches!(prompt.ask, Ask::Comment(_)) {
+                        // A note may be long: it goes below.
+                        strip(title, theme.dim()).child(div().text_color(theme.text()).child(format!("{}|", prompt.value)))
+                    } else {
+                        strip(String::new(), theme.text())
+                            .flex()
+                            .gap_2()
+                            .child(div().text_color(theme.dim()).child(title))
+                            .child(format!("{}|", prompt.said(&prompt.value)))
+                    },
                 )
                 .when(listed, |d| d.child(if pictures {
                     div().flex().items_start().child(list.flex_1().min_w_0()).child(self.pictured.view(theme))

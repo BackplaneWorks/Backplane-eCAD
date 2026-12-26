@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 mod action;
-mod comment;
+pub(crate) mod comment;
 pub mod events;
 mod plan;
 

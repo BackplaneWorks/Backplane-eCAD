@@ -328,6 +328,8 @@ pub struct Group {
     dragged: RefCell<Option<Rc<Cut>>>,
     /// Goes up when sheets were added, renamed or taken away.
     pub sheets: Cell<u64>,
+    /// The comment key asks for a note here, as no host does.
+    pub notes: Cell<bool>,
 }
 
 impl Node {
@@ -378,6 +380,7 @@ impl Group {
             watching_main: Cell::new(false),
             dragged: RefCell::default(),
             sheets: Cell::new(0),
+            notes: Cell::new(false),
         })
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
