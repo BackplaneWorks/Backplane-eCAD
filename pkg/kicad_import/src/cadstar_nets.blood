@@ -78,18 +78,21 @@ fn CadBoard.route(mut o: CadBoard, k: u64) -> Option<CadRoute> fails { Broken } 
     let k0 = node ?? return .Some(CadRoute { layer: "", start: pt(-1, -1), steps: [], one: o.c.s(k, 0), two: o.c.s(k, 1), code: o.c.s(k, 2) })
     let r = CadRoute { layer: o.c.s(k0, 0), start: pt(-1, -1), steps: [], one: o.c.s(k, 0), two: o.c.s(k, 1), code: o.c.s(k, 2) }
     let started = false
+    // Where a width without a corner leads in KiCad.
+    let nowhere = CadCorner { way: 0, clockwise: false, center: pt(-1, -1), end: pt(-1, -1) }
     let width: Option<i64> = .None
     let open = false
     for i in o.c.nodes[k0].kids {
         let name = o.c.nodes[i].name.clone()
         if !started && name == "PT" { started = true; r.start = o.c.place(i); continue }
         if is_corner(name) { r.steps.push(CadStep { width, to: o.c.corner(i)? }); width = .None; open = true; continue }
-        if name == "ROUTEWIDTH" { if width.is_some() { fail broken("") }; width = .Some(o.c.n(i, 0)); open = false; continue }
+        if name == "ROUTEWIDTH" { if width.is_some() { r.steps.push(CadStep { width, to: nowhere }) }; width = .Some(o.c.n(i, 0)); open = false; continue }
         // What is said before the corner goes with it too, but no board has that.
         if name == "FIX" || name == "TDROPATSTART" || name == "TDROPATEND" { if !open { fail broken("") } }
         if name == "TDROPATSTART" || name == "TDROPATEND" { o.drops = true }
     }
-    if width.is_some() || !started { fail broken("") }
+    if !started { fail broken("") }
+    if width.is_some() { r.steps.push(CadStep { width, to: nowhere }) }
     .Some(r)
 }
 

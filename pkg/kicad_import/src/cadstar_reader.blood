@@ -233,7 +233,11 @@ fn Cadstar.check(c: Cadstar) fails { Broken } {
                 fail broken("Missing node 'Shape' in '$where'")
             }
         }
-        if name == "SYMDEF" && !c.has(k, "STUB") && !c.has(k, "PT") { fail broken("") }
+        // KiCad takes -1 for a number that is not there, and a symbol must have a place.
+        if name == "SYMDEF" && !c.has(k, "STUB") {
+            let home = if c.last(k, "PT") is .Some(p) { c.place(p) } else { pt(-1, -1) }
+            if home.x == -1 || home.y == -1 { fail broken("Missing Parameter 'PT' in 'SYMDEF'") }
+        }
         let nk = c.nodes[k].kids.len()
         for r in 0..nk { todo.push(c.nodes[k].kids[nk - 1 - r]) }
     }
@@ -265,8 +269,7 @@ fn Cadstar.check_words(c: Cadstar, k: u64, form: str) -> bool fails { Broken } {
         if i >= n { fail broken("Missing Parameter '$i' in '${c.nodes[k].name}'") }
         if kind == 's' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
         let v = cad_long(c.nodes[k].words[i]) ?? fail broken("Unable to parse '$i' in '${c.nodes[k].name}'")
-        // KiCad takes -1 for a number that is not there.
-        if v > CAD_MOST || v < -CAD_MOST || (v == -1 && c.nodes[k].name == "PT") { far = true }
+        if v > CAD_MOST || v < -CAD_MOST { far = true }
     }
     far
 }

@@ -342,7 +342,7 @@ fn CadBoard.read_components(mut o: CadBoard) needs { std.sys.Fs } fails { Broken
         for a in o.shown(k) { o.show(mut f, k, a.0, a.1)? }
         let part = o.c.s(k, 2)
         if !part.is_empty() && part != "NO_PART" {
-            let p = o.parts.lookup(part) ?? fail broken("")
+            let p = o.parts.lookup(part) ?? o.none
             f.about = o.c.said(p, "PARTDEFINITION")
         }
         o.placed.insert(x.0.clone(), o.b.foots.len())
@@ -401,7 +401,7 @@ fn CadBoard.show(mut o: CadBoard, mut f: Foot, k: u64, id: str, at: u64) needs {
     let inner = o.c.nodes[at].name == "ATTRLOC"
     if id != "__COMPONENT_NAME__" {
         w.hidden = true
-        w.text = if id == "__COMPONENT_NAME_2__" && !inner { "$${REFERENCE}" } else if id == "__PART_NAME__" && !inner { o.c.s(o.parts.lookup(o.c.s(k, 2)) ?? fail broken(""), 1) } else {
+        w.text = if id == "__COMPONENT_NAME_2__" && !inner { "$${REFERENCE}" } else if id == "__PART_NAME__" && !inner { o.c.s(o.parts.lookup(o.c.s(k, 2)) ?? o.none, 1) } else {
             let v: Option<u64> = .None
             for a in o.c.by_id([k], "ATTR") { if a.0 == id { v = .Some(a.1) } }
             if v is .Some(a) { o.c.s(a, 1) } else { "" }

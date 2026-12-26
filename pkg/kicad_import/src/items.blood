@@ -150,6 +150,8 @@ pub struct Words {
     spacing: f64 = 1.0
     /// How it is drawn as a barcode, if it is one: `wide` and `high` are the size of all of it.
     bars: Option<Bars> = .None
+    /// The letters that are saved with it as they stand, for a text that reads otherwise once KiCad opens the board.
+    letters: str = ""
 }
 
 /// A barcode's kind in KiCad's words, and its margins, for one drawn light on dark.

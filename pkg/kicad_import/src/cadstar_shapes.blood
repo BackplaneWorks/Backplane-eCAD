@@ -439,7 +439,11 @@ fn CadBoard.dimension(mut o: CadBoard, k: u64, id: str, ext: u64, code: str) -> 
 fn Dimension.read_early(mut d: Dimension, digits: i64) {
     let to = if d.kind == 0 { d.b } else if d.upright { pt(d.a.x, d.b.y) } else { pt(d.b.x, d.a.y) }
     let early = Dimension { kind: 0, layer: d.layer, a: d.a, b: to, line: d.line, precision: digits, unit_text: 1, words: d.words.clone() }
-    if early.words.bold && early.words.face == "KiCad Font" { early.words.bold = false; early.words.pen = nearest(early.words.pen.to_f64() * 1.6) }
+    // The pen was still as wide as the file has it. Only the stroke font's gets narrower for bold.
+    if early.words.bold && early.words.pen > 1 {
+        early.words.bold = false
+        if early.words.face == "KiCad Font" { early.words.pen = nearest(early.words.pen.to_f64() * 1.6) }
+    }
     early.settle()
     d.words.text = early.words.text.clone()
     d.words.at = early.words.at
@@ -513,8 +517,27 @@ fn CadBoard.read_dimensions(mut o: CadBoard) needs { std.sys.Fs } fails { Broken
             d.away = 0
             d.along = false
         }
+        if d.words.face != "KiCad Font" { d.words.letters = o.letters(d.words) }
         o.b.dimensions.push(d)
     }
+}
+
+/// The letters of a text as KiCad draws it now. A dimension keeps those of what it read when it was made.
+fn CadBoard.letters(mut o: CadBoard, w: Words) -> str needs { std.sys.Fs } {
+    let b = Board.new()
+    b.words.push(w.clone())
+    let all = kicad_plot.letters_by(mut o.font, b.text("", []), "", "", o.places) ?? return ""
+    let from = all.find("(render_cache ") ?? return ""
+    let (deep, quoted, at) = (0i64, false, from)
+    while at < all.len() {
+        let c = all.byte(at)
+        if quoted { if c == '\\' { at += 1 } else if c == '"' { quoted = false } }
+        else if c == '"' { quoted = true }
+        else if c == '(' { deep += 1 }
+        else if c == ')' { deep -= 1; if deep == 0 { return all[from..at + 1].clone() } }
+        at += 1
+    }
+    ""
 }
 
 test "CADSTAR's texts out of files, and links" {

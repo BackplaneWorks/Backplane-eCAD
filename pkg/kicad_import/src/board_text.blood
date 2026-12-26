@@ -184,6 +184,7 @@ fn effects(w: Words) -> str {
         out.push(")")
     }
     out.push(")")
+    if !w.letters.is_empty() { out.push(w.letters) }
     out
 }
 
