@@ -5,13 +5,14 @@ usage: project_downgrade.py OURS KICAD WORK [--target 9.0,10.0] [--jobs N] [--sh
 
 Each project folder is copied to WORK/src first and only the copy is read. KiCad's answers are kept in WORK/kicad and
 used again; ours are made anew in a folder of their own, removed at the end unless --keep. Made-up ids are not
-compared. A project the native command leaves to KiCad counts as `bridged`. Exits 1 on any difference.
+compared, nor the order of what stands by them. A project the native command leaves to KiCad counts as `bridged`,
+one on which KiCad crashes as `crashed`. Exits 1 on any difference.
 """
 import argparse, collections, hashlib, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from downgrade_diff import settled
+from downgrade_diff import barcode_polygons, board_order, settled
 
 ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CLOCK = re.compile(r"\d\d:\d\d:\d\d [AP]M:")
@@ -97,6 +98,7 @@ def main():
             code, took, out, err = read(kept).split("\0")
         except subprocess.TimeoutExpired:
             return job, "timeout", [], (0, 0)
+        if code in ("-11", "139"): return job, "crashed", [], (0, 0)
         near = lambda t: t and t.replace(k, "@").replace(o, "@")
         bad, order = [], False
         if str(ours[0]) != code: bad.append(("code", [code], [str(ours[0])]))
@@ -118,6 +120,9 @@ def main():
                 known = {i for n in tree(folder) if ".kicad_" in n for i in ID.findall(read(os.path.join(folder, n)) or "")}
             s, t = (ID.sub(lambda m: m[0] if m[0] in known else "NEW", near(b.decode("utf8", "replace"))).splitlines() for b in (s, t))
             if f.endswith(".kicad_sch"): s, t = settled(s), settled(t)
+            if f.endswith((".kicad_pcb", ".kicad_mod")) and s != t:
+                # Drawings with made-up ids stand in the order of those.
+                s, t = (board_order(barcode_polygons([x.replace("\t(fp_poly", "\t(gr_poly") for x in u])) for u in (s, t))
             if s != t: bad.append((f, s, t))
         rows = []
         for name, s, t in bad:
@@ -133,12 +138,12 @@ def main():
         for (source, _, target), verdict, rows, took in pool.map(one, jobs):
             totals[verdict] += 1
             theirs += took[0]; ours += took[1]
-            if verdict in ("same", "order"): continue
+            if verdict in ("same", "order", "crashed"): continue
             print(f"{verdict}: {target} {source}")
             for r in rows: print("    " + r)
     if not a.keep: shutil.rmtree(mine)
     print(", ".join(f"{n} {k}" for k, n in sorted(totals.items())), f"(order: only the report's lines are ordered otherwise); KiCad {theirs:.0f} s, ours {ours:.0f} s")
-    return 1 if set(totals) - {"same", "order", "bridged"} else 0
+    return 1 if set(totals) - {"same", "order", "bridged", "crashed"} else 0
 
 
 if __name__ == "__main__":

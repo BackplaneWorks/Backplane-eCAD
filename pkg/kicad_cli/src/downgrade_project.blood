@@ -303,7 +303,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         if !message.is_empty() && message != BASE_BOARD { out.said = "Could not read the board to check compatibility.\n\n$message"; return out }
         out.fills = kicad_cli.upgrade.fill_warning(board)
         let done = downgrade_board(board, project, target, a.omit, a.dry, here)?
-        if done.lost { fail refuse("texts that only its project makes new to the older version") }
+        if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
         merge_losses(mut out.losses, done.losses)
         made.insert(pcb.clone(), done.text.clone())
     }
@@ -333,7 +333,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
             if !rel.is_empty() && scope.stray(rel) && (up.is_empty() || !scope.stray(up)) && !lost.contains("/$rel for") { lost.push("\nUnable to open $to/$rel for reading.") }
         }
         if done.roots.len() > 1 { lost = "" }
-        if !lost.is_empty() { out.late = "Export failed: the schematic could not be converted. Nothing was written.\n\nCannot export: the schematic did not load completely.$lost" }
+        if out.late.is_empty() && !lost.is_empty() { out.late = "Export failed: the schematic could not be converted. Nothing was written.\n\nCannot export: the schematic did not load completely.$lost" }
         for r in done.roots {
             let rel = below(r, dir)
             if out.late.is_empty() && !scope.sheets.contains(rel) {
