@@ -159,6 +159,8 @@ const ZF0_OHM: f64 = 376.730_313_412; // free-space wave impedance mu_0 * c_0
 pub enum TranslineKind {
     Microstrip,
     Stripline,
+    CoupledMicrostrip,
+    CoupledStripline,
     Cpw,
     Cpwg,
     Coax,
@@ -166,9 +168,11 @@ pub enum TranslineKind {
 }
 
 impl TranslineKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Microstrip,
         Self::Stripline,
+        Self::CoupledMicrostrip,
+        Self::CoupledStripline,
         Self::Cpw,
         Self::Cpwg,
         Self::Coax,
@@ -179,12 +183,251 @@ impl TranslineKind {
         match self {
             Self::Microstrip => "Microstrip",
             Self::Stripline => "Stripline",
+            Self::CoupledMicrostrip => "Diff MS",
+            Self::CoupledStripline => "Diff SL",
             Self::Cpw => "CPW",
             Self::Cpwg => "CPWG",
             Self::Coax => "Coax",
             Self::TwistedPair => "Twisted Pair",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoupledLineResult {
+    pub z_diff_ohm: f64,
+    pub z_comm_ohm: f64,
+    pub z0_even_ohm: f64,
+    pub z0_odd_ohm: f64,
+    pub coupling_k: f64,
+    pub er_eff_even: f64,
+    pub er_eff_odd: f64,
+    pub delay_even_ps_per_mm: f64,
+    pub delay_odd_ps_per_mm: f64,
+    pub width_for_target_zdiff_mm: Option<f64>,
+}
+
+/// Coupled microstrip (differential pair) static even/odd impedance and effective permittivity,
+/// matching KiCad's `common/transline_calculations/coupled_microstrip.cpp` (Kirschning & Jansen,
+/// open cover).
+pub fn coupled_microstrip_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || height_mm <= 0.0 || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let u = width_mm / height_mm;
+    let g = gap_mm / height_mm;
+    let t_h = thickness_mm / height_mm;
+
+    let (delta_u_e, delta_u_o) = if t_h > 0.0 {
+        let denom_u = 1.0 + (-100.0 * (u - 1.0 / (2.0 * PI))).exp();
+        let arg = (2.0 + (4.0 * PI * u - 2.0) / denom_u) / t_h;
+        if arg <= 0.0 {
+            return None;
+        }
+        let delta_u = (1.25 * t_h / PI) * (1.0 + arg.ln());
+        let delta_t = t_h / (g * er);
+        let du_e = delta_u * (1.0 - 0.5 * (-0.69 * delta_u / delta_t).exp());
+        (du_e, du_e + delta_t)
+    } else {
+        (0.0, 0.0)
+    };
+    let u_t_e = u + delta_u_e;
+    let u_t_o = u + delta_u_o;
+    if u_t_e <= 0.0 || u_t_o <= 0.0 {
+        return None;
+    }
+
+    let (z0_single, er_eff_single) = microstrip_z0(width_mm, height_mm, 0.0, er)?;
+
+    let v = u_t_e * (20.0 + g * g) / (10.0 + g * g) + g * (-g).exp();
+    let v3 = v * v * v;
+    let v4 = v3 * v;
+    let a_e = 1.0
+        + ((v4 + v * v / 2704.0) / (v4 + 0.432)).ln() / 49.0
+        + (1.0 + v3 / 5929.741).ln() / 18.7;
+    let b_e = 0.564 * ((er - 0.9) / (er + 3.0)).powf(0.053);
+    let q_inf_e = (1.0 + 10.0 / v).powf(-a_e * b_e);
+    let q_t_e = (2.0 * std::f64::consts::LN_2 / PI) * (t_h / u_t_e.sqrt());
+    let er_eff_e = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (q_inf_e - q_t_e);
+
+    let b_odd = 0.747 * er / (0.15 + er);
+    let c_odd = b_odd - (b_odd - 0.207) * (-0.414 * u_t_o).exp();
+    let d_odd = 0.593 + 0.694 * (-0.562 * u_t_o).exp();
+    let q_inf_o = (-c_odd * g.powf(d_odd)).exp();
+    let q_t_o = (2.0 * std::f64::consts::LN_2 / PI) * (t_h / u_t_o.sqrt());
+    let q_o = q_inf_o - q_t_o;
+    let a_o = 0.7287 * (er_eff_single - 0.5 * (er + 1.0)) * (1.0 - (-0.179 * u_t_o).exp());
+    let er_eff_o = (0.5 * (er + 1.0) + a_o - er_eff_single) * q_o + er_eff_single;
+
+    if er_eff_e <= 0.0 || er_eff_o <= 0.0 {
+        return None;
+    }
+
+    let log_ratio_10 = |x: f64, scale: f64| -> f64 {
+        let r = x / scale;
+        if r > 1e6 {
+            10.0 * scale.ln()
+        } else {
+            10.0 * x.ln() - (1.0 + r.powi(10)).ln()
+        }
+    };
+
+    let q1 = 0.8695 * u_t_e.powf(0.194);
+    let q2 = 1.0 + 0.7519 * g + 0.189 * g.powf(2.31);
+    let q3 = 0.1975 + (16.6 + (8.4 / g).powi(6)).powf(-0.387) + log_ratio_10(g, 3.4) / 241.0;
+    let q4 = 2.0 * q1 / (q2 * ((-g).exp() * u_t_e.powf(q3) + (2.0 - (-g).exp()) * u_t_e.powf(-q3)));
+    let den_e = 1.0 - er_eff_single.sqrt() * q4 * z0_single / ZF0_OHM;
+    if den_e <= 0.0 {
+        return None;
+    }
+    let z0_e = z0_single * (er_eff_single / er_eff_e).sqrt() / den_e;
+
+    let q5 = 1.794 + 1.14 * (1.0 + 0.638 / (g + 0.517 * g.powf(2.43))).ln();
+    let q6 = 0.2305 + log_ratio_10(g, 5.8) / 281.3 + (1.0 + 0.598 * g.powf(1.154)).ln() / 5.1;
+    let q7 = (10.0 + 190.0 * g * g) / (1.0 + 82.3 * g * g * g);
+    let q8 = (-6.5 - 0.95 * g.ln() - (g / 0.15).powi(5)).exp();
+    let q9 = q7.ln() * (q8 + 1.0 / 16.5);
+    let q10 = (q2 * q4 - q5 * (u_t_o.ln() * q6 * u_t_o.powf(-q9)).exp()) / q2;
+    let den_o = 1.0 - er_eff_single.sqrt() * q10 * z0_single / ZF0_OHM;
+    if den_o <= 0.0 {
+        return None;
+    }
+    let z0_o = z0_single * (er_eff_single / er_eff_o).sqrt() / den_o;
+
+    (z0_e.is_finite() && z0_o.is_finite() && z0_e > 0.0 && z0_o > 0.0 && z0_e >= z0_o)
+        .then_some((z0_e, z0_o, er_eff_e, er_eff_o))
+}
+
+/// Centered coupled stripline (differential pair) even/odd impedance, matching KiCad's
+/// `common/transline_calculations/coupled_stripline.cpp` (Cohn 1954/1955).
+pub fn coupled_stripline_z0(
+    width_mm: f64,
+    gap_mm: f64,
+    total_height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if width_mm <= 0.0 || gap_mm <= 0.0 || total_height_mm <= thickness_mm || thickness_mm < 0.0 || er < 1.0 {
+        return None;
+    }
+    let th_w = (PI * width_mm / (2.0 * total_height_mm)).tanh();
+    let th_ws = (PI * (width_mm + gap_mm) / (2.0 * total_height_mm)).tanh();
+    let k_e = th_w * th_ws;
+    let k_o = th_w / th_ws;
+    if !(k_e > 0.0 && k_e < 1.0 && k_o > 0.0 && k_o < 1.0) {
+        return None;
+    }
+    let scale = ZF0_OHM / (4.0 * er.sqrt());
+    let z0_e_0 = scale * (elliptic_k((1.0 - k_e * k_e).sqrt()) / elliptic_k(k_e));
+    let z0_o_0 = scale * (elliptic_k((1.0 - k_o * k_o).sqrt()) / elliptic_k(k_o));
+    if !z0_e_0.is_finite() || !z0_o_0.is_finite() || z0_e_0 <= 0.0 || z0_o_0 <= 0.0 {
+        return None;
+    }
+
+    let (z0_e, z0_o) = if thickness_mm == 0.0 {
+        (z0_e_0, z0_o_0)
+    } else {
+        let z0_single_t = stripline_z0(width_mm, total_height_mm, thickness_mm, er)?.0;
+        let k_s = 1.0 / (PI * width_mm / (2.0 * total_height_mm)).cosh();
+        let k_sp = th_w;
+        if !(k_s > 0.0 && k_s < 1.0 && k_sp > 0.0 && k_sp < 1.0) {
+            return None;
+        }
+        let z0_single_0 = scale * (elliptic_k(k_s) / elliptic_k(k_sp));
+        let m = 1.0 / (1.0 - thickness_mm / total_height_mm);
+        let cf_t_over_e0 = (er / PI) * (2.0 * m * (m + 1.0).ln() - (m - 1.0) * (m * m - 1.0).ln());
+        let cf_0_over_e0 = (er / PI) * 2.0 * std::f64::consts::LN_2;
+        let ratio = cf_t_over_e0 / cf_0_over_e0;
+        let inv_ze = (1.0 / z0_single_t) - ratio * ((1.0 / z0_single_0) - (1.0 / z0_e_0));
+        let inv_zo = if gap_mm / thickness_mm >= 5.0 {
+            (1.0 / z0_single_t) + ratio * ((1.0 / z0_o_0) - (1.0 / z0_single_0))
+        } else {
+            (1.0 / z0_o_0)
+                + ((1.0 / z0_single_t) - (1.0 / z0_single_0))
+                - (2.0 / ZF0_OHM) * (cf_t_over_e0 - cf_0_over_e0)
+                + (2.0 * thickness_mm) / (ZF0_OHM * gap_mm)
+        };
+        if inv_ze <= 0.0 || inv_zo <= 0.0 {
+            return None;
+        }
+        (1.0 / inv_ze, 1.0 / inv_zo)
+    };
+
+    (z0_e.is_finite() && z0_o.is_finite() && z0_e > 0.0 && z0_o > 0.0 && z0_e >= z0_o)
+        .then_some((z0_e, z0_o, er, er))
+}
+
+pub fn solve_coupled_width(
+    stripline: bool,
+    target_zdiff: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+) -> Option<f64> {
+    if target_zdiff <= 2.0 || gap_mm <= 0.0 || height_mm <= 0.0 || er < 1.0 {
+        return None;
+    }
+    let eval = |w: f64| {
+        if stripline {
+            coupled_stripline_z0(w, gap_mm, height_mm, thickness_mm, er).map(|(_, zo, _, _)| 2.0 * zo)
+        } else {
+            coupled_microstrip_z0(w, gap_mm, height_mm, thickness_mm, er).map(|(_, zo, _, _)| 2.0 * zo)
+        }
+    };
+    let mut lo = 0.005;
+    let mut hi = (height_mm + gap_mm) * 50.0;
+    let z_lo = eval(lo)?;
+    let z_hi = eval(hi).unwrap_or(0.0);
+    if target_zdiff > z_lo || target_zdiff < z_hi {
+        return None;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        match eval(mid) {
+            Some(z) if z > target_zdiff => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    let w = 0.5 * (lo + hi);
+    let z = eval(w)?;
+    ((z - target_zdiff).abs() / target_zdiff <= 1e-3).then_some(w)
+}
+
+pub fn solve_coupled_line(
+    stripline: bool,
+    width_mm: f64,
+    gap_mm: f64,
+    height_mm: f64,
+    thickness_mm: f64,
+    er: f64,
+    target_zdiff: f64,
+) -> Option<CoupledLineResult> {
+    let (z0_e, z0_o, er_e, er_o) = if stripline {
+        coupled_stripline_z0(width_mm, gap_mm, height_mm, thickness_mm, er)?
+    } else {
+        coupled_microstrip_z0(width_mm, gap_mm, height_mm, thickness_mm, er)?
+    };
+    let width_for_target_zdiff_mm =
+        solve_coupled_width(stripline, target_zdiff, gap_mm, height_mm, thickness_mm, er);
+    Some(CoupledLineResult {
+        z_diff_ohm: 2.0 * z0_o,
+        z_comm_ohm: 0.5 * z0_e,
+        z0_even_ohm: z0_e,
+        z0_odd_ohm: z0_o,
+        coupling_k: (z0_e - z0_o) / (z0_e + z0_o),
+        er_eff_even: er_e,
+        er_eff_odd: er_o,
+        delay_even_ps_per_mm: er_e.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+        delay_odd_ps_per_mm: er_o.sqrt() / SPEED_OF_LIGHT_MM_PER_PS,
+        width_for_target_zdiff_mm,
+    })
 }
 
 /// Complete elliptic integral of the first kind K(k) via arithmetic-geometric mean.
@@ -460,7 +703,7 @@ pub fn solve_transline_width(
     let eval = |w: f64| match kind {
         TranslineKind::Microstrip => microstrip_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
         TranslineKind::Stripline => stripline_z0(w, height_mm, thickness_mm, er).map(|(z, _)| z),
-        TranslineKind::Cpw | TranslineKind::Cpwg | TranslineKind::Coax | TranslineKind::TwistedPair => None,
+        _ => None,
     };
     let mut lo = 0.005;
     let mut hi = height_mm * 50.0;
@@ -493,7 +736,7 @@ pub fn solve_transline(
     let (z0, er_eff) = match kind {
         TranslineKind::Microstrip => microstrip_z0(width_mm, height_mm, thickness_mm, er)?,
         TranslineKind::Stripline => stripline_z0(width_mm, height_mm, thickness_mm, er)?,
-        TranslineKind::Cpw | TranslineKind::Cpwg | TranslineKind::Coax | TranslineKind::TwistedPair => return None,
+        _ => return None,
     };
     let delay_ps_per_mm = er_eff.sqrt() / SPEED_OF_LIGHT_MM_PER_PS;
     let width_for_target_z0_mm = solve_transline_width(kind, target_z0, height_mm, thickness_mm, er);
@@ -2790,6 +3033,59 @@ impl Render for PcbCalculatorView {
                                 d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid transmission line geometry or εr < 1"))
                             })
                     }
+                    TranslineKind::CoupledMicrostrip | TranslineKind::CoupledStripline => {
+                        let is_sl = kind == TranslineKind::CoupledStripline;
+                        let res = (|| {
+                            solve_coupled_line(
+                                is_sl,
+                                parse_f64_opt(&self.tl_width)?,
+                                parse_f64_opt(&self.tl_gap)?,
+                                parse_f64_opt(&self.tl_height)?,
+                                parse_f64_opt(&self.tl_thickness)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-w", FieldId::TlWidth, "Trace width (W)", &self.tl_width, "mm", cx))
+                            .child(input_row("tl-gap", FieldId::TlGap, "Pair spacing (S)", &self.tl_gap, "mm", cx))
+                            .child(input_row(
+                                "tl-h",
+                                FieldId::TlHeight,
+                                if is_sl { "Plane spacing (B)" } else { "Dielectric height (H)" },
+                                &self.tl_height,
+                                "mm",
+                                cx,
+                            ))
+                            .child(input_row("tl-t", FieldId::TlThickness, "Copper thickness (T)", &self.tl_thickness, "mm", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Dielectric εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Zdiff", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("Differential Zdiff", format!("{:.2} Ω", r.z_diff_ohm)))
+                                    .child(result_row("Common-mode Zcomm", format!("{:.2} Ω", r.z_comm_ohm)))
+                                    .child(result_row("Even / Odd Z0", format!("{:.2} Ω / {:.2} Ω", r.z0_even_ohm, r.z0_odd_ohm)))
+                                    .child(result_row("Coupling factor k", format!("{:.4}", r.coupling_k)))
+                                    .child(result_row("Eff. εr (even / odd)", format!("{:.3} / {:.3}", r.er_eff_even, r.er_eff_odd)))
+                                    .child(result_row(
+                                        "Delay (even / odd)",
+                                        format!("{:.2} / {:.2} ps/mm", r.delay_even_ps_per_mm, r.delay_odd_ps_per_mm),
+                                    ))
+                                    .child(result_row(
+                                        "Width for target Zdiff",
+                                        r.width_for_target_zdiff_mm
+                                            .map(|w| format!("{w:.4} mm ({:.2} mil)", w / MIL_IN_MM))
+                                            .unwrap_or_else(|| "Out of range".into()),
+                                    ))
+                            })
+                            .when(res.is_none(), |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Invalid coupled-line geometry or εr < 1"))
+                            })
+                    }
                     TranslineKind::Cpw | TranslineKind::Cpwg => {
                         let back_metal = kind == TranslineKind::Cpwg;
                         let res = (|| {
@@ -4417,5 +4713,35 @@ mod tests {
         assert!((w50_t0 - 0.353597).abs() < 1e-4);
         assert!(solve_coplanar_width(5.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
         assert!(solve_coplanar_width(2.0, 0.20, 0.20, 0.0, 4.5, true).is_none());
+    }
+
+    #[test]
+    fn coupled_microstrip_and_stripline_match_kicad_formulas() {
+        // Coupled microstrip (FR4 4.5, H = 0.20 mm, T = 0.035 mm, W = 0.25 mm, S = 0.20 mm):
+        // Z0e > Z0o, Zdiff = 2*Z0o, Zcomm = Z0e/2, 0 < k < 1, er_eff_even > er_eff_odd
+        let cms = solve_coupled_line(false, 0.25, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
+        assert!(cms.z0_even_ohm > cms.z0_odd_ohm);
+        assert!((cms.z_diff_ohm - 2.0 * cms.z0_odd_ohm).abs() < 1e-9);
+        assert!((cms.z_comm_ohm - 0.5 * cms.z0_even_ohm).abs() < 1e-9);
+        assert!(cms.coupling_k > 0.0 && cms.coupling_k < 1.0);
+        assert!(cms.er_eff_even > cms.er_eff_odd);
+        // Round-trip width synthesis for 90 Ω USB differential pair
+        let w90 = cms.width_for_target_zdiff_mm.unwrap();
+        let cms90 = solve_coupled_line(false, w90, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
+        assert!((cms90.z_diff_ohm - 90.0).abs() < 0.1);
+
+        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm, S = 0.15 mm)
+        let csl = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!(csl.z0_even_ohm > csl.z0_odd_ohm);
+        assert!((csl.z_diff_ohm - 2.0 * csl.z0_odd_ohm).abs() < 1e-9);
+        assert!((csl.er_eff_even - 4.5).abs() < 1e-9);
+        let w100 = csl.width_for_target_zdiff_mm.unwrap();
+        let csl100 = solve_coupled_line(true, w100, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
+        assert!((csl100.z_diff_ohm - 100.0).abs() < 0.1);
+
+        // Zero-thickness coupled stripline branch + unreachable low Zdiff guard
+        let csl0 = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.0, 4.5, 5.0).unwrap();
+        assert!(csl0.z0_even_ohm > csl0.z0_odd_ohm);
+        assert!(csl0.width_for_target_zdiff_mm.is_none());
     }
 }
