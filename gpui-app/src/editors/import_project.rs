@@ -213,13 +213,24 @@ fn place(text: &str, picked: Option<&Path>) -> Result<PathBuf, String> {
     }
     folder(text, picked, Path::new(""), |v| std::env::var(v).ok())
 }
-/// Runs `make`, which wants the folder `parent`. Folders made for it go again when it fails.
+/// Runs `make`, which wants the folder `parent`. The folders that this made go again when it fails.
 fn within<T>(parent: &Path, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let new: Vec<_> = parent.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
-    let made = std::fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display())).and_then(|_| make());
+    let (mut new, mut made) = (vec![], Ok(()));
+    // One by one, as what is there already, by whatever way it is named, is not ours to remove.
+    for folder in parent.ancestors().collect::<Vec<_>>().into_iter().rev().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::create_dir(folder) {
+            Ok(()) => new.push(folder),
+            Err(_) if folder.is_dir() => {}
+            Err(e) => {
+                made = Err(format!("Cannot make {}: {e}", folder.display()));
+                break;
+            }
+        }
+    }
+    let made = made.and_then(|_| make());
     if made.is_err() {
         // Only empty ones can be removed this way.
-        new.iter().for_each(|p| _ = std::fs::remove_dir(p));
+        new.iter().rev().for_each(|p| _ = std::fs::remove_dir(p));
     }
     made
 }
@@ -335,6 +346,16 @@ impl ImportProject {
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+    /// The project that was made here.
+    pub fn made(&self) -> Option<&Path> {
+        if let Step::Done(project, _) = &self.step { Some(project) } else { None }
+    }
+    /// `project` is there but cannot be opened yet, as the board that is open has changes.
+    pub fn wait_for_save(&mut self, project: &Path, cx: &mut Context<Self>) {
+        if self.made().is_none() { self.step = Step::Done(project.to_owned(), vec![]) }
+        self.message = Some((true, "The open board has unsaved changes. Close this, save the board, then open the new project".into()));
         cx.notify();
     }
     fn busy(&self) -> bool {
@@ -764,6 +785,11 @@ mod tests {
         assert!(within::<()>(&deep, || { assert!(deep.is_dir()); Err("no".into()) }).is_err());
         assert!(!dir.path().join("a").exists());
         assert!(within::<()>(&old, || Err("no".into())).is_err() && old.is_dir());
+        // Named by way of a folder that is not there yet.
+        assert!(within::<()>(&dir.path().join("new/../old"), || Err("no".into())).is_err());
+        assert!(old.is_dir() && !dir.path().join("new").exists());
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        assert!(within(&dir.path().join("n/../file/x"), || Ok(())).unwrap_err().contains("Cannot make") && !dir.path().join("n").exists());
         // What somebody else has put there stays.
         assert!(within::<()>(&deep, || { std::fs::write(deep.join("f"), "").unwrap(); Err("no".into()) }).is_err() && deep.join("f").is_file());
         assert!(within(&dir.path().join("c"), || Ok(())).is_ok() && dir.path().join("c").is_dir());

@@ -5839,11 +5839,19 @@ impl KicadBloodPane {
         let (me, theme) = (self.me.clone(), self.theme);
         let begin = std::rc::Rc::new(move |title: &str, cx: &mut App| me.update(cx, |p, _| p.events.job(None, title, true)).ok());
         let view = cx.new(|cx| ImportProject::new(theme, begin, cx));
-        cx.subscribe(&view, |this, _, event: &import_project::Event, cx| {
+        cx.subscribe(&view, |this, view, event: &import_project::Event, cx| {
+            let wanted = if let import_project::Event::Open(project) = event { Some(project.clone()) } else { None };
+            // Its board would take the place of the one that is open.
+            if let Some(project) = wanted.as_ref().filter(|p| p.with_extension("kicad_pcb").is_file()) && this.unsaved_in(EditorMode::Pcb) {
+                return view.update(cx, |v, cx| v.wait_for_save(project, cx));
+            }
             this.importing = None;
             this.refocus = true;
-            if let import_project::Event::Open(project) = event {
-                this.open(project.clone(), None, cx);
+            match wanted {
+                Some(project) => this.open(project, None, cx),
+                None => if let Some(project) = view.read(cx).made() {
+                    this.message = Some(format!("Imported to {}", project.display()));
+                },
             }
             cx.notify();
         })
