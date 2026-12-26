@@ -38,6 +38,8 @@ OPTIONS = [
     ['--no-x2'], ['--no-netlist'], ['--no-protel-ext'], ['--precision', '5'], ['--subtract-soldermask'],
     ['--use-drill-file-origin'], ['--board-plot-params'], ['--common-layers', 'Edge.Cuts,F.Fab'],
     ['--include-border-title'], ['--ibt', '--use-drill-file-origin', '-D', 'TITLE=Mine'],
+    ['--disable-aperture-macros'], ['--erd', '--ev'], ['--sp', '--spn'],
+    ['--hdnp'], ['--sdnp'], ['--cdnp'], ['--check-zones'],
 ]
 
 
@@ -106,17 +108,25 @@ def job(folder):
 
 def compare(cli, board, options):
     env = {k: v for k, v in os.environ.items() if k != 'BLOOD_KICAD_BRIDGE'}
+    env['BLOOD_KICAD_NO_BRIDGE'] = '1'
     with tempfile.TemporaryDirectory(dir=os.environ.get('BP_TMP')) as t:
         made = []
+        rcs = []
+        errs = []
         for name, program in (('kicad', KICAD), ('ours', cli)):
             made.append(f'{t}/{name}')
             r = subprocess.run([program, 'pcb', 'export', 'gerbers', *options, '-o', made[-1] + '/', board],
                                capture_output=True, env=env)
-            if r.returncode:
-                said = r.stderr.decode(errors='replace').strip().split('\n')[-1]
-                left = name == 'ours' and os.path.isdir(made[-1]) and plots(made[-1])
-                declined = name == 'ours' and r.returncode == 2 and not left
-                return 'DECLINED' if declined else 'FAIL', f'{name}: {said}'
+            rcs.append(r.returncode)
+            errs.append(r.stderr.decode(errors='replace').strip().split('\n')[-1])
+        if rcs[0]:
+            if rcs[1] == rcs[0] and not (os.path.isdir(made[1]) and plots(made[1])):
+                return 'REFUSED', f'both exit {rcs[0]}'
+            return 'FAIL', f'kicad exit {rcs[0]} ({errs[0]}), ours exit {rcs[1]} ({errs[1]})'
+        if rcs[1]:
+            left = os.path.isdir(made[1]) and plots(made[1])
+            declined = rcs[1] == 2 and not left
+            return 'DECLINED' if declined else 'FAIL', f'ours: {errs[1]}'
         theirs, own = (plots(m) for m in made)
         wrong = [f'{f} only from {"KiCad" if f in theirs else "ours"}' for f in sorted(theirs ^ own)]
         for f in sorted(theirs & own):
@@ -126,32 +136,61 @@ def compare(cli, board, options):
                 pair = ' <> '.join(s[k].decode(errors='replace')[:60] if k < len(s) else 'end' for s in (a, b))
                 wrong.append(f'{f} line {k}: {pair}')
         a, b = (job(m) for m in made)
-        # This demo sets a clearance in its custom rules, which the job file here does not follow.
-        if os.path.basename(board) != 'vme-wren.kicad_pcb':
-            wrong += [f'{k}: {a.get(k)!r} <> {b.get(k)!r}' for k in [*a, *(k for k in b if k not in a)] if a.get(k) != b.get(k)]
+        wrong += [f'{k}: {a.get(k)!r} <> {b.get(k)!r}' for k in [*a, *(k for k in b if k not in a)] if a.get(k) != b.get(k)]
         if wrong:
             return 'FAIL', '; '.join(wrong[:3])
         return 'PASS', f'{len(theirs)} files'
 
 
+def all_ref_boards():
+    top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
+                          '--git-common-dir'], capture_output=True, text=True).stdout.strip()
+    ref = os.path.join(os.path.dirname(top), '.ref/Backplane_KiCad')
+    out = []
+    for sub in ('demos', 'qa/data'):
+        base = os.path.join(ref, sub)
+        for folder, _, files in os.walk(base):
+            for f in sorted(files):
+                if f.endswith('.kicad_pcb'):
+                    out.append(os.path.join(folder, f))
+    return sorted(out)
+
+
 def main():
     cli = os.path.abspath(sys.argv[1])
-    boards = sys.argv[2:]
-    jobs = [(b, []) for b in boards or default_boards()]
-    if not boards:
-        one = next(b for b, _ in jobs if b.endswith('/complex_hierarchy.kicad_pcb'))
-        jobs += [(one, o) for o in OPTIONS]
-        # Its saved settings ask for a copper layer it does not have.
-        jobs += [(b, ['--board-plot-params']) for b, _ in jobs if b.endswith('/video.kicad_pcb')]
+    rest = sys.argv[2:]
+    top = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--path-format=absolute',
+                          '--git-common-dir'], capture_output=True, text=True).stdout.strip()
+    ref = os.path.join(os.path.dirname(top), '.ref/Backplane_KiCad')
+    if rest == ['--options']:
+        one = os.path.join(ref, 'demos/complex_hierarchy/complex_hierarchy.kicad_pcb')
+        jobs = [(one, o) for o in OPTIONS]
+        var_pcb = os.path.join(ref, 'qa/data/cli/variants/variants.kicad_pcb')
+        if os.path.exists(var_pcb):
+            jobs.append((var_pcb, ['--variant', 'v1']))
+        vme = os.path.join(ref, 'demos/vme-wren/vme-wren.kicad_pcb')
+        if os.path.exists(vme):
+            jobs.append((vme, ['--board-plot-params']))
+    elif rest == ['--all']:
+        jobs = [(b, []) for b in all_ref_boards()]
+    else:
+        boards = rest
+        jobs = [(b, []) for b in boards or default_boards()]
+        if not boards:
+            one = next(b for b, _ in jobs if b.endswith('/complex_hierarchy.kicad_pcb'))
+            jobs += [(one, o) for o in OPTIONS]
+            # Its saved settings ask for a copper layer it does not have.
+            jobs += [(b, ['--board-plot-params']) for b, _ in jobs if b.endswith('/video.kicad_pcb')]
     count = {}
     with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('P', '3'))) as pool:
         for (board, options), (state, what) in zip(jobs, pool.map(lambda j: compare(cli, *j), jobs)):
-            if state == 'DECLINED' and not boards:
+            if state == 'DECLINED' and rest != ['--all'] and not rest:
                 state = 'FAIL'
             count[state] = count.get(state, 0) + 1
-            print(state, os.path.basename(board), *options, what)
+            if rest != ['--all'] or state != 'PASS':
+                print(state, os.path.basename(board), *options, what, flush=True)
     print(count)
-    return 1 if count.get('FAIL') else 0
+    return 1 if count.get('FAIL') or count.get('DECLINED') else 0
 
 
 if __name__ == '__main__':
