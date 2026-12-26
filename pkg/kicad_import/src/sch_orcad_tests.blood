@@ -257,3 +257,16 @@ test "OrCAD sheets number looks of one name" {
     k.drop("X", "X_1")
     assert k.add("X", two) == "X_1"
 }
+
+test "orcad pins of parts that are not on the board name their net" {
+    for on in ["yes", "no"] {
+        let (d, laid) = ora_test_graph("A", "B")
+        for i in 0..3u64 { laid[0].tags[i].given = false; laid[0].tags[i].text = "N$i" }
+        d.looks.insert("L:R", kicad_sexpr.tree("(symbol \"L:R\" (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 0) (name \"K\") (number \"1\"))))") catch { _ => fail broken("") })
+        d.sheets[0].ora_add("(symbol (lib_id \"L:R\") (at 0 0 0) (unit 1) (on_board $on) (property \"Reference\" \"R1\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)))")?
+        let (_, repairs, g) = d.ora_minimize(laid, "S")?
+        assert repairs.is_empty()
+        let wire = g.at.lookup("0 22222220-0000-0000-0000-000000000000") ?? 99
+        assert (g.net(wire) ?? "") == "unconnected-(R1-K-Pad1)"
+    }
+}
