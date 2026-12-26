@@ -688,7 +688,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let have_board = false
     let have_sch = false
     let board_input = ""
-    let board_is_easy_std = false
     let board_is_multi = false
     let epro_root_sch_name = ""
     let epro_root_last = false
@@ -752,7 +751,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                     have_board = true
                     board_input = raw_in.clone()
                     board_files.push(pcb_leaf.clone())
-                    board_is_easy_std = kicad_cli.import_job.lower(abs_in).ends_with(".json")
                     accepted = true
                 }
             } else {
@@ -843,31 +841,11 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         }
         let pro_txt = if !existing_pro.is_empty() {
             let p = merge_existing_pro(existing_pro, boards, sheets, have_board, have_sch) ?? render_pro(pro_leaf, boards, sheets, have_board, have_sch, board_is_multi, kicad_cli.plot.schematic_hop())
-            if have_board {
-                if board_is_easy_std {
-                    p = p
-                        .replace("        \"filename\": \"board_design_settings.json\",\n", "")
-                        .replace("        \"clearance\": 0.2,\n", "        \"clearance\": 0.1524,\n")
-                        .replace("        \"track_width\": 0.2,\n", "        \"track_width\": 0.254,\n")
-                        .replace("        \"via_diameter\": 0.6,\n", "        \"via_diameter\": 0.6096,\n")
-                        .replace("        \"via_drill\": 0.3,\n", "        \"via_drill\": 0.3048,\n")
-                } else {
-                    p = apply_pro_settings(p, board_pro, pro_leaf)
-                }
-            }
+            if have_board { p = apply_pro_settings(p, board_pro, pro_leaf) }
             p
         } else {
             let p = render_pro(pro_leaf, boards, sheets, have_board, have_sch, board_is_multi, kicad_cli.plot.schematic_hop())
-            if board_is_easy_std {
-                p = p
-                    .replace("        \"filename\": \"board_design_settings.json\",\n", "")
-                    .replace("        \"clearance\": 0.2,\n", "        \"clearance\": 0.1524,\n")
-                    .replace("        \"track_width\": 0.2,\n", "        \"track_width\": 0.254,\n")
-                    .replace("        \"via_diameter\": 0.6,\n", "        \"via_diameter\": 0.6096,\n")
-                    .replace("        \"via_drill\": 0.3,\n", "        \"via_drill\": 0.3048,\n")
-            } else {
-                p = apply_pro_settings(p, board_pro)
-            }
+            p = apply_pro_settings(p, board_pro)
             p
         }
         // An EasyEDA Pro archive names its own first sheet.

@@ -32,7 +32,11 @@ fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
 fn Markup.byte(m: Markup) -> u8 fails { Broken } { if m.at >= m.text.len() { fail broken("") }; m.text.byte(m.at) }
 fn Markup.blanks(mut m: Markup) { while m.at < m.text.len() && is_blank(m.text.byte(m.at)) { m.at += 1 } }
-fn Markup.sees(m: Markup, s: str) -> bool { m.at + s.len() <= m.text.len() && m.text[m.at..m.at + s.len()] == s }
+fn Markup.sees(m: Markup, s: str) -> bool {
+    if m.at + s.len() > m.text.len() { return false }
+    for i in 0..s.len() { if m.text.byte(m.at + i) != s.byte(i) { return false } }
+    true
+}
 
 fn Markup.past(mut m: Markup, s: str) fails { Broken } {
     while !m.sees(s) { if m.at >= m.text.len() { fail broken("") }; m.at += 1 }
@@ -179,9 +183,11 @@ pub fn read_markup(text: str) -> Tag fails { Broken } {
 }
 
 test "elements, attributes, entities and what stands between them" {
-    let t = read_markup("<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<a x='1' y=\"&quot;&#956;&#x41;\nb\"><!-- <c> --><b/>\n <b z=\"2\">5 &lt; 6</b></a>")?
+    let t = read_markup("<?xml version=\"1.0\"?>\n<!DOCTYPE eagle SYSTEM \"eagle.dtd\">\n<a x='1' y=\"&quot;&#956;&#x41;\nb\"><!-- <c> 中文 --><b/>\n <b z=\"2\">5 &lt; 6</b></a>")?
     assert t.name == "a" && t.word("x") == "1" && t.word("y") == "\"μA b" && t.text.is_empty() && t.kids.len() == 2
     assert t.kids[1].text == "5 < 6" && (t.kid("b") is .Some(b) && b.word("z") == "2")
+    let c = read_markup("<a><![CDATA[中文]]></a>")?
+    assert c.text == "中文"
     assert (try read_markup("<a><b></a>")).is_err()
     assert (try read_markup("<a>")).is_err()
 }
