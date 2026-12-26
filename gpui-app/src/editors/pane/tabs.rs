@@ -561,6 +561,12 @@ impl KicadBloodPane {
         let chosen: Vec<_> = apart.iter().cloned().chain(self.schematic_files()).collect();
         crate::engine::saves_only(&apart, &chosen)
     }
+    /// The same for the sheets of these hierarchies that agents changed, by the last `see_apart`.
+    pub(super) fn saves_only_named(&self, Apart { open, trees }: &Apart) -> Result<(), String> {
+        let apart: Vec<_> = self.apart.1.iter().filter(|f| trees.iter().any(|t| names(t, f))).cloned().collect();
+        let chosen: Vec<_> = apart.iter().chain(open).cloned().collect();
+        crate::engine::saves_only(&apart, &chosen)
+    }
     /// The open sheets of the schematic on screen. The one shown counts even when no hierarchy names it any more.
     pub(super) fn shown_files(&self) -> Vec<PathBuf> {
         let shown = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path());
@@ -1656,6 +1662,34 @@ mod tests {
                         assert_eq!(p.unsaved(cx), [dir.join("two/sub.kicad_sch")]);
                         assert!(top().contains(&u(67)) && p.message.is_none(), "{:?}", p.message);
                     }).unwrap();
+
+                    // Asked for once more in one schematic, and gone to another with changes before the first is
+                    // written: that one is not saved, also when what was asked for is to take a change back.
+                    let one = || std::fs::read_to_string(dir.join("one/top.kicad_sch")).unwrap();
+                    for (id, by_itself) in [(70, true), (72, false)] {
+                        let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
+                        pane.update(cx, |p, cx| {
+                            p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
+                            add(p, 80 + id);
+                            p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
+                            add(p, id);
+                            p.save_behind(cx).unwrap();
+                            p.sheet().unwrap().doc.undo().unwrap();
+                            add(p, id + 1);
+                            p.sheet().unwrap().doc.undo().unwrap();
+                            p.save_behind(cx).unwrap();
+                            p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
+                            if !by_itself {
+                                p.settle_saves().unwrap();
+                            }
+                        }).unwrap();
+                        ended_by_itself(cx).await;
+                        pane.update(cx, |p, cx| {
+                            assert!(!top().contains(&u(id)) && !top().contains(&u(id + 1)), "the change taken back is still in the file");
+                            assert!(!one().contains(&u(80 + id)), "saved unasked");
+                            assert_eq!(p.unsaved(cx), [dir.join("one/top.kicad_sch"), dir.join("two/sub.kicad_sch")]);
+                        }).unwrap();
+                    }
                     ended.set(true);
                     cx.update(|cx| cx.quit()).unwrap();
                 }).detach();

@@ -14,10 +14,18 @@ pub(super) struct Run {
     /// Closed after the last file, for who waits without taking them.
     over: async_channel::Receiver<()>,
     failed: Vec<String>,
-    /// Then the sheets that nobody has open, of the schematic that was on screen.
-    apart: Option<tabs::Apart>,
-    /// Asked for once more meanwhile.
-    again: bool,
+    /// Then the sheets that nobody has open.
+    apart: Vec<tabs::Apart>,
+    /// Asked for meanwhile, to be saved next.
+    next: Option<Chosen>,
+}
+
+/// What was on screen when a save was asked for, also when something else is by the time it is written.
+#[derive(Default)]
+struct Chosen {
+    files: Vec<PathBuf>,
+    apart: Vec<tabs::Apart>,
+    failed: Vec<String>,
 }
 
 impl KicadBloodPane {
@@ -26,12 +34,28 @@ impl KicadBloodPane {
     }
     /// Saves what is on screen, and is back before it is on disk. What is edited meanwhile stays unsaved.
     pub(super) fn save_behind(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        // No agent changes any of it from its being chosen to its text being taken.
+        let _turn = crate::engine::person_turn();
+        let chosen = self.choose()?;
         if let Some(run) = &mut self.saving {
-            run.again = true;
+            // Changed or not, for it may be taken back before the first is written.
+            let next = run.next.get_or_insert_default();
+            next.files.extend(chosen.files);
+            next.apart.extend(chosen.apart);
+            next.failed.extend(chosen.failed);
             return Ok(());
         }
-        self.start_saving()?;
-        let Some((id, over)) = self.saving.as_ref().map(|r| (r.id, r.over.clone())) else { return Ok(()) };
+        if !self.write(chosen) {
+            // Only the engine has something to save, or it is an older one, where the open sheets are written by now.
+            // That one saves the sheets below another along, and no agent may change one of those before it has.
+            return self.settle_saves();
+        }
+        self.follow_save(cx);
+        Ok(())
+    }
+    /// Ends the save under way once it is written.
+    fn follow_save(&mut self, cx: &mut Context<Self>) {
+        let Some((id, over)) = self.saving.as_ref().map(|r| (r.id, r.over.clone())) else { return };
         cx.spawn(async move |this, cx| {
             let _ = over.recv().await;
             // Not while the engine works for an agent: the window would wait for that.
@@ -50,17 +74,19 @@ impl KicadBloodPane {
             });
         })
         .detach();
-        Ok(())
     }
     /// Whether that save has ended now, or had before.
     fn saved_behind(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
-        let Some(again) = self.saving.as_ref().filter(|r| r.id == id).map(|r| r.again) else { return true };
-        let Some(_turn) = crate::engine::try_idle_turn() else { return false };
-        let mut saved = self.settle_saves();
-        if again && saved.is_ok() {
-            saved = self.save_behind(cx);
+        if self.saving.as_ref().is_none_or(|r| r.id != id) {
+            return true;
         }
+        let Some(_turn) = crate::engine::try_idle_turn() else { return false };
+        let (saved, next) = self.end_save();
         self.say(saved);
+        if let Some(next) = next {
+            self.write(next);
+            self.follow_save(cx);
+        }
         self.sync();
         cx.notify();
         true
@@ -69,38 +95,50 @@ impl KicadBloodPane {
     #[cfg(test)]
     pub(super) fn save(&mut self) -> Result<(), String> {
         self.settle_saves()?;
-        self.start_saving()?;
+        let chosen = self.choose()?;
+        self.write(chosen);
         self.settle_saves()
     }
-    fn start_saving(&mut self) -> Result<(), String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        self.sheet()?;
-        // From what is saved being chosen to its text being taken, no agent changes any of it.
-        let _turn = crate::engine::person_turn();
-        let (mut saves, mut failed) = (vec![], vec![]);
-        let mut apart = None;
-        if self.mode() == EditorMode::Schematic {
-            // With what agents have just changed, which can be the sheets it has. When they cannot be told or one
-            // cannot be read, what is open is written all the same.
-            failed.extend(self.see_apart().err().map(|why| format!("Sheets changed only by agents were not saved: {why}")));
-            let _ = self.reread_tree();
-            // All sheets of the schematic on screen, as in KiCad. Another one in a tab here is left as it is.
-            let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| t.nodes.iter().map(|n| n.file.clone()).chain([t.root_file.clone()])).collect();
-            self.make_sheets_on(Some(&shown))?;
-            let ours = self.shown_files();
-            for doc in self.open_schematics().map(|s| &mut s.doc).filter(|d| ours.iter().any(|f| f == d.path())) {
-                if !doc.unsaved_now() {
-                    continue;
-                }
-                match doc.begin_save() {
-                    Ok(save) => saves.extend(save),
-                    Err(why) => failed.push(why),
-                }
-            }
-            apart = Some(self.apart_on_screen());
-        } else {
-            saves.extend(self.sheet()?.doc.begin_save()?);
+    /// What is on screen now. A schematic is all of its sheets, as in KiCad; another one in a tab here is left
+    /// as it is.
+    fn choose(&mut self) -> Result<Chosen, String> {
+        let shown = self.sheet()?.doc.path().to_owned();
+        if self.mode() != EditorMode::Schematic {
+            return Ok(Chosen { files: vec![shown], ..Default::default() });
         }
+        // With what agents have just changed, which can be the sheets it has. When they cannot be told or one
+        // cannot be read, what is open is written all the same.
+        let told = self.see_apart();
+        let _ = self.reread_tree();
+        let on_screen = self.apart_on_screen();
+        if told.is_ok() {
+            // Before anything is written.
+            self.saves_only_named(&on_screen).map_err(|why| why.replace("Save the whole schematic instead", "Open those sheets and save them, or undo their changes"))?;
+        }
+        let sheets: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| t.nodes.iter().map(|n| n.file.clone()).chain([t.root_file.clone()])).collect();
+        self.make_sheets_on(Some(&sheets))?;
+        let files = self.shown_files();
+        Ok(match told {
+            Ok(()) => Chosen { files, apart: vec![on_screen], failed: vec![] },
+            Err(why) => Chosen { files, apart: vec![], failed: vec![format!("Sheets changed only by agents were not saved: {why}")] },
+        })
+    }
+    /// Takes the text of those with changes, and starts to write it. Whether there is any to wait for.
+    fn write(&mut self, Chosen { files, apart, mut failed }: Chosen) -> bool {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _turn = crate::engine::person_turn();
+        let mut saves = vec![];
+        for doc in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc).filter(|d| files.iter().any(|f| f == d.path())) {
+            // A sheet that only its file has changed is no reason to refuse the others.
+            if doc.path().extension().is_some_and(|e| e == "kicad_sch") && !doc.unsaved_now() {
+                continue;
+            }
+            match doc.begin_save() {
+                Ok(save) => saves.extend(save),
+                Err(why) => failed.push(why),
+            }
+        }
+        let any = !saves.is_empty();
         let (tell, written) = async_channel::unbounded();
         let (end, over) = async_channel::bounded::<()>(1);
         // A thread of its own: `settle_saves` may wait for it while all others wait for the person's turn.
@@ -113,13 +151,25 @@ impl KicadBloodPane {
             }
             drop((tell, end));
         });
-        self.saving = Some(Run { id: NEXT.fetch_add(1, Ordering::Relaxed), written, over, failed, apart, again: false });
-        Ok(())
+        self.saving = Some(Run { id: NEXT.fetch_add(1, Ordering::Relaxed), written, over, failed, apart, next: None });
+        any
     }
-    /// Ends the save under way, and waits for the disk if it must. Before anything that asks what is unsaved in
-    /// order to close it, or that saves in another way.
+    /// Ends the saves under way and asked for, and waits for the disk if it must. Before anything that asks what is
+    /// unsaved in order to close it, or that saves in another way.
     pub(super) fn settle_saves(&mut self) -> Result<(), String> {
-        let Some(run) = self.saving.take() else { return Ok(()) };
+        let mut failed = vec![];
+        while self.saving.is_some() {
+            let (saved, next) = self.end_save();
+            failed.extend(saved.err());
+            if let Some(next) = next {
+                self.write(next);
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+    /// Puts in place what was written, and gives what is to be saved after it.
+    fn end_save(&mut self) -> (Result<(), String>, Option<Chosen>) {
+        let Some(run) = self.saving.take() else { return (Ok(()), None) };
         if self.message.as_deref() == Some(SAVING) {
             self.message = None;
         }
@@ -131,9 +181,9 @@ impl KicadBloodPane {
             });
             failed.extend(ended.err());
         }
-        if failed.is_empty() {
-            return run.apart.map_or(Ok(()), |apart| self.save_apart(&apart));
-        }
-        Err(failed.join("; "))
+        // As the engine has them now: unlike in an open sheet, what an agent changed in one of these during the write
+        // is saved too.
+        failed.extend(run.apart.iter().filter_map(|apart| self.save_apart(apart).err()));
+        (if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }, run.next)
     }
 }
