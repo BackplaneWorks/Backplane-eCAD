@@ -97,8 +97,11 @@ pub struct RenderOptions {
     pub floor: bool = false
     pub perspective: bool = false
     pub focus: str = ""
+    pub has_focus: bool = false
     pub focus_bbox: str = ""
+    pub has_focus_bbox: bool = false
     pub margin_mm: f64 = 0.0
+    pub margin_raw: str = ""
     pub has_margin: bool = false
     pub zoom: f64 = 1.0
     pub has_zoom: bool = false
@@ -181,6 +184,13 @@ priv fn take_val(args: [str], flag: str, inline: Option<str>, mut i: u64) -> Res
     .Ok(args[i].clone())
 }
 
+priv fn take_opt_val(args: [str], inline: Option<str>, mut i: u64) -> str {
+    if inline is .Some(v) { return v.clone() }
+    if i + 1 >= args.len() { return "" }
+    i += 1
+    args[i].clone()
+}
+
 pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
     let o = RenderOptions {}
     let i: u64 = 0
@@ -226,22 +236,20 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         } else if flag == "--perspective" {
             o.perspective = true
         } else if flag == "--focus" {
-            o.focus = take_val(args, flag, inline, mut i)?
+            o.has_focus = true
+            o.focus = take_opt_val(args, inline, mut i)
         } else if flag == "--focus-bbox" {
-            let v = take_val(args, flag, inline, mut i)?
-            if parse_bbox(v).is_none() { return .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.") }
-            o.focus_bbox = move v
+            o.has_focus_bbox = true
+            o.focus_bbox = take_opt_val(args, inline, mut i)
         } else if flag == "--margin-mm" {
-            let v = take_val(args, flag, inline, mut i)?
-            let m = std.num.parse_f64(v.trim()) catch { _ => return .Err("Focus margin must be finite and non-negative.") }
-            if !(m >= 0.0) || m > 1.0e12 { return .Err("Focus margin must be finite and non-negative.") }
-            o.margin_mm = m
             o.has_margin = true
+            o.margin_raw = take_opt_val(args, inline, mut i)
         } else if flag == "--zoom" {
             let v = take_val(args, flag, inline, mut i)?
-            let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
-            if z <= 0.0 { return .Err("Invalid --zoom '$v'") }
-            o.zoom = z
+            if !v.trim().is_empty() {
+                let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
+                o.zoom = z
+            }
             o.has_zoom = true
         } else if flag == "--pan" {
             let v = take_val(args, flag, inline, mut i)?
@@ -259,25 +267,34 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
             o.rotate = vec
         } else if flag == "--light-top" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid light top intensity format") }
-            o.light_top = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light top intensity format") }
+                o.light_top = c
+            }
         } else if flag == "--light-bottom" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid light bottom intensity format") }
-            o.light_bottom = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light bottom intensity format") }
+                o.light_bottom = c
+            }
         } else if flag == "--light-side" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid light side intensity format") }
-            o.light_side = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light side intensity format") }
+                o.light_side = c
+            }
         } else if flag == "--light-camera" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid light camera intensity format") }
-            o.light_camera = c
+            if !v.is_empty() {
+                let .Some(c) = parse_light(v) else { return .Err("Invalid light camera intensity format") }
+                o.light_camera = c
+            }
         } else if flag == "--light-side-elevation" {
             let v = take_val(args, flag, inline, mut i)?
-            let deg = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --light-side-elevation '$v'") }
-            if deg < 0.0 || deg > 90.0 { return .Err("Invalid --light-side-elevation '$v'") }
-            o.light_side_elev = deg
+            if !v.trim().is_empty() {
+                let deg = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --light-side-elevation '$v'") }
+                o.light_side_elev = deg
+            }
         } else if flag == "-D" || flag == "--define-var" {
             let v = take_val(args, flag, inline, mut i)?
             let parts = v.split("=")
@@ -294,10 +311,24 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         i += 1
     }
     if o.input.is_empty() { return .Err("Missing input file") }
-    if (!o.focus.is_empty() && !o.focus_bbox.is_empty())
-        || (o.has_margin && o.focus.is_empty() && o.focus_bbox.is_empty())
-        || ((!o.focus.is_empty() || !o.focus_bbox.is_empty()) && (o.has_zoom || o.has_pan || o.has_pivot)) {
+    if (o.has_focus && o.has_focus_bbox)
+        || (!o.has_focus && !o.has_focus_bbox && o.has_margin)
+        || ((o.has_focus || o.has_focus_bbox) && (o.has_zoom || o.has_pan || o.has_pivot)) {
         return .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
+    }
+    if o.has_margin {
+        let m = std.num.parse_f64(o.margin_raw.trim()) catch { _ => return .Err("Focus margin must be finite and non-negative.") }
+        if !(m >= 0.0) || m > 1.0e12 { return .Err("Focus margin must be finite and non-negative.") }
+        o.margin_mm = m
+    }
+    if o.has_focus {
+        if o.focus.is_empty() || o.focus.ends_with(",") { return .Err("Empty focus reference.") }
+        for tok in o.focus.split(",") {
+            if tok.trim().is_empty() { return .Err("Empty focus reference.") }
+        }
+    }
+    if o.has_focus_bbox && parse_bbox(o.focus_bbox).is_none() {
+        return .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.")
     }
     .Ok(move o)
 }

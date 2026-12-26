@@ -27,8 +27,13 @@ test "pcb_render parses CLI options and rejects invalid dimensions or sides" {
         assert run(["--width", "0", "-o", "/o.png", "/b.kicad_pcb"]) == 1
     }
     assert parse_args(["--side", "invalid", "/b.kicad_pcb"]) is .Err(_)
-    assert parse_args(["--zoom", "-1", "/b.kicad_pcb"]) is .Err(_)
-    assert parse_args(["--light-side-elevation", "95", "/b.kicad_pcb"]) is .Err(_)
+    // Focus/margin validation runs before image format, matching command_pcb_render.cpp.
+    assert parse_args(["--focus", "", "/b.kicad_pcb"]) is .Err("Empty focus reference.")
+    assert parse_args(["/b.kicad_pcb", "--focus"]) is .Err("Empty focus reference.")
+    assert parse_args(["/b.kicad_pcb", "--focus-bbox"]) is .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.")
+    assert parse_args(["--margin-mm=-1", "/b.kicad_pcb"]) is .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
+    // Empty light strings leave defaults; zoom and light elevation are not rejected before format check.
+    assert parse_args(["--light-top", "", "--zoom", "-1", "--light-side-elevation", "95", "/b.kicad_pcb"]) is .Ok(_)
 }
 
 test "pcb_render renders valid RGBA PNG for top, iso perspective, and stackup colors" {
