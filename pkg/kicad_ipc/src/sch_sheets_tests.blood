@@ -484,3 +484,44 @@ test "discard_sheet drops only the targeted private lazy sheet while protecting 
         assert(s.docs[2].path == shared)
     }
 }
+
+test "discard_sheet drops orphaned shared sheet when B closes after A without querying shared" {
+    provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Fixed } {
+        let root_a = "/proj/a.kicad_sch"
+        let root_b = "/proj/b.kicad_sch"
+        let shared = "/proj/shared.kicad_sch"
+        let min_sch = "(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"11111111-1111-4111-8111-111111111111\"))\n"
+        let _ = try { std.sys.Fs.make_dir_all("/proj")? } catch { std.sys.IoError { .. } => () }
+        for p in [root_a.clone(), root_b.clone(), shared.clone()] {
+            let _ = try { std.sys.write_text(p, min_sch)? } catch { std.sys.IoError { .. } => assert(false) }
+        }
+        let s = embedded("human")
+        let sa = kicad_doc.open_owned(min_sch.clone()) catch { _ => { assert(false); return } }
+        let sb = kicad_doc.open_owned(min_sch.clone()) catch { _ => { assert(false); return } }
+        let (saved_a, saved_b): (u64, u64) = (0, 0)
+        let .Ok(id_a) = attach(mut s, root_a, mut sa, mut saved_a) else { assert(false); return }
+        let .Ok(id_b) = attach(mut s, root_b, mut sb, mut saved_b) else { assert(false); return }
+
+        // Only A opens and edits shared (B never queries shared in the engine).
+        let idx_sh = sheet_document(mut s, 0, shared) catch { _ => 999 }
+        assert(idx_sh == 2)
+        let lid = "44444444-4444-4444-4444-444444444449"
+        let label = "(label \"SHARED_EDIT\" (at 25.4 25.4 0) (effects (font (size 1.27 1.27))) (uuid \"$lid\"))"
+        let base = kicad_doc.sequence(s.docs[2].src.doc)
+        assert(commit(mut s.docs[2], "agent-1", "label", [edit(s.docs[2], lid, .Some(label))], base, 1).status == "OK")
+        assert(modified(s.docs[2]))
+
+        // While A is still attached, B cannot drop A's shared sheet.
+        discard_sheet(mut s, root_b, shared)
+        assert(s.docs.len() == 3 && s.docs[2].path == shared && modified(s.docs[2]))
+
+        // A closes (UI kept shared alive for B, so A detaches without discarding shared).
+        assert(detach(mut s, id_a))
+        assert(s.docs.len() == 2 && s.docs[1].path == shared && modified(s.docs[1]))
+
+        // B then closes with CM_DISCARD: no attached owner remains, so discard_sheet drops shared.
+        discard_sheet(mut s, root_b, shared)
+        assert(detach(mut s, id_b))
+        assert(s.docs.is_empty())
+    }
+}

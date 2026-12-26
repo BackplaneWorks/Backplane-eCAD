@@ -214,15 +214,16 @@ pub fn discard_sheet(mut s: Server, root_path: str, sheet_path: str) {
         if !s.docs[i].src.text.is_empty()
             && s.docs[i].lazy_owned
             && normalize_path(s.docs[i].path) == sheet_norm
-            && (root_norm.is_empty() || s.docs[i].lazy_owners.contains(root_norm))
         {
             let kept: Vec<str> = []
             for o in s.docs[i].lazy_owners {
                 if o != root_norm && attached.contains(o) { kept.push(o.clone()) }
             }
-            s.docs[i].lazy_owners = move kept
-            if s.docs[i].lazy_owners.is_empty() {
-                let _ = drop_ids.insert(s.docs[i].id.clone())
+            if root_norm.is_empty() || s.docs[i].lazy_owners.contains(root_norm) || kept.is_empty() {
+                s.docs[i].lazy_owners = move kept
+                if s.docs[i].lazy_owners.is_empty() {
+                    let _ = drop_ids.insert(s.docs[i].id.clone())
+                }
             }
         }
     }
