@@ -239,7 +239,7 @@ fn sibling_snapshot_uses_the_live_copy() {
     let root = r#"(kicad_sch (sheet (property "Sheetfile" "../daughter/daughter.kicad_sch")))"#;
     let mut seen = HashSet::new();
     let text = fs::read_to_string(&live).unwrap() + "\n";
-    sheets((&live, &text), &base, temp.path(), root, &mut seen).unwrap();
+    sheets((&live, &text), &HashMap::new(), &base, temp.path(), root, &mut seen).unwrap();
     assert!(seen.contains(&live));
     let staged = snapshot_path(temp.path(), &live).unwrap();
     assert_eq!(fs::read_to_string(staged).unwrap(), text);
@@ -257,6 +257,7 @@ fn erc_on_a_shared_project() {
         shown: Some(("project_b".into(), "/b3f257ad-640c-4beb-bc70-dea79d3e6f3f/03fd8cff-6eb0-4392-9ef3-50dc68f78e90".into())),
         project_dir: Some(sample.join("project_b")),
         parity: false,
+        open_sheets: HashMap::new(),
     }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
@@ -264,8 +265,26 @@ fn erc_on_a_shared_project() {
     eprintln!("ERC findings by sheet: {:?}", sheets.iter().map(|s| (s["path"].as_str(), s["violations"].as_array().unwrap().len())).collect::<Vec<_>>());
 }
 
+fn normalize_sheet_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = super::agents::canonical_path(path) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    super::agents::strip_verbatim_prefix(out)
+}
+
 fn sheets(
     live: (&Path, &str),
+    open_sheets: &HashMap<PathBuf, String>,
     src: &Path,
     scratch: &Path,
     text: &str,
@@ -278,13 +297,14 @@ fn sheets(
             .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
             .ok_or("Missing sheet filename")?;
         let name = field.arg(1);
-        snapshot_sheet(live, src, scratch, &name, seen)?;
+        snapshot_sheet(live, open_sheets, src, scratch, &name, seen)?;
     }
     Ok(())
 }
 
 fn snapshot_sheet(
     live: (&Path, &str),
+    open_sheets: &HashMap<PathBuf, String>,
     src: &Path,
     scratch: &Path,
     name: &str,
@@ -300,10 +320,9 @@ fn snapshot_sheet(
     }
     let source = src.join(name);
     let target = snapshot_path(scratch, &source)?;
-    // Keep the logical directory for nested links, but match the live buffer
-    // by canonical path. Never silently omit an alias at another location.
-    let actual = super::agents::canonical_path(&source)
-        .map_err(|e| format!("{}: {e}", source.display()))?;
+    // Keep the logical directory for nested links, but match live buffers
+    // by canonical (or normalized, for unsaved new sheets) path.
+    let actual = normalize_sheet_path(&source);
     if !seen.insert(actual.clone()) {
         if !target.is_file() {
             return Err(format!("Cannot snapshot aliased sheet {}", source.display()));
@@ -312,6 +331,8 @@ fn snapshot_sheet(
     }
     let child = if actual == live.0 {
         live.1.to_owned()
+    } else if let Some(open) = open_sheets.get(&actual) {
+        open.clone()
     } else {
         fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
     };
@@ -319,6 +340,7 @@ fn snapshot_sheet(
     persist(&target, child.as_bytes()).map_err(|e| e.to_string())?;
     sheets(
         live,
+        open_sheets,
         source.parent().unwrap(),
         scratch,
         &child,
@@ -337,6 +359,8 @@ pub struct Check {
     shown: Option<(String, String)>,
     project_dir: Option<PathBuf>,
     parity: bool,
+    /// Live text of other open `.kicad_sch` sheets captured at check start (keyed by normalized/canonical path).
+    open_sheets: HashMap<PathBuf, String>,
 }
 
 pub struct Report {
@@ -594,19 +618,42 @@ impl Report {
                 "error"
             };
             let items = v["items"].as_array();
-            let first_pos = items
-                .and_then(|arr| arr.first())
-                .and_then(|i| i.get("pos"));
-            let x_nm = first_pos
-                .and_then(|p| p["x"].as_f64())
-                .map_or(0, |mm| (mm * 1e6).round() as i64);
-            let y_nm = first_pos
-                .and_then(|p| p["y"].as_f64())
-                .map_or(0, |mm| (mm * 1e6).round() as i64);
+            let pos_from_nm = |node: &Value| -> Option<(i64, i64)> {
+                let arr = node.get("at_nm")?.as_array()?;
+                Some((arr.first()?.as_i64()?, arr.get(1)?.as_i64()?))
+            };
+            let pos_from_mm = |node: &Value| -> Option<(i64, i64)> {
+                let p = node.get("pos")?;
+                let x = (p["x"].as_f64()? * 1e6).round() as i64;
+                let y = (p["y"].as_f64()? * 1e6).round() as i64;
+                Some((x, y))
+            };
+            let (x_nm, y_nm) = pos_from_nm(v)
+                .or_else(|| pos_from_mm(v))
+                .or_else(|| items.and_then(|arr| arr.first()).and_then(|i| pos_from_nm(i).or_else(|| pos_from_mm(i))))
+                .unwrap_or((0, 0));
             let item_uuids: Vec<String> = items
                 .into_iter()
                 .flatten()
                 .filter_map(|i| i["uuid"].as_str().filter(|u| !u.is_empty()).map(str::to_owned))
+                .collect();
+            let items_detail: Vec<Value> = items
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    let (ix, iy) = pos_from_nm(i).or_else(|| pos_from_mm(i)).unwrap_or((0, 0));
+                    let desc = i["description"]
+                        .as_str()
+                        .or_else(|| i["text"].as_str())
+                        .unwrap_or("");
+                    json!({
+                        "uuid": i["uuid"].as_str().unwrap_or(""),
+                        "description": desc,
+                        "x_nm": ix,
+                        "y_nm": iy,
+                        "sheet_path": i["sheet_path"].as_str().unwrap_or(""),
+                    })
+                })
                 .collect();
             out.push(json!({
                 "type": v["type"].as_str().unwrap_or(""),
@@ -616,6 +663,7 @@ impl Report {
                 "x_nm": x_nm,
                 "y_nm": y_nm,
                 "items": item_uuids,
+                "items_detail": items_detail,
                 "sheet_path": sheet_path,
                 "rule": v["rule"].as_str().unwrap_or(""),
                 "layer": v["layer"].as_str().unwrap_or(""),
@@ -652,6 +700,12 @@ impl Report {
 
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
+        let mut open_sheets = HashMap::new();
+        for sheet in super::sheets_beside(self.path()) {
+            if let Ok(text) = super::text_of(&sheet.path) {
+                open_sheets.insert(normalize_sheet_path(&sheet.path), text);
+            }
+        }
         Ok(Check {
             text: self.text()?,
             path: self.path().to_owned(),
@@ -659,6 +713,7 @@ impl Document {
             shown: self.shown_copy(),
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
             parity: false,
+            open_sheets,
         })
     }
     /// Whether the document has changed since the check began.
@@ -843,18 +898,9 @@ fn kiprjmod_dir(dir: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-/// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
-fn blood_erc(root: &Path, text: &str) -> Option<Value> {
-    let (config, data) = home()?;
-    let reply = blood::dispatch(
-        "SchRunErc",
-        &json!({
-            "path": root,
-            "texts": { root.to_str()?: text },
-            "libraries": { "config": config, "data": data },
-        }),
-    )
-    .ok()?;
+/// Convert a `SchRunErc` dispatch reply into the CLI report JSON shape, preserving violation
+/// `at_nm`, item `description`/`at_nm`, and `sheet_uuid_path`.
+fn blood_erc_to_report_json(reply: &Value) -> Option<Value> {
     if reply["ok"] != true {
         return None;
     }
@@ -863,13 +909,19 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
         let mut items = Vec::new();
         for i in v["items"].as_array()? {
             let mm = |axis: usize| Some(i["at_nm"][axis].as_f64()? / 1e6);
-            items.push(json!({ "uuid": i["uuid"], "pos": { "x": mm(0)?, "y": mm(1)? } }));
+            items.push(json!({
+                "uuid": i["uuid"],
+                "description": i["text"],
+                "at_nm": i["at_nm"],
+                "pos": { "x": mm(0)?, "y": mm(1)? },
+            }));
         }
         let found = json!({
             "type": v.get("type").or_else(|| v.get("code")).or_else(|| v.get("rule")).cloned().unwrap_or(Value::Null),
             "severity": v["severity"],
             "description": v["message"],
             "excluded": v["excluded"],
+            "at_nm": v["at_nm"],
             "items": items
         });
         let uuid_path = v["sheet_uuid_path"].as_str().unwrap_or("");
@@ -887,6 +939,28 @@ fn blood_erc(root: &Path, text: &str) -> Option<Value> {
     Some(json!({ "sheets": sheets }))
 }
 
+/// Blood's ERC, in the shape of the CLI's report. `None` when it cannot check all the CLI would.
+fn blood_erc(root: &Path, text: &str, open_sheets: &HashMap<PathBuf, String>) -> Option<Value> {
+    let (config, data) = home()?;
+    let mut texts = serde_json::Map::new();
+    texts.insert(root.to_str()?.to_owned(), Value::String(text.to_owned()));
+    for (p, t) in open_sheets {
+        if let Some(key) = p.to_str() {
+            texts.entry(key.to_owned()).or_insert_with(|| Value::String(t.clone()));
+        }
+    }
+    let reply = blood::dispatch(
+        "SchRunErc",
+        &json!({
+            "path": root,
+            "texts": Value::Object(texts),
+            "libraries": { "config": config, "data": data },
+        }),
+    )
+    .ok()?;
+    blood_erc_to_report_json(&reply)
+}
+
 fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let Check {
         text,
@@ -895,11 +969,10 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         shown,
         project_dir,
         parity,
+        open_sheets,
     } = check;
     let within = project_of(shown.clone());
-    let live = super::agents::strip_verbatim_prefix(
-        path.canonicalize().map_err(|e| e.to_string())?,
-    );
+    let live = normalize_sheet_path(&path);
     let root = if live.extension().is_some_and(|e| e == "kicad_sch") {
         root_from_tree(&live, &parse(&text).map_err(|e| e.to_string())?, shown, project_dir.as_deref())?
     } else {
@@ -911,7 +984,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let exclusions = ProjectExclusions::load_for(path);
     if schematic
         && root == live
-        && let Some(data) = blood_erc(path, &text)
+        && let Some(data) = blood_erc(path, &text, &open_sheets)
     {
         return Ok(Report {
             data,
@@ -927,6 +1000,8 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     stop.check()?;
     let root_text = if root == live {
         None
+    } else if let Some(open) = open_sheets.get(&root) {
+        Some(open.clone())
     } else {
         Some(fs::read_to_string(path).map_err(|e| e.to_string())?)
     };
@@ -965,21 +1040,22 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     }
     if args[0] == "pcb" && parity {
         let sch = path.with_extension("kicad_sch");
-        if sch.is_file() {
-            let sch_text = fs::read_to_string(&sch).map_err(|e| e.to_string())?;
+        let sch_canon = normalize_sheet_path(&sch);
+        if open_sheets.contains_key(&sch_canon) || sch.is_file() {
+            let sch_text = open_sheets
+                .get(&sch_canon)
+                .cloned()
+                .map_or_else(|| fs::read_to_string(&sch).map_err(|e| format!("{}: {e}", sch.display())), Ok)?;
             persist(&input.with_extension("kicad_sch"), sch_text.as_bytes()).map_err(|e| e.to_string())?;
-            let sch_canon = super::agents::strip_verbatim_prefix(
-                sch.canonicalize().map_err(|e| e.to_string())?,
-            );
             let mut seen = HashSet::from([sch_canon.clone()]);
-            sheets((&sch_canon, &sch_text), base, &scratch, &sch_text, &mut seen)?;
+            sheets((&sch_canon, &sch_text), &open_sheets, base, &scratch, &sch_text, &mut seen)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
                 && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
             {
                 for top in tops {
                     if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                        snapshot_sheet((&sch_canon, &sch_text), base, &scratch, name, &mut seen)?;
+                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, base, &scratch, name, &mut seen)?;
                     }
                 }
             }
@@ -999,7 +1075,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     }
     if args[0] == "sch" {
         let mut seen = HashSet::from([root.clone()]);
-        sheets((&live, &text), base, &scratch, source, &mut seen)?;
+        sheets((&live, &text), &open_sheets, base, &scratch, source, &mut seen)?;
         // Only the primary project's settings supply additional top sheets.
         // Reuse the child walker so shared descendants and live edits survive.
         if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
@@ -1008,7 +1084,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         {
             for top in tops {
                 if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                    snapshot_sheet((&live, &text), base, &scratch, name, &mut seen)?;
+                    snapshot_sheet((&live, &text), &open_sheets, base, &scratch, name, &mut seen)?;
                 }
             }
         }
@@ -1177,7 +1253,7 @@ fn blood_erc_equals_the_cli() {
     let path = PathBuf::from(std::env::var_os("KICAD_TEST_BOARD").unwrap()).with_extension("kicad_sch");
     let root = path.canonicalize().unwrap();
     let text = fs::read_to_string(&root).unwrap();
-    let ours = blood_erc(&root, &text).expect("Blood could not run the ERC");
+    let ours = blood_erc(&root, &text, &HashMap::new()).expect("Blood could not run the ERC");
     compare_erc(&root, &ours);
 }
 
@@ -1402,7 +1478,7 @@ fn secondary_top_opens_its_project() {
     assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
     assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
     let report = Check { text, path, revision: 0, shown: nav.active_instance(),
-        project_dir: root.parent().map(Path::to_owned), parity: false }.run().unwrap();
+        project_dir: root.parent().map(Path::to_owned), parity: false, open_sheets: HashMap::new() }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
     let counts: Vec<_> = sheets.iter().map(|s| (
@@ -1511,4 +1587,91 @@ fn report_embed_markers_preserves_raw_fields_groups_and_all_sheets() {
     assert_eq!(sch_markers[1]["unresolved_sheet_path"], "/removed/");
     assert_eq!(sch_markers[1]["severity"], "warning");
     assert_eq!(sch_markers[1]["items"], json!(["s-2"]));
+}
+
+#[test]
+fn blood_erc_keeps_violation_position_and_item_details() {
+    let reply = json!({
+        "ok": true,
+        "violations": [
+            {
+                "type": "pin_not_driven",
+                "severity": "error",
+                "message": "Input pin not driven",
+                "excluded": false,
+                "sheet_path": "/Sub/",
+                "sheet_uuid_path": "/u-sub/",
+                "at_nm": [100, 200],
+                "items": [
+                    { "uuid": "i-1", "text": "Pin 1 of U1", "at_nm": [300, 400] }
+                ]
+            },
+            {
+                "type": "sheet_file_missing",
+                "severity": "warning",
+                "message": "Orphan warning",
+                "excluded": false,
+                "sheet_path": "/",
+                "sheet_uuid_path": "/",
+                "at_nm": [100, 200],
+                "items": []
+            }
+        ]
+    });
+    let data = blood_erc_to_report_json(&reply).unwrap();
+    let report = Report {
+        data,
+        text: String::new(),
+        root: true,
+        schematic: true,
+        exclusions: ProjectExclusions::default(),
+        revision: 1,
+        within: None,
+        project_dir: None,
+    };
+    let markers = report.embed_markers();
+    assert_eq!(markers.len(), 2);
+    // Violation at (100, 200) with item at (300, 400) keeps violation's (100, 200) for field 5
+    // and preserves item description + (300, 400) in items_detail (field 12).
+    let with_item = markers.iter().find(|m| m["type"] == "pin_not_driven").unwrap();
+    assert_eq!(with_item["x_nm"], 100);
+    assert_eq!(with_item["y_nm"], 200);
+    assert_eq!(with_item["sheet_path"], "/u-sub/");
+    assert_eq!(with_item["items_detail"][0]["uuid"], "i-1");
+    assert_eq!(with_item["items_detail"][0]["description"], "Pin 1 of U1");
+    assert_eq!(with_item["items_detail"][0]["x_nm"], 300);
+    assert_eq!(with_item["items_detail"][0]["y_nm"], 400);
+    // Violation at (100, 200) with no items also keeps (100, 200).
+    let no_items = markers.iter().find(|m| m["type"] == "sheet_file_missing").unwrap();
+    assert_eq!(no_items["x_nm"], 100);
+    assert_eq!(no_items["y_nm"], 200);
+    assert_eq!(no_items["items_detail"], json!([]));
+}
+
+#[test]
+fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("proj");
+    let scratch = temp.path().join("scratch");
+    fs::create_dir_all(&base).unwrap();
+    let root_path = base.join("top.kicad_sch");
+    let child_path = base.join("child.kicad_sch");
+    let new_child_path = base.join("unsaved_new.kicad_sch");
+    let root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "unsaved_new.kicad_sch")))"#;
+    fs::write(&root_path, root_text).unwrap();
+    fs::write(&child_path, "(kicad_sch (disk))").unwrap();
+    // Intentionally do NOT write `unsaved_new.kicad_sch` to disk.
+
+    let mut open_sheets = HashMap::new();
+    open_sheets.insert(normalize_sheet_path(&child_path), "(kicad_sch (live_child))".into());
+    open_sheets.insert(normalize_sheet_path(&new_child_path), "(kicad_sch (live_new))".into());
+
+    let root_canon = normalize_sheet_path(&root_path);
+    let mut seen = HashSet::from([root_canon.clone()]);
+    sheets((&root_canon, root_text), &open_sheets, &base, &scratch, root_text, &mut seen).unwrap();
+
+    let staged_child = snapshot_path(&scratch, &child_path).unwrap();
+    let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
+    assert_eq!(fs::read_to_string(staged_child).unwrap(), "(kicad_sch (live_child))");
+    assert_eq!(fs::read_to_string(staged_new).unwrap(), "(kicad_sch (live_new))");
 }

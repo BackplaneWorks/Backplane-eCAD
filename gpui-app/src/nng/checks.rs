@@ -50,6 +50,23 @@ fn encode_marker(m: &Value) -> Vec<u8> {
     if let Some(layer) = m["layer"].as_str() {
         out.extend(events::text(11, layer));
     }
+    for detail in m["items_detail"].as_array().into_iter().flatten() {
+        let mut item = vec![];
+        if let Some(uuid) = detail["uuid"].as_str().filter(|u| !u.is_empty()) {
+            item.extend(field(1, &events::text(1, uuid)));
+        }
+        if let Some(desc) = detail["description"].as_str().filter(|d| !d.is_empty()) {
+            item.extend(events::text(2, desc));
+        }
+        let ix = detail["x_nm"].as_i64().unwrap_or(0);
+        let iy = detail["y_nm"].as_i64().unwrap_or(0);
+        let ipos = [events::count(1, ix as u64), events::count(2, iy as u64)].concat();
+        item.extend(field(3, &ipos));
+        if let Some(sp) = detail["sheet_path"].as_str().filter(|s| !s.is_empty()) {
+            item.extend(events::text(4, sp));
+        }
+        out.extend(field(12, &item));
+    }
     if let Some(group) = m["group"].as_str() {
         out.extend(events::text(13, group));
     }
@@ -226,6 +243,12 @@ mod tests {
             assert_eq!(part(part(&got[0], 6).unwrap(), 1).unwrap(), b"u-1");
             assert_eq!(part(&got[0], 10).unwrap(), b"HV");
             assert_eq!(part(&got[0], 11).unwrap(), b"F.Cu");
+            let detail0 = part(&got[0], 12).unwrap();
+            assert_eq!(part(part(detail0, 1).unwrap(), 1).unwrap(), b"u-1");
+            assert_eq!(part(detail0, 2).unwrap(), b"Track on F.Cu");
+            let dpos0 = part(detail0, 3).unwrap();
+            assert_eq!(crate::engine::agents::number(dpos0, 1) as i64, 300);
+            assert_eq!(crate::engine::agents::number(dpos0, 2) as i64, 400);
             assert_eq!(part(&got[0], 13).unwrap(), b"violation");
 
             assert_eq!(part(&got[1], 2).unwrap(), b"exclusion");
@@ -244,7 +267,7 @@ mod tests {
                 json!({
                     "status": 0,
                     "markers": [
-                        {"type": "clearance", "severity": "error", "excluded": false, "message": "Clearance violation", "x_nm": -12500000, "y_nm": 4200000, "items": ["u-1"], "rule": "HV", "layer": "F.Cu", "group": "violation"},
+                        {"type": "clearance", "severity": "error", "excluded": false, "message": "Clearance violation", "x_nm": -12500000, "y_nm": 4200000, "items": ["u-1"], "items_detail": [{"uuid": "u-1", "description": "Track on F.Cu", "x_nm": 300, "y_nm": 400, "sheet_path": ""}], "rule": "HV", "layer": "F.Cu", "group": "violation"},
                         {"type": "", "severity": "exclusion", "excluded": true, "message": "Unrouted", "x_nm": 0, "y_nm": 0, "group": "unconnected", "comment": "waived"}
                     ]
                 }),
