@@ -599,6 +599,17 @@ pub(crate) fn attached_doc_key(doc: u64, fallback_path: &Path) -> String {
     exact_doc_key(&c)
 }
 
+/// Exact engine document-ID key for a GUI document ONLY when it is currently `State::Attached`
+/// in the engine. Returns `None` while `State::Waiting` (e.g. if the engine was busy at open)
+/// so `Close` never masks an unhanded-over lazy engine copy.
+pub(crate) fn attached_only_doc_key(doc: u64) -> Option<String> {
+    lock(&DESK)
+        .docs
+        .iter()
+        .find(|d| d.doc == doc && matches!(d.state, State::Attached))
+        .map(|d| exact_doc_key(&d.path))
+}
+
 /// Offer a document to agents. `stamp` is the file from before it was read.
 pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     let Ok(path) = canonical_path(path) else { return };

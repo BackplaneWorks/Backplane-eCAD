@@ -506,12 +506,14 @@ impl KicadBloodPane {
             .sheets
             .values()
             .chain(self.parked_schematics.values())
-            .map(|s| crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()))
+            .filter_map(|s| crate::engine::agents::attached_only_doc_key(s.doc.handle()))
             .collect();
         for peer in self.other_panes() {
             let p = peer.read(cx);
             for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                out.insert(crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()));
+                if let Some(k) = crate::engine::agents::attached_only_doc_key(s.doc.handle()) {
+                    out.insert(k);
+                }
             }
         }
         out
@@ -989,19 +991,21 @@ impl KicadBloodPane {
                     }
                 }
             }
-            // Include any engine-only modified documents (excluding sheets open in any pane, matched
-            // by registered engine `doc_id` so a dirty lazy symlink alias is never masked by a clean
-            // open canonical file, and a repointed GUI-opened symlink keeps its registered ID).
+            // Include any engine-only modified documents (excluding sheets open AND currently
+            // `State::Attached` in any pane, matched by registered engine `doc_id` so a dirty lazy
+            // symlink alias or unhanded-over `State::Waiting` copy is never masked).
             let mut open_keys: std::collections::HashSet<String> = self
                 .sheets
                 .values()
                 .chain(self.parked_schematics.values())
-                .map(|s| crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()))
+                .filter_map(|s| crate::engine::agents::attached_only_doc_key(s.doc.handle()))
                 .collect();
             for peer in self.other_panes() {
                 peer.update(cx, |p, _| {
                     for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                        open_keys.insert(crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()));
+                        if let Some(k) = crate::engine::agents::attached_only_doc_key(s.doc.handle()) {
+                            open_keys.insert(k);
+                        }
                     }
                 });
             }
