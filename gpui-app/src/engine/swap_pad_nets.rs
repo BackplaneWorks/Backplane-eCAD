@@ -240,21 +240,53 @@ pub(crate) fn inspect_swap_pad_nets(
     Ok(non_selected_labels)
 }
 
+/// Indices of footprints and top-level copper items that inherit a lock from an enclosing group
+/// (`board_item.cpp:147-158`, `pad.cpp:580-585`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InheritedLocks {
+    pub(crate) footprints: BTreeSet<usize>,
+    pub(crate) copper: BTreeSet<usize>,
+}
+
 /// Pure planner for `EDIT_TOOL::SwapPadNets` (`edit_tool_move_fct.cpp:274-435`):
 /// - `selected_pads`: ordered list of `(fp_index, pad_index)` in selection order (len >= 2).
 /// - `connected_per_selected`: for each selected pad `i`, the list of connected `SwapTarget`s
 ///   (excluding zones) reachable from pad `i` on its original net.
 /// - `include_connected_pads`: whether non-selected pads connected to a selected pad also swap.
 /// - `override_locks`: when `false`, refuses if any changing pad (or its footprint) or changing
-///   connected copper item is locked.
+///   connected copper item is locked (locally or via an enclosing locked group).
 ///
 /// Returns `(modified_footprints, modified_copper_items, changed_item_count)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan_swap_pad_nets(
     nets: &NetTable,
     footprints: &[Sexpr],
     copper: &[Sexpr],
     selected_pads: &[(usize, usize)],
     connected_per_selected: &[Vec<SwapTarget>],
+    include_connected_pads: bool,
+    override_locks: bool,
+) -> R<(Vec<Sexpr>, Vec<Sexpr>, usize)> {
+    plan_swap_pad_nets_with_locks(
+        nets,
+        footprints,
+        copper,
+        selected_pads,
+        connected_per_selected,
+        &InheritedLocks::default(),
+        include_connected_pads,
+        override_locks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_swap_pad_nets_with_locks(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+    connected_per_selected: &[Vec<SwapTarget>],
+    inherited_locks: &InheritedLocks,
     include_connected_pads: bool,
     override_locks: bool,
 ) -> R<(Vec<Sexpr>, Vec<Sexpr>, usize)> {
@@ -331,7 +363,7 @@ pub(crate) fn plan_swap_pad_nets(
                     if &nets.read_item_net(pad_node) == new_net {
                         continue;
                     }
-                    if is_locked(pad_node) || is_locked(&footprints[fp]) {
+                    if is_locked(pad_node) || is_locked(&footprints[fp]) || inherited_locks.footprints.contains(&fp) {
                         return Err(
                             "Cannot swap nets of locked pads or connected copper.".into(),
                         );
@@ -342,7 +374,7 @@ pub(crate) fn plan_swap_pad_nets(
                     if &nets.read_item_net(c) == new_net {
                         continue;
                     }
-                    if is_locked(c) {
+                    if is_locked(c) || inherited_locks.copper.contains(&ci) {
                         return Err(
                             "Cannot swap nets of locked pads or connected copper.".into(),
                         );
@@ -939,7 +971,7 @@ impl Doc {
     fn gather_swap_context(
         &mut self,
         pad_ids: &[u64],
-    ) -> R<(NetTable, Vec<Sexpr>, Vec<Sexpr>, Vec<(usize, usize)>, Vec<Vec<SwapTarget>>)> {
+    ) -> R<(NetTable, Vec<Sexpr>, Vec<Sexpr>, Vec<(usize, usize)>, Vec<Vec<SwapTarget>>, InheritedLocks)> {
         if pad_ids.len() < 2 {
             return Err("Swap Pad Nets: select at least two pads".into());
         }
@@ -951,6 +983,7 @@ impl Doc {
         let mut footprints = Vec::new();
         let mut fp_id_to_idx: HashMap<u64, usize> = HashMap::new();
         let mut copper = Vec::new();
+        let mut inherited_locks = InheritedLocks::default();
 
         for (i, &t) in self.items.iter().enumerate() {
             if t.parent != KB_NONE {
@@ -959,11 +992,19 @@ impl Doc {
             let id = self.ids[i];
             if t.kind == KB_ITEM_FOOTPRINT {
                 let expr = self.expression(t)?;
-                fp_id_to_idx.insert(id, footprints.len());
+                let idx = footprints.len();
+                fp_id_to_idx.insert(id, idx);
+                if self.inherited_lock(id).is_some() {
+                    inherited_locks.footprints.insert(idx);
+                }
                 footprints.push(expr);
             } else {
                 let Ok(expr) = self.expression(t) else { continue };
                 if is_swappable_copper_key(expr.key()) {
+                    let ci = copper.len();
+                    if self.inherited_lock(id).is_some() {
+                        inherited_locks.copper.insert(ci);
+                    }
                     copper.push(expr);
                 }
             }
@@ -980,13 +1021,13 @@ impl Doc {
 
         let connected_per_selected =
             connected_copper_islands(&nets, &footprints, &copper, &selected_pads);
-        Ok((nets, footprints, copper, selected_pads, connected_per_selected))
+        Ok((nets, footprints, copper, selected_pads, connected_per_selected, inherited_locks))
     }
 
     /// Check for net conflicts and list unique non-selected connected pads (`"Ref:Number"`)
     /// before prompting the user.
     pub(super) fn inspect_swap_pad_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
-        let (nets, footprints, copper, selected_pads, connected_per_selected) =
+        let (nets, footprints, copper, selected_pads, connected_per_selected, _) =
             self.gather_swap_context(pad_ids)?;
         inspect_swap_pad_nets(&nets, &footprints, &copper, &selected_pads, &connected_per_selected)
     }
@@ -999,14 +1040,15 @@ impl Doc {
         pad_ids: &[u64],
         include_connected_pads: bool,
     ) -> R<usize> {
-        let (nets, footprints, copper, selected_pads, connected_per_selected) =
+        let (nets, footprints, copper, selected_pads, connected_per_selected, inherited_locks) =
             self.gather_swap_context(pad_ids)?;
-        let (fp_put, copper_put, changed) = plan_swap_pad_nets(
+        let (fp_put, copper_put, changed) = plan_swap_pad_nets_with_locks(
             &nets,
             &footprints,
             &copper,
             &selected_pads,
             &connected_per_selected,
+            &inherited_locks,
             include_connected_pads,
             false,
         )?;
@@ -1018,6 +1060,375 @@ impl Doc {
         }
         Ok(changed)
     }
+
+    #[allow(clippy::type_complexity)]
+    fn gather_gate_swap_context(
+        &mut self,
+        pad_ids: &[u64],
+    ) -> R<(NetTable, Vec<Sexpr>, Vec<Sexpr>, Vec<(usize, usize)>, InheritedLocks)> {
+        if pad_ids.len() < 2 {
+            return Err(GATE_SWAP_SCOPE_ERR.into());
+        }
+        let bytes = self.written_out()?;
+        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let root = crate::editors::sexpr::parse(&text).map_err(|e| e.to_string())?;
+        let nets = NetTable::from_board_root(&root);
+
+        let mut footprints = Vec::new();
+        let mut fp_id_to_idx: HashMap<u64, usize> = HashMap::new();
+        let mut copper = Vec::new();
+        let mut inherited_locks = InheritedLocks::default();
+
+        for (i, &t) in self.items.iter().enumerate() {
+            if t.parent != KB_NONE {
+                continue;
+            }
+            let id = self.ids[i];
+            if t.kind == KB_ITEM_FOOTPRINT {
+                let expr = self.expression(t)?;
+                let idx = footprints.len();
+                fp_id_to_idx.insert(id, idx);
+                if self.inherited_lock(id).is_some() {
+                    inherited_locks.footprints.insert(idx);
+                }
+                footprints.push(expr);
+            } else {
+                let Ok(expr) = self.expression(t) else { continue };
+                if is_swappable_copper_key(expr.key()) {
+                    let ci = copper.len();
+                    if self.inherited_lock(id).is_some() {
+                        inherited_locks.copper.insert(ci);
+                    }
+                    copper.push(expr);
+                }
+            }
+        }
+
+        let mut selected_pads = Vec::with_capacity(pad_ids.len());
+        for &pid in pad_ids {
+            let (fp_id, place, _) = self.pad_in_file(self.piece_at(pid)?)?;
+            let &fp_idx = fp_id_to_idx
+                .get(&fp_id)
+                .ok_or(GATE_SWAP_SCOPE_ERR)?;
+            selected_pads.push((fp_idx, place));
+        }
+
+        Ok((nets, footprints, copper, selected_pads, inherited_locks))
+    }
+
+    /// Pre-prompt check for `pcbnew.InteractiveEdit.swapGateNets`: validates multi-gate footprint,
+    /// equal pin counts, non-identical nets, and schedule conflicts, then returns unique
+    /// `"Ref:Number"` labels for non-gate connected pads.
+    pub(super) fn inspect_swap_gate_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
+        let (nets, footprints, copper, selected_pads, _) = self.gather_gate_swap_context(pad_ids)?;
+        inspect_swap_gate_nets(&nets, &footprints, &copper, &selected_pads)
+    }
+
+    /// Execute `pcbnew.InteractiveEdit.swapGateNets` on `pad_ids` (in selection order) in one undo
+    /// step (`edit_tool_move_fct.cpp:440-715`).
+    pub(super) fn swap_gate_nets(
+        &mut self,
+        actor: &str,
+        pad_ids: &[u64],
+        include_connected_pads: bool,
+    ) -> R<usize> {
+        let (nets, footprints, copper, selected_pads, inherited_locks) =
+            self.gather_gate_swap_context(pad_ids)?;
+        let (fp_put, copper_put, changed) = plan_swap_gate_nets_with_locks(
+            &nets,
+            &footprints,
+            &copper,
+            &selected_pads,
+            &inherited_locks,
+            include_connected_pads,
+            false,
+        )?;
+        let mut put = fp_put;
+        put.extend(copper_put);
+        if !put.is_empty() {
+            let batch = Batch { put, ..Batch::default() };
+            self.commit_batch(actor, "Swap Gate Nets", batch)?;
+        }
+        Ok(changed)
+    }
+}
+
+const GATE_SWAP_SCOPE_ERR: &str =
+    "Gate swapping must be performed on pads within one multi-gate footprint.";
+
+/// Parsed `(units (unit (name "...") (pins ...)))` entry on a KiCad 17.4 footprint
+/// (`pcb_io_kicad_sexpr.cpp:1662-1679`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FpUnitInfo {
+    pub(crate) name: String,
+    pub(crate) pins: Vec<String>,
+}
+
+pub(crate) fn parse_footprint_units(fp: &Sexpr) -> Vec<FpUnitInfo> {
+    let Some(units) = fp.get("units") else { return vec![] };
+    let mut out = Vec::new();
+    for unit in units.all("unit") {
+        let name = unit.get("name").map(|n| n.arg(0)).unwrap_or_default();
+        let pins = unit
+            .get("pins")
+            .map(|p| (1..p.items().len()).map(|j| p.arg(j - 1)).collect())
+            .unwrap_or_default();
+        out.push(FpUnitInfo { name, pins });
+    }
+    out
+}
+
+struct GateSwapSchedule {
+    swap_pads: BTreeSet<SwapTarget>,
+    scheduled: BTreeMap<SwapTarget, NetId>,
+    non_selected_labels: Vec<String>,
+}
+
+fn schedule_gate_swap(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+) -> R<GateSwapSchedule> {
+    if selected_pads.len() < 2 {
+        return Err(GATE_SWAP_SCOPE_ERR.into());
+    }
+    let fp_idx = selected_pads[0].0;
+    if selected_pads.iter().any(|&(fi, _)| fi != fp_idx) {
+        return Err(GATE_SWAP_SCOPE_ERR.into());
+    }
+    let fp = footprints.get(fp_idx).ok_or(GATE_SWAP_SCOPE_ERR)?;
+    let units = parse_footprint_units(fp);
+    if units.len() < 2 {
+        return Err(GATE_SWAP_SCOPE_ERR.into());
+    }
+
+    let mut unit_hit = vec![false; units.len()];
+    let mut unit_order = Vec::new();
+    for &(_, pad_i) in selected_pads {
+        let pad = fp.all("pad").nth(pad_i).ok_or(GATE_SWAP_SCOPE_ERR)?;
+        let pad_num = pad.arg(0);
+        // Shared pin picks the first containing unit (`edit_tool_move_fct.cpp:506-521`).
+        if let Some(ui) = units.iter().position(|u| u.pins.iter().any(|p| p == &pad_num)) {
+            if !unit_hit[ui] {
+                unit_hit[ui] = true;
+                unit_order.push(ui);
+            }
+        }
+    }
+    if unit_order.len() < 2 {
+        return Err(GATE_SWAP_SCOPE_ERR.into());
+    }
+
+    let pin_count = units[unit_order[0]].pins.len();
+    if pin_count == 0 || unit_order.iter().any(|&ui| units[ui].pins.len() != pin_count) {
+        return Err("Gate swapping must be performed on gates with equal pin counts.".into());
+    }
+
+    let unit_count = unit_order.len();
+    let mut unit_pads: Vec<Vec<(usize, usize)>> = vec![Vec::with_capacity(pin_count); unit_count];
+    let mut unit_nets: Vec<Vec<NetId>> = vec![Vec::with_capacity(pin_count); unit_count];
+    let mut swap_pads = BTreeSet::new();
+    let mut flat_pads = Vec::with_capacity(unit_count * pin_count);
+
+    for (u_pos, &ui) in unit_order.iter().enumerate() {
+        for pin_num in &units[ui].pins {
+            // Duplicate pad numbers resolve to the first pad in file order (`footprint.cpp:3071`).
+            let (pad_i, pad) = fp
+                .all("pad")
+                .enumerate()
+                .find(|(_, p)| p.arg(0) == *pin_num)
+                .ok_or("Gate swapping failed: pad in unit missing from footprint.")?;
+            let pair = (fp_idx, pad_i);
+            unit_pads[u_pos].push(pair);
+            unit_nets[u_pos].push(nets.read_item_net(pad));
+            swap_pads.insert(SwapTarget::Pad { fp: fp_idx, pad: pad_i });
+            flat_pads.push(pair);
+        }
+    }
+
+    if unit_nets.iter().all(|v| v == &unit_nets[0]) {
+        return Err("Gate swapping has no effect: all selected gates have identical nets.".into());
+    }
+
+    let islands = connected_copper_islands(nets, footprints, copper, &flat_pads);
+    let mut scheduled: BTreeMap<SwapTarget, NetId> = BTreeMap::new();
+
+    // 1. Schedule all gate unit pads first (detecting shared-pin conflicts before prompting).
+    for pi in 0..pin_count {
+        for ui in 0..unit_count {
+            let to_ui = (ui + 1) % unit_count;
+            let (fi, pad_i) = unit_pads[ui][pi];
+            schedule(SwapTarget::Pad { fp: fi, pad: pad_i }, &unit_nets[to_ui][pi], &mut scheduled)?;
+        }
+    }
+
+    // 2. Schedule connected copper & pads (excluding zones), collecting non-gate connected pads.
+    let get_pad = |fi: usize, pad_i: usize| -> R<&Sexpr> {
+        footprints
+            .get(fi)
+            .and_then(|f| f.all("pad").nth(pad_i))
+            .ok_or_else(|| "Swap Gate Nets: pad not found".into())
+    };
+    let mut seen_pads = BTreeSet::new();
+    let mut non_selected_labels = Vec::new();
+    for pi in 0..pin_count {
+        for ui in 0..unit_count {
+            let to_ui = (ui + 1) % unit_count;
+            let from_net = &unit_nets[ui][pi];
+            let to_net = &unit_nets[to_ui][pi];
+            if from_net.is_unconnected() {
+                continue;
+            }
+            let flat_idx = ui * pin_count + pi;
+            for &target in &islands[flat_idx] {
+                let item_net = match target {
+                    SwapTarget::Pad { fp: fi, pad: pad_i } => nets.read_item_net(get_pad(fi, pad_i)?),
+                    SwapTarget::Copper(ci) => {
+                        let Some(c) = copper.get(ci) else { continue };
+                        if !is_swappable_copper_key(c.key()) {
+                            continue;
+                        }
+                        nets.read_item_net(c)
+                    }
+                };
+                if &item_net != from_net {
+                    continue;
+                }
+                schedule(target, to_net, &mut scheduled)?;
+                if let SwapTarget::Pad { fp: fi, pad: pad_i } = target
+                    && !swap_pads.contains(&target)
+                    && seen_pads.insert(target)
+                {
+                    let r = footprint_ref(&footprints[fi]);
+                    let num = get_pad(fi, pad_i)?.arg(0);
+                    let label = if r.is_empty() { num } else { format!("{r}:{num}") };
+                    if !non_selected_labels.contains(&label) {
+                        non_selected_labels.push(label);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(GateSwapSchedule { swap_pads, scheduled, non_selected_labels })
+}
+
+/// Pre-prompt inspection for `pcbnew.InteractiveEdit.swapGateNets`.
+pub(crate) fn inspect_swap_gate_nets(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+) -> R<Vec<String>> {
+    Ok(schedule_gate_swap(nets, footprints, copper, selected_pads)?.non_selected_labels)
+}
+
+/// Pure planner for `pcbnew.InteractiveEdit.swapGateNets` (`edit_tool_move_fct.cpp:440-715`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn plan_swap_gate_nets(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+    include_connected_pads: bool,
+    override_locks: bool,
+) -> R<(Vec<Sexpr>, Vec<Sexpr>, usize)> {
+    plan_swap_gate_nets_with_locks(
+        nets,
+        footprints,
+        copper,
+        selected_pads,
+        &InheritedLocks::default(),
+        include_connected_pads,
+        override_locks,
+    )
+}
+
+pub(crate) fn plan_swap_gate_nets_with_locks(
+    nets: &NetTable,
+    footprints: &[Sexpr],
+    copper: &[Sexpr],
+    selected_pads: &[(usize, usize)],
+    inherited_locks: &InheritedLocks,
+    include_connected_pads: bool,
+    override_locks: bool,
+) -> R<(Vec<Sexpr>, Vec<Sexpr>, usize)> {
+    let GateSwapSchedule { swap_pads, scheduled, .. } =
+        schedule_gate_swap(nets, footprints, copper, selected_pads)?;
+
+    let get_pad = |fi: usize, pad_i: usize| -> R<&Sexpr> {
+        footprints
+            .get(fi)
+            .and_then(|f| f.all("pad").nth(pad_i))
+            .ok_or_else(|| "Swap Gate Nets: pad not found".into())
+    };
+
+    // Validate locks on every actually-changing item (`ValidateNetSwapLocks`, including group-inherited locks).
+    if !override_locks {
+        for (&target, new_net) in &scheduled {
+            match target {
+                SwapTarget::Pad { fp: fi, pad: pad_i } => {
+                    if !include_connected_pads && !swap_pads.contains(&target) {
+                        continue;
+                    }
+                    let pad = get_pad(fi, pad_i)?;
+                    if &nets.read_item_net(pad) == new_net {
+                        continue;
+                    }
+                    if is_locked(pad) || is_locked(&footprints[fi]) || inherited_locks.footprints.contains(&fi) {
+                        return Err("Swap Gate Nets: cannot modify locked pad or footprint".into());
+                    }
+                }
+                SwapTarget::Copper(ci) => {
+                    let Some(c) = copper.get(ci) else { continue };
+                    if &nets.read_item_net(c) == new_net {
+                        continue;
+                    }
+                    if is_locked(c) || inherited_locks.copper.contains(&ci) {
+                        return Err("Swap Gate Nets: cannot modify locked track or via".into());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fp_clones: BTreeMap<usize, Sexpr> = BTreeMap::new();
+    let mut copper_put: Vec<Sexpr> = Vec::new();
+    let mut changed = 0usize;
+
+    for (target, new_net) in scheduled {
+        match target {
+            SwapTarget::Pad { fp: fi, pad: pad_i } => {
+                if !include_connected_pads && !swap_pads.contains(&target) {
+                    continue;
+                }
+                let pad_orig = get_pad(fi, pad_i)?;
+                if nets.read_item_net(pad_orig) == new_net {
+                    continue;
+                }
+                let fp = fp_clones.entry(fi).or_insert_with(|| footprints[fi].clone());
+                if let Some(pad) = fp.items_mut().iter_mut().filter(|n| n.key() == "pad").nth(pad_i) {
+                    if set_item_net(pad, &new_net, true) {
+                        changed += 1;
+                    }
+                }
+            }
+            SwapTarget::Copper(ci) => {
+                let Some(c_orig) = copper.get(ci) else { continue };
+                if nets.read_item_net(c_orig) == new_net {
+                    continue;
+                }
+                let mut c = c_orig.clone();
+                if set_item_net(&mut c, &new_net, false) {
+                    copper_put.push(c);
+                    changed += 1;
+                }
+            }
+        }
+    }
+
+    Ok((fp_clones.into_values().collect(), copper_put, changed))
 }
 
 #[cfg(test)]
@@ -1364,5 +1775,138 @@ mod tests {
         assert_eq!(nets.read_item_net(gr).name, "SIG_B");
         let fp_u2 = root.all("footprint").find(|f| f.arg(0) == "U2").unwrap();
         assert_eq!(nets.read_item_net(fp_u2.all("pad").next().unwrap()).name, "SIG_A");
+    }
+
+    #[test]
+    fn swap_gate_nets_covers_shared_pin_conflict_locked_unchanged_prompt_suppression_and_dups() {
+        let nets = NetTable::from_board_root(
+            &parse(r#"(kicad_pcb (net 0 "") (net 1 "X") (net 2 "Y") (net 3 "Z") (net 4 "W"))"#).unwrap(),
+        );
+
+        // 1. Shared pin conflict: A=(1,9), B=(9,2), nets 1=X, 9=X, 2=Y -> 9 gets X and Y -> refuse before prompt.
+        let fp_conflict = parse(
+            r#"(footprint "U1" (at 0 0) (property "Reference" "U1")
+                (units (unit (name "A") (pins "1" "9")) (unit (name "B") (pins "9" "2")))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "X"))
+                (pad "9" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 1 "X"))
+                (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 2 "Y")))"#,
+        )
+        .unwrap();
+        assert!(inspect_swap_gate_nets(&nets, &[fp_conflict], &[], &[(0, 0), (0, 2)]).is_err());
+
+        // 2. Shared locked pin unchanged: A=(1,9), B=(2,9), 9 is locked on Z -> must NOT block!
+        let fp_shared_ok = parse(
+            r#"(footprint "U1" (at 0 0) (property "Reference" "U1")
+                (units (unit (name "A") (pins "1" "9")) (unit (name "B") (pins "2" "9")))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "X"))
+                (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "Y"))
+                (pad "9" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (locked yes) (net 3 "Z")))"#,
+        )
+        .unwrap();
+        let (fps, _, changed) =
+            plan_swap_gate_nets(&nets, &[fp_shared_ok], &[], &[(0, 0), (0, 1)], false, false).unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(0).unwrap()).name, "Y");
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(1).unwrap()).name, "X");
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(2).unwrap()).name, "Z");
+
+        // 3. Selecting only 1 and 2 suppresses prompts for all pads in both units (3, 4), while
+        // still prompting for external U2:1 connected via trace to pad 3; also duplicate pad "1"
+        // resolves to first in file order.
+        let fp_two_gates = parse(
+            r#"(footprint "U1" (at 0 0) (property "Reference" "U1")
+                (units (unit (name "A") (pins "1" "3")) (unit (name "B") (pins "2" "4")))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "X"))
+                (pad "1" smd rect (at 0 5) (size 1 1) (layers "F.Cu") (net 3 "Z"))
+                (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "Y"))
+                (pad "3" smd rect (at 10 0) (size 1 1) (layers "F.Cu") (net 3 "Z"))
+                (pad "4" smd rect (at 12 0) (size 1 1) (layers "F.Cu") (net 4 "W")))"#,
+        )
+        .unwrap();
+        let fp_ext = parse(
+            r#"(footprint "U2" (at 20 0) (property "Reference" "U2")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 3 "Z")))"#,
+        )
+        .unwrap();
+        let seg = parse(r#"(segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 3))"#).unwrap();
+        let labels = inspect_swap_gate_nets(&nets, &[fp_two_gates.clone(), fp_ext.clone()], &[seg.clone()], &[(0, 0), (0, 2)]).unwrap();
+        assert_eq!(labels, vec!["U2:1"]);
+        let (fps, cop, changed) = plan_swap_gate_nets(
+            &nets,
+            &[fp_two_gates, fp_ext],
+            &[seg],
+            &[(0, 0), (0, 2)],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(changed, 5); // pads 1(first), 2, 3, 4 + seg
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(0).unwrap()).name, "Y");
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(1).unwrap()).name, "Z"); // duplicate untouched
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(2).unwrap()).name, "X");
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(3).unwrap()).name, "W");
+        assert_eq!(nets.read_item_net(fps[0].all("pad").nth(4).unwrap()).name, "Z");
+        assert_eq!(nets.read_item_net(&cop[0]).name, "W");
+
+        // 4. Inherited group locks (`board_item.cpp:147-158`):
+        // (a) Changing connected track locked only by enclosing group refuses both Ignore & Swap All
+        //     for both SwapPadNets and SwapGateNets.
+        let fp_u1 = parse(
+            r#"(footprint "U1" (at 0 0) (property "Reference" "U1")
+                (units (unit (name "A") (pins "1" "9")) (unit (name "B") (pins "2" "9")))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "X"))
+                (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 2 "Y"))
+                (pad "9" smd rect (at 8 0) (size 1 1) (layers "F.Cu") (net 3 "Z")))"#,
+        )
+        .unwrap();
+        let seg_x = parse(r#"(segment (start 0 0) (end 0 5) (width 0.25) (layer "F.Cu") (net 1))"#).unwrap();
+        let seg_z = parse(r#"(segment (start 8 0) (end 8 5) (width 0.25) (layer "F.Cu") (net 3))"#).unwrap();
+        let mut lock_seg_x = InheritedLocks::default();
+        lock_seg_x.copper.insert(0);
+        for include_connected in [false, true] {
+            assert!(
+                plan_swap_pad_nets_with_locks(
+                    &nets,
+                    &[fp_u1.clone()],
+                    &[seg_x.clone()],
+                    &[(0, 0), (0, 1)],
+                    &[vec![SwapTarget::Copper(0)], vec![]],
+                    &lock_seg_x,
+                    include_connected,
+                    false,
+                )
+                .is_err()
+            );
+            assert!(
+                plan_swap_gate_nets_with_locks(
+                    &nets,
+                    &[fp_u1.clone()],
+                    &[seg_x.clone(), seg_z.clone()],
+                    &[(0, 0), (0, 1)],
+                    &lock_seg_x,
+                    include_connected,
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // (b) Positive control: unchanged connected track in a locked group on unchanged shared pin 9
+        //     must NOT block SwapGateNets.
+        let mut lock_seg_z = InheritedLocks::default();
+        lock_seg_z.copper.insert(1);
+        let (_, cop_ok, changed_ok) = plan_swap_gate_nets_with_locks(
+            &nets,
+            &[fp_u1],
+            &[seg_x, seg_z],
+            &[(0, 0), (0, 1)],
+            &lock_seg_z,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(changed_ok, 3); // pad 1, pad 2, seg_x; seg_z unchanged
+        assert_eq!(cop_ok.len(), 1);
+        assert_eq!(nets.read_item_net(&cop_ok[0]).name, "Y");
     }
 }

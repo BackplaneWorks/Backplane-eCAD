@@ -465,6 +465,7 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.toggleExcludeFromPosFiles", Id("edit.toggle_exclude_pos")),
         ("InteractiveEdit.toggleExcludeFromSim", Id("edit.toggle_exclude_sim")),
         ("InteractiveEdit.swapPadNets", Id("edit.swap_pad_nets")),
+        ("InteractiveEdit.swapGateNets", Id("edit.swap_gate_nets")),
         ("PadTool.CopyPadSettings", Id("edit.copy_pad_settings")),
         ("PadTool.ApplyPadSettings", Id("edit.apply_pad_settings")),
         ("PadTool.PushPadSettings", Id("edit.push_pad_settings")),
@@ -1009,6 +1010,7 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromPosFiles"), Ok(Does::Id("edit.toggle_exclude_pos")));
         assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromSim"), Ok(Does::Id("edit.toggle_exclude_sim")));
         assert_eq!(find("pcbnew.InteractiveEdit.swapPadNets"), Ok(Does::Id("edit.swap_pad_nets")));
+        assert_eq!(find("pcbnew.InteractiveEdit.swapGateNets"), Ok(Does::Id("edit.swap_gate_nets")));
         assert_eq!(find("eeschema.EditorControl.setDNP"), Ok(Does::Id("edit.sch_toggle_dnp")));
         assert_eq!(find("eeschema.EditorControl.setExcludeFromBOM"), Ok(Does::Id("edit.sch_toggle_exclude_bom")));
         assert_eq!(find("eeschema.EditorControl.setExcludeFromBoard"), Ok(Does::Id("edit.sch_toggle_exclude_board")));

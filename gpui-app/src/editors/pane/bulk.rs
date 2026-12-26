@@ -82,6 +82,8 @@ pub(super) enum Kind {
     PushPad,
     /// Swap Pad Nets (connected pads decision).
     SwapPadNets,
+    /// Swap Gate Nets (connected pads decision).
+    SwapGateNets,
     /// Group Properties (`common.Groups.groupProperties`).
     GroupProperties,
     Layers,
@@ -123,6 +125,7 @@ impl Kind {
             Self::Special => ("Paste Special", Icon::Paste, "Paste"),
             Self::PushPad => ("Push Pad Properties", Icon::Pad, "Apply"),
             Self::SwapPadNets => ("Swap Pad Nets", Icon::Pad, "Apply"),
+            Self::SwapGateNets => ("Swap Gate Nets", Icon::Pad, "Apply"),
             Self::GroupProperties => ("Group Properties", Icon::Properties, "Apply"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
@@ -414,7 +417,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::GroupProperties => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -588,7 +591,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::GroupProperties | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -738,6 +741,7 @@ impl KicadBloodPane {
             Kind::Special => return Err("Paste Special starts from the clipboard".into()),
             Kind::PushPad => return self.open_push_pad(),
             Kind::SwapPadNets => return self.run_swap_pad_nets(),
+            Kind::SwapGateNets => return self.run_swap_gate_nets(),
             Kind::GroupProperties => return self.open_group_props(),
             _ => {}
         }
@@ -954,7 +958,7 @@ impl KicadBloodPane {
         if form.kind == Kind::PushPad {
             return self.apply_push_pad();
         }
-        if form.kind == Kind::SwapPadNets {
+        if matches!(form.kind, Kind::SwapPadNets | Kind::SwapGateNets) {
             return self.apply_swap_pad_nets();
         }
         if form.kind == Kind::GroupProperties {
@@ -993,7 +997,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::GroupProperties => what,
+            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

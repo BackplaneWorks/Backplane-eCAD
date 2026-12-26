@@ -59,7 +59,8 @@ impl Sheet {
         if self.doc.net_items(net)?.is_empty() {
             return Ok(false);
         }
-        self.highlight(Some(net))?;
+        let shown = self.highlight_mem.highlight_explicit(Some(net)).to_vec();
+        self.highlight_many(&shown)?;
         if let Some(bounds) = self.scene.lit_bounds() {
             self.view.fit(around(bounds));
         }

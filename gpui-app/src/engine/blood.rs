@@ -2295,6 +2295,12 @@ impl Session for Doc {
     fn swap_pad_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
         Doc::swap_pad_nets(self, actor, pad_ids, include_connected_pads)
     }
+    fn inspect_swap_gate_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
+        Doc::inspect_swap_gate_nets(self, pad_ids)
+    }
+    fn swap_gate_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
+        Doc::swap_gate_nets(self, actor, pad_ids, include_connected_pads)
+    }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();
         for (i, &t) in self.items.iter().enumerate() {

@@ -1020,6 +1020,16 @@ impl Sheet {
         }
         Ok(())
     }
+    /// Highlight zero, one, or many nets on the canvas.
+    fn highlight_many(&mut self, nets: &[String]) -> Result<(), String> {
+        if nets.is_empty() {
+            self.light(Default::default());
+        } else {
+            let lit = self.lit_by(nets)?;
+            self.light(lit);
+        }
+        Ok(())
+    }
     /// Clear net highlighting and wipe both current and last highlight history (`~`).
     fn clear_highlight(&mut self) -> Result<(), String> {
         self.highlight_mem.clear();
@@ -6319,21 +6329,21 @@ impl KicadBloodPane {
                     Some(id) => sheet.doc.properties(id)?.into_iter().find(|p| p.0 == "Net").map(|p| p.1),
                     None => None,
                 };
-                let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).map(str::to_owned);
-                sheet.highlight(shown.as_deref())?;
-                self.ui.layers.highlighted_net = shown;
+                let shown = sheet.highlight_mem.highlight_cursor(net.as_deref()).to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
             }
             ToggleNetHighlight => {
                 let sheet = self.sheet()?;
-                let shown = sheet.highlight_mem.toggle_current().map(str::to_owned);
-                sheet.highlight(shown.as_deref())?;
-                self.ui.layers.highlighted_net = shown;
+                let shown = sheet.highlight_mem.toggle_current().to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
             }
             ToggleLastNetHighlight => {
                 let sheet = self.sheet()?;
-                let shown = sheet.highlight_mem.toggle_last().map(str::to_owned);
-                sheet.highlight(shown.as_deref())?;
-                self.ui.layers.highlighted_net = shown;
+                let shown = sheet.highlight_mem.toggle_last().to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
             }
             ClearHighlight => {
                 self.sheet()?.clear_highlight()?;
@@ -6699,8 +6709,8 @@ impl KicadBloodPane {
             }
             UiAction::HighlightNet(ref net) => {
                 let result = self.sheet().and_then(|s| {
-                    let shown = s.highlight_mem.highlight_explicit(net.as_deref()).map(str::to_owned);
-                    s.highlight(shown.as_deref())
+                    let shown = s.highlight_mem.highlight_explicit(net.as_deref()).to_vec();
+                    s.highlight_many(&shown)
                 });
                 if result.is_ok() {
                     self.ui.apply_local(&action);
@@ -7581,9 +7591,9 @@ impl KicadBloodPane {
             }
             HighlightSet { net: Some(net), .. } => {
                 let sheet = sheet!();
-                let shown = sheet.highlight_mem.highlight_explicit(Some(&net)).map(str::to_owned);
-                sheet.highlight(shown.as_deref())?;
-                self.ui.layers.highlighted_net = shown;
+                let shown = sheet.highlight_mem.highlight_explicit(Some(&net)).to_vec();
+                sheet.highlight_many(&shown)?;
+                self.ui.layers.highlighted_net = shown.first().cloned();
                 done()
             }
             HighlightSet { ids, net: None } => {
@@ -8041,6 +8051,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.apply_pad_settings" => return Some(Entry::QuickEdit(QuickAction::ApplyPadSettings)),
         "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
         "edit.swap_pad_nets" => return Some(Entry::QuickEdit(QuickAction::SwapPadNets)),
+        "edit.swap_gate_nets" => return Some(Entry::Bulk(bulk::Kind::SwapGateNets)),
         "edit.sch_toggle_dnp" => {
             return Some(Entry::QuickEdit(QuickAction::ToggleSymAttr(
                 crate::engine::SymbolAttr::Dnp,

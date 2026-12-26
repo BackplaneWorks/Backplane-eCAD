@@ -26,81 +26,98 @@ const GROUP_MEMBERS_HEAD: &str = "Members";
 
 /// Net-highlight history matching KiCad 17.4 `BOARD_INSPECTION_TOOL`
 /// (`pcbnew/tools/board_inspection_tool.cpp:2827-2962,3094-3115`):
-/// tracks the currently visible net (`active`), the remembered net for `toggleNetHighlight`
-/// (`current`), and the previous net for `toggleLastNetHighlight` (`last`).
+/// tracks the currently visible net(s) (`active`), the remembered net(s) for `toggleNetHighlight`
+/// (`current`), and the previous net(s) for `toggleLastNetHighlight` (`last`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::editors::pane) struct HighlightMemory {
-    active: Option<String>,
-    current: Option<String>,
-    last: Option<String>,
+    active: Vec<String>,
+    current: Vec<String>,
+    last: Vec<String>,
 }
 
 impl HighlightMemory {
-    /// Highlight the net under the cursor (toggles off when clicking the already-active net;
-    /// clears `active` & `current` over empty space while remembering the previous active net).
-    pub(in crate::editors::pane) fn highlight_cursor(&mut self, net: Option<&str>) -> Option<&str> {
+    /// Highlight the net under the cursor (toggles off when clicking the already-active single net;
+    /// clears `active` & `current` over empty space while remembering the previous active net(s)).
+    pub(in crate::editors::pane) fn highlight_cursor(&mut self, net: Option<&str>) -> &[String] {
         match net {
-            Some(n) if self.active.as_deref() == Some(n) => {
-                self.last = self.active.take();
-                self.current = None;
+            Some(n) if self.active.len() == 1 && self.active[0] == n => {
+                self.last = std::mem::take(&mut self.active);
+                self.current.clear();
             }
             Some(n) => {
-                if self.active.is_some() {
-                    self.last = self.active.take();
+                if !self.active.is_empty() {
+                    self.last = std::mem::take(&mut self.active);
                 }
-                self.active = Some(n.to_owned());
-                self.current = Some(n.to_owned());
+                self.active = vec![n.to_owned()];
+                self.current = self.active.clone();
             }
             None => {
-                if self.active.is_some() {
-                    self.last = self.active.take();
+                if !self.active.is_empty() {
+                    self.last = std::mem::take(&mut self.active);
                 }
-                self.current = None;
+                self.current.clear();
             }
         }
-        self.active.as_deref()
+        &self.active
     }
 
-    /// Highlight an explicit net (e.g. from the Nets panel or IPC), preserving the previous active
-    /// net in `last`, or clear all history when `net` is `None`.
-    pub(in crate::editors::pane) fn highlight_explicit(&mut self, net: Option<&str>) -> Option<&str> {
+    /// Highlight an explicit single net (e.g. Nets panel, Find, IPC), preserving previous active
+    /// net(s) in `last`, or clear all history when `net` is `None`.
+    pub(in crate::editors::pane) fn highlight_explicit(&mut self, net: Option<&str>) -> &[String] {
         match net {
-            Some(n) => {
-                if self.active.as_deref() != Some(n) {
-                    self.last = self.active.take();
-                    self.active = Some(n.to_owned());
-                    self.current = Some(n.to_owned());
-                }
+            Some(n) => self.highlight_explicit_many(&[n.to_owned()]),
+            None => {
+                self.clear();
+                &self.active
             }
-            None => self.clear(),
         }
-        self.active.as_deref()
+    }
+
+    /// Highlight one or more explicit nets (e.g. `show_frame.rs` multi-net highlight),
+    /// preserving any previous non-empty active net(s) in `last`.
+    pub(in crate::editors::pane) fn highlight_explicit_many(&mut self, nets: &[String]) -> &[String] {
+        let mut next = Vec::with_capacity(nets.len());
+        for n in nets {
+            if !n.is_empty() && !next.contains(n) {
+                next.push(n.clone());
+            }
+        }
+        if next.is_empty() {
+            self.clear();
+        } else if self.active != next {
+            if !self.active.is_empty() {
+                self.last = std::mem::take(&mut self.active);
+            }
+            self.active = next;
+            self.current = self.active.clone();
+        }
+        &self.active
     }
 
     /// `pcbnew.EditorControl.toggleLastNetHighlight` (`board_inspection_tool.cpp:2949-2956`):
-    /// swaps the currently visible highlight with `last` and sets `current` to the newly visible net.
-    pub(in crate::editors::pane) fn toggle_last(&mut self) -> Option<&str> {
-        let prev = self.active.take();
-        self.active = self.last.take();
+    /// swaps the currently visible highlight with `last` and sets `current` to the newly visible set.
+    pub(in crate::editors::pane) fn toggle_last(&mut self) -> &[String] {
+        let prev = std::mem::take(&mut self.active);
+        self.active = std::mem::take(&mut self.last);
         self.current = self.active.clone();
         self.last = prev;
-        self.active.as_deref()
+        &self.active
     }
 
     /// `pcbnew.EditorControl.toggleNetHighlight` (`board_inspection_tool.cpp:2957-2962`):
     /// turns the remembered `current` net highlight on when off, or off when on, preserving `current`.
-    pub(in crate::editors::pane) fn toggle_current(&mut self) -> Option<&str> {
-        let turn_on = self.active.is_none() && self.current.is_some();
-        self.active = if turn_on { self.current.clone() } else { None };
-        self.active.as_deref()
+    pub(in crate::editors::pane) fn toggle_current(&mut self) -> &[String] {
+        let turn_on = self.active.is_empty() && !self.current.is_empty();
+        self.active = if turn_on { self.current.clone() } else { Vec::new() };
+        &self.active
     }
 
     /// `pcbnew.EditorControl.clearHighlight` (`board_inspection_tool.cpp:3094-3100`):
     /// clears visible highlight, `current`, and `last`.
     pub(in crate::editors::pane) fn clear(&mut self) {
-        self.active = None;
-        self.current = None;
-        self.last = None;
+        self.active.clear();
+        self.current.clear();
+        self.last.clear();
     }
 }
 
@@ -311,8 +328,43 @@ impl KicadBloodPane {
         Ok(())
     }
 
+    pub(in crate::editors::pane) fn run_swap_gate_nets(&mut self) -> Result<(), String> {
+        if self.mode() != EditorMode::Pcb {
+            return Err("Swap Gate Nets is available on boards only".into());
+        }
+        let (sheet, _) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let pad_ids = sheet.tools.ordered();
+        if pad_ids.len() < 2 || !pad_ids.iter().all(|&id| crate::engine::is_pad(id)) {
+            return Err("Gate swapping must be performed on pads within one multi-gate footprint.".into());
+        }
+        let connected = sheet.doc.inspect_swap_gate_nets(&pad_ids)?;
+        if connected.is_empty() {
+            let n = sheet.doc.swap_gate_nets(&pad_ids, false)?;
+            sheet.refresh()?;
+            self.sync();
+            self.message = Some(if n == 0 {
+                "Selected gates already have identical nets".into()
+            } else {
+                format!("Swapped gate nets on {n} item(s)")
+            });
+            return Ok(());
+        }
+        let mut form = Form::new(Kind::SwapGateNets, sheet.doc.path().to_owned(), sheet.doc.revision());
+        form.push_pad_mark = Some(sheet.doc.mark());
+        form.swap_pad_ids = pad_ids;
+        form.swap_connected = connected;
+        form.lay_out_swap_pad_nets();
+        form.settle();
+        self.bulk = Some(form);
+        Ok(())
+    }
+
     pub(super) fn apply_swap_pad_nets(&mut self) -> Result<(), String> {
         let Some(form) = &self.bulk else { return Ok(()) };
+        let is_gate = form.kind == Kind::SwapGateNets;
         let include_connected = form.swap_include_connected_pads();
         let path = form.path.clone();
         let opened_mark = form.push_pad_mark;
@@ -327,11 +379,19 @@ impl KicadBloodPane {
                 return Err("The document changed since this dialog opened. Close it and open it again".into());
             }
         }
-        let n = sheet.doc.swap_pad_nets(&pad_ids, include_connected)?;
+        let n = if is_gate {
+            sheet.doc.swap_gate_nets(&pad_ids, include_connected)?
+        } else {
+            sheet.doc.swap_pad_nets(&pad_ids, include_connected)?
+        };
         sheet.refresh()?;
         self.bulk = None;
         self.sync();
-        self.message = Some(format!("Swapped nets on {n} item(s)"));
+        self.message = Some(if is_gate {
+            format!("Swapped gate nets on {n} item(s)")
+        } else {
+            format!("Swapped nets on {n} item(s)")
+        });
         Ok(())
     }
 
@@ -483,22 +543,32 @@ mod tests {
     #[test]
     fn highlight_memory_matches_kicad_toggle_last_toggle_current_and_clear() {
         let mut h = HighlightMemory::default();
-        // Highlight A, then B -> active=B, current=B, last=A.
-        assert_eq!(h.highlight_cursor(Some("A")), Some("A"));
-        assert_eq!(h.highlight_cursor(Some("B")), Some("B"));
-        // Toggle off (Alt+`) -> active=None, current=B, last=A.
-        assert_eq!(h.toggle_current(), None);
-        // Toggle Last twice -> A (swaps visible empty with last A), then None (swaps A with empty).
-        assert_eq!(h.toggle_last(), Some("A"));
-        assert_eq!(h.toggle_last(), None);
+        // Highlight A, then B -> active=[B], current=[B], last=[A].
+        assert_eq!(h.highlight_cursor(Some("A")), ["A"]);
+        assert_eq!(h.highlight_cursor(Some("B")), ["B"]);
+        // Toggle off (Alt+`) -> active=[], current=[B], last=[A].
+        assert!(h.toggle_current().is_empty());
+        // Toggle Last twice -> [A] (swaps visible empty with last A), then [] (swaps A with empty).
+        assert_eq!(h.toggle_last(), ["A"]);
+        assert!(h.toggle_last().is_empty());
         // Toggle Last again restores A; Toggle Current turns off and back on.
-        assert_eq!(h.toggle_last(), Some("A"));
-        assert_eq!(h.toggle_current(), None);
-        assert_eq!(h.toggle_current(), Some("A"));
-        // Highlight B then Clear (~) wipes both current and last.
-        assert_eq!(h.highlight_cursor(Some("B")), Some("B"));
+        assert_eq!(h.toggle_last(), ["A"]);
+        assert!(h.toggle_current().is_empty());
+        assert_eq!(h.toggle_current(), ["A"]);
+        // Find -> net B updates memory so toggleNetHighlight twice restores B, and Last restores A.
+        assert_eq!(h.highlight_explicit(Some("B")), ["B"]);
+        assert!(h.toggle_current().is_empty());
+        assert_eq!(h.toggle_current(), ["B"]);
+        assert_eq!(h.toggle_last(), ["A"]);
+        // Multi-net highlight (e.g. show_frame) preserves previous net in last and toggles whole set.
+        assert_eq!(h.highlight_explicit_many(&["N1".into(), "N2".into()]), ["N1", "N2"]);
+        assert!(h.toggle_current().is_empty());
+        assert_eq!(h.toggle_current(), ["N1", "N2"]);
+        assert_eq!(h.toggle_last(), ["A"]);
+        assert_eq!(h.toggle_last(), ["N1", "N2"]);
+        // Clear (~) wipes both current and last.
         h.clear();
-        assert_eq!(h.toggle_current(), None);
-        assert_eq!(h.toggle_last(), None);
+        assert!(h.toggle_current().is_empty());
+        assert!(h.toggle_last().is_empty());
     }
 }

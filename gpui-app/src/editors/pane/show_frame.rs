@@ -1484,6 +1484,7 @@ impl KicadBloodPane {
             return Ok(answer);
         }
         let bounds = sheet.point_out(items, nets)?;
+        sheet.highlight_mem.highlight_explicit_many(nets);
         sheet.look_at(look, bounds, 1.);
         self.ui.layers.highlighted_net = nets.first().cloned();
         Ok(answer)
