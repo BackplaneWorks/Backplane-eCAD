@@ -88,8 +88,8 @@ priv fn vrml_arguments(board: str, out: str, body: [u8]) -> Vec<str> {
     let units = uint(body, 31)
     if units == 1 { argv.push("--units"); argv.push("in") }
     else if units == 2 { argv.push("--units"); argv.push("mm") }
-    else if units == 4 { argv.push("--units"); argv.push("m") }
     else if units == 5 { argv.push("--units"); argv.push("tenths") }
+    else { argv.push("--units"); argv.push("m") }
     let models = text(body, 32)
     if !models.is_empty() { argv.push("--models-dir"); argv.push(models) }
     if uint(body, 33) != 0 { argv.push("--models-relative") }
@@ -145,5 +145,10 @@ test "mesh_job routes vrml/u3d/3dpdf to mesh_task and honors proto3 false defaul
         assert !vargs.any({ a => a == "--drill-origin" || a == "--subst-models" })
         assert vargs.any({ a => a == "--no-unspecified" }) && vargs.any({ a => a == "--no-dnp" })
         assert vargs.any({ a => a == "m" })
+        // Omitted vrml_units (0) also defaults to meters (matching api_pcb_enums.cpp:1396-1406)
+        let vrml_default = std.bytes.Bytes.new()
+        put_message(mut vrml_default, 1, js)
+        put_uint(mut vrml_default, 3, 6)
+        assert vrml_arguments("/b.kicad_pcb", "/out.wrl", vrml_default.view_of()).any({ a => a == "m" })
     }
 }
