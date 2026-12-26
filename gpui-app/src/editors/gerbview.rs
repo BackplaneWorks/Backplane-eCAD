@@ -977,6 +977,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut step_repeat: Option<StepRepeat> = None;
     let mut prims: Vec<GerbPrimitive> = Vec::new();
     let mut metas: Vec<GerbMeta> = Vec::new();
+    let mut saw_gerber_cmd = false;
 
     // Split into extended commands (%...%) and normal commands (...*).
     let bytes = text.as_bytes();
@@ -995,11 +996,15 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             let block = &text[start..i];
-            if i < bytes.len() {
+            let closed_pct = i < bytes.len();
+            if closed_pct {
                 i += 1;
             }
             let trimmed_block = block.trim();
             if let Some(rest) = trimmed_block.strip_prefix("AM") {
+                if closed_pct {
+                    saw_gerber_cmd = true;
+                }
                 let mut parts = rest.split('*');
                 if let Some(name) = parts.next().map(str::trim).filter(|n| !n.is_empty()) {
                     let body: Vec<String> = parts
@@ -1014,6 +1019,17 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 let cmd = raw.trim();
                 if cmd.is_empty() {
                     continue;
+                }
+                if closed_pct
+                    && matches!(
+                        cmd.get(..2),
+                        Some(
+                            "FS" | "MO" | "AD" | "LP" | "LM" | "LR" | "LS" | "SR" | "TF" | "TA"
+                                | "TD" | "AB" | "IN" | "LN" | "OF" | "SF" | "MI" | "AS" | "IP"
+                        )
+                    )
+                {
+                    saw_gerber_cmd = true;
                 }
                 if let Some(rest) = cmd.strip_prefix("FS") {
                     trailing_zeros = rest.starts_with('T');
@@ -1197,10 +1213,14 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             let cmd = text[start..i].trim();
-            if i < bytes.len() && bytes[i] == b'*' {
+            let has_star = i < bytes.len() && bytes[i] == b'*';
+            if has_star {
                 i += 1;
             }
             if cmd.is_empty() || cmd.starts_with("G04") || cmd == "M02" || cmd == "M00" {
+                if has_star && !cmd.is_empty() {
+                    saw_gerber_cmd = true;
+                }
                 if cmd == "M02" || cmd == "M00" {
                     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
                 }
@@ -1221,14 +1241,16 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 let gcode: u32 = after_g[..dlen].parse().unwrap_or(999);
                 rest = &after_g[dlen..];
                 match gcode {
-                    1 => interp = Interp::Linear,
-                    2 => interp = Interp::Cw,
-                    3 => interp = Interp::Ccw,
+                    1 => { saw_gerber_cmd = true; interp = Interp::Linear; }
+                    2 => { saw_gerber_cmd = true; interp = Interp::Cw; }
+                    3 => { saw_gerber_cmd = true; interp = Interp::Ccw; }
                     36 => {
+                        saw_gerber_cmd = true;
                         in_region = true;
                         region_pts.clear();
                     }
                     37 => {
+                        saw_gerber_cmd = true;
                         if region_pts.len() >= 3 {
                             let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
                             prims.push(GerbPrimitive::Polygon { pts, clear });
@@ -1237,10 +1259,11 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                         region_pts.clear();
                         in_region = false;
                     }
-                    70 => unit_scale = 25.4,
-                    71 => unit_scale = 1.0,
-                    74 => multi_quad = false,
-                    75 => multi_quad = true,
+                    54 | 55 => saw_gerber_cmd = true,
+                    70 => { saw_gerber_cmd = true; unit_scale = 25.4; }
+                    71 => { saw_gerber_cmd = true; unit_scale = 1.0; }
+                    74 => { saw_gerber_cmd = true; multi_quad = false; }
+                    75 => { saw_gerber_cmd = true; multi_quad = true; }
                     _ => {}
                 }
             }
@@ -1367,6 +1390,9 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         }
     }
     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
+    if !saw_gerber_cmd && prims.is_empty() {
+        return Err("not a recognized Gerber file".into());
+    }
 
     let name = path
         .file_name()
@@ -4537,5 +4563,22 @@ M02*
         assert!(reload_err.contains("layer limit"));
         assert_eq!(cap_layers.len(), MAX_GERBER_LAYERS);
         assert!(!cap_layers[1].visible);
+
+        // Plain ASCII junk fails instead of spending slot 128, so a following drill gets slot 128;
+        // a valid empty Gerber with format headers still succeeds.
+        let junk = tmp.path().join("junk.gbr");
+        std::fs::write(&junk, "hello\n").unwrap();
+        let empty_valid = tmp.path().join("empty.gbr");
+        std::fs::write(&empty_valid, "%FSLAX46Y46*%\n%MOMM*%\nM02*\n").unwrap();
+        assert!(parse_gerber(empty_valid.clone(), "%FSLAX46Y46*%\n%MOMM*%\nM02*\n").is_ok());
+        let mut mixed = vec![a.clone(); MAX_GERBER_LAYERS - 1];
+        mixed.push(junk.clone());
+        mixed.push(c.clone());
+        let (mixed_layers, _, mixed_loaded, mixed_errors) = load_gerber_files_batch(&mixed);
+        assert_eq!(mixed_layers.len(), MAX_GERBER_LAYERS);
+        assert_eq!(mixed_loaded.len(), MAX_GERBER_LAYERS);
+        assert_eq!(mixed_layers.last().unwrap().path, c);
+        assert_eq!(mixed_errors.len(), 1);
+        assert_eq!(mixed_errors[0].0, junk.display().to_string());
     }
 }
