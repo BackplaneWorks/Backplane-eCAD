@@ -1496,16 +1496,16 @@ pub fn export_schematic_spice_deck(
     unsaved_sheets: &[(PathBuf, String)],
     cli_override: Option<&Path>,
 ) -> Result<String, String> {
-    export_schematic_spice_deck_in(root_sch, unsaved_sheets, cli_override, &spice_temp_base())
+    let cli = find_spice_cli(cli_override)?;
+    export_schematic_spice_deck_in(root_sch, unsaved_sheets, Command::new(cli), &spice_temp_base())
 }
 
 fn export_schematic_spice_deck_in(
     root_sch: &Path,
     unsaved_sheets: &[(PathBuf, String)],
-    cli_override: Option<&Path>,
+    mut cmd: Command,
     temp_base: &Path,
 ) -> Result<String, String> {
-    let cli = find_spice_cli(cli_override)?;
     let tmp = tempfile::Builder::new()
         .prefix("kicad-spice-export-")
         .tempdir_in(temp_base)
@@ -1566,7 +1566,6 @@ fn export_schematic_spice_deck_in(
 
     let out_cir = tmp.path().join("schematic.cir");
 
-    let mut cmd = Command::new(&cli);
     no_console(&mut cmd);
     cmd.args(["sch", "export", "netlist", "--format", "spice", "-o"])
         .arg(&out_cir)
@@ -1578,7 +1577,7 @@ fn export_schematic_spice_deck_in(
 
     let out = cmd
         .output()
-        .map_err(|e| format!("Failed to run {}: {e}", cli.display()))?;
+        .map_err(|e| format!("Failed to run {}: {e}", Path::new(cmd.get_program()).display()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3966,11 +3965,18 @@ Rload sig_out 0 1k
         assert!(run_ngspice(&passive_dc).is_err());
     }
 
+    // A concurrent fork can briefly inherit a script's writable descriptor,
+    // making exec of that file fail with ETXTBSY. Run the fixture from memory.
+    #[cfg(unix)]
+    fn spice_standin(script: &str) -> Command {
+        let mut cmd = Command::new(find_spice_cli(Some(Path::new("/bin/sh"))).unwrap());
+        cmd.args(["-c", script, "fake-cli"]);
+        cmd
+    }
+
     #[cfg(unix)]
     #[test]
     fn export_schematic_spice_deck_overlays_unsaved_sheets_without_touching_disk() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::Builder::new()
             .prefix("kicad-spice-test-")
             .tempdir_in(spice_temp_base())
@@ -3981,8 +3987,7 @@ Rload sig_out 0 1k
         std::fs::write(&root_sch, saved_body).unwrap();
 
         // Stand-in CLI that checks --format spice and echoes the input schematic marker into -o
-        let cli = dir.path().join("fake-blood-kicad-cli.sh");
-        let script = r#"#!/bin/sh
+        let script = r#"
 out=""
 fmt=""
 in_file=""
@@ -4004,15 +4009,12 @@ else
   printf '* Exported saved\nVsrc a 0 1.0\nR1 a b 1k\nR2 b 0 1k\n.end\n' > "$out"
 fi
 "#;
-        std::fs::write(&cli, script).unwrap();
-        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&cli, perms).unwrap();
 
-        let live_deck = export_schematic_spice_deck(
+        let live_deck = export_schematic_spice_deck_in(
             &root_sch,
             &[(root_sch.clone(), unsaved_body.to_string())],
-            Some(&cli),
+            spice_standin(script),
+            &spice_temp_base(),
         )
         .unwrap();
         assert!(live_deck.contains("Exported live"), "expected staged unsaved text: {live_deck}");
@@ -4071,8 +4073,6 @@ X1 x_in x_out my_sub params: gain=2 offset=0.1
     #[cfg(unix)]
     #[test]
     fn export_schematic_spice_deck_preserves_unsaved_sibling_sheets_in_both_orders() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::Builder::new()
             .prefix("kicad-spice-siblings-")
             .tempdir_in(spice_temp_base())
@@ -4086,8 +4086,7 @@ X1 x_in x_out my_sub params: gain=2 offset=0.1
         std::fs::write(&a_sch, "DISK_A\n").unwrap();
         std::fs::write(&b_sch, "DISK_B\n").unwrap();
 
-        let cli = dir.path().join("fake-cli-siblings.sh");
-        let script = r#"#!/bin/sh
+        let script = r#"
 out=""
 in_file=""
 while [ "$#" -gt 0 ]; do
@@ -4102,10 +4101,6 @@ a_txt="$(cat "$in_dir/sub/a.kicad_sch" 2>/dev/null || true)"
 b_txt="$(cat "$in_dir/sub/b.kicad_sch" 2>/dev/null || true)"
 printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
 "#;
-        std::fs::write(&cli, script).unwrap();
-        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&cli, perms).unwrap();
 
         let pair_ab = vec![
             (a_sch.clone(), "LIVE_A".to_string()),
@@ -4116,7 +4111,7 @@ printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
             (a_sch.clone(), "LIVE_A".to_string()),
         ];
         for unsaved in [pair_ab, pair_ba] {
-            let deck = export_schematic_spice_deck(&root_sch, &unsaved, Some(&cli)).unwrap();
+            let deck = export_schematic_spice_deck_in(&root_sch, &unsaved, spice_standin(script), &spice_temp_base()).unwrap();
             assert!(
                 deck.contains("LIVE_A") && deck.contains("LIVE_B"),
                 "both sibling unsaved markers must survive staging: {deck}"
@@ -4125,7 +4120,7 @@ printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
 
         // Dirty root alone must still preserve saved sub/a.kicad_sch and sub/b.kicad_sch
         let root_only = vec![(root_sch.clone(), "(kicad_sch (root_dirty))\n".to_string())];
-        let deck = export_schematic_spice_deck(&root_sch, &root_only, Some(&cli)).unwrap();
+        let deck = export_schematic_spice_deck_in(&root_sch, &root_only, spice_standin(script), &spice_temp_base()).unwrap();
         assert!(
             deck.contains("DISK_A") && deck.contains("DISK_B"),
             "saved sub-sheets must be copied recursively when only root is dirty: {deck}"
@@ -4155,8 +4150,6 @@ printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
     #[cfg(unix)]
     #[test]
     fn export_schematic_spice_deck_avoids_self_copy_when_schematic_is_in_temp_base() {
-        use std::os::unix::fs::PermissionsExt;
-
         let shared_dir = tempfile::Builder::new()
             .prefix("kicad-spice-selfcopy-")
             .tempdir_in(spice_temp_base())
@@ -4164,8 +4157,7 @@ printf '* %s | %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$a_txt" "$b_txt" > "$out"
         let root_sch = shared_dir.path().join("scratch.kicad_sch");
         std::fs::write(&root_sch, "DISK_SCRATCH\n").unwrap();
 
-        let cli = shared_dir.path().join("fake-cli-selfcopy.sh");
-        let script = r#"#!/bin/sh
+        let script = r#"
 out=""
 in_file=""
 while [ "$#" -gt 0 ]; do
@@ -4177,17 +4169,13 @@ while [ "$#" -gt 0 ]; do
 done
 printf '* %s\nV1 in 0 1\nR1 in 0 1k\n.end\n' "$(cat "$in_file")" > "$out"
 "#;
-        std::fs::write(&cli, script).unwrap();
-        let mut perms = std::fs::metadata(&cli).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&cli, perms).unwrap();
 
         // temp_base == root_sch.parent(): without excluding tmp.path(), recursive copy would
         // recurse into kicad-spice-export-*/work forever.
         let deck = export_schematic_spice_deck_in(
             &root_sch,
             &[(root_sch.clone(), "LIVE_SCRATCH".to_string())],
-            Some(&cli),
+            spice_standin(script),
             shared_dir.path(),
         )
         .unwrap();
