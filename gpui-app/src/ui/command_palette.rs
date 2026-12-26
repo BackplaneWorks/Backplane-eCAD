@@ -140,6 +140,14 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.cursor_small", "Small Crosshairs", "View", ""),
         CommandEntry::new("view.cursor_full", "Full-Window Crosshairs", "View", ""),
         CommandEntry::new("view.cursor_45", "45 Degree Crosshairs", "View", ""),
+        CommandEntry::new("view.imperial_units", "Switch Units to Inches", "View", ""),
+        CommandEntry::new("view.grid_fast_1", "Switch to Fast Grid 1", "View", ""),
+        CommandEntry::new("view.grid_fast_2", "Switch to Fast Grid 2", "View", ""),
+        CommandEntry::new("view.grid_fast_cycle", "Cycle Fast Grid", "View", ""),
+        CommandEntry::new("view.grid_overrides", "Toggle Grid Overrides", "View", "Ctrl+Shift+G"),
+        CommandEntry::new("view.snap_active_layer", "Snap to Objects on Active Layer Only", "View", ""),
+        CommandEntry::new("view.snap_all_layers", "Snap to Objects on All Layers", "View", ""),
+        CommandEntry::new("view.snap_toggle", "Toggle Magnetic Snap (Active / All Layers)", "View", "Shift+S"),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
         CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
         CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
@@ -437,8 +445,15 @@ fn command_icon(id: &str) -> Icon {
         "view.3d" => Icon::View3d,
         "view.nets" => Icon::Nets,
         "view.plan" | "view.plan_view" | "plan.corridor" | "plan.plane" => Icon::Floorplan,
-        "view.units" => Icon::UnitsMm,
-        "view.grid_style" => Icon::Grid,
+        "view.units" | "view.imperial_units" => Icon::UnitsMm,
+        "view.grid_style"
+        | "view.grid_fast_1"
+        | "view.grid_fast_2"
+        | "view.grid_fast_cycle"
+        | "view.grid_overrides"
+        | "view.snap_active_layer"
+        | "view.snap_all_layers"
+        | "view.snap_toggle" => Icon::Grid,
         "view.high_contrast" | "view.high_contrast_cycle" => Icon::Contrast,
         "view.flip_board" => Icon::FlipBoard,
         "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,

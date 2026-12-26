@@ -3205,9 +3205,21 @@ impl KicadBloodPane {
             return;
         };
         sheet.view.grid_mm = self.ui.status_bar.grid_mm;
-        sheet.tools.grid = self.ui.status_bar.grid_mm;
+        sheet.view.grid_override_mm = match (mode, sheet.tools.mode()) {
+            (_, Mode::Select) => None,
+            (EditorMode::Pcb, Mode::Route | Mode::Pair | Mode::Tune | Mode::Via | Mode::Stack(_)) => Some(0.25),
+            (EditorMode::Pcb, Mode::PlaceFootprint(_)) => Some(1.0),
+            (EditorMode::Pcb, Mode::Graphic(_) | Mode::Text(_) | Mode::Plate(..) | Mode::Dimension(_)) => Some(0.1),
+            (EditorMode::Pcb, Mode::Zone | Mode::ZoneFrom { .. }) => Some(0.5),
+            (EditorMode::Schematic, Mode::Wire { .. } | Mode::BusEntry | Mode::Unfold { .. } | Mode::Junction | Mode::NoConnect | Mode::Label { .. } | Mode::Inside { .. } | Mode::Sheet { .. } | Mode::SheetPin { .. } | Mode::PlaceSymbol(_) | Mode::PlaceUnit { .. }) => Some(1.27),
+            (EditorMode::Schematic, Mode::Graphic(_) | Mode::Text(_) | Mode::Plate(..)) => Some(0.635),
+            _ => None,
+        };
+        sheet.tools.grid = sheet.view.active_grid_mm();
         sheet.tools.follow_layer();
+        sheet.tools.flipped = sheet.view.flipped;
         sheet.view.mil = self.ui.status_bar.use_mils;
+        sheet.view.use_inches = self.ui.status_bar.use_inches;
         sheet.view.lines = self.ui.status_bar.grid_style == ui::GridStyle::Lines;
         // Drawing and the mouse never wait for an agent's request, nor for reading what it did.
         let turn = sheet.doc.turn_now();
@@ -5265,10 +5277,56 @@ impl KicadBloodPane {
                 self.ui.apply_local(&UiAction::OpenExportDialog);
             }
             Units => {
+                self.ui.status_bar.use_inches = false;
                 self.ui.apply_local(&UiAction::ToggleUnits);
+            }
+            ImperialUnits => {
+                self.ui.status_bar.use_mils = false;
+                self.ui.status_bar.use_inches = true;
+                self.message = Some("Units: inches".into());
             }
             GridNext => self.ui.status_bar.cycle_grid(),
             GridPrevious => self.ui.status_bar.step_grid(false),
+            GridFast1 | GridFast2 | GridFastCycle => {
+                let schematic = self.mode() == EditorMode::Schematic;
+                let sheet = self.sheet()?;
+                if schematic {
+                    sheet.view.fast_grid_1 = 1.27;
+                    sheet.view.fast_grid_2 = 0.635;
+                } else {
+                    sheet.view.fast_grid_1 = 0.5;
+                    sheet.view.fast_grid_2 = 0.1;
+                }
+                let next = match command {
+                    GridFast1 => sheet.view.set_fast_grid_1(),
+                    GridFast2 => sheet.view.set_fast_grid_2(),
+                    _ => sheet.view.cycle_fast_grid(),
+                };
+                self.ui.status_bar.grid_mm = next;
+                self.message = Some(format!(
+                    "Grid: {}",
+                    ui::status_bar::format_coord_unit(next, self.ui.status_bar.use_mils, self.ui.status_bar.use_inches)
+                ));
+            }
+            ToggleGridOverrides => {
+                let sheet = self.sheet()?;
+                sheet.view.grid_overrides = !sheet.view.grid_overrides;
+                self.message = Some(if sheet.view.grid_overrides { "Grid overrides: on" } else { "Grid overrides: off" }.into());
+            }
+            MagneticSnapActiveLayer | MagneticSnapAllLayers | MagneticSnapToggle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Magnetic snapping layer mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                sheet.view.snap_all_layers = match command {
+                    MagneticSnapActiveLayer => false,
+                    MagneticSnapAllLayers => true,
+                    _ => !sheet.view.snap_all_layers,
+                };
+                self.message = Some(
+                    if sheet.view.snap_all_layers { "Snap: all visible layers" } else { "Snap: active layer only" }.into(),
+                );
+            }
             Page(mode) => self.enter(mode, cx),
             SplitRight | SplitDown => self.show_beside(tabs::Beside::Same, command == SplitDown, window, cx)?,
             Beside(mode) => self.show_beside(tabs::Beside::Partner(mode), false, window, cx)?,
@@ -5413,6 +5471,7 @@ impl KicadBloodPane {
                 }
                 let sheet = self.sheet()?;
                 sheet.view.flipped = !sheet.view.flipped;
+                sheet.tools.flipped = sheet.view.flipped;
                 self.message = Some(if sheet.view.flipped { "Board view: flipped" } else { "Board view: normal" }.into());
             }
             ToggleCursor => {
@@ -7042,6 +7101,14 @@ fn palette(id: &str) -> Option<Entry> {
         "view.cursor_small" => Command::CursorSmall,
         "view.cursor_full" => Command::CursorFull,
         "view.cursor_45" => Command::Cursor45,
+        "view.imperial_units" => Command::ImperialUnits,
+        "view.grid_fast_1" => Command::GridFast1,
+        "view.grid_fast_2" => Command::GridFast2,
+        "view.grid_fast_cycle" => Command::GridFastCycle,
+        "view.grid_overrides" => Command::ToggleGridOverrides,
+        "view.snap_active_layer" => Command::MagneticSnapActiveLayer,
+        "view.snap_all_layers" => Command::MagneticSnapAllLayers,
+        "view.snap_toggle" => Command::MagneticSnapToggle,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

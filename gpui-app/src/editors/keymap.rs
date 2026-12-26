@@ -174,6 +174,14 @@ pub enum Command {
     CursorSmall,
     CursorFull,
     Cursor45,
+    MagneticSnapActiveLayer,
+    MagneticSnapAllLayers,
+    MagneticSnapToggle,
+    ToggleGridOverrides,
+    GridFast1,
+    GridFast2,
+    GridFastCycle,
+    ImperialUnits,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,
@@ -274,6 +282,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "f2") | (true, false, false, "-") => ZoomOut,
         (false, false, false, "n") => GridNext,
         (false, true, false, "n") => GridPrevious,
+        (true, true, false, "g") => ToggleGridOverrides,
+        (false, true, false, "s") if kind == Pcb => MagneticSnapToggle,
         (true, false, false, "u") => Units,
         (false, false, false, "space") => ResetOrigin,
         (true, true, false, "r") if kind == Pcb => PlanView,
@@ -344,6 +354,10 @@ mod tests {
         assert_eq!(at(Kind::Schematic, "l"), Some(Command::Label));
         assert_eq!(at(Kind::Pcb, "h"), Some(Command::HighContrastModeCycle));
         assert_eq!(at(Kind::Schematic, "h"), Some(Command::HierLabel));
+        assert_eq!(command(Kind::Pcb, "s", false, true, false), Some(Command::MagneticSnapToggle));
+        assert_eq!(command(Kind::Schematic, "s", false, true, false), None);
+        assert_eq!(command(Kind::Pcb, "g", true, true, false), Some(Command::ToggleGridOverrides));
+        assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(at(Kind::Schematic, "u"), None);
         // One zooms, the other changes the layer.
         assert_eq!(command(Kind::Pcb, "-", true, false, false), Some(Command::ZoomOut));

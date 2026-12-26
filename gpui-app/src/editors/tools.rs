@@ -837,6 +837,8 @@ pub struct Tools {
     pub rules: RouteRules,
     /// The person chose the sizes, so a net class does not change them.
     pub own_sizes: bool,
+    /// Mirrors horizontal marquee selection direction when the board view is flipped.
+    pub flipped: bool,
     pub way: Way,
     /// A dragged track of a differential pair leaves the other half where it is.
     pub alone: bool,
@@ -905,6 +907,7 @@ impl Default for Tools {
             dimensions: Default::default(),
             rules: RouteRules::default(),
             own_sizes: false,
+            flipped: false,
             way: Way::default(),
             alone: false,
             keep_loops: false,
@@ -2346,8 +2349,10 @@ impl Tools {
             }
             Phase::Marquee { from, to, mods } => {
                 self.phase = Phase::Idle;
-                // Left to right takes what is inside, right to left what it touches.
-                let found = doc.within(normal(from, to), to[0] < from[0]);
+                // Screen left-to-right takes what is inside; right-to-left what it touches.
+                // When the board view is flipped, screen X is inverted relative to world X.
+                let touching = (to[0] < from[0]) ^ self.flipped;
+                let found = doc.within(normal(from, to), touching);
                 let found = doc.whole(found);
                 self.select(found, mods);
                 vec![]
@@ -2707,7 +2712,7 @@ impl Tools {
                 out
             }
             Phase::Marquee { from, to, .. } => {
-                boxed(normal(*from, *to), if to[0] < from[0] { 0x81c995ff } else { HINT })
+                boxed(normal(*from, *to), if (to[0] < from[0]) ^ self.flipped { 0x81c995ff } else { HINT })
             }
             Phase::Carry { .. } if self.has_hold().is_some() => {
                 let Some(lead) = &self.dragged else { return vec![] };
@@ -3241,11 +3246,22 @@ mod tests {
 
     #[test]
     fn marquee_direction_decides_inside_or_touching() {
-        for (from, to, want) in [([-2., -2.], [10., 2.], vec![1]), ([10., 2.], [-2., -2.], vec![1, 2])] {
+        let scene = Scene::default();
+        for (flipped, from, to, want, want_touching) in [
+            (false, [-2., -2.], [10., 2.], vec![1], false),
+            (false, [10., 2.], [-2., -2.], vec![1, 2], true),
+            // Flipped board reverses world X: world right->left is screen left->right (inside),
+            // and world left->right is screen right->left (touching).
+            (true, [10., 2.], [-2., -2.], vec![1], false),
+            (true, [-2., -2.], [10., 2.], vec![1, 2], true),
+        ] {
             let mut t = Tools::default();
+            t.flipped = flipped;
             // press off any item so it starts a marquee
             t.down(from, from, 1, NONE, &mut Fake);
             t.moved(to, 0.1);
+            let preview_color = t.preview(&scene, 1., &|_| 0xffffffff)[0].color;
+            assert_eq!(preview_color == 0x81c995ff, want_touching);
             t.up(to, &mut Fake);
             assert_eq!(t.ids(), want);
         }

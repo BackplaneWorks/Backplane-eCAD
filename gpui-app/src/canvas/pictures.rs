@@ -102,6 +102,7 @@ pub(crate) fn fileable(bytes: &[u8]) -> Option<Vec<u8>> {
 #[derive(Debug)]
 pub(crate) struct Print {
     pixels: Arc<gpui::RenderImage>,
+    flipped: Arc<gpui::RenderImage>,
     size: [u32; 2],
     /// Its own width and height at scale 1.
     own: XY,
@@ -117,15 +118,17 @@ impl Print {
             pixels.pixels_mut().for_each(|p| p.0[3] = (f64::from(p.0[3]) * opacity.max(0.)).round() as u8);
         }
         let size = [pixels.width(), pixels.height()];
+        let flipped = image::imageops::flip_horizontal(&pixels);
         let pixels = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
-        Self { pixels, size, own, mm: own, span: own }.scaled(scale, degrees)
+        let flipped = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(flipped)]));
+        Self { pixels, flipped, size, own, mm: own, span: own }.scaled(scale, degrees)
     }
     /// The same pixels in another size.
     pub fn scaled(&self, scale: f64, degrees: f64) -> Self {
         let mm = self.own.map(|d| d * scale);
         let (s, c) = degrees.to_radians().sin_cos();
         let span = [mm[0] * c.abs() + mm[1] * s.abs(), mm[0] * s.abs() + mm[1] * c.abs()];
-        Self { pixels: self.pixels.clone(), size: self.size, own: self.own, mm, span }
+        Self { pixels: self.pixels.clone(), flipped: self.flipped.clone(), size: self.size, own: self.own, mm, span }
     }
 }
 
@@ -171,7 +174,7 @@ fn turned(from: image::RgbaImage, degrees: f64) -> image::RgbaImage {
 /// Takes the pictures that are no longer there out of the graphics memory.
 pub(super) fn forget(w: &mut gpui::Window, held: &std::cell::RefCell<Vec<Arc<gpui::RenderImage>>>, now: &[&[Picture]]) {
     let mut held = held.borrow_mut();
-    let all = || now.iter().flat_map(|p| p.iter()).map(|p| &p.print.pixels);
+    let all = || now.iter().flat_map(|p| p.iter()).flat_map(|p| [&p.print.pixels, &p.print.flipped]);
     held.retain(|old| {
         let stays = all().any(|p| Arc::ptr_eq(p, old));
         if !stays {
@@ -207,11 +210,13 @@ impl Picture {
             return;
         }
         let bounds = Bounds::new(point(px(x as f32), px(y as f32)), size(px((r - x) as f32), px((b - y) as f32)));
-        let _ = w.paint_image(bounds, Default::default(), self.print.pixels.clone(), 0, false);
+        let img = if t.flipped { &self.print.flipped } else { &self.print.pixels };
+        let _ = w.paint_image(bounds, Default::default(), img.clone(), 0, false);
     }
     pub(super) fn raster(&self, surface: &mut image::RgbImage, t: Transform) {
         let [l, u, r, b] = self.bounds(t);
-        let Some(bytes) = self.print.pixels.as_bytes(0) else { return };
+        let img = if t.flipped { &self.print.flipped } else { &self.print.pixels };
+        let Some(bytes) = img.as_bytes(0) else { return };
         let [w, h] = self.print.size;
         // Sample only the visible rectangle, even at maximum zoom.
         for y in u.round() as u32..(b.round() as u32).min(surface.height()) {
@@ -268,5 +273,28 @@ mod tests {
         let bent = turned(d().pixels, 45.);
         let (w, h) = bent.dimensions();
         assert_eq!((bent.get_pixel(w / 2, h / 2).0[2], bent.get_pixel(0, 0).0[3]), (1, 0));
+    }
+    #[test]
+    fn flipped_transform_mirrors_reference_image_horizontally() {
+        // BGRA pixel order (as decode() swaps R and B for GPUI): left half red, right half blue.
+        let mut pixels = image::RgbaImage::new(4, 2);
+        for y in 0..2 {
+            for x in 0..4 {
+                pixels.put_pixel(x, y, if x < 2 { image::Rgba([0, 0, 255, 255]) } else { image::Rgba([255, 0, 0, 255]) });
+            }
+        }
+        let pic = Picture {
+            layer: 0,
+            center: [0., 0.],
+            print: Arc::new(Print::new(Decoded { pixels, mm: [4., 2.] }, 1., 0., 1.)),
+        };
+        let mut normal = image::RgbImage::new(40, 20);
+        pic.raster(&mut normal, Transform { scale: 10., offset: [20., 10.], flipped: false });
+        assert_eq!(normal.get_pixel(5, 10).0, [255, 0, 0]);
+        assert_eq!(normal.get_pixel(35, 10).0, [0, 0, 255]);
+        let mut mirrored = image::RgbImage::new(40, 20);
+        pic.raster(&mut mirrored, Transform { scale: 10., offset: [20., 10.], flipped: true });
+        assert_eq!(mirrored.get_pixel(5, 10).0, [0, 0, 255]);
+        assert_eq!(mirrored.get_pixel(35, 10).0, [255, 0, 0]);
     }
 }

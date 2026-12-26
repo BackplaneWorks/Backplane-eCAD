@@ -142,6 +142,11 @@ const COMMON: &[(&str, Does)] = {
         ("Control.showProperties", Panel(ui::PanelId::Properties)),
         ("Control.metricUnits", Mils(false)),
         ("Control.mils", Mils(true)),
+        ("Control.imperialUnits", Run(ImperialUnits)),
+        ("Control.gridFast1", Run(GridFast1)),
+        ("Control.gridFast2", Run(GridFast2)),
+        ("Control.gridFastCycle", Run(GridFastCycle)),
+        ("Control.toggleGridOverrides", Run(ToggleGridOverrides)),
         ("Checker.nextMarker", Finding(true)),
         ("Checker.prevMarker", Finding(false)),
         ("Control.showFootprintBrowser", Run(Page(EditorMode::Footprint))),
@@ -161,6 +166,9 @@ const COMMON: &[(&str, Does)] = {
 const BOARD_COMMON: &[(&str, Does)] = &[
     ("Control.highContrastMode", Does::Run(Command::HighContrastMode)),
     ("Control.highContrastModeCycle", Does::Run(Command::HighContrastModeCycle)),
+    ("Control.magneticSnapActiveLayer", Does::Run(Command::MagneticSnapActiveLayer)),
+    ("Control.magneticSnapAllLayers", Does::Run(Command::MagneticSnapAllLayers)),
+    ("Control.magneticSnapToggle", Does::Run(Command::MagneticSnapToggle)),
     ("Control.saveCopy", Does::Run(Command::SaveCopy)),
     ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
     ("Control.editGridOrigin", Does::Id("board.grid_origin")),
@@ -601,7 +609,15 @@ impl KicadBloodPane {
                 self.sync();
                 cx.notify();
             }
-            Does::Mils(on) => if self.ui.status_bar.use_mils != on { self.act(UiAction::ToggleUnits, window, cx) },
+            Does::Mils(on) => {
+                self.ui.status_bar.use_inches = false;
+                if self.ui.status_bar.use_mils != on {
+                    self.act(UiAction::ToggleUnits, window, cx);
+                } else {
+                    self.sync();
+                    cx.notify();
+                }
+            }
             Does::PlanNote => self.act(UiAction::AddPlanNote, window, cx),
             Does::PlanSplit => self.act(UiAction::SplitPlanGroup, window, cx),
             Does::PlanDecide(step) => {
@@ -855,6 +871,14 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveSelection.SelectOnSheet"), Ok(Does::Id("select.on_sheet")));
         assert_eq!(find("pcbnew.InteractiveSelection.SelectNetChain"), Ok(Does::Id("select.net_chain")));
         assert_eq!(find("pcbnew.InteractiveSelection.FilterSelection"), Ok(Does::Id("select.filter")));
+        assert_eq!(find("common.Control.imperialUnits"), Ok(Does::Run(Command::ImperialUnits)));
+        assert_eq!(find("common.Control.gridFast1"), Ok(Does::Run(Command::GridFast1)));
+        assert_eq!(find("common.Control.gridFast2"), Ok(Does::Run(Command::GridFast2)));
+        assert_eq!(find("common.Control.gridFastCycle"), Ok(Does::Run(Command::GridFastCycle)));
+        assert_eq!(find("common.Control.toggleGridOverrides"), Ok(Does::Run(Command::ToggleGridOverrides)));
+        assert_eq!(find("common.Control.magneticSnapActiveLayer"), Ok(Does::Run(Command::MagneticSnapActiveLayer)));
+        assert_eq!(find("common.Control.magneticSnapAllLayers"), Ok(Does::Run(Command::MagneticSnapAllLayers)));
+        assert_eq!(find("common.Control.magneticSnapToggle"), Ok(Does::Run(Command::MagneticSnapToggle)));
     }
 
     #[test]

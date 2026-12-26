@@ -52,7 +52,8 @@ impl Sheet {
     /// Where a click goes: a point of an item close by, or else the grid. Shift leaves out the
     /// items and Ctrl the grid.
     pub(super) fn aimed(&self, raw: XY, mods: Mods) -> XY {
-        let near = if mods.shift { None } else { self.scene.anchor(raw, 10. / self.view.px_per_mm()) };
+        let only_layer = if self.view.snap_all_layers { None } else { self.scene.active_layer };
+        let near = if mods.shift { None } else { self.scene.anchor_on(raw, 10. / self.view.px_per_mm(), only_layer) };
         near.unwrap_or_else(|| if mods.ctrl { raw } else { self.view.snap(raw) })
     }
 }

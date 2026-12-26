@@ -39,6 +39,8 @@ pub struct Viewport {
     auto_fit: Option<Rect>,
     pub grid_mm: f64,
     pub mil: bool,
+    /// Display coordinates in inches (`common.Control.imperialUnits`).
+    pub use_inches: bool,
     pub lines: bool,
     pub cursor: Option<XY>,
     pub origin: XY,
@@ -55,6 +57,15 @@ pub struct Viewport {
     pub force_cursor: bool,
     /// Whether an interactive drawing/editing tool is currently active.
     pub tool_active: bool,
+    /// Magnetic snapping across all visible layers (`true`) or active layer only (`false`).
+    pub snap_all_layers: bool,
+    /// Item-specific grid overrides (`common.Control.toggleGridOverrides`).
+    pub grid_overrides: bool,
+    /// Current tool-specific override grid in mm when `grid_overrides` is enabled.
+    pub grid_override_mm: Option<f64>,
+    /// Fast grid presets (`common.Control.gridFast1`, `gridFast2`, `gridFastCycle`).
+    pub fast_grid_1: f64,
+    pub fast_grid_2: f64,
 }
 
 impl Default for Viewport {
@@ -70,6 +81,7 @@ impl Default for Viewport {
             auto_fit: None,
             grid_mm: 0.5,
             mil: false,
+            use_inches: false,
             lines: false,
             cursor: None,
             origin: [0.; 2],
@@ -80,6 +92,11 @@ impl Default for Viewport {
             crosshair: CrosshairMode::Full,
             force_cursor: true,
             tool_active: false,
+            snap_all_layers: true,
+            grid_overrides: false,
+            grid_override_mm: None,
+            fast_grid_1: 0.5,
+            fast_grid_2: 0.1,
         }
     }
 }
@@ -230,12 +247,36 @@ impl Viewport {
         self.cursor = Some(q);
         q
     }
+    /// Effective grid spacing in mm, honouring `grid_overrides` when active.
+    pub fn active_grid_mm(&self) -> f64 {
+        if self.grid_overrides {
+            self.grid_override_mm.unwrap_or(self.grid_mm)
+        } else {
+            self.grid_mm
+        }
+    }
+    pub fn set_fast_grid_1(&mut self) -> f64 {
+        self.grid_mm = self.fast_grid_1;
+        self.grid_mm
+    }
+    pub fn set_fast_grid_2(&mut self) -> f64 {
+        self.grid_mm = self.fast_grid_2;
+        self.grid_mm
+    }
+    /// Matches KiCad `COMMON_TOOLS::GridFastCycle`: if currently on fast_grid_1, switch to fast_grid_2; otherwise fast_grid_1.
+    pub fn cycle_fast_grid(&mut self) -> f64 {
+        if (self.grid_mm - self.fast_grid_1).abs() < 1e-9 {
+            self.set_fast_grid_2()
+        } else {
+            self.set_fast_grid_1()
+        }
+    }
     pub fn snap(&self, p: XY) -> XY {
         self.snap_to(p, 1.)
     }
     /// On this part of the grid: 0.5 also takes the points halfway.
     pub fn snap_to(&self, p: XY, part: f64) -> XY {
-        let g = self.grid_mm * part;
+        let g = self.active_grid_mm() * part;
         if g.is_finite() && g > 0. {
             std::array::from_fn(|i| ((p[i] - self.grid_at[i]) / g).round() * g + self.grid_at[i])
         } else {
@@ -267,7 +308,9 @@ impl Viewport {
         self.cursor = Some(anchor);
     }
     pub fn status(&self) -> String {
-        let (unit, k) = if self.mil {
+        let (unit, k) = if self.use_inches {
+            ("in", 1. / 25.4)
+        } else if self.mil {
             ("mil", 1. / 0.0254)
         } else {
             ("mm", 1.)
@@ -279,18 +322,18 @@ impl Viewport {
             y * k,
             (x - self.origin[0]) * k,
             (y - self.origin[1]) * k,
-            self.grid_mm * k,
+            self.active_grid_mm() * k,
             unit
         )
     }
     // Keep the displayed lattice nested in the actual snap grid at any zoom.
     pub(super) fn grid_step(&self) -> Option<f64> {
-        let mut step = self.grid_mm * self.px_per_mm();
+        let mut step = self.active_grid_mm() * self.px_per_mm();
         if !step.is_finite() || step <= 0. {
             return None;
         }
         while step < 14. {
-            step *= if self.mil { 2. } else { 5. };
+            step *= if self.mil || self.use_inches { 2. } else { 5. };
         }
         Some(step)
     }
@@ -359,6 +402,28 @@ mod tests {
         v.mil = true;
         v.grid_mm = 0.254;
         assert!(v.status().contains("10.0000 mil"));
+        v.mil = false;
+        v.use_inches = true;
+        v.grid_mm = 2.54;
+        assert!(v.status().contains("0.1000 in"));
+        v.use_inches = false;
+        // Grid overrides replace snap spacing only while enabled.
+        v.grid_at = [0., 0.];
+        v.grid_mm = 1.0;
+        v.grid_override_mm = Some(0.25);
+        assert_eq!(v.snap([0.26, 0.]), [0., 0.]);
+        v.grid_overrides = true;
+        assert_eq!(v.snap([0.26, 0.]), [0.25, 0.]);
+        v.grid_overrides = false;
+        // Fast grids and cycling match KiCad COMMON_TOOLS::GridFastCycle.
+        v.fast_grid_1 = 0.5;
+        v.fast_grid_2 = 0.1;
+        v.grid_mm = 2.0;
+        assert_eq!(v.cycle_fast_grid(), 0.5);
+        assert_eq!(v.cycle_fast_grid(), 0.1);
+        assert_eq!(v.cycle_fast_grid(), 0.5);
+        assert_eq!(v.set_fast_grid_2(), 0.1);
+        assert_eq!(v.set_fast_grid_1(), 0.5);
         v.grid_mm = 0.;
         assert_eq!(v.grid_step(), None);
     }
