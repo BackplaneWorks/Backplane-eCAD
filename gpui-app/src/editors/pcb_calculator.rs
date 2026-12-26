@@ -165,10 +165,11 @@ pub enum TranslineKind {
     Cpwg,
     Coax,
     TwistedPair,
+    RectWaveguide,
 }
 
 impl TranslineKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Microstrip,
         Self::Stripline,
         Self::CoupledMicrostrip,
@@ -177,6 +178,7 @@ impl TranslineKind {
         Self::Cpwg,
         Self::Coax,
         Self::TwistedPair,
+        Self::RectWaveguide,
     ];
 
     fn label(self) -> &'static str {
@@ -189,6 +191,7 @@ impl TranslineKind {
             Self::Cpwg => "CPWG",
             Self::Coax => "Coax",
             Self::TwistedPair => "Twisted Pair",
+            Self::RectWaveguide => "Rect WG",
         }
     }
 }
@@ -773,6 +776,94 @@ pub fn solve_transline(
         er_eff,
         delay_ps_per_mm,
         width_for_target_z0_mm,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct RectWaveguideResult {
+    pub fc10_ghz: f64,
+    pub propagating: bool,
+    pub z0_ohm: Option<f64>,
+    pub lambda_g_mm: Option<f64>,
+    pub er_eff: f64,
+    pub alpha_cutoff_db_per_mm: Option<f64>,
+    pub te_modes: String,
+    pub tm_modes: String,
+    pub width_a_for_target_z0_mm: Option<f64>,
+}
+
+/// Rectangular waveguide solver, matching KiCad's `common/transline_calculations/rectwaveguide.cpp`
+/// (Pozar §3.3, eq. 3.84). `a_mm` is the broad wall, `b_mm` the narrow wall, `freq_ghz` the
+/// operating frequency in GHz, and `er` the filling dielectric permittivity.
+pub fn solve_rect_waveguide(
+    a_mm: f64,
+    b_mm: f64,
+    freq_ghz: f64,
+    er: f64,
+    target_z0: f64,
+) -> Option<RectWaveguideResult> {
+    if a_mm <= 0.0 || b_mm <= 0.0 || freq_ghz <= 0.0 || er < 1.0 {
+        return None;
+    }
+    const C_MM_GHZ: f64 = SPEED_OF_LIGHT_MM_PER_PS * 1e3; // 299.792458 mm * GHz
+    const LOG2DB: f64 = 8.685_889_638_065_035; // 20 / ln(10)
+    let sqrt_er = er.sqrt();
+    let fc = |m: i32, n: i32| -> f64 {
+        let kc_over_pi = ((m as f64 / a_mm).powi(2) + (n as f64 / b_mm).powi(2)).sqrt();
+        0.5 * C_MM_GHZ * kc_over_pi / sqrt_er
+    };
+    let fc10_ghz = fc(1, 0);
+
+    let mut te = Vec::new();
+    let mut tm = Vec::new();
+    for m in 0..=6 {
+        for n in 0..=6 {
+            if m == 0 && n == 0 {
+                continue;
+            }
+            if freq_ghz >= fc(m, n) {
+                te.push(format!("H({m},{n})"));
+                if m >= 1 && n >= 1 {
+                    tm.push(format!("E({m},{n})"));
+                }
+            }
+        }
+    }
+    let te_modes = if te.is_empty() { "none".into() } else { te.join(" ") };
+    let tm_modes = if tm.is_empty() { "none".into() } else { tm.join(" ") };
+
+    let (propagating, z0_ohm, lambda_g_mm, er_eff, alpha_cutoff_db_per_mm) = if freq_ghz > fc10_ghz {
+        let ratio_sq = (fc10_ghz / freq_ghz).powi(2);
+        let root = (1.0 - ratio_sq).sqrt();
+        let z0 = ZF0_OHM / sqrt_er / root;
+        let lambda_g = (C_MM_GHZ / (freq_ghz * sqrt_er)) / root;
+        (true, Some(z0), Some(lambda_g), 1.0 - ratio_sq, None)
+    } else {
+        let k_sq = (2.0 * PI * freq_ghz * sqrt_er / C_MM_GHZ).powi(2);
+        let kc_sq = (PI / a_mm).powi(2);
+        let alpha = LOG2DB * (kc_sq - k_sq).max(0.0).sqrt();
+        (false, None, None, 0.0, Some(alpha))
+    };
+
+    // Closed-form broad wall `a` synthesis for TE10 target Z0 (requires target_z0 > ZF0 / sqrt(er)).
+    let eta = ZF0_OHM / sqrt_er;
+    let width_a_for_target_z0_mm = (target_z0 > eta)
+        .then(|| {
+            let fc_req = freq_ghz * (1.0 - (eta / target_z0).powi(2)).sqrt();
+            C_MM_GHZ / (2.0 * fc_req * sqrt_er)
+        })
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    Some(RectWaveguideResult {
+        fc10_ghz,
+        propagating,
+        z0_ohm,
+        lambda_g_mm,
+        er_eff,
+        alpha_cutoff_db_per_mm,
+        te_modes,
+        tm_modes,
+        width_a_for_target_z0_mm,
     })
 }
 
@@ -2313,6 +2404,9 @@ enum FieldId {
     TlDin,
     TlDout,
     TlTwists,
+    TlWgA,
+    TlWgB,
+    TlWgFreqGhz,
     TlTargetZ0,
     // Via size
     ViaHole,
@@ -2392,6 +2486,9 @@ pub struct PcbCalculatorView {
     tl_din: String,
     tl_dout: String,
     tl_twists: String,
+    tl_wg_a: String,
+    tl_wg_b: String,
+    tl_wg_freq_ghz: String,
     tl_target_z0: String,
 
     // Via size inputs
@@ -2502,6 +2599,9 @@ impl PcbCalculatorView {
             tl_din: "0.90".into(),
             tl_dout: "2.95".into(),
             tl_twists: "0.05".into(),
+            tl_wg_a: "22.86".into(),
+            tl_wg_b: "10.16".into(),
+            tl_wg_freq_ghz: "10.0".into(),
             tl_target_z0: "50.0".into(),
 
             via_hole: "0.4".into(),
@@ -2592,6 +2692,9 @@ impl PcbCalculatorView {
             FieldId::TlDin => &mut self.tl_din,
             FieldId::TlDout => &mut self.tl_dout,
             FieldId::TlTwists => &mut self.tl_twists,
+            FieldId::TlWgA => &mut self.tl_wg_a,
+            FieldId::TlWgB => &mut self.tl_wg_b,
+            FieldId::TlWgFreqGhz => &mut self.tl_wg_freq_ghz,
             FieldId::TlTargetZ0 => &mut self.tl_target_z0,
             FieldId::ViaHole => &mut self.via_hole,
             FieldId::ViaPlate => &mut self.via_plate,
@@ -3229,6 +3332,58 @@ impl Render for PcbCalculatorView {
                             })
                             .when(res.is_none(), |d| {
                                 d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require Dout > Din > 0, T >= 0, and εr >= 1"))
+                            })
+                    }
+                    TranslineKind::RectWaveguide => {
+                        let res = (|| {
+                            solve_rect_waveguide(
+                                parse_f64_opt(&self.tl_wg_a)?,
+                                parse_f64_opt(&self.tl_wg_b)?,
+                                parse_f64_opt(&self.tl_wg_freq_ghz)?,
+                                parse_f64_opt(&self.tl_er)?,
+                                parse_f64_opt(&self.tl_target_z0)?,
+                            )
+                        })();
+                        let res_none = res.is_none();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(selector)
+                            .child(input_row("tl-wga", FieldId::TlWgA, "Broad wall (a)", &self.tl_wg_a, "mm", cx))
+                            .child(input_row("tl-wgb", FieldId::TlWgB, "Narrow wall (b)", &self.tl_wg_b, "mm", cx))
+                            .child(input_row("tl-wgf", FieldId::TlWgFreqGhz, "Frequency (f)", &self.tl_wg_freq_ghz, "GHz", cx))
+                            .child(input_row("tl-er", FieldId::TlEr, "Filling εr", &self.tl_er, "", cx))
+                            .child(input_row("tl-z0", FieldId::TlTargetZ0, "Target Z0 (TE10)", &self.tl_target_z0, "Ω", cx))
+                            .child(div().h(px(6.)))
+                            .when_some(res, |d, r| {
+                                d.child(result_row("TE10 cutoff (fc10)", format!("{:.3} GHz", r.fc10_ghz)))
+                                    .child(result_row(
+                                        "TE10 impedance Z0",
+                                        r.z0_ohm
+                                            .map(|z| format!("{z:.2} Ω"))
+                                            .unwrap_or_else(|| "Below cutoff (evanescent)".into()),
+                                    ))
+                                    .child(result_row(
+                                        "Guided wavelength λg",
+                                        r.lambda_g_mm
+                                            .map(|l| format!("{l:.3} mm"))
+                                            .unwrap_or_else(|| "—".into()),
+                                    ))
+                                    .when_some(r.alpha_cutoff_db_per_mm, |d, a| {
+                                        d.child(result_row("Cutoff attenuation", format!("{a:.3} dB/mm")))
+                                    })
+                                    .child(result_row("TE modes", r.te_modes))
+                                    .child(result_row("TM modes", r.tm_modes))
+                                    .child(result_row(
+                                        "Broad wall a for target Z0",
+                                        r.width_a_for_target_z0_mm
+                                            .map(|v| format!("{v:.4} mm"))
+                                            .unwrap_or_else(|| "Need Z0 > η/√εr".into()),
+                                    ))
+                            })
+                            .when(res_none, |d| {
+                                d.child(div().text_size(px(11.)).text_color(t.warn()).child("Require a > 0, b > 0, f > 0, and εr >= 1"))
                             })
                     }
                 }
@@ -4777,5 +4932,25 @@ mod tests {
         let csl0 = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.0, 4.5, 5.0).unwrap();
         assert!(csl0.z0_even_ohm > csl0.z0_odd_ohm);
         assert!(csl0.width_for_target_zdiff_mm.is_none());
+
+        // Rectangular waveguide WR-90 (a = 22.86 mm, b = 10.16 mm, er = 1.0):
+        // fc10 = c / (2 * 22.86 mm) = 6.557140 GHz; at 10 GHz single-mode H(1,0) propagates
+        let wg = solve_rect_waveguide(22.86, 10.16, 10.0, 1.0, 500.0).unwrap();
+        assert!(wg.propagating);
+        assert!((wg.fc10_ghz - 6.557_140).abs() < 1e-4);
+        assert_eq!(wg.te_modes, "H(1,0)");
+        assert_eq!(wg.tm_modes, "none");
+        let z0 = wg.z0_ohm.unwrap();
+        assert!((z0 - 498.97).abs() < 0.1);
+        // Round-trip synthesis of broad wall a for 500 Ω
+        let a500 = wg.width_a_for_target_z0_mm.unwrap();
+        let wg500 = solve_rect_waveguide(a500, 10.16, 10.0, 1.0, 500.0).unwrap();
+        assert!((wg500.z0_ohm.unwrap() - 500.0).abs() < 1e-6);
+        // Below cutoff (5 GHz < 6.557 GHz) -> evanescent with positive cutoff attenuation
+        let ev = solve_rect_waveguide(22.86, 10.16, 5.0, 1.0, 50.0).unwrap();
+        assert!(!ev.propagating);
+        assert!(ev.z0_ohm.is_none());
+        assert!(ev.alpha_cutoff_db_per_mm.unwrap() > 0.5);
+        assert!(ev.width_a_for_target_z0_mm.is_none()); // 50 Ω < 376.73 Ω
     }
 }
