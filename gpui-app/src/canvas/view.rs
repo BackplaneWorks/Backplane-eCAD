@@ -315,6 +315,17 @@ impl Viewport {
         self.scale = s;
         true
     }
+    /// Step the canvas cursor by 1x or 10x `active_grid_mm()` (`common.Control.cursor{Up,Down,Left,Right}{,Fast}`,
+    /// matching KiCad `COMMON_TOOLS::CursorControl`), inverting horizontal world direction when `self.flipped`.
+    pub fn step_cursor(&mut self, dx: i8, dy: i8, fast: bool) -> XY {
+        let base = self.active_grid_mm();
+        let step = if base.is_finite() && base > 0. { base } else { 0.5 } * if fast { 10. } else { 1. };
+        let [x, y] = self.cursor.unwrap_or_else(|| self.camera().0);
+        let sx = if self.flipped { -f64::from(dx) } else { f64::from(dx) };
+        let next = [x + sx * step, y + f64::from(dy) * step];
+        self.cursor = Some(next);
+        next
+    }
     /// Return to the previous camera in the zoom history (`common.Control.undoZoom`).
     pub fn undo_zoom(&mut self) -> bool {
         let Some((center, scale)) = self.zoom_undo.pop() else { return false };
@@ -609,4 +620,18 @@ fn zoom_to_rect_doubles_on_left_and_halves_on_right() {
     let (c, s) = view.camera();
     assert!((c[0] - 15.).abs() < 1e-9 && (c[1] - 10.).abs() < 1e-9);
     assert!((s - 1.0).abs() < 1e-9, "right half-size drag should halve scale, got {s}");
+}
+
+#[test]
+fn step_cursor_honors_grid_fast_and_flipped_x() {
+    let mut v = Viewport::default();
+    v.grid_mm = 0.5;
+    v.cursor = Some([10., 20.]);
+    assert_eq!(v.step_cursor(1, 0, false), [10.5, 20.]);
+    assert_eq!(v.step_cursor(0, -1, true), [10.5, 15.]);
+    assert_eq!(v.step_cursor(-1, 0, false), [10., 15.]);
+    // Flipped board view mirrors horizontal cursor steps (KiCad `mirroredX`).
+    v.flipped = true;
+    assert_eq!(v.step_cursor(1, 0, false), [9.5, 15.]);
+    assert_eq!(v.step_cursor(-1, 0, true), [14.5, 15.]);
 }

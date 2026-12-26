@@ -172,6 +172,15 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.findNextMarker", Finding(true)),
         ("SuiteControl.openPreferences", Id("file.editing_options")),
         ("Control.editGrids", Id("view.edit_grids")),
+        ("Control.toggleBoundingBoxes", Run(ToggleBoundingBoxes)),
+        ("Control.cursorUp", Run(CursorStep { dx: 0, dy: -1, fast: false })),
+        ("Control.cursorDown", Run(CursorStep { dx: 0, dy: 1, fast: false })),
+        ("Control.cursorLeft", Run(CursorStep { dx: -1, dy: 0, fast: false })),
+        ("Control.cursorRight", Run(CursorStep { dx: 1, dy: 0, fast: false })),
+        ("Control.cursorUpFast", Run(CursorStep { dx: 0, dy: -1, fast: true })),
+        ("Control.cursorDownFast", Run(CursorStep { dx: 0, dy: 1, fast: true })),
+        ("Control.cursorLeftFast", Run(CursorStep { dx: -1, dy: 0, fast: true })),
+        ("Control.cursorRightFast", Run(CursorStep { dx: 1, dy: 0, fast: true })),
     ]
 };
 
@@ -943,6 +952,11 @@ mod tests {
         assert_eq!(find("common.Control.saveAll"), Ok(Does::SaveAll));
         assert_eq!(find("common.Control.editGridOrigin"), Ok(Does::Id("board.grid_origin")));
         assert_eq!(find("common.Control.editGrids"), Ok(Does::Id("view.edit_grids")));
+        assert_eq!(find("common.Control.toggleBoundingBoxes"), Ok(Does::Run(Command::ToggleBoundingBoxes)));
+        assert_eq!(find("common.Control.cursorUp"), Ok(Does::Run(Command::CursorStep { dx: 0, dy: -1, fast: false })));
+        assert_eq!(find("common.Control.cursorDownFast"), Ok(Does::Run(Command::CursorStep { dx: 0, dy: 1, fast: true })));
+        assert_eq!(find("common.Control.cursorLeft"), Ok(Does::Run(Command::CursorStep { dx: -1, dy: 0, fast: false })));
+        assert_eq!(find("common.Control.cursorRightFast"), Ok(Does::Run(Command::CursorStep { dx: 1, dy: 0, fast: true })));
         assert_eq!(find("common.Interactive.findPrevious"), Ok(Does::Run(Command::FindPrevious)));
         assert_eq!(find("common.Interactive.group"), Ok(Does::Run(Command::GroupItems)));
         assert_eq!(find("common.Interactive.ungroup"), Ok(Does::Run(Command::UngroupItems)));

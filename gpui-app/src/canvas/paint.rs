@@ -932,6 +932,25 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             }
         }
     }
+    if scene.draw_bounding_boxes {
+        for (i, &[l, u, h, v]) in scene.boxes.iter().enumerate() {
+            if !scene.shows(i) {
+                continue;
+            }
+            let p00 = t.project([l, u]);
+            let p10 = t.project([h, u]);
+            let p11 = t.project([h, v]);
+            let p01 = t.project([l, v]);
+            let bx0 = p00[0].min(p10[0]);
+            let bx1 = p00[0].max(p10[0]);
+            let by0 = p00[1].min(p01[1]);
+            let by1 = p00[1].max(p01[1]);
+            if bx0 > x + width + 1. || bx1 < x - 1. || by0 > y + height + 1. || by1 < y - 1. {
+                continue;
+            }
+            batch.strokes(0x80d8ffaa, [p00, p10, p11, p01, p00].into_iter(), 1.0);
+        }
+    }
     geometry(
         batch,
         scene,
@@ -2556,4 +2575,27 @@ fn zone_display_modes_draw_filled_outline_fractured_and_triangulated() {
     scene.zone_display = ZoneDisplayMode::Triangulated;
     let tri = draw_count(&scene);
     assert!(tri > frac, "triangulation wireframe ({tri} verts) should include internal diagonals beyond fracture outline ({frac} verts)");
+}
+
+#[test]
+fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
+    use super::Item;
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([10., 10.], [4., 2.], 0., 0.) },
+        Item { id: 2, layer: 2, color: 0x3488c8ff, shape: Shape::Rect([20., 10.], [4., 2.], 0., 0.) },
+    ]);
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let bbox_paths = |s: &Scene| {
+        let mut b = Batch::default();
+        overlays(&mut b, s, t, [0., 0., 50., 50.], false, false);
+        b.flush();
+        if b.paths.iter().any(|(_, c)| *c == 0x80d8ffaa) { b.vertices() } else { 0 }
+    };
+    assert_eq!(bbox_paths(&scene), 0);
+    scene.draw_bounding_boxes = true;
+    let both = bbox_paths(&scene);
+    assert!(both > 0);
+    scene.hidden.insert(2);
+    let one = bbox_paths(&scene);
+    assert!(one > 0 && one < both, "hidden layer item must not draw bounding box: one={one}, both={both}");
 }

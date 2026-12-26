@@ -386,6 +386,8 @@ pub struct Scene {
     pub copper_layers: HashSet<i32>,
     /// Zone fill display mode (`pcbnew.Control.zoneDisplay*`).
     pub zone_display: ZoneDisplayMode,
+    /// Debug overlay drawing visible item bounding boxes (`common.Control.toggleBoundingBoxes`).
+    pub draw_bounding_boxes: bool,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]

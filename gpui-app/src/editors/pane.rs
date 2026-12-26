@@ -6209,6 +6209,19 @@ impl KicadBloodPane {
                 sheet.scene.zone_display = next;
                 self.message = Some(format!("Zones: {}", next.label()));
             }
+            CursorStep { dx, dy, fast } => {
+                let sheet = self.sheet()?;
+                let next = sheet.view.step_cursor(dx, dy, fast);
+                let threshold = 4. / sheet.view.px_per_mm();
+                sheet.tools.moved_to(next, next, threshold);
+            }
+            ToggleBoundingBoxes => {
+                let sheet = self.sheet()?;
+                sheet.scene.draw_bounding_boxes = !sheet.scene.draw_bounding_boxes;
+                self.message = Some(
+                    if sheet.scene.draw_bounding_boxes { "Bounding boxes: on" } else { "Bounding boxes: off" }.into(),
+                );
+            }
             ToggleCursor => {
                 let sheet = self.sheet()?;
                 sheet.view.force_cursor = !sheet.view.force_cursor;
@@ -8023,6 +8036,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.zone_fractured" => Command::ZoneDisplayFractured,
         "view.zone_triangulated" => Command::ZoneDisplayTriangulated,
         "view.zone_toggle" => Command::ZoneDisplayToggle,
+        "view.toggle_bounding_boxes" => Command::ToggleBoundingBoxes,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),
