@@ -1152,11 +1152,13 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
     let mut disk_stamps = HashMap::new();
     let mut project_deps = HashSet::new();
-    let pro_path = normalize_sheet_path(&path.with_extension("kicad_pro"));
+    // Keep logical sibling paths (without resolving symlinks) so repointing a symlinked
+    // .kicad_pro or .kicad_dru to another target is detected by Stamp::of.
+    let pro_path = path.with_extension("kicad_pro");
     disk_stamps.insert(pro_path.clone(), Stamp::of(&pro_path));
     project_deps.insert(pro_path);
     if !schematic {
-        let dru_path = normalize_sheet_path(&path.with_extension("kicad_dru"));
+        let dru_path = path.with_extension("kicad_dru");
         disk_stamps.insert(dru_path.clone(), Stamp::of(&dru_path));
         project_deps.insert(dru_path);
     }
@@ -1247,6 +1249,9 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
                 }
             }
             consumed_seen.extend(seen);
+        } else {
+            disk_stamps.insert(sch_canon.clone(), None);
+            consumed_seen.insert(sch_canon);
         }
     }
     for table in ["fp-lib-table", "sym-lib-table"] {
@@ -2000,4 +2005,30 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     assert!(!deps_outdated(&meta_deps_fresh_pro));
     fs::write(&dru_key, "(version 1)").unwrap();
     assert!(deps_outdated(&meta_deps_fresh_pro));
+    // Parity DRC on an orphan PCB records its absent sibling schematic as None so creating it outdates parity.
+    let orphan_sch = normalize_sheet_path(&proj_a.join("orphan.kicad_sch"));
+    let parity_deps = consumed_sheet_stamps(
+        &normalize_sheet_path(&proj_a.join("orphan.kicad_pcb")),
+        &HashMap::new(),
+        &HashMap::from([(orphan_sch.clone(), None)]),
+        &HashSet::from([orphan_sch.clone()]),
+    );
+    assert!(!deps_outdated(&parity_deps));
+    fs::write(&orphan_sch, "(kicad_sch)").unwrap();
+    assert!(deps_outdated(&parity_deps));
+    #[cfg(unix)]
+    {
+        let rules_a = proj_a.join("rules-a.kicad_dru");
+        let rules_b = proj_a.join("rules-b.kicad_dru");
+        let link_dru = proj_a.join("linked.kicad_dru");
+        fs::write(&rules_a, "(version 1)").unwrap();
+        fs::write(&rules_b, "(version 1) ; b").unwrap();
+        std::os::unix::fs::symlink(&rules_a, &link_dru).unwrap();
+        let link_stamp = Stamp::of(&link_dru);
+        let link_deps = vec![(link_dru.clone(), None, link_stamp)];
+        assert!(!deps_outdated(&link_deps));
+        fs::remove_file(&link_dru).unwrap();
+        std::os::unix::fs::symlink(&rules_b, &link_dru).unwrap();
+        assert!(deps_outdated(&link_deps));
+    }
 }
