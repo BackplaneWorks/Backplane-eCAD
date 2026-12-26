@@ -11043,19 +11043,24 @@ mod run_checks_idle_tests {
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.5);
         ov.tracks = None;
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.5);
-        // Schematic filed-key grid mapping (`ee_grid_helper.cpp:823-857`).
+        // Schematic filed-key grid mapping (`ee_grid_helper.cpp:823-857,881`).
         let mut sch_ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
         sch_ov.wires = Some(0.254);
         sch_ov.connected = Some(1.27);
         sch_ov.text = Some(0.254);
         sch_ov.graphics = Some(0.635);
-        assert_eq!(super::schematic_key_grid("wire", sch_ov, 1.27), 0.254);
-        assert_eq!(super::schematic_key_grid("bus_entry", sch_ov, 1.27), 0.254);
-        assert_eq!(super::schematic_key_grid("symbol", sch_ov, 1.27), 1.27);
-        assert_eq!(super::schematic_key_grid("directive_label", sch_ov, 1.27), 1.27);
-        assert_eq!(super::schematic_key_grid("rule_area", sch_ov, 1.27), 1.27);
-        assert_eq!(super::schematic_key_grid("property", sch_ov, 1.27), 0.254);
-        assert_eq!(super::schematic_key_grid("polyline", sch_ov, 1.27), 0.635);
+        assert_eq!(super::schematic_key_grid("wire", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("bus_entry", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("symbol", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("directive_label", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("rule_area", sch_ov, 0.5), 1.27);
+        assert_eq!(super::schematic_key_grid("text", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("property", sch_ov, 0.5), 0.254);
+        assert_eq!(super::schematic_key_grid("text_box", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("polyline", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("line", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("image", sch_ov, 0.5), 0.635);
+        assert_eq!(super::schematic_key_grid("table", sch_ov, 0.5), 0.5);
     }
 
     #[test]
@@ -11126,7 +11131,7 @@ mod run_checks_idle_tests {
 }
 
 /// Map a schematic item's file key (`Document::filed(id)?.key`) to its effective grid override
-/// (`ee_grid_helper.cpp:823-857`).
+/// (`ee_grid_helper.cpp:823-857,881`).
 fn schematic_key_grid(key: &str, overrides: bulk::GridOverrides, current_mm: f64) -> f64 {
     match key {
         "wire" | "bus" | "bus_entry" | "junction" => overrides.wires.unwrap_or(current_mm),
@@ -11134,8 +11139,11 @@ fn schematic_key_grid(key: &str, overrides: bulk::GridOverrides, current_mm: f64
         | "directive_label" | "rule_area" | "sheet" | "no_connect" => {
             overrides.connected.unwrap_or(current_mm)
         }
-        "text" | "text_box" | "property" => overrides.text.unwrap_or(current_mm),
-        _ => overrides.graphics.unwrap_or(current_mm),
+        "text" | "property" => overrides.text.unwrap_or(current_mm),
+        "text_box" | "polyline" | "line" | "rectangle" | "circle" | "arc" | "bezier" | "image" => {
+            overrides.graphics.unwrap_or(current_mm)
+        }
+        _ => current_mm,
     }
 }
 
