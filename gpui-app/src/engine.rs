@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, PadSettings, PushPadFilter, SymbolAttr, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, GroupPropertiesInfo, PadSettings, PushPadFilter, SymbolAttr, TableOp, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -778,6 +778,18 @@ trait Session {
         _include_connected_pads: bool,
     ) -> Result<usize, String> {
         Err("Swap Gate Nets is not supported by this engine".into())
+    }
+    fn edit_table(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _op: TableOp,
+        _cursor: Option<XY>,
+    ) -> Result<bool, String> {
+        Err("Table editing is not supported by this engine".into())
+    }
+    fn export_table_csv(&self, _ids: &[u64], _sheet_path: Option<&str>) -> Result<String, String> {
+        Err("Table CSV export is not supported by this engine".into())
     }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
@@ -2224,6 +2236,25 @@ impl Document {
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.swap_gate_nets(actor, pad_ids, include_connected_pads)
         })
+    }
+    pub(crate) fn edit_table(
+        &mut self,
+        ids: &[u64],
+        op: TableOp,
+        cursor: Option<XY>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.edit_table(actor, ids, op, cursor)
+        })
+    }
+    pub(crate) fn export_table_csv(
+        &mut self,
+        ids: &[u64],
+        sheet_path: Option<&str>,
+    ) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.export_table_csv(ids, sheet_path)
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         let _turn = self.turn()?;

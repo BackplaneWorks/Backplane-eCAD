@@ -251,7 +251,7 @@ pub(super) fn write_table_box(table: &mut Sexpr, box_: &crate::editors::corners:
     }
     layout_table(table, None)
 }
-fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
+pub(super) fn layout_table(table: &mut Sexpr, resize: Option<(usize, usize, i64)>) -> R<()> {
     let mut grid = [vec![0.], vec![0.]];
     for (dim, line) in grid.iter_mut().enumerate() {
         let values = table.get(SIZES[dim]).ok_or("Missing table sizes")?;

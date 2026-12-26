@@ -174,6 +174,14 @@ const COMMON: &[(&str, Does)] = {
         ("Control.editGrids", Id("view.edit_grids")),
         ("Control.toggleBoundingBoxes", Run(ToggleBoundingBoxes)),
         ("Groups.groupProperties", Id("group.properties")),
+        ("TableEditor.addRowAbove", Id("table.add_row_above")),
+        ("TableEditor.addRowBelow", Id("table.add_row_below")),
+        ("TableEditor.addColBefore", Id("table.add_col_before")),
+        ("TableEditor.addColAfter", Id("table.add_col_after")),
+        ("TableEditor.deleteRows", Id("table.delete_rows")),
+        ("TableEditor.deleteColumns", Id("table.delete_columns")),
+        ("TableEditor.unmergeCell", Id("table.unmerge_cell")),
+        ("TableEditor.exportTableCSV", Id("table.export_csv")),
         ("Control.cursorUp", Run(CursorStep { dx: 0, dy: -1, fast: false })),
         ("Control.cursorDown", Run(CursorStep { dx: 0, dy: 1, fast: false })),
         ("Control.cursorLeft", Run(CursorStep { dx: -1, dy: 0, fast: false })),
@@ -1056,6 +1064,14 @@ mod tests {
         assert_eq!(find("pcbnew.Control.ratsnestModeCycle"), Ok(Does::Run(Command::RatsnestModeCycle)));
         assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
         assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
+        assert_eq!(find("common.TableEditor.addRowAbove"), Ok(Does::Id("table.add_row_above")));
+        assert_eq!(find("common.TableEditor.addRowBelow"), Ok(Does::Id("table.add_row_below")));
+        assert_eq!(find("common.TableEditor.addColBefore"), Ok(Does::Id("table.add_col_before")));
+        assert_eq!(find("common.TableEditor.addColAfter"), Ok(Does::Id("table.add_col_after")));
+        assert_eq!(find("common.TableEditor.deleteRows"), Ok(Does::Id("table.delete_rows")));
+        assert_eq!(find("common.TableEditor.deleteColumns"), Ok(Does::Id("table.delete_columns")));
+        assert_eq!(find("common.TableEditor.unmergeCell"), Ok(Does::Id("table.unmerge_cell")));
+        assert_eq!(find("common.TableEditor.exportTableCSV"), Ok(Does::Id("table.export_csv")));
         assert_eq!(find("pcbnew.EditorControl.toggleNetHighlight"), Ok(Does::Run(Command::ToggleNetHighlight)));
         assert_eq!(find("pcbnew.EditorControl.toggleLastNetHighlight"), Ok(Does::Run(Command::ToggleLastNetHighlight)));
     }

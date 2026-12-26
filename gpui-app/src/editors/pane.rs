@@ -3183,7 +3183,7 @@ impl KicadBloodPane {
         Ok(())
     }
 
-    fn run_quick_edit(&mut self, action: QuickAction) -> Result<(), String> {
+    fn run_quick_edit(&mut self, action: QuickAction, cx: &mut Context<Self>) -> Result<(), String> {
         match action {
             QuickAction::CycleBodyStyle => {
                 if self.mode() != EditorMode::Schematic {
@@ -3303,6 +3303,76 @@ impl KicadBloodPane {
             }
             QuickAction::SwapPadNets => {
                 self.run_swap_pad_nets()?;
+            }
+            QuickAction::Table(op) => {
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let cursor = sheet.view.cursor;
+                let deleted = sheet.doc.edit_table(&ids, op, cursor)?;
+                if deleted {
+                    sheet.tools.selection.clear();
+                }
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(if deleted {
+                    "Deleted table".into()
+                } else {
+                    op.label().into()
+                });
+            }
+            QuickAction::ExportTableCsv => {
+                let (sheet, _) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let csv = sheet.doc.export_table_csv(&ids, None)?;
+                let doc_path = sheet.doc.path().to_path_buf();
+                let stem = doc_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("table");
+                let dir = doc_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let prompt = cx.prompt_for_new_path(dir, Some(&format!("{stem}_table.csv")));
+                cx.spawn(async move |this, cx| {
+                    let note = match prompt.await {
+                        Ok(Ok(None)) => return,
+                        Ok(Ok(Some(chosen))) => {
+                            let has_csv = chosen
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+                            let (final_path, appended) = if has_csv {
+                                (chosen, false)
+                            } else {
+                                let mut os = chosen.into_os_string();
+                                os.push(".csv");
+                                (std::path::PathBuf::from(os), true)
+                            };
+                            if appended && final_path.exists() {
+                                format!(
+                                    "Export Table to CSV: {} already exists — select it with .csv to overwrite",
+                                    final_path.display()
+                                )
+                            } else {
+                                let shown = final_path.display().to_string();
+                                match cx.background_executor().spawn(async move { std::fs::write(&final_path, csv) }).await {
+                                    Ok(()) => format!("Exported table CSV to {shown}"),
+                                    Err(e) => format!("Export Table to CSV failed ({shown}): {e}"),
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => format!("Export Table to CSV failed: {e}"),
+                        Err(e) => format!("Export Table to CSV failed: {e}"),
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.message = Some(note);
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             QuickAction::ToggleSymAttr(attr) => {
                 if self.mode() != EditorMode::Schematic {
@@ -6648,7 +6718,7 @@ impl KicadBloodPane {
                         return;
                     }
                     Some(Entry::QuickEdit(action)) => {
-                        let done = self.run_quick_edit(action);
+                        let done = self.run_quick_edit(action, cx);
                         self.say(done);
                         self.sync();
                         cx.notify();
@@ -7879,6 +7949,8 @@ enum QuickAction {
     PushPadSettings,
     SwapPadNets,
     ToggleSymAttr(crate::engine::SymbolAttr),
+    Table(crate::engine::TableOp),
+    ExportTableCsv,
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -8042,6 +8114,14 @@ fn palette(id: &str) -> Option<Entry> {
         "group.enter" => Command::EnterGroup,
         "group.leave" => Command::LeaveGroup,
         "group.properties" => return Some(Entry::Bulk(bulk::Kind::GroupProperties)),
+        "table.add_row_above" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowAbove))),
+        "table.add_row_below" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddRowBelow))),
+        "table.add_col_before" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddColBefore))),
+        "table.add_col_after" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::AddColAfter))),
+        "table.delete_rows" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::DeleteRow))),
+        "table.delete_columns" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::DeleteCol))),
+        "table.unmerge_cell" => return Some(Entry::QuickEdit(QuickAction::Table(crate::engine::TableOp::UnmergeCell))),
+        "table.export_csv" => return Some(Entry::QuickEdit(QuickAction::ExportTableCsv)),
         "view.toggle_net_highlight" => Command::ToggleNetHighlight,
         "view.toggle_last_net_highlight" => Command::ToggleLastNetHighlight,
         "edit.reference" => Command::EditReference,

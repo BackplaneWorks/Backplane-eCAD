@@ -74,7 +74,9 @@ impl HighlightMemory {
     }
 
     /// Highlight one or more explicit nets (e.g. `show_frame.rs` multi-net highlight),
-    /// preserving any previous non-empty active net(s) in `last`.
+    /// preserving any previous non-empty active net(s) in `last`. Compares set membership
+    /// (ignoring order, matching `board_inspection_tool.cpp:2909,2949-2956`) before replacing
+    /// `last`, while keeping the incoming order for panel display.
     pub(in crate::editors::pane) fn highlight_explicit_many(&mut self, nets: &[String]) -> &[String] {
         let mut next = Vec::with_capacity(nets.len());
         for n in nets {
@@ -84,8 +86,10 @@ impl HighlightMemory {
         }
         if next.is_empty() {
             self.clear();
-        } else if self.active != next {
-            if !self.active.is_empty() {
+        } else {
+            let same_set = self.active.len() == next.len()
+                && self.active.iter().all(|a| next.contains(a));
+            if !same_set && !self.active.is_empty() {
                 self.last = std::mem::take(&mut self.active);
             }
             self.active = next;
@@ -560,12 +564,14 @@ mod tests {
         assert!(h.toggle_current().is_empty());
         assert_eq!(h.toggle_current(), ["B"]);
         assert_eq!(h.toggle_last(), ["A"]);
-        // Multi-net highlight (e.g. show_frame) preserves previous net in last and toggles whole set.
-        assert_eq!(h.highlight_explicit_many(&["N1".into(), "N2".into()]), ["N1", "N2"]);
+        // Multi-net highlight (e.g. show_frame) preserves previous net in last and toggles whole set;
+        // repeating the same net set in a different order ([C,B] after [B,C]) does NOT overwrite last.
+        assert_eq!(h.highlight_explicit_many(&["B".into(), "C".into()]), ["B", "C"]);
+        assert_eq!(h.highlight_explicit_many(&["C".into(), "B".into()]), ["C", "B"]);
         assert!(h.toggle_current().is_empty());
-        assert_eq!(h.toggle_current(), ["N1", "N2"]);
+        assert_eq!(h.toggle_current(), ["C", "B"]);
         assert_eq!(h.toggle_last(), ["A"]);
-        assert_eq!(h.toggle_last(), ["N1", "N2"]);
+        assert_eq!(h.toggle_last(), ["C", "B"]);
         // Clear (~) wipes both current and last.
         h.clear();
         assert!(h.toggle_current().is_empty());

@@ -123,7 +123,10 @@ pub(crate) mod quick_edits;
 pub(crate) mod pad_tools;
 #[path = "swap_pad_nets.rs"]
 pub(crate) mod swap_pad_nets;
+#[path = "table_edits.rs"]
+pub(crate) mod table_edits;
 pub(crate) use group_edits::{GroupOp, GroupPropertiesInfo};
+pub(crate) use table_edits::TableOp;
 pub(crate) use pad_tools::{PadSettings, PushPadFilter};
 pub(crate) use quick_edits::{FootprintAttr, SymbolAttr};
 pub(crate) use select_tools::BoardSelectOp;
@@ -2300,6 +2303,12 @@ impl Session for Doc {
     }
     fn swap_gate_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
         Doc::swap_gate_nets(self, actor, pad_ids, include_connected_pads)
+    }
+    fn edit_table(&mut self, actor: &str, ids: &[u64], op: TableOp, cursor: Option<XY>) -> R<bool> {
+        Doc::edit_table(self, actor, ids, op, cursor)
+    }
+    fn export_table_csv(&self, ids: &[u64], sheet_path: Option<&str>) -> R<String> {
+        Doc::export_table_csv(self, ids, sheet_path)
     }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();
