@@ -302,6 +302,86 @@ fn t3001_fill_tree(kind: str) -> kicad_sexpr.Tree {
     .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("type", [kind.clone()])])
 }
 
+fn t3001_picture_bytes(b: T3001Base) -> Vec<u8> {
+    let .Some(encoded) = t3001_find_prop(b, "JPEG_PICTURE") else { return [] }
+    let norm = encoded.replace("_", "+")
+    let cleaned: Vec<u8> = []
+    for i in 0..norm.len() {
+        let ch = norm.byte(i)
+        if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' { cleaned.push(ch) }
+    }
+    let b64 = (try std.text.from_utf8_slice(cleaned[0..cleaned.len()])).ok() ?? return []
+    std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch { _ => [] }
+}
+
+fn t3001_make_picture(e: T3001Elem) -> Option<(kicad_sexpr.Tree, SchBox)> fails { Broken } {
+    if e.tag != T3001_TAG_RECTANGLE { return .None }
+    if t3001_find_prop(e.base, "JPEG_PICTURE").is_none() { return .None }
+    let data = t3001_picture_bytes(e.base)
+    let size_x = size_of(t3001_to_sch(e.rect.width))
+    let size_y = size_of(t3001_to_sch(e.rect.height))
+    if data.is_empty() || size_x == 0 || size_y == 0 { return .None }
+    // KiCad re-encodes JPEG images via libjpeg; defer actual JPEG bytes to KiCad.
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF { fail broken("") }
+    let .Some(pic) = kicad_plot.read_loose(data) else { return .None }
+    let w = pic.k.w.to_i64()
+    let h = pic.k.h.to_i64()
+    if w <= 0 || h <= 0 { return .None }
+    let dpi: i64 = if kicad_plot.png_facts(pic.said) is .Some(pf) { pf.2 } else { 300 }
+    let stretched_w = std.num.max(w, t3001_round(h.to_f64() * size_x.to_f64() / size_y.to_f64()))
+    let stretched_h = std.num.max(h, t3001_round(w.to_f64() * size_y.to_f64() / size_x.to_f64()))
+    let final_pic = if stretched_w > w + 1 || stretched_h > h + 1 {
+        if stretched_w > 32767 || stretched_h > 32767 { fail broken("") }
+        kicad_plot.resized(pic, stretched_w.to_u64(), stretched_h.to_u64())
+    } else {
+        pic
+    }
+    let fw = final_pic.k.w.to_i64()
+    let fh = final_pic.k.h.to_i64()
+    let png_bytes = kicad_plot.picture_file(final_pic)
+    let own_w = t3001_round(fw.to_f64() * (254000.0 / dpi.to_f64()))
+    let own_h = t3001_round(fh.to_f64() * (254000.0 / dpi.to_f64()))
+    if own_w <= 0 || own_h <= 0 { return .None }
+    let scale_f = size_x.to_f64() / own_w.to_f64()
+    let scale_s = eeschema.sim.general(scale_f)
+
+    let dir = e.rect.direction
+    let rad = dir * 3.14159265358979323846 / 180.0
+    let (ca, sa) = (std.f64.cos(rad), std.f64.sin(rad))
+    let (hx, hy) = (e.rect.width.to_f64() / 2.0, e.rect.height.to_f64() / 2.0)
+    let rx = hx * ca - hy * sa
+    let ry = hx * sa + hy * ca
+    let (cx, cy) = t3001_to_sch_pt(e.base.x + t3001_round(rx).to_i32(), e.base.y + t3001_round(ry).to_i32())
+
+    let items: Vec<kicad_sexpr.Tree> = [
+        kicad_sexpr.atom("image"),
+        kicad_sexpr.atoms("at", [sch_mm(cx), sch_mm(cy)]),
+    ]
+    if std.f64.abs(dir) > 1.0e-9 {
+        items.push(kicad_sexpr.atoms("rotate", [real_text(dir)]))
+    }
+    if scale_s != "1" {
+        items.push(kicad_sexpr.atoms("scale", [scale_s]))
+    }
+    let data_items: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("data")]
+    let code = pcbnew.embedded_codec.base64(png_bytes.view_of())
+    let from: u64 = 0
+    while from < code.len() {
+        let end = std.num.min(from + 76, code.len())
+        data_items.push(kicad_sexpr.quoted(code[from..end]))
+        from = end
+    }
+    items.push(.List(move data_items))
+
+    let sw = t3001_round(own_w.to_f64() * scale_f)
+    let sh = t3001_round(own_h.to_f64() * scale_f)
+    let bw = t3001_round(std.f64.abs(ca) * sw.to_f64() + std.f64.abs(sa) * sh.to_f64())
+    let bh = t3001_round(std.f64.abs(sa) * sw.to_f64() + std.f64.abs(ca) * sh.to_f64())
+    let bx0 = cx - bw / 2
+    let by0 = cy - bh / 2
+    .Some((.List(move items), SchBox { set: true, x0: bx0, y0: by0, x1: bx0 + bw, y1: by0 + bh }))
+}
+
 fn t3001_make_graphic(p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: bool) -> Option<kicad_sexpr.Tree> fails { Broken } {
     let (p0x, p0y) = t3001_to_sch_pt(e.base.x, e.base.y)
     let (dx0, dy0) = (p0x - ox, p0y - oy)
@@ -323,7 +403,9 @@ fn t3001_make_graphic(p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: b
             }
         }
         5 => { // RECTANGLE
-            if t3001_find_prop(e.base, "JPEG_PICTURE").is_some() { fail broken("") }
+            if !in_sym {
+                if t3001_make_picture(e)? is .Some((ptree, _)) { return .Some(ptree) }
+            }
             let rad = e.rect.direction * 3.14159265358979323846 / 180.0
             let (ca, sa) = (std.f64.cos(rad), std.f64.sin(rad))
             let corners = [
@@ -556,6 +638,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
     if sheets.is_empty() { return design }
 
     let pending: Map<i64, Vec<kicad_sexpr.Tree>> = Map.new()
+    let pic_boxes: Map<i64, Vec<SchBox>> = Map.new()
     for sh in sheets { pending.insert(sh, []) }
 
     let power_sheets: Map<i64, Set<i64>> = Map.new()
@@ -673,7 +756,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                     continue
                 }
                 if ch.tag == T3001_TAG_TEXT && (ch.text.function == 1 || ch.text.function == 2) { continue }
-                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { fail broken("") }
+                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { continue }
                 if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { shapes.push(gt) }
             }
             let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_${unit}_0")]
@@ -769,6 +852,12 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             }
 
             for ch in gate.children {
+                if t3001_make_picture(ch)? is .Some((ptree, pbox)) {
+                    sh_list.push(ptree)
+                    let pbs = pic_boxes.lookup(sh) ?? []
+                    pbs.push(pbox)
+                    pic_boxes.insert(sh, move pbs)
+                }
                 if ch.tag == T3001_TAG_PIN {
                     let (px, py) = t3001_to_sch_pt(ch.base.x, ch.base.y)
                     if ch.base.signal == 0 {
@@ -1064,7 +1153,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             let (ox, oy) = t3001_to_sch_pt(e.base.x, e.base.y)
             let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_1_0")]
             for ch in e.children {
-                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { fail broken("") }
+                if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { continue }
                 if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { sub0.push(gt) }
             }
             let def_st = T3001TextStyle { halign: 0, valign: 0 }
@@ -1102,6 +1191,19 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                 t3001_prop_tree("Datasheet", "", ox, oy, def_st, true),
                 t3001_prop_tree("Description", "", ox, oy, def_st, true),
             ]))
+            for ch in e.children {
+                if t3001_make_picture(ch)? is .Some((ptree, pbox)) {
+                    sh_list.push(ptree)
+                    let pbs = pic_boxes.lookup(sh) ?? []
+                    pbs.push(pbox)
+                    pic_boxes.insert(sh, move pbs)
+                }
+            }
+        } else if e.tag == T3001_TAG_RECTANGLE && t3001_make_picture(e)? is .Some((ptree, pbox)) {
+            sh_list.push(ptree)
+            let pbs = pic_boxes.lookup(sh) ?? []
+            pbs.push(pbox)
+            pic_boxes.insert(sh, move pbs)
         } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
             sh_list.push(gt)
         }
@@ -1122,6 +1224,9 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             } else {
                 bb.merge(meas.item(it))
             }
+        }
+        if pic_boxes.lookup(sh) is .Some(pbs) {
+            for pb in pbs { bb.merge(pb) }
         }
         let (off_x, off_y) = if bb.set {
             (
