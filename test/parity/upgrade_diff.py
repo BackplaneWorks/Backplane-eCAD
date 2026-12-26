@@ -16,7 +16,8 @@ REAL = ["Quad_Power_Profiler/boards/quad_power_profiler/quad_power_profiler",
 # Exercise these writers even when the corpus sampling positions change.
 TARGETS = {QA / name for name in ("pcbnew/padstacks_complex.kicad_pcb", "pcbnew/issue24175/issue24175.kicad_pcb", "pcbnew/issue24649.kicad_pcb",
            "pcbnew/api_kitchen_sink.kicad_pcb", "pcbnew/issue24772/fw16_MCIO8i.kicad_pcb",
-           "downgrade/golden/current/modern_metadata.kicad_pcb", "pcbnew/issue14549.kicad_pcb")}
+           "downgrade/golden/current/modern_metadata.kicad_pcb", "pcbnew/issue14549.kicad_pcb",
+           "downgrade/regressions/incomplete_hierarchy/broken.kicad_sch")}
 # The native writer keeps two pin properties discarded by KiCad on this sheet.
 PRESERVED = QA / "eeschema/api_kitchen_sink.kicad_sch"
 

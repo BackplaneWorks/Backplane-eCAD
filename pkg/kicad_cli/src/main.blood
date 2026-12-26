@@ -388,7 +388,13 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             if !pcb {
                 if !file.ends_with(".kicad_sch") { return bridge(args) }
                 let path = kicad_cli.paths.portable(file)
-                let sheet = kicad_cli.upgrade.upgrade_schematic_at(path, text) catch { kicad_cli.upgrade.NoUpgrade { what } => return bridge_reason(args, what) }
+                let sheet = kicad_cli.upgrade.upgrade_schematic_at(path, text) catch { kicad_cli.upgrade.NoUpgrade { what } => {
+                    if kicad_cli.upgrade.unknown_sheet_record(text) {
+                        std.sys.Stdio.eprintln("Failed to load schematic")
+                        return 3
+                    }
+                    return bridge_reason(args, what)
+                } }
                 kicad_cli.paths.save_bytes(path, std.bytes.of_str(sheet)) catch { _ => {
                     std.sys.Stdio.eprintln("Failed to save schematic file")
                     return 1

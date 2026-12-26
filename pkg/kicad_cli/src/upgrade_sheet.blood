@@ -727,6 +727,30 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
     if kind < 10 { "0$kind" } else { "$kind$id" }
 }
 
+/// Distinguish an invalid top-level token from a valid record that
+/// the native writer cannot safely round-trip. Only called after failure.
+pub fn unknown_sheet_record(src: str) -> bool {
+    let sheet = kicad_sexpr.tree(src) catch { _ => return false }
+    let version = sheet.value("version", 0)
+    if sheet.head() != "kicad_sch" || version.len() != 8 || version < OLDEST_SHEET || version > SCHEMATIC_FORMAT { return false }
+    for t in sheet.parts() {
+        if t is .Atom(_) { continue }
+        // These tokens are read by the parser but have no ordinary output slot.
+        match t.head() {
+            "host" | "page" | "bus_alias" | "symbol_instances" | "embedded_fonts" |
+            "net_chain" | "directive_label" | "ellipse" | "ellipse_arc" => continue,
+            _ => if sheet_place(t).starts_with("99") { return true },
+        }
+    }
+    false
+}
+
+test "unknown sheet tokens differ from unsupported records and future formats" {
+    assert unknown_sheet_record("(kicad_sch (version 20260629) (unknown_record (x 1)))")
+    assert !unknown_sheet_record("(kicad_sch (version 20990101) (future_item))")
+    assert !unknown_sheet_record("(kicad_sch (version 20260629) (net_chain A (from U1 1) (to U2 1)) (ellipse) (ellipse_arc) (directive_label) (bus_alias A))")
+}
+
 /// The schematic `src`, which lies at `path`, in KiCad's newest format.
 pub fn upgrade_schematic_at(path: str, src: str) -> str needs { std.sys.Fs } fails { NoUpgrade } {
     let stem = path[0..path.len() - 10]
@@ -779,6 +803,8 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
         match x.head() {
             "version" | "generator" | "generator_version" => {}
             "host" | "page" => {}
+            // Standalone upgrade loses even chains with both terminals.
+            "net_chain" => fail NoUpgrade { what: "a net chain which KiCad would lose" },
             "bus_alias" => if !alias_recorded(if version < ALIAS_BARS_NEW { alias_bars(x) } else { x.clone() }, aliases) { fail NoUpgrade { what: "a bus alias no project holds, which KiCad would lose" } },
             "sheet_instances" => {
                 if rename { for p in x.parts() { if is_list(p, "path") && kicad_sexpr.unquote(p.parts()[1].raw()) != "/" && (kicad_sexpr.unquote(p.parts()[1].raw()) != "/${on.root}" || p.value("page", 0) != "1") { fail NoUpgrade { what: "page numbers that KiCad would lose" } } } }
