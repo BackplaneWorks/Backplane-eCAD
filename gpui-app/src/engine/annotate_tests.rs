@@ -16,6 +16,33 @@ fn only_symbols_may_be_rewritten() {
     assert!(rewritten(&sheet("R1", ""), &sheet("R1", "").replace("\"w\"", "\"v\"")).is_err());
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_sheet_with_all_changes_undone_needs_no_save() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a.kicad_sch");
+    let label = |name: &str| format!(r#"(label "{name}" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "40000000-0000-4000-8000-000000000002"))"#);
+    let head = r#"(version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "40000000-0000-4000-8000-000000000001") (paper "A4") (lib_symbols)"#;
+    fs::write(&path, format!(r#"(kicad_sch {head} {} (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#, label("A"))).unwrap();
+    let mut doc = Document::open_shared(&path).unwrap();
+    let mut to = |doc: &mut Document, name: &str| doc.rewrite("Label", &[sexpr::parse(&label(name)).unwrap()]).unwrap();
+    assert!(!Document::still_unsaved(&path));
+    to(&mut doc, "B");
+    assert!(Document::still_unsaved(&path) && unsaved_files().contains(&path));
+    doc.undo().unwrap();
+    println!("listed after undo: {}", unsaved_files().contains(&path));
+    assert!(!Document::still_unsaved(&path) && !doc.unsaved_now());
+    // Saved, changed and undone again, then redone.
+    doc.redo().unwrap();
+    doc.save().unwrap();
+    to(&mut doc, "C");
+    assert!(Document::still_unsaved(&path));
+    doc.undo().unwrap();
+    assert!(!Document::still_unsaved(&path) && !doc.unsaved_now());
+    doc.undo().unwrap();
+    assert!(Document::still_unsaved(&path) && doc.unsaved_now());
+}
+
 /// KICAD_TEST_ROOT is a root sheet in a copy that may be written, KICAD_TEST_OPEN the sheet to have open.
 #[test]
 #[ignore = "requires KICAD_TEST_ROOT, KICAD_TEST_OPEN and the real Blood library"]

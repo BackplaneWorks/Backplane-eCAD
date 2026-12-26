@@ -3089,10 +3089,8 @@ impl KicadBloodPane {
             };
             if mode == EditorMode::Schematic {
                 let target_set = schematic_export_target_set(&path, &hierarchy_files);
-                let has_dirty_sheet =
-                    has_dirty_schematic_in_target(&target_set, &crate::engine::unsaved_files());
-                if has_dirty_sheet {
-                    return Err("Save all open schematic sheets before exporting".to_string());
+                if let Some(names) = unsaved_names(&target_set) {
+                    return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
                 }
                 let has_subsheets = tree_has_subsheets
                     || target_set.len() > 1
@@ -5654,14 +5652,19 @@ fn schematic_export_target_set(
         .collect()
 }
 
-fn has_dirty_schematic_in_target(
-    target_set: &std::collections::HashSet<PathBuf>,
-    unsaved: &[PathBuf],
-) -> bool {
-    unsaved.iter().any(|p| {
-        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        target_set.contains(&canon)
-    })
+fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
+    unsaved.into_iter().filter(|p| target_set.contains(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect()
+}
+/// The names of those of these sheets that are unsaved in any pane, for the person to save first.
+fn unsaved_names(target_set: &std::collections::HashSet<PathBuf>) -> Option<String> {
+    let mut names: Vec<_> = those_in(target_set, crate::engine::unsaved_files())
+        .iter()
+        .filter(|p| Document::still_unsaved(p))
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 fn export_cli_extra_args<'a>(domain: &str, verb: &str, layers: &'a str) -> Vec<&'a str> {
@@ -6637,9 +6640,13 @@ impl KicadBloodPane {
         if plan.changes.is_empty() {
             return Err("There is nothing to annotate".into());
         }
-        // The other sheets are changed in their files.
-        if self.parked_schematics.values_mut().any(|s| s.doc.unsaved_now()) {
-            return Err("Save the schematic first: other sheets have unsaved changes".into());
+        // The other sheets of the project are read from their files and changed there, whatever pane they are open in.
+        let files = self.hierarchy.tree.as_ref().map(|t| t.unique_files()).unwrap_or_default();
+        let mut others = schematic_export_target_set(&root, &files);
+        let own = self.sheets.get(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc.path();
+        others.remove(&std::fs::canonicalize(own).unwrap_or_else(|_| own.to_owned()));
+        if let Some(names) = unsaved_names(&others) {
+            return Err(format!("Save the schematic first. Other sheets with unsaved changes: {names}"));
         }
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
         let others = sheet.doc.annotate(&root, &names, &how, &plan)?;
@@ -7476,9 +7483,8 @@ mod tests {
         // With hierarchy.tree not yet loaded (empty cached_files), target set still walks root -> sub -> leaf.
         let targets = schematic_export_target_set(&root_sch, &[]);
         assert_eq!(targets.len(), 3);
-        assert!(has_dirty_schematic_in_target(&targets, &[sub_sch.clone()]));
-        assert!(has_dirty_schematic_in_target(&targets, &[leaf_sch.clone()]));
-        assert!(!has_dirty_schematic_in_target(&targets, &[other_sch.clone()]));
+        assert_eq!(those_in(&targets, vec![other_sch.clone(), sub_sch.clone(), leaf_sch.clone()]), [sub_sch, leaf_sch]);
+        assert!(those_in(&targets, vec![other_sch]).is_empty());
 
         let tmp = tempfile::Builder::new().prefix("kb-export-check-").tempdir().unwrap();
         std::fs::write(tmp.path().join("amp-F_Cu.gbr"), "%FSLAX46Y46*%\n").unwrap();

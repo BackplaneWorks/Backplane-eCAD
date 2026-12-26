@@ -127,6 +127,11 @@ fn rewritten(old: &str, new: &str) -> Result<Vec<Sexpr>, String> {
 }
 
 impl Document {
+    /// Whether an open file has something for Save to write. In `unsaved_files` there may also be one whose changes
+    /// were all undone, and that one no Save would take off the list.
+    pub(crate) fn still_unsaved(path: &Path) -> bool {
+        Self::join(path).map_or(true, |mut doc| doc.unsaved_now())
+    }
     /// Write these items over the ones with the same UUIDs, as one step of the person's.
     pub fn rewrite(&mut self, label: &str, items: &[Sexpr]) -> Result<(), String> {
         self.rewrite_without(label, items, &[])
