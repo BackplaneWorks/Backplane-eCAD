@@ -3769,8 +3769,8 @@ impl KicadBloodPane {
             if mode == EditorMode::Schematic {
                 let text = schematic_text(&path)?;
                 let (target_set, has_subsheets) = sheets_now_in(&path, Some((&path, &text)), &hierarchy_files);
-                if let Some(names) = unsaved_names(&target_set) {
-                    return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
+                if let Some(names) = unsaved_names(&target_set)? {
+                    return Err(format!("Save the schematic before exporting. Unsaved: {names}"));
                 }
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
@@ -6420,11 +6420,20 @@ fn schematic_text(root: &Path) -> Result<String, String> {
 fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
     unsaved.into_iter().filter(|p| target_set.contains(&std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))).collect()
 }
-/// The names of those of these sheets that are unsaved in any pane, for the person to save first.
-fn unsaved_names(target_set: &std::collections::HashSet<PathBuf>) -> Option<String> {
-    let mut names: Vec<_> = those_in(target_set, crate::engine::unsaved_files())
-        .iter()
-        .filter(|p| Document::still_unsaved(p))
+/// The names of those of these sheets that are unsaved, in any pane or by an agent in a sheet nobody has open,
+/// for the person to save first. An error when the engine cannot tell.
+fn unsaved_names(target_set: &std::collections::HashSet<PathBuf>) -> Result<Option<String>, String> {
+    let open = those_in(target_set, crate::engine::unsaved_files()).into_iter().filter(|p| Document::still_unsaved(p));
+    let apart = apart_in(target_set)?;
+    Ok(listed(open.chain(apart)))
+}
+/// Those of these sheets that an agent has changed while nobody has them open.
+fn apart_in(target_set: &std::collections::HashSet<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let apart = crate::engine::unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+    Ok(those_in(target_set, apart))
+}
+fn listed(files: impl Iterator<Item = PathBuf>) -> Option<String> {
+    let mut names: Vec<_> = files
         .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
         .collect();
     names.sort();
@@ -7430,7 +7439,7 @@ impl KicadBloodPane {
         let mut others = sheets_now_in(&root, Some((&own, &text)), &files).0;
         others.extend(plan.elsewhere(&own).into_iter().map(real));
         others.remove(&real(&own));
-        if let Some(names) = unsaved_names(&others) {
+        if let Some(names) = unsaved_names(&others)? {
             return Err(format!("Save the schematic first. Other sheets with unsaved changes: {names}"));
         }
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;
@@ -7653,6 +7662,9 @@ impl KicadBloodPane {
         let root = board.doc.path().with_extension("kicad_sch");
         if !root.is_file() && self.same_project().is_err() {
             return Err("This board has no schematic beside it".into());
+        }
+        if let Some(names) = listed(apart_in(&sheets_now_in(&root, None, &[]).0)?.into_iter()) {
+            return Err(format!("Save the schematic first. An agent changed {names}"));
         }
         let options = self.update_pcb_dialog.options;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
