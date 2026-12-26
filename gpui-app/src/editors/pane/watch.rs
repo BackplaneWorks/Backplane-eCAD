@@ -239,7 +239,7 @@ impl KicadBloodPane {
                 // Not one that was opened since, nor what another pane has read meanwhile.
                 let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
                     if let Ok(Some(read)) = read { give_up(read) }
-                    this.outside.remove(&path);
+                    this.settle(&path, stamp);
                     let Some(asked) = asked else { return };
                     // The watcher was faster, as when a host writes the file and asks at once.
                     let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.dirty());
@@ -258,6 +258,11 @@ impl KicadBloodPane {
             });
         })
         .detach();
+    }
+
+    /// Done with the file as it was at `stamp`; a later version is still to be dealt with.
+    fn settle(&mut self, path: &Path, stamp: Stamp) {
+        if self.outside.get(path).is_some_and(|o| o.stamp == stamp) { self.outside.remove(path); }
     }
 
     fn unreadable(&mut self, path: &Path, why: String, cx: &mut Context<Self>) -> (u8, String) {
@@ -280,7 +285,7 @@ impl KicadBloodPane {
             let _ = this.update(cx, |this, cx| {
                 // Closed, or saved under another name.
                 if !this.open_libraries().any(|l| *l == library && l.read(cx).doc.path == path) {
-                    this.outside.remove(&path);
+                    this.settle(&path, stamp);
                     asked.into_iter().for_each(|a| a.reply_ok(json!({"status": 3, "error": NO_FRAME})));
                     return;
                 }
@@ -300,13 +305,17 @@ impl KicadBloodPane {
             Ok(Some(fresh)) => fresh,
             Ok(None) => {
                 library.update(cx, |l, _| if l.doc.outside() == Some(stamp) { l.doc.know(stamp) });
-                self.outside.remove(path);
+                self.settle(path, stamp);
                 return Ok(UNCHANGED);
             }
             Err(e) => return Err(self.unreadable(path, e, cx)),
         };
         // The person went on meanwhile. The next look decides anew.
-        self.outside.remove(path);
+        self.settle(path, stamp);
+        // A later read has been faster.
+        if !lose && library.read(cx).doc.outside().is_none() {
+            return Ok(UNCHANGED);
+        }
         if dirty || busy {
             return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
         }
@@ -328,7 +337,7 @@ impl KicadBloodPane {
             Ok(Some(read)) => read,
             Ok(None) => {
                 if sheet.doc.outside() == Some(stamp) && !sheet.doc.dirty() { sheet.doc.know(stamp) }
-                self.outside.remove(&path);
+                self.settle(&path, stamp);
                 return Ok(UNCHANGED);
             }
             Err(e) => return Err(self.unreadable(&path, e, cx)),
@@ -338,7 +347,7 @@ impl KicadBloodPane {
         let busy = held || elsewhere.contains(&sheet.doc.handle()) || sheet.tools.busy() && !lose && !over;
         if dirty || busy {
             give_up(read);
-            self.outside.remove(&path);
+            self.settle(&path, stamp);
             return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
         }
         let was = sheet.doc.handle();
@@ -357,7 +366,7 @@ impl KicadBloodPane {
         old.doc.withdraw();
         // Freeing a large document is slow enough to miss a frame.
         cx.background_executor().spawn(async move { drop(old.doc) }).detach();
-        self.outside.remove(&path);
+        self.settle(&path, stamp);
         self.message = None;
         self.reread(mode, cx);
         if let Some(frame) = self.frame_at(&path, cx) {
