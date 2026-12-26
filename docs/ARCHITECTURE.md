@@ -33,6 +33,12 @@ replacing its footprint.
 `ffi/kicad_blood.h` is generated from `pkg/kicad_ffi` by `scripts/build-ffi.sh`,
 which also builds `build/libkicad_blood.{so,a}`. Do not edit it by hand.
 
+The Rust bindings are kept in `gpui-app/kicad-blood-sys/bindings.rs`, so a 64-bit
+build of the editor needs no libclang. They carry the header's fingerprint, and
+the build stops when it differs. After a change of the header, write them again
+in `gpui-app` with `BLOOD_REGEN_BINDINGS=1 cargo check -p kicad-blood-sys`, which
+does need libclang, and commit both.
+
 - **Status.** `KB_OK` is 1, errors are negative. **0 means the call trapped**:
   read `blood_last_trap_msg()`. `kb_doc_error` explains a failure on a handle.
 - **Handles** are generation-checked. A closed one answers `KB_E_HANDLE`.
