@@ -404,6 +404,11 @@ fn clip_grown(paths: Vec<Vec<Point>>, distance: i64, error: i64, strategy: Corne
     rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown(distance, corners, error))
 }
 
+/// Grown back with round corners, and what then touches joined.
+fn clip_regrown(paths: Vec<Vec<Point>>, distance: i64, error: i64) -> Vec<Vec<Point>> {
+    rings_of(kicad_geom.clip.PolySet.of_rings(clip_rings(paths), .Union, []).grown_joined(distance, .Round, error))
+}
+
 /// Rings without corners within half a nanometre of a straight side, as KiCad cleans a pour that it is about to grow
 /// (SHAPE_LINE_CHAIN::Simplify).
 pub fn straightened(rings: Vec<Vec<Point>>) -> Vec<Vec<Point>> {

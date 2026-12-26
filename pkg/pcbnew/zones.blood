@@ -155,6 +155,15 @@ priv fn grow(z: Zone, paths: Vec<Vec<Point>>, distance: i64, strategy: CornerStr
     offset_with(paths, distance, z.half_steps, strategy, normalized)
 }
 
+/// The same two as KiCad's Clipper rounds them, where there is an arc error to go by.
+priv fn combined(z: Zone, a: Vec<Vec<Point>>, b: Vec<Vec<Point>>, op: Op) -> Vec<Vec<Point>> {
+    if z.max_error > 0 { clipped(a, b, op) } else { boolean(a, b, op) }
+}
+
+priv fn resized_rings(z: Zone, paths: Vec<Vec<Point>>, distance: i64, strategy: CornerStrategy, normalized: bool) -> Vec<Vec<Point>> {
+    if z.max_error > 0 { clip_grown(paths, distance, z.max_error, strategy) } else { grow(z, paths, distance, strategy, normalized) }
+}
+
 priv fn encloses_any(hole: Vec<Point>, rings: Vec<Vec<Point>>, tree: kicad_geom.RTree) -> bool {
     let box = ring_box(hole, 0)
     for i in kicad_geom.query(tree, box) {
@@ -1166,7 +1175,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
         // The voids shrink by the minimum width when the copper grows back.
         let void = z.thieving_gap + z.minimum
         let stride = z.thieving_width + z.thieving_gap
-        let interior = grow(z, core, -z.thieving_width, .Chamfer, true)
+        let interior = resized_rings(z, core, -z.thieving_width, .Chamfer, true)
         if interior.is_empty() { return core.clone() }
         let x0 = grid_start(lo.x, stride, offset.x + stride / 2, void / 2)
         let y = grid_start(lo.y, stride, offset.y + stride / 2, void / 2)
@@ -1179,7 +1188,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
             y += stride
         }
         if turned { out = rotated(out, c, s) }
-        return boolean(core, boolean(out, interior, .Intersection), .Difference)
+        return combined(z, core, combined(z, out, interior, .Intersection), .Difference)
     }
     let square = z.thieving == 2
     let stride = z.thieving_size + z.thieving_gap
@@ -1187,7 +1196,7 @@ priv fn thieve(core: Vec<Vec<Point>>, z: Zone) -> Vec<Vec<Point>> {
     let side = std.num.max(z.thieving_size - z.minimum, 1)
     // KiCad rounds the drawn half up, but not the one it tests with.
     let half = (side + 1) / 2
-    let centres = grow(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
+    let centres = resized_rings(z, field, -((if square { side / 2 } else { radius }) + 1), .Chamfer, true)
     let (tree, areas) = build_ring_index(centres)
     let rays = ray_index(centres)
     let x0 = grid_start(lo.x, stride, offset.x, 0)
@@ -1450,8 +1459,8 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
                 } else if !t.ring.is_empty() {
                     let outer = t.clone()
                     outer.knockout = t.ring.clone()
-                    boolean(thermal_clearance_rings(outer, z.half_steps, z.max_error), clr, .Difference)
-                } else { boolean(grow(z, clr, t.width, .Round, false), clr, .Difference) }
+                    combined(z, thermal_clearance_rings(outer, z.half_steps, z.max_error), clr, .Difference)
+                } else { combined(z, resized_rings(z, clr, t.width, .Round, false), clr, .Difference) }
                 for path in ring { webs.push(path.clone()) }
             }
         }
@@ -1463,10 +1472,10 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
     let start: Vec<Vec<Point>> = if exact { joined(copper, reliefs, .Difference, true) } else { [] }
     if !webs.is_empty() {
         // The rings go in before the clearances come out.
-        webs = boolean(boolean(webs, [], .Union), copper, .Intersection)
-        copper = boolean(boolean(copper, reliefs, .Difference), webs, .Union)
+        webs = combined(z, combined(z, webs, [], .Union), copper, .Intersection)
+        copper = combined(z, combined(z, copper, reliefs, .Difference), webs, .Union)
         if exact { start = copper.clone() }
-        if !cuts.is_empty() { copper = boolean(copper, cuts, .Difference) }
+        if !cuts.is_empty() { copper = combined(z, copper, cuts, .Difference) }
     } else {
         let all = cuts.clone()
         for path in reliefs { all.push(path.clone()) }
@@ -1546,15 +1555,16 @@ priv fn lay(z: Zone, pours: Vec<Vec<Point>>) -> Stage needs { Loom } {
         // The hatch is laid out while the fill is deflated, so its holes come
         // out at `hatch_gap`.
         if hatched {
-            solid = regrow(z, core, [], radius)
-            webs = grow(z, webs, -radius, .Chamfer, false)
+            solid = if exact { clip_regrown(core, radius, z.max_error) } else { regrow(z, core, [], radius) }
+            webs = resized_rings(z, webs, -radius, .Chamfer, false)
             core = hatch_zone(core, z, hatch_guards(webs, cuts, z, max_extents))
         }
         // Only a solid fill joins parts that nearly touch.
-        copper = if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else if hatched && z.max_error > 0 {
-            clip_grown(core, radius, z.max_error, .Round)
-        } else { regrow(z, core, if hatched { [] } else { bridges(core, z.minimum) }, radius) }
-        if !webs.is_empty() { copper = boolean(copper, webs, .Union) }
+        copper = if exact && (z.thieving > 0 || hatched) {
+            clip_regrown(if hatched { core } else { thieve(core, z) }, radius, z.max_error)
+        } else if z.thieving > 0 { grow(z, thieve(core, z), radius, .Round, false) } else { regrow(z, core, if hatched { [] } else { bridges(core, z.minimum) }, radius) }
+        // KiCad joins the rings of the reliefs even if there are none, which settles the outline once more.
+        if exact || !webs.is_empty() { copper = combined(z, copper, webs, .Union) }
     } else if hatched {
         copper = hatch_zone(copper, z, hatch_guards(webs, cuts, z, max_extents))
     } else if z.thieving > 0 {
@@ -1622,10 +1632,10 @@ priv fn pour(z: Zone, s: Stage, pours: Vec<Vec<Point>>) -> Poured needs { Loom }
         // The second pour closes the bars that the higher zones cut open.
         let carved = pours.clone()
         for ring in z.reservations { carved.push(ring.clone()) }
-        carved = boolean(carved, [], .Union)
-        let border = boolean(grow(z, carved, z.minimum, .Round, false), carved, .Difference)
-        border = boolean(boolean(border, s.solid, .Intersection), s.max_extents, .Intersection)
-        again = boolean(copper, boolean(border, s.cuts, .Difference), .Union)
+        carved = combined(z, carved, [], .Union)
+        let border = combined(z, resized_rings(z, carved, z.minimum, .Round, false), carved, .Difference)
+        let extent = combined(z, combined(z, s.solid, s.max_extents, .Intersection), s.cuts, .Difference)
+        again = combined(z, copper, combined(z, border, extent, .Intersection), .Union)
     }
     Poured { copper: finish_single(copper, z), again: finish_single(again, z) }
 }
