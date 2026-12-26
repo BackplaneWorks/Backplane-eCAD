@@ -455,6 +455,44 @@ fn epro_parse_symbol(
                     unit_shapes.insert(cur_unit, move list)
                 }
             }
+        } else if kind == "OBJ" && cells(r) >= 10 {
+            let (sx_e, sy_e, w_e, h_e, upside_down) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0i64)
+            let svg_xml: Option<str> = .None
+            if (try cell_real(r, 3)).ok() is .Some(x0) {
+                sx_e = x0
+                sy_e = cell_some(r, 4)
+                w_e = cell_some(r, 5)
+                h_e = cell_some(r, 6)
+                upside_down = epro_round(cell_some(r, 8))
+                let url = (try cell_text(r, 9)).ok() ?? ""
+                svg_xml = svg_decode_url(url, Map.new())
+            } else if (try cell_text(r, 3)).ok() is .Some(mt_raw) {
+                let mime = if (try mt_raw.find(";")).ok() is .Some(sc) { mt_raw[0..sc].clone() } else { mt_raw }
+                if mime == "image/svg+xml" {
+                    sx_e = cell_some(r, 4)
+                    sy_e = cell_some(r, 5)
+                    w_e = cell_some(r, 6)
+                    h_e = cell_some(r, 7)
+                    let b64 = (try cell_text(r, 9)).ok() ?? ""
+                    svg_xml = svg_decode_base64(b64)
+                }
+            }
+            if svg_xml is .Some(xml) {
+                let (svg_shapes, bbox_pts) = svg_to_lib_symbol_shapes(
+                    xml,
+                    sx_e * 0.254,
+                    -sy_e * 0.254,
+                    w_e * 0.254,
+                    h_e * 0.254,
+                    upside_down != 0,
+                )
+                for bp in bbox_pts { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, bp.0, bp.1) }
+                if !svg_shapes.is_empty() {
+                    let list = unit_shapes.remove(0) ?? []
+                    for sh in svg_shapes { list.push(sh.clone()) }
+                    unit_shapes.insert(0, move list)
+                }
+            }
         } else if kind == "PIN" && cells(r) >= 8 {
             let pid = (try cell_text(r, 1)).ok() ?? ""
             let mp = unit_parented.remove(cur_unit) ?? Map.new()
@@ -621,6 +659,13 @@ fn epro_parse_symbol(
         if ep.0 == "Datasheet" || ep.0 == "Description" || ep.0 == "Value" { continue }
         lib_props.insert(ep.0.lower())
         sym_items.push(epro_prop_tree(ep.0, ep.1, 0, 0, 0, false, EproFont {}, true))
+    }
+    if unit_shapes.lookup(0) is .Some(u0_shapes) {
+        if !u0_shapes.is_empty() {
+            let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${clean_name}_0_0")]
+            for sh in u0_shapes { sub0.push(sh.clone()) }
+            sym_items.push(.List(move sub0))
+        }
     }
     for u in 1..total_units + 1 {
         let sub: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${clean_name}_${u}_0")]
@@ -1094,18 +1139,22 @@ fn epro_parse_sheet(
                 }
             }
 
-            // Pin NO_CONNECT markers
+            // Pin NO_CONNECT markers (matches sch_easyedapro_parser.cpp:1331-1357:
+            // attribute is keyed by pin.id, then GetPinsByNumber places markers on every placed pin with that number).
             for pin in sinfo.pins {
-                if pin.unit != unit { continue }
                 let pkey = "$pid${pin.id}"
                 if parented.lookup(pkey) is .Some(plines) {
                     for pline in plines {
                         if (try cell_text(pline, 0)).ok() != .Some("ATTR") { continue }
                         if epro_parse_attr(pline) is .Some(pa) {
                             if pa.key == "NO_CONNECT" {
-                                let pos = epro_sym_pt(comp_x, comp_y, rot, comp_mirror, pin.x, pin.y)
-                                epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, pos.0, pos.1)
-                                created.push(.List([kicad_sexpr.atom("no_connect"), epro_at_2(pos.0, pos.1)]))
+                                for mp in sinfo.pins {
+                                    if mp.number != pin.number { continue }
+                                    if unit != 0 && mp.unit != unit { continue }
+                                    let pos = epro_sym_pt(comp_x, comp_y, rot, comp_mirror, mp.x, mp.y)
+                                    epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, pos.0, pos.1)
+                                    created.push(.List([kicad_sexpr.atom("no_connect"), epro_at_2(pos.0, pos.1)]))
+                                }
                             }
                         }
                     }

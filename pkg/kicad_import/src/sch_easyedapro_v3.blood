@@ -170,6 +170,7 @@ fn epro3_parse_symbol(
     desc: str,
     keywords: str,
     dev_attrs: Map<str, str>,
+    blobs: Map<str, str>,
 ) -> EproSymInfo {
     let sym_type: i64 = 2 // NORMAL
     let part_units: Map<str, i64> = Map.new()
@@ -306,6 +307,29 @@ fn epro3_parse_symbol(
                 epro_effects_tree(f, false),
             ]))
             unit_shapes.insert(row_unit, move sh)
+        } else if r.kind == "OBJ" {
+            let sx_e = real3(v, "startX")
+            let sy_e = real3(v, "startY")
+            let w_e = real3(v, "width")
+            let h_e = real3(v, "height")
+            let is_mirror = flag3(v, "isMirror")
+            let content = word3(v, "content")
+            if svg_decode_url(content, blobs) is .Some(xml) {
+                let (svg_shapes, bbox_pts) = svg_to_lib_symbol_shapes(
+                    xml,
+                    sx_e * 0.254,
+                    sy_e * 0.254,
+                    w_e * 0.254,
+                    h_e * 0.254,
+                    is_mirror,
+                )
+                for bp in bbox_pts { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, bp.0, bp.1) }
+                if !svg_shapes.is_empty() {
+                    let sh = unit_shapes.lookup(0) ?? []
+                    for s in svg_shapes { sh.push(s.clone()) }
+                    unit_shapes.insert(0, move sh)
+                }
+            }
         } else if r.kind == "PIN" {
             let by_id = pin_rows_by_unit.lookup(row_unit) ?? Map.new()
             let ord = pin_order_by_unit.lookup(row_unit) ?? []
@@ -483,6 +507,13 @@ fn epro3_parse_symbol(
         sym_items.push(epro_prop_tree(ek, ev, 0, 0, 0, false, EproFont {}, true))
     }
 
+    if unit_shapes.lookup(0) is .Some(u0_shapes) {
+        if !u0_shapes.is_empty() {
+            let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${escaped}_0_0")]
+            for sh in u0_shapes { sub0.push(sh.clone()) }
+            sym_items.push(.List(move sub0))
+        }
+    }
     for u in 1..=total_units {
         let sub: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${escaped}_${u}_0")]
         for sh in unit_shapes.lookup(u) ?? [] { sub.push(sh.clone()) }
@@ -1007,6 +1038,18 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         dev_meta_map.insert(did.clone(), (title, desc, kw))
     }
 
+    // Collect BLOB map
+    let blobs: Map<str, str> = Map.new()
+    for i in 0..papers.len() {
+        if papers[i].kind != "BLOB" { continue }
+        for r in papers[i].rows {
+            if r.kind == "BLOB" {
+                let url = word3(r.body, "content")
+                if !r.id.is_empty() && !url.is_empty() { blobs.insert(r.id.clone(), url) }
+            }
+        }
+    }
+
     // Parse geometry-only symbols
     let sym_map: Map<str, EproSymInfo> = Map.new()
     for sid in sym_ids {
@@ -1015,7 +1058,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let title = word3(meta, "title", sid)
         let desc = word3(meta, "description")
         let kw = epro3_keywords(meta)
-        let info = epro3_parse_symbol(papers[idx], title, lib_name.clone(), "", desc, kw, Map.new())
+        let info = epro3_parse_symbol(papers[idx], title, lib_name.clone(), "", desc, kw, Map.new(), blobs)
         sym_map.insert(sid.clone(), move info)
     }
 
@@ -1030,9 +1073,9 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let item_name = dev_lib_names.lookup(did) ?? title
         let fp_text = epro3_resolve_fp(attrs.lookup("Footprint") ?? "", fp_titles, lib_name)
         let desc_eff = if !desc.is_empty() { epro_resolve_vars(desc, attrs) } else { epro_resolve_vars(attrs.lookup("Description") ?? "", attrs) }
-        let info = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), fp_text, desc_eff, kw, attrs)
+        let info = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), fp_text, desc_eff, kw, attrs, blobs)
         let geom_meta = papers[sidx].meta()
-        let geom = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), "", word3(geom_meta, "description"), epro3_keywords(geom_meta), Map.new())
+        let geom = epro3_parse_symbol(papers[sidx], item_name.clone(), lib_name.clone(), "", word3(geom_meta, "description"), epro3_keywords(geom_meta), Map.new(), blobs)
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, geom.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })
@@ -1044,7 +1087,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8]) -> SchDesign fails { Broke
         let item_name = epro3_unique_name(mut used_names, sinfo.title, sid)
         let idx = places.lookup("SYMBOL $sid") ?? continue
         let meta = papers[idx].meta()
-        let info = epro3_parse_symbol(papers[idx], item_name.clone(), lib_name.clone(), "", word3(meta, "description"), epro3_keywords(meta), Map.new())
+        let info = epro3_parse_symbol(papers[idx], item_name.clone(), lib_name.clone(), "", word3(meta, "description"), epro3_keywords(meta), Map.new(), blobs)
         let key = "$lib_name:${epro_lib_id_escape(item_name)}"
         design.looks.insert(key, info.tree.clone())
         design.parts.push(SchPart { library: lib_name.clone(), name: epro_lib_id_escape(item_name), tree: info.tree.clone() })

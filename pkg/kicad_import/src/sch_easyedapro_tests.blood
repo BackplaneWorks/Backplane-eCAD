@@ -170,3 +170,68 @@ test "easyedapro rejects non-zip and empty archives cleanly" {
     let empty_v3 = read_sch_easyeda_pro_v3("empty.epro2", empty_zip)?
     assert empty_v3.sheets.is_empty()
 }
+
+test "svg_shapes parses CSS, compound path holes, ellipse transforms, and xMidYMid meet" {
+    let svg = r#"<svg viewBox="0 0 200 100" width="100" height="40">
+        <style>.st0{fill:#5588FF;}</style>
+        <g>
+            <path class="st0" d="M10,10 L90,10 L90,90 L10,90 Z M30,30 L30,70 L70,70 L70,30 Z"/>
+            <ellipse class="st0" transform="matrix(1 0 0 1 20 0)" cx="140" cy="50" rx="15" ry="15"/>
+        </g>
+    </svg>"#
+    let (shapes, bpts) = svg_to_lib_symbol_shapes(svg, 10.0, 20.0, 20.0, 8.0, false)
+    assert shapes.len() == 2
+    assert !bpts.is_empty()
+    assert shapes[0].is("polyline")
+    let ok_stroke = false
+    if shapes[0].find("stroke") is .Some(stroke) {
+        ok_stroke = stroke.value("width", 0) == "-0.0001"
+    }
+    assert ok_stroke
+    let ok_fill = false
+    if shapes[0].find("fill") is .Some(fill) {
+        if fill.value("type", 0) == "color" {
+            if fill.find("color") is .Some(col) {
+                ok_fill = col.arg(0) == "85" && col.arg(1) == "136" && col.arg(2) == "255" && col.arg(3) == "1"
+            }
+        }
+    }
+    assert ok_fill
+    // Aspect-ratio alignment: 100/200=0.5 vs 40/100=0.4 -> xMidYMid meet centers horizontally (10px pad -> +2mm).
+    // Outer square starts at x=10 in viewBox -> (10*0.4 + 10) / 100 * 20 + 10 = 12.8mm.
+    let has_12_8 = false
+    if shapes[0].find("pts") is .Some(pts) {
+        for p in pts.parts() {
+            if p.is("xy") && p.arg(0) == "12.8" { has_12_8 = true }
+        }
+    }
+    assert has_12_8
+    // Blob URL resolution
+    let blobs: Map<str, str> = Map.new()
+    blobs.insert("b1", "data:image/svg+xml;base64,PHN2Zy8+")
+    let decoded = svg_decode_url("blob:b1", blobs) ?? ""
+    assert decoded == "<svg/>"
+}
+
+test "easyedapro v2 NO_CONNECT marks every placed pin sharing that pin number" {
+    let proj = r#"{
+        "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
+        "symbols": { "sym1": { "title": "DUAL_PIN", "type": 2 } },
+        "footprints": {},
+        "devices": {}
+    }"#
+    // Two pins on unit 1 both numbered "1" at (-20, 0) and (20, 0).
+    let sym1 = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":2}]\n[\"PART\",\"DUAL_PIN.1\",{}]\n[\"PIN\",\"p1\",1,1,-20,0,10,0,null,0,0]\n[\"ATTR\",\"a1\",\"p1\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n[\"PIN\",\"p2\",1,1,20,0,10,180,null,0,0]\n[\"ATTR\",\"a2\",\"p2\",\"Pin Number\",\"1\",false,true,null,null,0,\"\",0]\n"
+    let esch = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c1\",\"DUAL_PIN.1\",100,100,0,0,{},0]\n[\"ATTR\",\"ca1\",\"c1\",\"Symbol\",\"sym1\",false,false,null,null,0,\"\",0]\n[\"ATTR\",\"ca2\",\"c1\",\"Designator\",\"U1\",false,true,100,115,0,\"\",0]\n[\"ATTR\",\"nc1\",\"c1p1\",\"NO_CONNECT\",\"true\",false,false,null,null,0,\"\",0]\n"
+    let zip = epro_make_zip([
+        ("project.json", proj),
+        ("SYMBOL/sym1.esym", sym1),
+        ("SHEET/s1/1.esch", esch),
+    ])
+    let d = read_sch_easyeda_pro("nc.epro", zip)?
+    let ncs: u64 = 0
+    for it in d.sheets[0].items {
+        if it.is("no_connect") { ncs += 1 }
+    }
+    assert ncs == 2
+}
