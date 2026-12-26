@@ -41,6 +41,8 @@ pub struct Stackup {
     pub thickness: i64
     /// The lines as the file has them, where it has a stackup.
     pub written: Option<Vec<StackLine>> = .None
+    /// Whether KiCad has lines for the board: it gives a new board's to a file with a setup section only.
+    pub known: bool = true
 }
 
 /// Whether a colour or a material says something.
@@ -130,7 +132,9 @@ fn BoardPlot.told_line(b: BoardPlot, i: u64, move line: StackLine) -> StackLine 
 pub fn BoardPlot.stackup(b: BoardPlot) -> Stackup fails { Unsupported } {
     let thickness = b.d.given(b.d.kid(0, "general"), "thickness") ?? 1600000
     let out = Stackup { lines: b.usual_stack(thickness), thickness }
-    let stackup = b.d.kid(b.d.kid(0, "setup"), "stackup")
+    let setup = b.d.kid(0, "setup")
+    out.known = setup != NO_LINE
+    let stackup = b.d.kid(setup, "stackup")
     if stackup == NO_LINE { return out }
     let own: Vec<StackLine> = []
     let seen: Set<u64> = Set.new()

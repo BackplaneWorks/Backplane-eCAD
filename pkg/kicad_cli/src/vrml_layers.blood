@@ -67,8 +67,10 @@ priv fn tints(stack: kicad_plot.Stackup) -> Tints {
         finish: Tint { r: 0.75, g: 0.61, b: 0.23, a: 1.0 }, body: Tint { r: 0.43, g: 0.45, b: 0.3, a: 0.9 }
     }
     let body: Option<Tint> = .None
-    // A stackup that leaves out a layer leaves it KiCad's usual colour. A board without one has the lines of a new board.
-    for line in stack.written ?? stack.lines {
+    // A stackup that leaves out a layer leaves it KiCad's usual colour. A board without one has the lines of a new board,
+    // and one without a setup section none at all.
+    let lines: Vec<kicad_plot.StackLine> = if stack.known { stack.written ?? stack.lines } else { [] }
+    for line in lines {
         let name = if line.plies.is_empty() { "" } else { line.plies[0].color.clone() }
         let known = if line.kind == .Silk { silk_tint(name) } else if line.kind == .Mask { mask_tint(name) } else { body_tint(name) }
         let c = known ?? Tint { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
@@ -327,4 +329,6 @@ test "colours of a VRML board" {
     // Half of what shows through the first is covered, and then half of the rest.
     assert std.f64.abs(told.body.a - 0.8944) < 0.000001
     assert tints(kicad_plot.Stackup { lines: [ply_line("no such")], thickness: 1 }).body.a == 1.0
+    let bare = tints(kicad_plot.Stackup { lines: [ply_line("no such")], thickness: 1, known: false })
+    assert bare.body.r == 0.43 && bare.body.a == 0.9
 }

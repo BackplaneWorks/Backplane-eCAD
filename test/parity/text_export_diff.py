@@ -16,7 +16,7 @@ OPTIONS = {
     "gencad": [["-f"], ["--unique-pins"], ["--unique-footprints"], ["--use-drill-origin"], ["--store-origin-coord"], ["-f", "--unique-pins", "--use-drill-origin", "--store-origin-coord"]],
     "stats": [["--format", "json"], ["--units", "in"], ["--exclude-footprints-without-pads"], ["--subtract-holes-from-board"], ["--subtract-holes-from-copper"], ["--format", "json", "--units", "in", "--subtract-holes-from-copper"]],
 }
-DATES = [rb'"date": "[^"]*"', rb"- Date: .*", rb"\d{4}[-/]\d\d[-/]\d\d[T .]\d\d[:.]\d\d[:.]\d\d"]
+DATES = [rb'"date": "[^"]*"', rb"- Date: .*", rb"\d{4}[-/]\d\d?[-/]\d\d?[T .]\d\d?[:.]\d\d?[:.]\d\d?"]
 
 def lines(data, fmt):
     for d in DATES: data = re.sub(d, b"DATE", data)
