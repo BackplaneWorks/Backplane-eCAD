@@ -185,7 +185,7 @@ pub(super) fn draw_chart(chart: Chart, c: &Curves, on: &[bool; 8], cursor: Optio
     let [y0, y1] = span(&all, (chart == Chart::Impedance && !all.is_empty()).then_some(c.z0));
     let at = |x: f64, y: f64| point(p.origin.x + px(((x - x0) / (x1 - x0) * w) as f32), p.origin.y + px(((y1 - y) / (y1 - y0) * h) as f32));
     let dim: Hsla = t.dim().into();
-    window.paint_quad(fill(p, t.canvas_bg()));
+    window.paint_quad(fill(p, t.bg()));
     let (rows, digits) = ticks(y0, y1, h / 44.);
     for y in rows {
         let left = at(x0, y);
@@ -312,7 +312,7 @@ pub(super) fn draw_map(map: &Map, b: Bounds<Pixels>, t: &Theme, window: &mut Win
     let span = |v: f64| px((v * scale) as f32);
     let quad = |x: f64, y: f64, w: f64, h: f64| Bounds::new(at(x - w / 2., y + h / 2.), size(span(w), span(h)));
     window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-        window.paint_quad(fill(b, t.canvas_bg()));
+        window.paint_quad(fill(b, t.bg()));
         if map.shown.field && let Some(bands) = map.field {
             let (ex, ey) = (edges(&m.xs), edges(&m.ys));
             for &(a, z, y, color) in bands {
@@ -373,7 +373,7 @@ pub(super) fn draw_map(map: &Map, b: Bounds<Pixels>, t: &Theme, window: &mut Win
                 let color = if p.active { rgb(S11) } else { rgb(S21) };
                 let c = at(p.x, p.y);
                 let ring = Bounds::new(point(c.x - px(6.), c.y - px(6.)), size(px(12.), px(12.)));
-                window.paint_quad(fill(ring, t.canvas_bg()).corner_radii(px(6.)).border_widths(px(if map.picked == Some(i) { 3. } else { 2. })).border_color(color));
+                window.paint_quad(fill(ring, t.bg()).corner_radii(px(6.)).border_widths(px(if map.picked == Some(i) { 3. } else { 2. })).border_color(color));
                 write(format!("{} ({})", p.name, if p.active { "TX" } else { "Load" }), point(c.x + px(10.), c.y - px(7.)), false, t.text().into(), window, cx);
             }
         }

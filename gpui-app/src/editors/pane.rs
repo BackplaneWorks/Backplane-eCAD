@@ -4149,7 +4149,8 @@ impl KicadBloodPane {
             }
             UiAction::NextTheme => {
                 let preset = self.theme.preset.next();
-                self.set_theme(Theme::from_preset(preset), cx);
+                self.apply_theme_all(Theme::from_preset(preset), cx);
+                self.events.theme_changed(0, "kicad");
                 self.message = Some(match preset.remember() {
                     Ok(()) => format!("{} theme", preset.label()),
                     Err(why) => format!("{} theme, for now only: {why}", preset.label()),
@@ -4482,7 +4483,7 @@ impl KicadBloodPane {
             Some([before, marked, after]) => {
                 let caret = || div().w(px(1.)).h(px(16.)).bg(theme.accent());
                 text.child(before)
-                    .child(if marked.is_empty() { caret() } else { div().bg(theme.accent()).text_color(theme.canvas_bg()).child(marked) })
+                    .child(if marked.is_empty() { caret() } else { div().bg(theme.accent()).text_color(theme.on_accent()).child(marked) })
                     .child(after)
             }
         };
@@ -6523,6 +6524,17 @@ impl KicadBloodPane {
         }
         cx.notify();
     }
+    fn apply_theme_all(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        if self.group.main.entity_id() == self.id() {
+            self.set_theme(theme, cx);
+        } else {
+            self.set_theme(theme, cx);
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| m.set_theme(theme, cx));
+            });
+        }
+    }
     fn route_set_theme(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
         let IpcCommand::Raw { params, .. } = &request.command else { return };
         let mode = params["mode"].as_u64().unwrap_or(0);
@@ -6534,16 +6546,8 @@ impl KicadBloodPane {
                 return;
             }
         };
-        let theme = Theme::from_preset(applied.preset);
-        if self.group.main.entity_id() == self.id() {
-            self.set_theme(theme, cx);
-        } else {
-            self.set_theme(theme, cx);
-            let main = self.group.main.clone();
-            cx.defer(move |cx| {
-                let _ = main.update(cx, |m, cx| m.set_theme(theme, cx));
-            });
-        }
+        let theme = Theme::with_canvas(applied.chrome_preset, applied.canvas_preset);
+        self.apply_theme_all(theme, cx);
         self.events.theme_changed(applied.mode, applied.detail);
         request.reply_ok(serde_json::json!({
             "status": 0,

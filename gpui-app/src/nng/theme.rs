@@ -9,7 +9,8 @@ pub(super) const SET: &str = "kiapi.backplane.embed.SetTheme";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AppliedTheme {
     pub mode: u8,
-    pub preset: ThemePreset,
+    pub chrome_preset: ThemePreset,
+    pub canvas_preset: ThemePreset,
     pub gtk_dark: bool,
     pub color_theme: String,
     pub icon_theme: &'static str,
@@ -54,21 +55,28 @@ pub(crate) fn resolve_theme(
         _ => "kicad",
     };
 
+    let chrome_preset = match mode {
+        1 => ThemePreset::BackplaneLight,
+        2 => ThemePreset::BackplaneDark,
+        _ => saved_preset,
+    };
+    let gtk_dark = match mode {
+        1 => false,
+        2 => true,
+        _ => !saved_preset.is_light(),
+    };
+    let icon_theme = if mode == 2 || (mode == 0 && gtk_dark) { "dark" } else { "light" };
+
     if normalized.is_empty() {
-        let (preset, color_theme) = match mode {
-            1 => (ThemePreset::BackplaneLight, "_builtin_default".to_owned()),
-            2 => (ThemePreset::BackplaneDark, "_builtin_backplane_dark".to_owned()),
-            _ => (saved_preset, "(the person's own)".to_owned()),
+        let color_theme = match mode {
+            1 => "_builtin_default".to_owned(),
+            2 => "_builtin_backplane_dark".to_owned(),
+            _ => "(the person's own)".to_owned(),
         };
-        let gtk_dark = match mode {
-            1 => false,
-            2 => true,
-            _ => !preset.is_light(),
-        };
-        let icon_theme = if mode == 2 || (mode == 0 && gtk_dark) { "dark" } else { "light" };
         return Ok(AppliedTheme {
             mode,
-            preset,
+            chrome_preset,
+            canvas_preset: chrome_preset,
             gtk_dark,
             color_theme,
             icon_theme,
@@ -76,7 +84,7 @@ pub(crate) fn resolve_theme(
         });
     }
 
-    let preset = match normalized.to_ascii_lowercase().as_str() {
+    let canvas_preset = match normalized.to_ascii_lowercase().as_str() {
         "_builtin_default" | "kicad default" => {
             if mode == 1 {
                 ThemePreset::BackplaneLight
@@ -96,15 +104,10 @@ pub(crate) fn resolve_theme(
         "_builtin_classic" | "kicad classic" | "kicad-dark" => ThemePreset::KicadDefaultDark,
         _ => return Err(format!("unknown color_theme: {without_ext}")),
     };
-    let gtk_dark = match mode {
-        1 => false,
-        2 => true,
-        _ => !saved_preset.is_light(),
-    };
-    let icon_theme = if mode == 2 || (mode == 0 && gtk_dark) { "dark" } else { "light" };
     Ok(AppliedTheme {
         mode,
-        preset,
+        chrome_preset,
+        canvas_preset,
         gtk_dark,
         color_theme: normalized.to_owned(),
         icon_theme,
@@ -163,52 +166,59 @@ mod tests {
     #[test]
     fn resolve_theme_matches_kicad_modes_and_refusals() {
         let light = resolve_theme(1, "", ThemePreset::BackplaneDark).unwrap();
-        assert_eq!(light.preset, ThemePreset::BackplaneLight);
+        assert_eq!(light.chrome_preset, ThemePreset::BackplaneLight);
+        assert_eq!(light.canvas_preset, ThemePreset::BackplaneLight);
         assert!(!light.gtk_dark);
         assert_eq!(light.color_theme, "_builtin_default");
         assert_eq!(light.icon_theme, "light");
         assert_eq!(light.detail, "light");
 
         let dark = resolve_theme(2, "", ThemePreset::BackplaneLight).unwrap();
-        assert_eq!(dark.preset, ThemePreset::BackplaneDark);
+        assert_eq!(dark.chrome_preset, ThemePreset::BackplaneDark);
+        assert_eq!(dark.canvas_preset, ThemePreset::BackplaneDark);
         assert!(dark.gtk_dark);
         assert_eq!(dark.color_theme, "_builtin_backplane_dark");
         assert_eq!(dark.icon_theme, "dark");
         assert_eq!(dark.detail, "dark");
 
         let own = resolve_theme(0, "", ThemePreset::BackplaneLight).unwrap();
-        assert_eq!(own.preset, ThemePreset::BackplaneLight);
+        assert_eq!(own.chrome_preset, ThemePreset::BackplaneLight);
+        assert_eq!(own.canvas_preset, ThemePreset::BackplaneLight);
         assert!(!own.gtk_dark);
         assert_eq!(own.color_theme, "(the person's own)");
         assert_eq!(own.icon_theme, "light");
         assert_eq!(own.detail, "kicad");
 
         let named = resolve_theme(2, " /american-embedded-light.JSON ", ThemePreset::BackplaneDark).unwrap();
-        assert_eq!(named.preset, ThemePreset::BackplaneLight);
+        assert_eq!(named.chrome_preset, ThemePreset::BackplaneDark);
+        assert_eq!(named.canvas_preset, ThemePreset::BackplaneLight);
         assert!(named.gtk_dark);
         assert_eq!(named.color_theme, "american-embedded-light");
         assert_eq!(named.icon_theme, "dark");
 
-        // Opposite polarity: TM_LIGHT + dark canvas override -> dark canvas, light icons.
+        // Opposite polarity: TM_LIGHT + dark canvas override -> light chrome/icons, dark canvas.
         let light_dark_canvas = resolve_theme(1, "  _builtin_backplane_dark.JSON  ", ThemePreset::BackplaneDark).unwrap();
-        assert_eq!(light_dark_canvas.preset, ThemePreset::BackplaneDark);
+        assert_eq!(light_dark_canvas.chrome_preset, ThemePreset::BackplaneLight);
+        assert_eq!(light_dark_canvas.canvas_preset, ThemePreset::BackplaneDark);
         assert!(!light_dark_canvas.gtk_dark);
         assert_eq!(light_dark_canvas.color_theme, "_builtin_backplane_dark");
         assert_eq!(light_dark_canvas.icon_theme, "light");
         assert_eq!(light_dark_canvas.detail, "light");
 
-        // Mixed-case .JsOn suffix with TM_DARK + _builtin_default -> dark icons, _builtin_default.
+        // Mixed-case .JsOn suffix with TM_DARK + _builtin_default -> dark chrome/icons, _builtin_default canvas.
         let dark_default = resolve_theme(2, " _builtin_default.JsOn ", ThemePreset::BackplaneLight).unwrap();
-        assert_eq!(dark_default.preset, ThemePreset::KicadDefaultDark);
+        assert_eq!(dark_default.chrome_preset, ThemePreset::BackplaneDark);
+        assert_eq!(dark_default.canvas_preset, ThemePreset::KicadDefaultDark);
         assert!(dark_default.gtk_dark);
         assert_eq!(dark_default.color_theme, "_builtin_default");
         assert_eq!(dark_default.icon_theme, "dark");
         assert_eq!(dark_default.detail, "dark");
 
-        // TM_KICAD with a light saved preset and dark canvas override keeps light toolkit/icon polarity.
+        // TM_KICAD with a light saved preset and dark canvas override keeps light chrome/icon polarity.
         let own_light_dark_canvas =
             resolve_theme(0, "_builtin_backplane_dark", ThemePreset::BackplaneLight).unwrap();
-        assert_eq!(own_light_dark_canvas.preset, ThemePreset::BackplaneDark);
+        assert_eq!(own_light_dark_canvas.chrome_preset, ThemePreset::BackplaneLight);
+        assert_eq!(own_light_dark_canvas.canvas_preset, ThemePreset::BackplaneDark);
         assert!(!own_light_dark_canvas.gtk_dark);
         assert_eq!(own_light_dark_canvas.icon_theme, "light");
         assert_eq!(own_light_dark_canvas.color_theme, "_builtin_backplane_dark");

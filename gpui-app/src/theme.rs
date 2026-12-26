@@ -81,6 +81,7 @@ impl ThemePreset {
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub preset: ThemePreset,
+    pub canvas_preset: ThemePreset,
     pub bg: u32,
     pub panel: u32,
     pub raise: u32,
@@ -105,6 +106,7 @@ impl Theme {
         match preset {
             ThemePreset::BackplaneDark => Self {
                 preset,
+                canvas_preset: preset,
                 bg: 0x111820,
                 panel: 0x19232e,
                 raise: 0x20303b,
@@ -125,6 +127,7 @@ impl Theme {
             },
             ThemePreset::KicadDefaultDark => Self {
                 preset,
+                canvas_preset: preset,
                 bg: 0x18181b,
                 panel: 0x202024,
                 raise: 0x2a2a30,
@@ -145,6 +148,7 @@ impl Theme {
             },
             ThemePreset::BackplaneLight => Self {
                 preset,
+                canvas_preset: preset,
                 bg: 0xf3f6f7,
                 panel: 0xffffff,
                 raise: 0xe6efef,
@@ -164,6 +168,19 @@ impl Theme {
                 info: 0x2563eb,
             },
         }
+    }
+
+    /// Chrome/toolbar polarity from `chrome`, with canvas background & light-mode recoloring from `canvas`.
+    pub fn with_canvas(chrome: ThemePreset, canvas: ThemePreset) -> Self {
+        let mut t = Self::from_preset(chrome);
+        let c = Self::from_preset(canvas);
+        t.canvas_preset = canvas;
+        t.canvas_bg = c.canvas_bg;
+        t
+    }
+
+    pub fn canvas_is_light(&self) -> bool {
+        self.canvas_preset.is_light()
     }
 
     pub fn bg(&self) -> Rgba {
@@ -298,6 +315,21 @@ mod tests {
         }
         assert_eq!(ThemePreset::BackplaneDark.next().next().next(), ThemePreset::BackplaneDark);
         std::fs::remove_dir_all(file.ancestors().nth(2).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn with_canvas_splits_chrome_and_canvas_polarity() {
+        let split = Theme::with_canvas(ThemePreset::BackplaneDark, ThemePreset::BackplaneLight);
+        assert!(!split.preset.is_light());
+        assert!(split.canvas_is_light());
+        assert_eq!(split.bg, Theme::from_preset(ThemePreset::BackplaneDark).bg);
+        assert_eq!(split.canvas_bg, Theme::from_preset(ThemePreset::BackplaneLight).canvas_bg);
+
+        let rev = Theme::with_canvas(ThemePreset::BackplaneLight, ThemePreset::BackplaneDark);
+        assert!(rev.preset.is_light());
+        assert!(!rev.canvas_is_light());
+        assert_eq!(rev.bg, Theme::from_preset(ThemePreset::BackplaneLight).bg);
+        assert_eq!(rev.canvas_bg, Theme::from_preset(ThemePreset::BackplaneDark).canvas_bg);
     }
 
     fn rel_luminance(c: u32) -> f64 {

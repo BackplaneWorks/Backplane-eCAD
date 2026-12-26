@@ -834,7 +834,7 @@ impl KicadBloodPane {
                         .border_r_1()
                         .border_color(theme.line())
                         .text_color(tint)
-                        .when(on, |d| d.bg(theme.canvas_bg()))
+                        .when(on, |d| d.bg(theme.bg()))
                         .hover(|d| d.bg(theme.hover()))
                         .tooltip(ui::icons::tooltip(path.display().to_string(), "", &theme))
                         .child(icon(image).size(px(13.)).text_color(tint))

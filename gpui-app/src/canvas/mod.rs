@@ -24,7 +24,7 @@ pub fn render(view: &Viewport, scene: &Scene) -> impl IntoElement + use<> {
 
 /// Draw with the host's current theme, without changing document layer colours.
 pub fn render_themed(view: &Viewport, scene: &Scene, theme: &crate::theme::Theme) -> impl IntoElement + use<> {
-    surface(view, scene, theme.canvas_bg, theme.preset.is_light())
+    surface(view, scene, theme.canvas_bg, theme.canvas_is_light())
 }
 
 fn surface(view: &Viewport, scene: &Scene, background: u32, light: bool) -> impl IntoElement + use<> {
