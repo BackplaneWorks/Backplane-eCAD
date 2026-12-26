@@ -1579,6 +1579,8 @@ pub struct KicadBloodPane {
     own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
     hierarchy: HierarchyNavState,
+    /// Sheets that agents changed and nobody has open, and where the change bell stood then.
+    apart: (Option<u64>, Vec<PathBuf>),
     /// Searchable Place Symbol / Place Power library browser modal.
     symbol_browser: SymbolBrowserState,
     footprints: chosen_footprint::Footprints,
@@ -1892,6 +1894,7 @@ impl KicadBloodPane {
             chrome: crate::nng::chrome::Chrome::default(),
             own_sides: Default::default(),
             hierarchy: HierarchyNavState::default(),
+            apart: (None, vec![]),
             symbol_browser: SymbolBrowserState::default(),
             footprints: Default::default(),
             pictured: Default::default(),
@@ -2013,10 +2016,13 @@ impl KicadBloodPane {
         if self.mode() != EditorMode::Schematic {
             return self.sheet()?.doc.save_changed();
         }
+        // With what an agent has just changed, which can be the sheets it has.
+        self.sheet()?.doc.unsaved_now();
+        self.follow_sheets();
         // All sheets of the schematic on screen, as in KiCad. Another one in a tab here is left as it is.
         let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| t.nodes.iter().map(|n| n.file.clone()).chain([t.root_file.clone()])).collect();
         self.make_sheets_on(Some(&shown))?;
-        let ours: Vec<PathBuf> = self.schematic_files().into_iter().filter(|f| tabs::on_screen(&self.hierarchy, f)).collect();
+        let ours = self.shown_files();
         Document::save_each(self.open_schematics().map(|s| &mut s.doc).filter(|d| ours.iter().any(|f| f == d.path())))?;
         self.save_apart(false)
     }
@@ -2524,7 +2530,8 @@ impl KicadBloodPane {
         }
         // What Save would write: not another schematic in a tab here.
         let shown = &self.hierarchy;
-        let others = mode == EditorMode::Schematic && self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(shown, f));
+        let others = mode == EditorMode::Schematic
+            && (tabs::has_apart(shown, &self.apart.1) || self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(shown, f)));
         self.ui.toolbar.dirty = dirty || others || self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty());
     }
 
@@ -2874,6 +2881,7 @@ impl KicadBloodPane {
         }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
+            self.see_apart();
         }
         self.foresee();
         let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
@@ -2931,7 +2939,8 @@ impl KicadBloodPane {
             if let Some(actor) = sheet.publish() {
                 self.ui.status_bar.takeover_banner = Some(format!("Took over {actor}'s region"));
             }
-            let others = mode == EditorMode::Schematic && self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(&self.hierarchy, f));
+            let others = mode == EditorMode::Schematic
+                && (tabs::has_apart(&self.hierarchy, &self.apart.1) || self.parked_schematics.iter_mut().any(|(f, s)| s.doc.dirty() && tabs::on_screen(&self.hierarchy, f)));
             self.ui.toolbar.dirty = sheet.doc.dirty() || others;
         }
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());

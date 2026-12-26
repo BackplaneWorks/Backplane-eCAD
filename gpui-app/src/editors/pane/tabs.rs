@@ -105,9 +105,13 @@ fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
     let sheet = exact_doc_key(sheet);
     exact_doc_key(&root) == sheet || tree.nodes.iter().any(|n| exact_doc_key(&n.file.strip_prefix(shown).map_or_else(|_| n.file.clone(), |f| real.join(f))) == sheet)
 }
-/// Whether an open sheet is of the schematic on screen. One that no hierarchy has counts as such.
+/// Whether an open sheet is of the schematic on screen.
 pub(super) fn on_screen(shown: &HierarchyNavState, sheet: &Path) -> bool {
-    shown.tree.as_ref().is_none_or(|t| in_tree(t, sheet)) || !shown.trees().any(|t| in_tree(t, sheet))
+    shown.tree.as_ref().is_some_and(|t| in_tree(t, sheet))
+}
+/// Whether the schematic on screen has one of these sheets, which nobody has open.
+pub(super) fn has_apart(shown: &HierarchyNavState, apart: &[PathBuf]) -> bool {
+    shown.tree.as_ref().is_some_and(|t| apart.iter().any(|f| names(t, f)))
 }
 fn all_saved(left: &[PathBuf]) -> Result<(), String> {
     if left.is_empty() { Ok(()) } else { Err(format!("Not closed, there are still unsaved changes: {}", left.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))) }
@@ -546,6 +550,18 @@ impl KicadBloodPane {
         let chosen: Vec<_> = apart.iter().cloned().chain(self.schematic_files()).collect();
         crate::engine::saves_only(&apart, &chosen)
     }
+    /// The open sheets of the schematic on screen. The one shown counts even when no hierarchy names it any more.
+    pub(super) fn shown_files(&self) -> Vec<PathBuf> {
+        let shown = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path());
+        self.schematic_files().into_iter().filter(|f| shown == Some(f.as_path()) || on_screen(&self.hierarchy, f)).collect()
+    }
+    /// Asks which sheets agents changed that nobody has open, when something has changed since the last time.
+    pub(super) fn see_apart(&mut self) {
+        let bell = crate::engine::agents::bell();
+        if self.apart.0 != Some(bell) && let Some(_turn) = crate::engine::try_idle_turn() && let Ok(apart) = crate::engine::unsaved_apart() {
+            self.apart = (Some(bell), apart);
+        }
+    }
     pub(super) fn schematic_files(&self) -> Vec<PathBuf> {
         self.sheets.get(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values()).map(|s| s.doc.path().to_owned()).collect()
     }
@@ -601,8 +617,7 @@ impl KicadBloodPane {
     /// Saves what agents changed on sheets of the hierarchies open here, or only of that on screen. Another
     /// project's in a folder below is left alone: nobody asked for that one, and closing still tells of it.
     pub(super) fn save_apart(&self, all: bool) -> Result<(), String> {
-        let mut open = self.schematic_files();
-        open.retain(|f| all || on_screen(&self.hierarchy, f));
+        let open = if all { self.schematic_files() } else { self.shown_files() };
         if open.is_empty() {
             return Ok(());
         }
@@ -1497,16 +1512,33 @@ mod tests {
                     pane.update(cx, |p, cx| {
                         let add = |p: &mut KicadBloodPane, id: u32| p.sheet().unwrap().doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id)).unwrap()]).unwrap();
                         let delete = |project: &str, id: u32| {
-                            let document = [vec![8, 1], field(3, &field(2, b"sub.kicad_sch")), field(4, dir.join(project).join("top.kicad_sch").to_str().unwrap().as_bytes())].concat();
+                            let document = [vec![8, 1], if id < 40 { vec![] } else { field(3, &field(2, b"sub.kicad_sch")) }, field(5, &[field(1, b"top"), field(2, dir.join(project).to_str().unwrap().as_bytes())].concat())].concat();
                             let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
                             let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
                             let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
                             agents::answer(&request, Duration::from_secs(5)).unwrap();
                         };
-                        add(p, 60);
-                        p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
-                        add(p, 61);
+                        let show = |p: &mut KicadBloodPane, cx: &App, file: &str| {
+                            p.activate_schematic_sync(&dir.join(file).with_extension("kicad_sch"), None).unwrap();
+                            p.sync();
+                            let mark = p.ui.toolbar.dirty;
+                            p.title(cx);
+                            assert_eq!(p.ui.toolbar.dirty, mark);
+                            mark
+                        };
+                        // Only an agent's change in a sheet nobody has open is marked, and only with its schematic.
+                        assert!(!show(p, cx, "one/top"));
                         delete("one", 41);
+                        assert_eq!([show(p, cx, "one/top"), show(p, cx, "two/top"), show(p, cx, "one/top")], [true, false, true]);
+                        // Opened and given up, it is not marked any more.
+                        assert_eq!([show(p, cx, "one/sub"), show(p, cx, "one/top")], [true; 2]);
+                        drop(p.parked_schematics.remove(&dir.join("one/sub.kicad_sch")).unwrap());
+                        assert!(!show(p, cx, "one/top"));
+                        delete("one", 51);
+                        assert!(show(p, cx, "one/top"));
+                        add(p, 60);
+                        assert!(!show(p, cx, "two/top"));
+                        add(p, 61);
                         delete("two", 42);
                         p.hierarchy.new_files = vec![dir.join("one/new.kicad_sch"), dir.join("two/new.kicad_sch")];
                         assert_eq!((p.open_trees().count(), p.parked_schematics.len()), (2, 1));
@@ -1521,16 +1553,29 @@ mod tests {
                         assert_eq!(p.unsaved_sheets(), [dir.join("one/top.kicad_sch")]);
                         assert_eq!(crate::engine::unsaved_apart().unwrap(), [dir.join("one/sub.kicad_sch")]);
                         // The mark is about what Save writes; the frame, which can be closed, has all.
-                        p.title(cx);
-                        assert!(!p.ui.toolbar.dirty && p.dirty(EditorMode::Schematic));
-                        p.activate_schematic_sync(&dir.join("one/top.kicad_sch"), None).unwrap();
-                        p.title(cx);
-                        assert!(p.ui.toolbar.dirty);
+                        assert!(!show(p, cx, "two/top") && p.dirty(EditorMode::Schematic));
+                        assert!(show(p, cx, "one/top"));
                         // Everything, as Save All and closing do.
                         p.activate_schematic_sync(&dir.join("two/top.kicad_sch"), None).unwrap();
                         p.save_here(cx).unwrap();
                         assert_eq!(written(&disk()), [true; 6]);
                         assert!(p.unsaved(cx).is_empty());
+                        assert_eq!([show(p, cx, "one/top"), show(p, cx, "two/top")], [false; 2]);
+
+                        // A sheet that its schematic does not name any more is saved only while it is shown.
+                        show(p, cx, "one/sub");
+                        add(p, 62);
+                        show(p, cx, "one/top");
+                        delete("one", 11);
+                        p.save().unwrap();
+                        assert!(!on_screen(&p.hierarchy, &dir.join("one/sub.kicad_sch")));
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/sub.kicad_sch")]);
+                        assert!(!show(p, cx, "two/top"));
+                        p.save().unwrap();
+                        assert_eq!(p.unsaved_sheets(), [dir.join("one/sub.kicad_sch")]);
+                        assert!(show(p, cx, "one/sub"));
+                        p.save().unwrap();
+                        assert!(p.unsaved_sheets().is_empty());
                     }).unwrap();
                     ended.set(true);
                     cx.update(|cx| cx.quit()).unwrap();
