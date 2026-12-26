@@ -38,6 +38,8 @@ pub(super) struct SheetNets {
     pub(super) flags: Vec<(String, String)>,
     /// Nets that have a driver with priority >= SHEET_PIN (label, global/hier label, sheet pin, or power symbol).
     pub(super) labeled_nets: HashSet<String>,
+    /// Stable IDs of power `(symbol ...)` items on this sheet (via `quick_edits::is_power_symbol`).
+    pub(super) power_owners: HashSet<u64>,
     /// Stable IDs of `(bus_entry ...)` items on this sheet.
     pub(super) bus_entries: HashSet<u64>,
 }
@@ -154,23 +156,8 @@ fn labeled_nets_in(
             out.extend(nets.iter().cloned());
         }
     }
-    let power_libs: HashSet<String> = tree
-        .get("lib_symbols")
-        .into_iter()
-        .flat_map(|ls| ls.all("symbol"))
-        .filter(|s| s.get("power").is_some())
-        .map(|s| s.arg(0))
-        .collect();
     for sym in tree.all("symbol") {
-        let lib_id = sym.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
-        let is_power = if !power_libs.is_empty() {
-            power_libs.contains(&lib_id)
-        } else {
-            sym.all("property")
-                .find(|p| p.arg(0) == "Reference")
-                .is_some_and(|p| p.arg(1).starts_with('#'))
-        };
-        if is_power
+        if super::quick_edits::is_power_symbol(tree, sym)
             && let Some(u) = sym.get("uuid").map(|u| u.arg(0))
             && let Some(net) = ones.get(u.as_str())
         {
@@ -343,17 +330,25 @@ pub(super) fn with_aliases(mut sheets: Vec<(PathBuf, Sexpr)>, settings: &Value) 
     #[test]
     fn labeled_nets_distinguishes_authored_net_prefix_and_star_from_auto_pin_net() {
         let tree = sexpr::parse(r##"(kicad_sch
-            (lib_symbols (symbol "power:GND" (power)) (symbol "Device:R"))
+            (lib_symbols
+                (symbol "power:GND" (power))
+                (symbol "power:CHILD" (extends "GND"))
+                (symbol "Device:R")
+            )
             (label "RST*" (uuid "u-star"))
             (label "Net-(U1-Pad1)" (uuid "u-authored"))
             (symbol (lib_id "Device:R") (uuid "u-r1") (property "Reference" "R1"))
-            (symbol (lib_id "power:GND") (uuid "u-gnd") (property "Reference" "#PWR01"))
+            (symbol (lib_id "Device:R") (lib_name "power:GND") (uuid "u-c") (property "Reference" "PWR1"))
+            (symbol (lib_id "power:CHILD") (uuid "u-d") (property "Reference" "PWR2"))
+            (symbol (lib_id "power:GND") (lib_name "Device:R") (uuid "u-e") (property "Reference" "#FAKE"))
         )"##).unwrap();
         let ones = HashMap::from([
             ("u-star", "/Sub/RST*".to_owned()),
             ("u-authored", "/Net-(U1-Pad1)".to_owned()),
             ("u-r1", "/Net-(U1-Pad2)".to_owned()),
-            ("u-gnd", "GND".to_owned()),
+            ("u-c", "GND_C".to_owned()),
+            ("u-d", "GND_D".to_owned()),
+            ("u-e", "FAKE_E".to_owned()),
         ]);
         let sheet_pins = HashMap::from([
             ((1, 1), (vec!["/PIN_NET".to_owned()], false)),
@@ -362,8 +357,10 @@ pub(super) fn with_aliases(mut sheets: Vec<(PathBuf, Sexpr)>, settings: &Value) 
         let labeled = labeled_nets_in(&tree, &ones, &sheet_pins);
         assert!(labeled.contains("/Sub/RST*"));
         assert!(labeled.contains("/Net-(U1-Pad1)"));
-        assert!(labeled.contains("GND"));
+        assert!(labeled.contains("GND_C"));
+        assert!(labeled.contains("GND_D"));
         assert!(labeled.contains("/PIN_NET"));
+        assert!(!labeled.contains("FAKE_E"));
         assert!(!labeled.contains("/Net-(U1-Pad2)"));
         assert!(!labeled.contains("/BUS_NET"));
     }
@@ -633,6 +630,14 @@ impl Doc {
             let ones = one_each(&sheet, known.as_ref());
             self.find_buses(&tree, &sheet, &ones, known.as_ref(), &mut found);
             found.labeled_nets = labeled_nets_in(&tree, &ones, &found.sheet_pins);
+            for sym in tree.all("symbol") {
+                if super::quick_edits::is_power_symbol(&tree, sym)
+                    && let Some(u) = sym.get("uuid").map(|u| u.arg(0))
+                    && let Some(id) = uuid_words(&u).and_then(|k| self.stable.get(&k)).copied()
+                {
+                    found.power_owners.insert(id);
+                }
+            }
             for entry in tree.all("bus_entry") {
                 if let Some(u) = entry.get("uuid").map(|u| u.arg(0))
                     && let Some(id) = uuid_words(&u).and_then(|k| self.stable.get(&k)).copied()
@@ -698,7 +703,7 @@ impl Doc {
             let symbol = self.node_of(owner)?;
             let part = self.unit_here(&symbol).0.unwrap_or_else(|| update_pcb::said(&symbol, "Reference"));
             let nets = self.sheet_nets()?;
-            let power = || nets.of.get(&owner).filter(|_| part.starts_with('#')).cloned();
+            let power = || nets.of.get(&owner).filter(|_| nets.power_owners.contains(&owner)).cloned();
             let net = nets.of_pins.get(&(part.clone(), number)).cloned().or_else(power);
             return Ok(Some(match net {
                 Some(n) if nets.labeled_nets.contains(&n) => BusAliasItem::Labeled(local_of(&n)),
