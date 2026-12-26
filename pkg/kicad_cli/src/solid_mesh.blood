@@ -143,16 +143,17 @@ priv fn prim(move d: Drawing, l: Look) -> kicad_cli.models3d_glb.GlbPrim {
     }
 }
 
-/// Every product as triangles, face by face or in one. None where a face cannot be cut.
-pub fn meshes(all: [Product], stem: str, by_face: bool) -> Option<Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)>> {
+/// Every product as triangles, one mesh for each face as in KiCad: SexyRendr tells the top of a board from its edge by
+/// them. None where a face cannot be cut.
+pub fn meshes(all: [Product], stem: str) -> Option<Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)>> {
     let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []
     for p in all {
         let s = p.shape
         let walks: Vec<Vec<Dot>> = []
         for k in 0..s.edges.len() { walks.push(walked(s, k)) }
         let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
-        let d = Drawing {}
         for f in s.faces {
+            let d = Drawing {}
             let done = !f.flat && f.side.turn != 0 && d.strip(s, f, walks)
             if !done {
                 // Round walls with steps are cut as they look from the front.
@@ -176,12 +177,8 @@ pub fn meshes(all: [Product], stem: str, by_face: bool) -> Option<Vec<(str, Vec<
                 let z = walks[f.loops[0][0].0][0].z
                 if !d.flat(move rings, as_is, if f.flat { Plane.Level(z, f.up) } else { Plane.Wall(f.side.ax, f.side.ay, dx, dy) }) { return .None }
             }
-            if by_face {
-                prims.push(prim(move d, p.look))
-                d = Drawing {}
-            }
+            prims.push(prim(move d, p.look))
         }
-        if !by_face { prims.push(prim(move d, p.look)) }
         out.push(("${stem}_${p.tail}", move prims))
     }
     .Some(out)

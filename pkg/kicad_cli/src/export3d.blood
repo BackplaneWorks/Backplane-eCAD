@@ -534,9 +534,9 @@ priv fn write_shape(fmt: str, move brep: str, groups: [(str, Vec<u64>)], dest: s
 }
 
 /// The solids of the board as triangles.
-priv fn cut_up(a: Asked, stem: str, by_face: bool) -> Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> fails { Stopped } {
+priv fn cut_up(a: Asked, stem: str) -> Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> fails { Stopped } {
     let .Some(all) = a.solid else { return [] }
-    kicad_cli.solids.meshes(all, stem, by_face) ?? fail beyond("a face that cannot be cut into triangles")
+    kicad_cli.solids.meshes(all, stem) ?? fail beyond("a face that cannot be cut into triangles")
 }
 
 priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<kicad_cli.step.FlexBoard>, selection: kicad_cli.models3d_glb.Selection, mut a: Asked) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stopped } {
@@ -550,7 +550,7 @@ priv fn triangles(fmt: str, mut board: kicad_cli.model.BoardModel, flex: Option<
     let oy = if a.w.drill { board.aux_y } else { 0 }
     let body: Option<kicad_cli.models3d_glb.GlbPrim> = if whole { kicad_cli.mesh3d.board_body_prim(board, ox, oy) } else { .None }
     if whole && body.is_none() { fail beyond("board outline") }
-    let (data, rc) = kicad_cli.models3d_glb.glb_told(body, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, fmt, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name, true)?)
+    let (data, rc) = kicad_cli.models3d_glb.glb_told(body, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, fmt, [], flex, !a.w.no_body, mut a.told, cut_up(a, board.name)?)
     if data.len() == 0 {
         // Of a folded board it has been said why.
         if a.w.fold.is_none() {
@@ -578,7 +578,7 @@ priv fn glb(board: kicad_cli.model.BoardModel, nodes: [kicad_sexpr.Node], flex: 
         kicad_cli.mesh3d.glb_overlays(board, a.src, a.path, ox, oy, o) catch { kicad_plot.Unsupported { what } => fail beyond(what) }
     }
     let (data, rc) = if a.solid.is_some() {
-        kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", [], .None, false, mut a.told, cut_up(a, board.name, false)?)
+        kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", [], .None, false, mut a.told, cut_up(a, board.name)?)
     } else if flex.is_some() {
         kicad_cli.models3d_glb.glb_told(.None, if a.w.bare { "" } else { a.src.clone() }, a.dir, ox, oy, a.w.no_dnp, a.w.other_files, a.w.drill, selection, "glb", overlays, flex, !a.w.no_body, mut a.told)
     } else if a.w.no_body {
@@ -609,6 +609,21 @@ test "origins and lengths read as KiCad reads them" {
     assert user_origin("1x2MM").is_none() && user_origin(" x1mm").is_none()
     assert user_origin(origin_text(-1, 1234567)) == .Some((-1, 1234567))
     assert distance_reads("0.01mm") && distance_reads("3") && !distance_reads("1IN")
+}
+
+test "a board as GLB has a mesh for each of its faces" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.kicad_pcb", std.bytes.of_str(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts")))"#))?
+        assert run("glb", ["--board-only", "-o", "/p/a.glb", "/p/a.kicad_pcb"]) == .Ok(0)
+        let data = std.sys.Fs.read("/p/a.glb")?
+        let long = data[12].to_u64() + data[13].to_u64() * 256 + data[14].to_u64() * 65536
+        let head = data[20..20 + long].to_str() ?? ""
+        let (faces, at) = (0u64, 0u64)
+        while (try head.find_from("\"NORMAL\"", at)).ok() is .Some(k) { faces += 1; at = k + 1 }
+        assert faces == 6
+    }
 }
 
 test "the report says what became of every model" {

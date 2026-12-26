@@ -697,6 +697,24 @@ fn matches_source(path: &Path, text: &str) -> std::io::Result<bool> {
     Ok(file.read(&mut buf[..1])? == 0)
 }
 
+/// A scene kept from before `asked` whose board has no faces to put copper and silkscreen on. Exporters wrote those
+/// for a day, and the helper does not see that the exporter is another one.
+fn bare_from_before(scene: &Path, asked: std::time::SystemTime) -> bool {
+    use std::io::Read;
+    let kept = fs::metadata(scene).and_then(|m| m.modified()).is_ok_and(|t| t < asked);
+    let head = || -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(scene.with_file_name("board.glb"))?;
+        let mut start = [0; 20];
+        file.read_exact(&mut start)?;
+        let long = u32::from_le_bytes([start[12], start[13], start[14], start[15]]);
+        let mut json = Vec::new();
+        file.take(long.into()).read_to_end(&mut json)?;
+        Ok(json)
+    };
+    let name = b"\"board_top\"";
+    kept && head().is_ok_and(|json| !json.windows(name.len()).any(|w| w == name))
+}
+
 /// Writes a board with unsaved edits to `copy`, with its project beside it: the project holds the
 /// text variables. Both still name the folder of `source` where they say `${KIPRJMOD}`.
 fn stage_unsaved(source: &Path, text: &str, copy: &Path) -> Result<()> {
@@ -747,7 +765,7 @@ impl Scene {
         board: &Board3dSummary,
         bridge: SexcrandrBridge,
         previous: Option<Arc<PrivateScene>>,
-        progress: impl Fn(&'static str) + Send,
+        progress: impl Fn(&'static str) + Send + Sync,
     ) -> Result<Self> {
         if board.is_multiboard_assembly() {
             let bin = bridge.command()?.get_program().to_owned();
@@ -814,9 +832,7 @@ impl Scene {
                 && entry.valid()
         });
         let reused = hit.is_some();
-        let info = if let Some(entry) = hit {
-            entry.info.clone()
-        } else {
+        let ask = |force: bool| -> Result<Value> {
             let mut cmd = prepare_command(
                 Path::new(&bin),
                 env::var_os("BACKPLANE_SEXCRANDR_PYTHON").map(PathBuf::from),
@@ -827,7 +843,8 @@ impl Scene {
                 .arg(&helper)
                 .arg("prepare")
                 .arg("--pcb")
-                .arg(&pcb);
+                .arg(&pcb)
+                .args(force.then_some("--force"));
             configure_exporter(&mut cmd, &exporter, Path::new(&bin));
             use std::{
                 io::{BufRead, BufReader},
@@ -840,6 +857,7 @@ impl Scene {
                 .context("Starting SexyRendr scene preparation")?;
             let stderr = child.stderr.take().unwrap();
             // Read both pipes concurrently. Ignore unrelated diagnostics on success.
+            let progress = &progress;
             let (out, detail) = std::thread::scope(|scope| {
                 let reader = scope.spawn(move || {
                     let mut detail = None;
@@ -861,7 +879,16 @@ impl Scene {
                 "{}",
                 detail.as_deref().unwrap_or("Scene preparation failed")
             );
-            serde_json::from_slice::<Value>(&out.stdout)?
+            Ok(serde_json::from_slice::<Value>(&out.stdout)?)
+        };
+        let asked = std::time::SystemTime::now();
+        let info = match hit {
+            Some(entry) => entry.info.clone(),
+            None => {
+                let info = ask(false)?;
+                let kept = info["scene_json"].as_str().map(Path::new);
+                if kept.is_some_and(|scene| bare_from_before(scene, asked)) { ask(true)? } else { info }
+            }
         };
         let manifest = PathBuf::from(
             info["scene_json"]
@@ -945,7 +972,7 @@ impl Scene {
         bridge: SexcrandrBridge,
         exporter: &Path,
         mesher: &Path,
-        progress: impl Fn(&'static str) + Send,
+        progress: impl Fn(&'static str) + Send + Sync,
     ) -> Result<Self> {
         let dir = Arc::new(tempfile::Builder::new().prefix("kicad-mb3d-").tempdir()?);
         let source = board
@@ -1572,6 +1599,28 @@ PY
         );
         assert!(!out.exists());
     }
+    #[test]
+    fn a_kept_scene_without_a_top_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let scene = dir.path().join("scene.json");
+        fs::write(&scene, "{}").unwrap();
+        let made = fs::metadata(&scene).unwrap().modified().unwrap();
+        let (before, after) = (made - std::time::Duration::from_secs(1), made + std::time::Duration::from_secs(1));
+        let glb = |json: &str| {
+            let mut data = b"glTF\x02\0\0\0\0\0\0\0".to_vec();
+            data.extend((json.len() as u32).to_le_bytes());
+            data.extend(b"JSON");
+            data.extend(json.as_bytes());
+            fs::write(dir.path().join("board.glb"), data).unwrap();
+        };
+        assert!(!bare_from_before(&scene, after)); // no board file to tell by
+        glb(r#"{"meshes":[{"name":"board_edge"}],"materials":[{"name":"board_top_mat"}]}"#);
+        assert!(bare_from_before(&scene, after));
+        assert!(!bare_from_before(&scene, before)); // just made: making it again gives the same
+        glb(r#"{"meshes":[{"name":"board_top"},{"name":"board_edge"}]}"#);
+        assert!(!bare_from_before(&scene, after));
+    }
+
     #[test]
     fn an_unsaved_board_is_staged_with_its_project() {
         let (home, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
