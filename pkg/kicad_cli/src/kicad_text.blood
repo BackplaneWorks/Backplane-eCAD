@@ -37,6 +37,7 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
     while at < bytes.len() {
         let c = bytes[at]
         if blank(c) { at += 1; continue }
+        if c == '#' || c == ';' { at = after_comment(bytes, at); continue }
         if c == '(' { open.push(Open { from: at }); at += 1; continue }
         if c == ')' {
             at += 1
@@ -80,27 +81,58 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
     (try out.to_str()).ok()
 }
 
-/// Where the first list ends, when more than blanks come after it.
-priv fn end_of(text: str) -> Option<u64> {
-    let (depth, quoted, at) = (0u64, false, 0u64)
-    while at < text.len() && blank(text.byte(at)) { at += 1 }
-    if at >= text.len() || text.byte(at) != '(' { return .None }
-    while at < text.len() {
-        let c = text.byte(at)
-        if quoted {
-            if c == '\\' { at += 1 } else if c == '"' { quoted = false }
-        } else if c == '"' { quoted = true }
-        else if c == '(' { depth += 1 }
-        else if c == ')' {
+priv fn after_comment(bytes: [u8], start: u64) -> u64 {
+    let at = start
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    at
+}
+
+/// Follow kicad_sexpr token boundaries. Quotes and parentheses in comments
+/// are inert, and a comment marker within an atom belongs to that atom.
+pub fn closed_at(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    let (depth, at) = (0u64, 0u64)
+    while at < bytes.len() {
+        let c = bytes[at]
+        at += 1
+        if blank(c) { continue }
+        if c == '#' || c == ';' { at = after_comment(bytes, at); continue }
+        if c == '(' { depth += 1; continue }
+        if depth == 0 { return .None }
+        if c == ')' {
             depth -= 1
-            if depth == 0 {
-                for i in at + 1..text.len() { if !blank(text.byte(i)) { return .Some(at + 1) } }
-                return .None
+            if depth == 0 { return .Some(at) }
+        } else if c == '"' {
+            while at < bytes.len() {
+                let b = bytes[at]
+                at += 1
+                if b == '"' { break }
+                if b == '\\' { at += 1 }
+            }
+        } else {
+            while at < bytes.len() {
+                let b = bytes[at]
+                if blank(b) || b == '(' || b == ')' || b == '"' { break }
+                at += 1
             }
         }
-        at += 1
     }
     .None
+}
+
+priv fn end_of(text: str) -> Option<u64> {
+    let end = closed_at(text) ?? return .None
+    for i in end..text.len() { if !blank(text.byte(i)) { return .Some(end) } }
+    .None
+}
+
+test "comments cannot end or extend the first board or schematic list" {
+    let whole = "# (\r\n(kicad_pcb\n  # ) \"\n (net 1 \"# ; )\") ; (\n (name a#b))"
+    assert end_of(whole).is_none()
+    assert (end_of("${whole}junk") ?? 0) == whole.len()
+    assert closed_at("(kicad_sch\n # )\n").is_none()
+    let broken = latin("(kicad_sch\n # )\n (text \"~\"))")
+    assert (without_broken(broken) ?? "") == "(kicad_sch\n # )\n (text \"\"))"
 }
 
 test "boards and schematics are read as KiCad reads them" {
