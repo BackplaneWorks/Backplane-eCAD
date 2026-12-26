@@ -40,3 +40,13 @@ test "DipTrace crossing through a collinear vertex needs a terminating branch" {
     assert eeschema.erc.wire_junctions([left.clone(), right, vertical.clone()], [], []).is_empty()
     assert eeschema.erc.wire_junctions([left, vertical], [], []).contains(c)
 }
+
+test "DipTrace UTF-16BE unpaired surrogate returns empty string and extra-tail length rejects >=10000" {
+    let r = DchReader { d: [0x00, 0x41, 0x00, 0x00, 0xdb, 0xcc, 0x00, 0x42] }
+    assert r.decode_utf16(0, 4).is_empty()
+    let r2 = DchReader { d: [0x00, 0x41, 0x00, 0x42] }
+    assert r2.decode_utf16(0, 2) == "AB"
+    let r3 = DchReader { d: [0x00, 0x00, 0x5f, 0x00] }
+    let err = try { let _ = fn_try_modern_pins(mut r3, 4)?; "" } catch { Broken { what } => what }
+    assert err == "DipTrace import: invalid component extra-tail length 24320 at offset 0x000000."
+}
