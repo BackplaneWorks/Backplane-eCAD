@@ -710,6 +710,9 @@ trait Session {
     fn cycle_body_style(&mut self, _actor: &str, _id: u64) -> Result<Option<u32>, String> {
         Err("Cycle body style is not supported by this engine".into())
     }
+    fn is_power_symbol(&mut self, _id: u64) -> Result<bool, String> {
+        Ok(false)
+    }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
     }
@@ -2034,8 +2037,14 @@ impl Document {
         active_variant: Option<&str>,
     ) -> Result<bool, String> {
         let _turn = self.turn()?;
+        let engine_variant = if active_variant.is_none() {
+            agents::current_variant(self.engine.handle())?
+        } else {
+            None
+        };
+        let eff_variant = active_variant.or(engine_variant.as_deref());
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
-            engine.toggle_footprint_attr(actor, ids, flag, active_variant)
+            engine.toggle_footprint_attr(actor, ids, flag, eff_variant)
         })
     }
     pub(crate) fn cycle_body_style(&mut self, id: u64) -> Result<Option<u32>, String> {
@@ -2043,6 +2052,10 @@ impl Document {
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.cycle_body_style(actor, id)
         })
+    }
+    pub(crate) fn is_power_symbol(&mut self, id: u64) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.engine.is_power_symbol(id)
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         let _turn = self.turn()?;

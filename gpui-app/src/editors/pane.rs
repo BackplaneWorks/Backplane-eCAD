@@ -3081,12 +3081,6 @@ impl KicadBloodPane {
         } else {
             return Err(format!("Edit {field_key}: select a single symbol"));
         };
-        if field_key == "Footprint"
-            && crate::engine::is_piece(raw_id)
-            && !crate::engine::is_sheet_field(raw_id)
-        {
-            return Err("Edit Footprint: pins do not have a Footprint field".into());
-        }
         let target = if crate::engine::is_piece(raw_id) {
             sheet.doc.owner(raw_id).unwrap_or(raw_id)
         } else {
@@ -3096,15 +3090,10 @@ impl KicadBloodPane {
         if kind != "symbol" {
             return Err(format!("Edit {field_key}: select a schematic symbol"));
         }
-        let props = sheet.doc.properties(target)?;
-        if field_key == "Footprint"
-            && props
-                .iter()
-                .find(|p| p.0 == "Reference")
-                .is_some_and(|p| p.1.starts_with('#'))
-        {
+        if field_key == "Footprint" && sheet.doc.is_power_symbol(target)? {
             return Err("Edit Footprint: power symbols do not have a Footprint".into());
         }
+        let props = sheet.doc.properties(target)?;
         let Some((k, v, _)) = props.into_iter().find(|(k, _, editable)| k == field_key && *editable)
         else {
             return Err(format!("Edit {field_key}: field not editable on this symbol"));

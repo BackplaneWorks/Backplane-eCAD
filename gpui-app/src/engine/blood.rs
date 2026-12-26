@@ -2231,6 +2231,9 @@ impl Session for Doc {
     fn cycle_body_style(&mut self, actor: &str, id: u64) -> R<Option<u32>> {
         Doc::cycle_body_style(self, actor, id)
     }
+    fn is_power_symbol(&mut self, id: u64) -> R<bool> {
+        Doc::is_power_symbol(self, id)
+    }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();
         for (i, &t) in self.items.iter().enumerate() {

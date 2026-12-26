@@ -233,6 +233,51 @@ pub(crate) fn library_body_style_count(sheet_root: &Sexpr, lib_id: &str) -> u32 
     max_style
 }
 
+/// Returns `true` if `symbol`'s library definition (following `(extends ...)`) carries a
+/// `(power)` / `(power global)` / `(power local)` flag (`sch_symbol.cpp:5070-5094`).
+pub(crate) fn is_power_symbol(sheet_root: &Sexpr, symbol: &Sexpr) -> bool {
+    if symbol.key() != "symbol" {
+        return false;
+    }
+    let Some(lib_symbols) = sheet_root.get("lib_symbols") else {
+        return false;
+    };
+    let lib_id = symbol.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+    if lib_id.is_empty() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut current = lib_id.clone();
+    let lib_prefix = lib_id.split_once(':').map(|(l, _)| l);
+    for _ in 0..16 {
+        if !visited.insert(current.clone()) {
+            break;
+        }
+        let Some(def) = lib_symbols.all("symbol").find(|s| s.arg(0) == current) else {
+            break;
+        };
+        if def.get("power").is_some() {
+            return true;
+        }
+        if let Some(ext) = def.get("extends") {
+            let base = ext.arg(0);
+            if base.is_empty() {
+                break;
+            }
+            current = if base.contains(':') {
+                base
+            } else if let Some(prefix) = lib_prefix {
+                format!("{prefix}:{base}")
+            } else {
+                base
+            };
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// Pure planner for `SCH_EDIT_TOOL::CycleBodyStyle` (`eeschema.InteractiveEdit.toggleDeMorgan`,
 /// `sch_edit_tool.cpp:2892-2914`). Returns `Ok(None)` when the symbol has only 1 body style.
 pub(crate) fn plan_cycle_body_style(
@@ -315,6 +360,15 @@ impl Doc {
         };
         self.commit_batch(actor, "Cycle Body Style", batch)?;
         Ok(Some(next))
+    }
+
+    pub(super) fn is_power_symbol(&mut self, id: u64) -> R<bool> {
+        let raw = self.get(id)?;
+        let sym = self.expression(raw)?;
+        let bytes = self.written_out()?;
+        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let root = sexpr::parse(&text).map_err(|e| e.to_string())?;
+        Ok(is_power_symbol(&root, &sym))
     }
 }
 
@@ -461,6 +515,35 @@ mod tests {
         // Single-style symbol returns Ok(None) (no-op).
         let single = parse(r#"(symbol (lib_id "Device:R") (at 30 30 0) (unit 1) (body_style 1))"#).unwrap();
         assert!(plan_cycle_body_style(&sch, &single).unwrap().is_none());
+    }
+
+    #[test]
+    fn is_power_symbol_checks_lib_power_flag_and_extends_not_hash_prefix() {
+        let sch = parse(
+            r#"(kicad_sch
+                (lib_symbols
+                    (symbol "power:GND" (power global))
+                    (symbol "power:LOCAL_VCC" (power local))
+                    (symbol "power:LEGACY_PWR" (power))
+                    (symbol "power:DERIVED_GND" (extends "GND"))
+                    (symbol "Graphic:LOGO")
+                )
+            )"#,
+        )
+        .unwrap();
+        // Custom power symbol WITHOUT '#' reference prefix is still a power symbol.
+        let custom_pwr = parse(r#"(symbol (lib_id "power:LOCAL_VCC") (property "Reference" "PWR1"))"#).unwrap();
+        assert!(is_power_symbol(&sch, &custom_pwr));
+        // Global, legacy, and derived power symbols all return true.
+        let gnd = parse(r##"(symbol (lib_id "power:GND") (property "Reference" "#PWR01"))"##).unwrap();
+        assert!(is_power_symbol(&sch, &gnd));
+        let legacy = parse(r##"(symbol (lib_id "power:LEGACY_PWR") (property "Reference" "#PWR02"))"##).unwrap();
+        assert!(is_power_symbol(&sch, &legacy));
+        let derived = parse(r#"(symbol (lib_id "power:DERIVED_GND") (property "Reference" "V0"))"#).unwrap();
+        assert!(is_power_symbol(&sch, &derived));
+        // Graphics-only symbol WITH '#' reference prefix but no `(power ...)` flag is NOT a power symbol.
+        let graphic = parse(r##"(symbol (lib_id "Graphic:LOGO") (property "Reference" "#G1"))"##).unwrap();
+        assert!(!is_power_symbol(&sch, &graphic));
     }
 
     #[test]

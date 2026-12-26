@@ -415,6 +415,22 @@ pub(crate) fn engine_text(path: &Path) -> Result<String, String> {
     texts(&reply, 2).pop().ok_or_else(|| format!("The engine gave no text for {}", path.display()))
 }
 
+/// Active board variant name from the engine (`kiapi.common.commands.GetCurrentVariant`) under the
+/// caller's turn. Uses the exact attached full path in `DocumentSpecifier` field 4 so two boards
+/// sharing a basename (`/A/main.kicad_pcb` vs `/B/main.kicad_pcb`) never collide. Propagates busy
+/// or error replies rather than silently falling back to the base board.
+pub(crate) fn current_variant(doc: u64) -> Result<Option<String>, String> {
+    if lock(&DESK).server == 0 {
+        return Ok(None);
+    }
+    let Some(key) = attached_only_doc_key(doc) else {
+        return Ok(None);
+    };
+    let spec = [vec![8, 3], field(4, key.as_bytes())].concat();
+    let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
+    Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
+}
+
 /// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
 /// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
 /// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.
@@ -1888,4 +1904,81 @@ fn parse_engine_docs_requires_core_fields_and_allows_older_optional_fields() {
     ] {
         assert!(parse_engine_docs(&bad).is_err(), "expected error for {bad}");
     }
+}
+
+#[test]
+#[ignore = "needs libkicad_blood"]
+fn current_variant_distinguishes_same_basename_boards_and_toggles_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("A");
+    let dir_b = tmp.path().join("B");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let board = |vname: &str| {
+        format!(
+            r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+	(setup)
+	(variants (variant (name "{vname}") (description "")))
+	(net 0 "")
+	(footprint "R"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(attr smd)
+	)
+)
+"#
+        )
+    };
+    let path_a = dir_a.join("main.kicad_pcb");
+    let path_b = dir_b.join("main.kicad_pcb");
+    std::fs::write(&path_a, board("VarA")).unwrap();
+    std::fs::write(&path_b, board("VarB")).unwrap();
+
+    let mut doc_a = crate::engine::Document::open(&path_a).unwrap();
+    let mut doc_b = crate::engine::Document::open(&path_b).unwrap();
+    // Attach both documents to the shared agent server.
+    let key_a = attached_doc_key(doc_a.handle(), &path_a);
+    let key_b = attached_doc_key(doc_b.handle(), &path_b);
+    let set_var = |key: &str, vname: &str| {
+        let spec = [vec![8, 3], field(4, key.as_bytes())].concat();
+        let body = [field(1, &spec), field(2, vname.as_bytes())].concat();
+        let req = call("agent:var", "kiapi.common.commands.SetCurrentVariant", &body);
+        let Answer::Reply(reply) = answer(&req, Duration::ZERO).unwrap() else {
+            panic!("busy");
+        };
+        assert!(
+            part(&reply, 2).unwrap().starts_with(&[8, 1]),
+            "SetCurrentVariant({key}, {vname}) failed: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+    };
+    set_var(&key_a, "VarA");
+    set_var(&key_b, "VarB");
+
+    let id_a = doc_a.find("11111111-1111-1111-1111-111111111111").unwrap();
+    let id_b = doc_b.find("11111111-1111-1111-1111-111111111111").unwrap();
+
+    // Passing active_variant=None queries GetCurrentVariant under the turn using the full path.
+    assert!(doc_a.toggle_footprint_attr(&[id_a], crate::engine::FootprintAttr::ExcludeFromBom, None).unwrap());
+    assert!(doc_b.toggle_footprint_attr(&[id_b], crate::engine::FootprintAttr::ExcludeFromBom, None).unwrap());
+
+    let root_a = crate::editors::sexpr::parse(&doc_a.text().unwrap()).unwrap();
+    let root_b = crate::editors::sexpr::parse(&doc_b.text().unwrap()).unwrap();
+    let fp_a = root_a.all("footprint").find(|f| f.arg(0) == "R").unwrap();
+    let fp_b = root_b.all("footprint").find(|f| f.arg(0) == "R").unwrap();
+
+    assert!(crate::engine::blood::quick_edits::effective_fp_attr(fp_a, crate::engine::FootprintAttr::ExcludeFromBom, Some("VarA")));
+    assert!(!crate::engine::blood::quick_edits::effective_fp_attr(fp_a, crate::engine::FootprintAttr::ExcludeFromBom, None));
+    assert_eq!(fp_a.get("variant").unwrap().get("name").unwrap().arg(0), "VarA");
+
+    assert!(crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, Some("VarB")));
+    assert!(!crate::engine::blood::quick_edits::effective_fp_attr(fp_b, crate::engine::FootprintAttr::ExcludeFromBom, None));
+    assert_eq!(fp_b.get("variant").unwrap().get("name").unwrap().arg(0), "VarB");
 }
