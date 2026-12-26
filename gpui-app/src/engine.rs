@@ -681,7 +681,6 @@ pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
 /// Refuses, before anything is written, when `save_apart` of these files would also write a changed sheet that is
 /// not among the `chosen` ones: an engine without `save-one-sheet` saves the sheets below along.
 pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), String> {
-    use crate::editors::{schematic_hierarchy::HierarchyTree, sexpr};
     let _turn = agents::person();
     if !files.iter().any(|f| f.extension().is_some_and(|e| e == "kicad_sch")) {
         return Ok(());
@@ -692,28 +691,56 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
         return Ok(());
     }
     let docs = agents::snapshot_engine_docs()?;
-    let changed: HashMap<String, &Path> = docs.modified_docs().iter().filter(|d| d.modified && d.kind == "sch").map(|d| (agents::exact_doc_key(&d.path), d.path.as_path())).collect();
+    // By the engine's own copies, changed or not: a file can be newer, or not there yet.
+    let held: HashMap<String, (&Path, bool)> = docs.modified_docs().iter().filter(|d| d.kind == "sch").map(|d| (agents::exact_doc_key(&d.path), (d.path.as_path(), d.modified))).collect();
     let chosen: Vec<String> = chosen.iter().map(|f| agents::exact_doc_key(f)).collect();
-    let mut along = std::collections::BTreeSet::new();
-    for file in &apart {
-        // As the engine has them: an agent may have added a sheet that no file tells of yet.
-        let tree = HierarchyTree::read(file, &mut |f| {
-            let text = match changed.get(&agents::exact_doc_key(f)) {
-                Some(doc) => agents::engine_text(doc)?,
-                None => fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?,
-            };
-            sexpr::parse(&text).map_err(|e| format!("{}: {e}", f.display()))
-        })?;
-        let below = tree.unique_files().into_iter().filter(|f| {
-            let key = agents::exact_doc_key(f);
-            changed.contains_key(&key) && !chosen.contains(&key)
-        });
-        along.extend(below.map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+    let mut along = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut left = apart;
+    for file in left.clone() {
+        left.extend(top_sheets_beside(&file)?);
+    }
+    while let Some(file) = left.pop() {
+        let key = agents::exact_doc_key(&file);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let text = match held.get(&key) {
+            Some((path, changed)) => {
+                if *changed && !chosen.contains(&key) {
+                    along.insert(file.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                }
+                agents::engine_text(path)?
+            }
+            None => match fs::read_to_string(&file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                read => read.map_err(|e| format!("{}: {e}", file.display()))?,
+            },
+        };
+        let sheet = crate::editors::sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let dir = file.parent().unwrap_or(Path::new(""));
+        left.extend(sheet.all("sheet").filter_map(|s| s.sheet_file()).map(|f| dir.join(f)));
     }
     if along.is_empty() {
         return Ok(());
     }
     Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
+}
+/// The top sheets that projects in this sheet's folder list: an older engine's save of any sheet goes through them all.
+fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir = sheet.parent().unwrap_or(Path::new("."));
+    let mut out = vec![];
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let file = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if file.extension().is_some_and(|e| e == "kicad_pro") {
+            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            // The engine takes one it cannot read for a project without any.
+            let project = jsonc::parse(&bytes).unwrap_or_default();
+            let tops = project["schematic"]["top_level_sheets"].as_array().into_iter().flatten();
+            out.extend(tops.filter_map(crate::editors::schematic_hierarchy::top_sheet_file).map(|f| dir.join(f)));
+        }
+    }
+    Ok(out)
 }
 /// Saves those of these files that `unsaved_apart` still names. One that cannot be written does not keep the
 /// others from it.

@@ -1215,12 +1215,17 @@ mod tests {
         let top = format!("/{}", u(1));
         for (id, name, body) in [
             (1, "root", format!("{} {}", sheet(2, "mid", &top), sheet(3, "a", &top))),
-            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "leaf", &format!("{top}/{}", u(2))), sheet(5, "under_mid", &format!("{top}/{}", u(2))))),
+            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "leaf", &format!("{top}/{}", u(2))), format!("{} {}", sheet(5, "under_mid", &format!("{top}/{}", u(2))), sheet(7, "bridge", &format!("{top}/{}", u(2)))))),
             (13, "a", sheet(6, "under_a", &format!("{top}/{}", u(3)))),
             (14, "leaf", String::new()),
         ] {
             std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
         }
+        // Between Mid and a sheet that has no file yet.
+        let bridge = |inside: &str| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {inside} (embedded_fonts no))"#, u(15));
+        let below = format!("{top}/{}/{}", u(2), u(7));
+        std::fs::write(at("bridge"), bridge(&format!("{} {}", label(21, "GONE"), sheet(8, "unborn", &below)))).unwrap();
+        let emptied = bridge("");
         std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
         let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let ended = done.clone();
@@ -1247,11 +1252,14 @@ mod tests {
                         add(&mut leaf, 32);
                         p.hierarchy.new_files = vec![at("under_mid"), at("under_a")];
 
-                        let document = [vec![8, 1], field(3, &field(2, b"mid.kicad_sch"))].concat();
-                        let body = [field(1, &field(1, &document)), field(2, &field(1, u(20).as_bytes()))].concat();
-                        let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
-                        let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
-                        agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        let delete = |file: &str, id: u32| {
+                            let document = [vec![8, 1], field(3, &field(2, file.as_bytes()))].concat();
+                            let body = [field(1, &field(1, &document)), field(2, &field(1, u(id).as_bytes()))].concat();
+                            let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                            let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                            agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        };
+                        delete("mid.kicad_sch", 20);
                         assert_eq!(crate::engine::unsaved_apart().unwrap(), [at("mid")]);
 
                         let disk = || ["root", "mid", "a", "leaf", "under_mid", "under_a"].map(|f| std::fs::read(at(f)).ok());
@@ -1271,6 +1279,38 @@ mod tests {
                             assert_eq!(same(&disk()), [false, false, true, false, false, true]);
                         }
                         assert_eq!(p.unsaved_sheets(), [at("a")]);
+
+                        // A sheet below Bridge that has no file, only the engine's changed copy. Bridge itself is saved.
+                        delete("bridge.kicad_sch", 21);
+                        crate::engine::save_apart(&[at("bridge")]).unwrap();
+                        std::fs::write(at("unborn"), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {} (embedded_fonts no))"#, u(16), label(22, "GONE"))).unwrap();
+                        delete("unborn.kicad_sch", 22);
+                        std::fs::remove_file(at("unborn")).unwrap();
+                        let mut save_mid = |p: &mut KicadBloodPane, part| {
+                            delete("mid.kicad_sch", part);
+                            let mut apart = crate::engine::unsaved_apart().unwrap();
+                            apart.sort();
+                            assert_eq!(apart, [at("mid"), at("unborn")]);
+                            if part == 4 {
+                                // Another program takes the sheet out of Bridge's file, not out of the open copy.
+                                std::fs::write(at("bridge"), &emptied).unwrap();
+                            }
+                            let was = std::fs::read(at("mid")).unwrap();
+                            let saved = p.save_these(&[at("mid")], cx);
+                            if agents::saves_one_sheet().unwrap() {
+                                saved.unwrap();
+                                assert_ne!(std::fs::read(at("mid")).unwrap(), was);
+                            } else {
+                                let why = saved.unwrap_err();
+                                assert!(why.contains("would also save unborn.kicad_sch."), "{why}");
+                                assert_eq!(std::fs::read(at("mid")).unwrap(), was);
+                            }
+                            assert!(!at("unborn").exists());
+                        };
+                        save_mid(p, 5);
+                        let _bridge = Document::open_shared(&at("bridge")).unwrap();
+                        save_mid(p, 4);
+                        assert_eq!(std::fs::read_to_string(at("bridge")).unwrap(), emptied);
                     }).unwrap();
                     ended.set(true);
                     cx.update(|cx| cx.quit()).unwrap();
