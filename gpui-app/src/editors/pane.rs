@@ -1301,6 +1301,11 @@ fn hit_drc_marker<'a>(
 fn stamp_marker_ids(markers: &mut [Value]) {
     use std::hash::{Hash as _, Hasher as _};
     for (idx, m) in markers.iter_mut().enumerate() {
+        // Report-only exclusions for removed/re-keyed sheets carry no marker ID in KiCad
+        // (`api_handler_sch.cpp:3961–3983`) and must remain non-clickable in `GetMarkers`.
+        if m["unresolved_sheet_path"].as_str().is_some_and(|s| !s.is_empty()) {
+            continue;
+        }
         if m["id"].as_str().is_some_and(|s| !s.is_empty()) {
             continue;
         }
@@ -1398,6 +1403,10 @@ fn resolve_erc_click_sheet(
         .unwrap_or_else(|| format!("/{}", tree.root_uuid));
     let node_hints = |n: &super::schematic_hierarchy::SheetNode| -> Vec<String> {
         let mut hints = vec![tree.kicad_instance_path(n), n.instance_path.clone()];
+        let np = tree.name_path(&n.instance_path);
+        if !np.is_empty() {
+            hints.push(np);
+        }
         if !n.name.is_empty() {
             hints.push(n.name.clone());
             hints.push(format!("/{}/", n.name));
@@ -1442,7 +1451,27 @@ fn select_panel_violation(
     is_active_sheet: bool,
 ) -> Option<u64> {
     let matches_pos = |v: &&ui::ViolationEntry| {
-        v.message == message && (v.x_mm - x_mm).abs() < 1e-4 && (v.y_mm - y_mm).abs() < 1e-4
+        if (v.x_mm - x_mm).abs() >= 1e-4 || (v.y_mm - y_mm).abs() >= 1e-4 {
+            return false;
+        }
+        if v.message == message {
+            return true;
+        }
+        if let Some(sheet) = v.sheet.as_deref()
+            && v.message
+                .strip_prefix(sheet)
+                .and_then(|rest| rest.strip_prefix(' '))
+                == Some(message)
+        {
+            return true;
+        }
+        chosen_sheet_hints.iter().any(|h| {
+            !h.is_empty()
+                && v.message
+                    .strip_prefix(h.as_str())
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    == Some(message)
+        })
     };
     let matches_hint = |s: &str| {
         let s_trim = s.trim_matches('/');
@@ -9075,7 +9104,7 @@ mod run_checks_idle_tests {
                 id: 10,
                 severity: crate::ui::ViolationSeverity::Error,
                 code: String::new(),
-                message: "Pin unconnected".into(),
+                message: "/ChildA/ Pin unconnected".into(),
                 x_mm: 1.0,
                 y_mm: 2.0,
                 layer: None,
@@ -9085,7 +9114,7 @@ mod run_checks_idle_tests {
                 id: 11,
                 severity: crate::ui::ViolationSeverity::Error,
                 code: String::new(),
-                message: "Pin unconnected".into(),
+                message: "/ChildB/ Pin unconnected".into(),
                 x_mm: 1.0,
                 y_mm: 2.0,
                 layer: None,
@@ -9097,6 +9126,17 @@ mod run_checks_idle_tests {
             Some(11)
         );
         assert!(super::find_drc_marker(&stamped, EditorMode::Pcb, "", "", "").is_none());
+
+        // Report-only unresolved exclusions keep no field-9 ID, while real exclusions remain stamped/clickable.
+        let mut excl = vec![
+            serde_json::json!({"type": "pin_not_connected", "severity": "exclusion", "excluded": true, "group": "violation", "x_nm": 100, "y_nm": 200, "sheet_path": "/", "unresolved_sheet_path": "/removed/", "message": "Stale"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "exclusion", "excluded": true, "group": "violation", "x_nm": 100, "y_nm": 200, "sheet_path": "/", "unresolved_sheet_path": "", "message": "Real"}),
+        ];
+        super::stamp_marker_ids(&mut excl);
+        assert!(excl[0].get("id").is_none());
+        let real_excl_id = excl[1]["id"].as_str().unwrap();
+        assert_eq!(real_excl_id.len(), 36);
+        assert!(super::find_drc_marker(&excl, EditorMode::Schematic, "/", &shared_tree.root_uuid, real_excl_id).is_some());
 
         // find_host_marker looks up exact (set, id).
         assert_eq!(super::find_host_marker(&sets, "review", "m-child").map(|m| m.id.as_str()), Some("m-child"));
