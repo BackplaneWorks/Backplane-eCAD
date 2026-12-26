@@ -148,6 +148,19 @@ test "sim.proto models, workbook setup, run limits, and min-max envelope thinnin
         put_int(mut ac, 6, 99)
         assert(set_simulation_setup(s, 0, ac.view_of()).code == BAD)
 
+        let waits = std.bytes.Bytes.new()
+        put_uint(mut waits, 11, 900000)
+        let start = sim_call("kiapi.backplane.sim.RunSimulation")
+        let poll = sim_call("kiapi.backplane.sim.GetSimulationResult")
+        let .Some(defaults) = schedule_simulation(mut s, start, waits.view_of()).simulation else { assert(false); return }
+        assert(defaults.request.wait_ms == .Some(121000))
+        put_uint(mut waits, 9, 2500)
+        let .Some(limited) = schedule_simulation(mut s, start, waits.view_of()).simulation else { assert(false); return }
+        assert(limited.request.wait_ms == .Some(3500))
+        put_uint(mut waits, 3, 900000)
+        let .Some(capped) = schedule_simulation(mut s, poll, waits.view_of()).simulation else { assert(false); return }
+        assert(capped.request.wait_ms == .Some(600000))
+
         let rr = std.bytes.Bytes.new()
         put_uint(mut rr, 12, 12)
         put_uint(mut rr, 15, 50)

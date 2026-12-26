@@ -337,7 +337,7 @@ priv fn simulation_request(s: Server, i: u64, op: str, body: [u8]) -> eeschema.s
     let q = eeschema.sim.Request { path: s.docs[i].path.clone() }
     if op == "GetSimulationResult" || op == "StopSimulation" {
         q.run_id = uint(body, 2)
-        if has(body, 3) { q.wait_ms = .Some(uint(body, 3)) }
+        if has(body, 3) { q.wait_ms = .Some(std.num.min(uint(body, 3), 600000)) }
         return move q
     }
     for d in s.docs {
@@ -392,7 +392,10 @@ priv fn simulation_request(s: Server, i: u64, op: str, body: [u8]) -> eeschema.s
         q.measures = sim_strings(body, 6)
         q.include_netlist = uint(body, 7) != 0
         q.timeout_ms = uint(body, 9)
-        if has(body, 11) { q.wait_ms = .Some(uint(body, 11)) }
+        if has(body, 11) {
+            let timeout = if q.timeout_ms == 0 { 120000u64 } else { q.timeout_ms }
+            q.wait_ms = .Some(std.num.min(uint(body, 11), timeout + 1000))
+        }
         q.max_points = uint(body, 12)
         q.netlist = text(body, 13)
         q.max_run_points = uint(body, 15)
@@ -449,8 +452,8 @@ priv fn schedule_simulation(mut s: Server, c: Call, body: [u8]) -> Answer needs 
     Answer { bytes: std.bytes.Bytes.new(), simulation: .Some(SimulationTask { document_id: s.docs[i].id.clone(), op, request: move q }) }
 }
 
-pub fn simulation_result(s: Server, r: eeschema.sim.RunReply) -> Answer {
-    let reply = if !r.refused.is_empty() { refuse(BAD, r.refused) } else {
+pub fn simulation_result(s: Server, r: eeschema.sim.RunReply, busy: bool = false) -> Answer {
+    let reply = if !r.refused.is_empty() { refuse(if busy { BUSY } else { BAD }, r.refused) } else {
         good("kiapi.backplane.sim.RunSimulationResponse", sim_run_simulation_response(r))
     }
     Answer { bytes: envelope(s, reply) }

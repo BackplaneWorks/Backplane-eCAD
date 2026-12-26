@@ -217,7 +217,12 @@ priv fn serve(mut s: kicad_ipc.Server, mut runner: Simulations, mut c: Conn) -> 
                     } else {
                         let index = runner.index(task.document_id)
                         a = match task.op {
-                            "RunSimulation" => kicad_ipc.simulation_result(s, runner.runs[index].solver.run(q))
+                            "RunSimulation" => {
+                                // run first collects a finished job. A refusal with a job still
+                                // active means busy, unlike a stale GetSimulationResult id.
+                                let result = runner.runs[index].solver.run(q)
+                                kicad_ipc.simulation_result(s, result, runner.runs[index].solver.busy())
+                            }
                             "GetSimulationResult" => kicad_ipc.simulation_result(s, runner.runs[index].solver.collect(q.run_id, q.wait_ms ?? 250))
                             _ => kicad_ipc.simulation_stopped(s, runner.runs[index].solver.stop(q.run_id))
                         }

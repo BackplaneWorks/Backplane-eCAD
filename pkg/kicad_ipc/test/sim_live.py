@@ -205,6 +205,21 @@ def isolation(call, project, client, sheet):
     print("Independent simulation results, cancellation and close/reopen passed")
 
 
+def lifecycle(call):
+    call("GetSimulationResult", number(2, 999), expect="AS_BAD_REQUEST")
+    args = ld(2, ".tran 1n 1m") + ld(13, DECK) + number(11, 0) + number(9, 3000) + number(12, 20)
+    _, pending = call("RunSimulation", args)
+    assert one(pending, 1) == 10
+    run_id = one(pending, 15)
+    stale = number(2, run_id + 1)
+    call("RunSimulation", args, expect="AS_BUSY")
+    call("GetSimulationResult", stale, expect="AS_BAD_REQUEST")
+    assert not one(call("StopSimulation", stale)[1], 1, 0)
+    assert one(call("StopSimulation", number(2, run_id))[1], 1) == 1
+    assert one(call("GetSimulationResult", number(2, run_id) + number(3, 5000))[1], 1) == 8
+    print("Busy simulation, stale result and stop IDs, and cancellation passed")
+
+
 def assign_models(call, project):
     """Exercise the live sheet only, comparing each write and subsequent read."""
     source = Path(project) / "rectifier.kicad_sch"
@@ -255,6 +270,7 @@ def compare(server, sheet, run_solver):
         if sheet.name == "rectifier.kicad_sch":
             saved = edit_workbook(*oracle[:2])
             assignments = assign_models(*oracle[:2])
+            lifecycle(oracle[0])
     with session([server], sheet) as blood:
         actual = read(*blood[:2])
         for i, (a, b) in enumerate(zip(expected, actual), 1):
@@ -273,6 +289,7 @@ def compare(server, sheet, run_solver):
             for i, (a, b) in enumerate(zip(assignments, assign_models(*fresh[:2]), strict=True)):
                 assert a == b, f"assignment {i // 2}, readback {i % 2}\n" + "\n".join(
                     difflib.unified_diff(a.splitlines(), b.splitlines()))[:1000]
+            lifecycle(fresh[0])
             _, filtered = fresh[0]("GetSimulationModels", ld(2, "R1"))
             assert [one(v, 1) for n, _, v in fields(filtered) if n == 1] == [b"R1"]
             print("Simulation assignments and unsaved readback match kicad-cli")
