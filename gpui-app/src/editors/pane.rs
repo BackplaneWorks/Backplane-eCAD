@@ -3014,7 +3014,6 @@ impl KicadBloodPane {
                     )
                 })?;
                 return run_blood_pcb_render(&cli, &path, &out, 1920, 1200, &job)
-                    .map(|()| Vec::new())
                     .map_err(|cli_err| {
                         if job.stop().asked() {
                             return cli_err;
@@ -5582,7 +5581,7 @@ fn run_blood_pcb_render(
     width: u32,
     height: u32,
     job: &Job,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let parent = out.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let staging = tempfile::Builder::new()
@@ -5612,7 +5611,8 @@ fn run_blood_pcb_render(
             said.lines().next().unwrap_or("non-zero exit")
         ));
     }
-    validate_and_persist_png(&staged, out, width, height, job)
+    validate_and_persist_png(&staged, out, width, height, job)?;
+    Ok(export_stderr_warnings(&said))
 }
 
 fn export_format(name: &str) -> Option<ui::ExportFormat> {
@@ -7244,11 +7244,12 @@ mod tests {
         let good_cli = make_cli(
             "good-cli.sh",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\ncp '{}' \"$out\"\n",
+                "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\necho 'warning: skipped missing 3D model' >&2\necho 'warning: skipped missing 3D model' >&2\ncp '{}' \"$out\"\n",
                 good_src.display()
             ),
         );
-        run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24, &job).unwrap();
+        let warnings = run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24, &job).unwrap();
+        assert_eq!(warnings, vec!["skipped missing 3D model"]);
         assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
     }
 
