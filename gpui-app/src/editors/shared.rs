@@ -61,6 +61,7 @@ pub fn touches(edit: &Edit) -> (Vec<u64>, Vec<XY>) {
         | Edit::TidyDrawings { ids, .. }
         | Edit::Convert { ids, .. }
         | Edit::CutCorners { ids, .. }
+        | Edit::OptimizeTracks { ids, .. }
         | Edit::BreakWires { ids, .. }
         | Edit::Autoplace { ids }
         | Edit::ChangeText { ids, .. }

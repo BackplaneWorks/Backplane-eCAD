@@ -34,6 +34,7 @@ pub mod symbol_editor;
 pub mod text_style;
 pub mod tools;
 pub mod track_corners;
+pub mod track_optimizer;
 pub mod tune;
 pub mod via_stacks;
 pub mod wks_editor;

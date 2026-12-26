@@ -534,6 +534,8 @@ trait Session {
         &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: f64,
     ) -> Result<Lead, String>;
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> Result<Option<Tuned>, String>;
+    /// What became of the tracks that were last optimized.
+    fn optimized(&self) -> blood::OptimizedTracks;
     fn recut_lead(&mut self, ids: &[u64], at: XY, how: crate::editors::recut::Recut, unseen: u16) -> Result<Option<crate::editors::recut::Lead>, String>;
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<PairStart, String>;
     #[allow(clippy::too_many_arguments)]
@@ -2363,6 +2365,7 @@ pub(crate) mod ems;
 pub(crate) mod jsonc;
 pub mod steps;
 mod blood;
+pub use blood::OptimizedTracks;
 pub use blood::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_back_annotation, BoardUpdate, UpdateKind, UpdateLine, UpdateOptions, FootprintLine, FootprintPlan, Placed, Shelf, Taking, PadChanges, Child, FILL_STALE, Fill, Filled, Reader, length, Loose, NetRow, RouteTarget, Unrouted};
 mod checks;
 pub(crate) mod drawing_import;

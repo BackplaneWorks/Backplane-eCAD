@@ -209,6 +209,7 @@ pub use back_annotate::{BackKind, BackLine, BackOptions, SchematicUpdate, plan_b
 pub use update_pcb::{BoardUpdate, Sheets, UpdateKind, UpdateLine, UpdateOptions};
 pub(crate) use update_pcb::sheets_ready;
 pub use board_edits::length;
+pub use track_drag::optimize::Tally as OptimizedTracks;
 pub use routing::Sizes;
 pub use fill::{Fill, Filled, STALE as FILL_STALE};
 
@@ -377,6 +378,7 @@ struct Doc {
     stacks: via_stacks::Stacks,
     measured: tune::Measured,
     cutters: recut::Cutters,
+    optimized: track_drag::optimize::Tally,
     classes_known: nets::Classes,
     airwires: ratsnest::Known,
     sheet_nets: sheet_nets::SheetNets,
@@ -1401,6 +1403,7 @@ fn op_label(edit: &Edit) -> &'static str {
             Corner::Dogbone { .. } => "Dogbone corners",
             Corner::Extend => "Extend lines to meet",
         },
+        Edit::OptimizeTracks { .. } => "Optimize tracks",
         Edit::Recut { how, .. } => match how {
             Recut::Trim => "Trim shape",
             Recut::Extend => "Extend line or arc",
@@ -1521,6 +1524,9 @@ impl Session for Doc {
     }
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
         self.tune_lead(path, at, layer, reach, spec)
+    }
+    fn optimized(&self) -> track_drag::optimize::Tally {
+        self.optimized
     }
     fn recut_lead(&mut self, ids: &[u64], at: XY, how: crate::editors::recut::Recut, unseen: u16) -> R<Option<crate::editors::recut::Lead>> {
         self.recut_lead(ids, at, how, unseen)
@@ -2538,6 +2544,10 @@ impl Session for Doc {
         }
         if let (Edit::DragTrack { ids, from, to, way, free, alone, trail }, KB_DOC_BOARD) = (edit, self.kind) {
             return self.drag_track(actor, ids, *from, *to, *way, *free, *alone, trail);
+        }
+        if let (Edit::OptimizeTracks { ids, corners }, KB_DOC_BOARD) = (edit, self.kind) {
+            let batch = self.optimize_tracks(ids, *corners)?;
+            return if batch.put.is_empty() && batch.gone.is_empty() { Ok(vec![]) } else { self.commit_batch(actor, op_label(edit), batch) };
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;

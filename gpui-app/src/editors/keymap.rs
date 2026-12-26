@@ -169,6 +169,8 @@ pub enum Command {
     CopyByPoint,
     /// A footprint by its reference.
     FindToMove,
+    /// Fewer corners in the selected tracks.
+    OptimizeTracks,
     /// The selected footprints side by side.
     PackToMove,
     Skip,
@@ -423,6 +425,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, true, false, "o") if kind == Pcb => GrabUnconnected,
         (true, false, false, "m") if kind == Pcb => MoveEach,
         (false, false, false, "t") if kind == Pcb => FindToMove,
+        (false, true, false, "t") if kind == Pcb => OptimizeTracks,
         (false, false, false, "p") if kind == Pcb => PackToMove,
         (false, true, false, "m") if kind == Pcb => MoveExactly,
         (false, true, false, "p") if kind == Pcb => PositionRelative,

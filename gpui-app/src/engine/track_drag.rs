@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 mod loops;
 #[path = "block_drag.rs"]
 mod block;
+#[path = "optimize_tracks.rs"]
+pub(super) mod optimize;
 
 type At = (i64, i64);
 fn key(p: XY) -> At {
@@ -575,11 +577,14 @@ impl Doc {
     }
     fn run_of(&self, pieces: &[Piece], stops: &HashSet<At>, from: usize, net: &str, layer: &str) -> (Run, usize) {
         let (points, all, place) = run(pieces, stops, from);
+        (self.made_run(pieces, points, &all, net, layer), place)
+    }
+    fn made_run(&self, pieces: &[Piece], points: Vec<XY>, all: &[usize], net: &str, layer: &str) -> Run {
         let mut from: Vec<u64> = all.iter().map(|i| pieces[*i].id).collect();
         from.sort_unstable();
         from.dedup();
         let rest = pieces.iter().enumerate().filter(|(i, p)| from.contains(&p.id) && !all.contains(i)).map(|(_, p)| (p.id, p.ends)).collect();
-        (Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None, holds: false }, place)
+        Run { net: net.into(), layer: layer.into(), width: pieces[all[0]].width, points, from, rest, curve: None, holds: false }
     }
 
     /// The tracks on one layer that end within `size` about `here`, each led up to its other end.

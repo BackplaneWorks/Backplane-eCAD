@@ -381,6 +381,8 @@ pub enum Edit {
     /// The piece of a drawn shape at this place cut out, or its nearer end drawn on to the next shape. Footprints of
     /// a side that is `unseen` do not count. Boards only.
     Recut { id: u64, at: XY, how: Recut, #[serde(default)] unseen: u16 },
+    /// Tracks made simpler from joint to joint, bent as `corners` says. Boards only.
+    OptimizeTracks { ids: Vec<u64>, #[serde(default)] corners: Corners },
     /// Drawn outlines, rectangles and circles as one. Boards only.
     PutTogether { ids: Vec<u64>, how: Together },
     /// What is drawn as something else, on this layer, instead of the originals unless `keep`.

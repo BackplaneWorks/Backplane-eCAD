@@ -102,6 +102,8 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/optimize_tracks.rs"]
+mod optimize_tracks;
 #[path = "pane/corner_modes.rs"]
 mod corner_modes;
 #[path = "pane/custom_sizes.rs"]
@@ -2219,6 +2221,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::CutCorners { .. } => "cut_corners",
         Edit::PutTogether { .. } => "put_together",
         Edit::Recut { .. } => "recut",
+        Edit::OptimizeTracks { .. } => "optimize_tracks",
         Edit::Convert { .. } => "convert",
         Edit::Mend { .. } => "mend",
         Edit::Outset { .. } => "outset",
@@ -6318,6 +6321,7 @@ impl KicadBloodPane {
             RouteSelected(how) => self.route_selected(how)?,
             NetLines(how) => self.hide_chosen_nets(how)?,
             FindToMove => self.ask_part_to_move()?,
+            OptimizeTracks => self.optimize_tracks()?,
             PackToMove => self.pack_to_move()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
@@ -8735,6 +8739,7 @@ fn palette(id: &str) -> Option<Entry> {
         "select.lasso" => return Some(Entry::Select(SelectAction::Lasso)),
         "tool.delete_tool" => return Some(Entry::Select(SelectAction::DeleteTool)),
         "route.unroute" => Command::Unroute,
+        "route.optimize" => Command::OptimizeTracks,
         "route.delete_full" => Command::DeleteFull,
         "edit.toggle_lock" => Command::ToggleLock,
         "edit.lock" => Command::Lock,

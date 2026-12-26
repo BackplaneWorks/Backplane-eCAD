@@ -521,6 +521,7 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.FindMove", Run(FindToMove)),
         ("InteractiveEdit.packAndMoveFootprints", Run(PackToMove)),
         ("InteractiveRouter.BreakTrack", Id("route.break")),
+        ("InteractiveRouter.OptimizeSelected", Id("route.optimize")),
         ("InteractiveRouter.DiffPair", Run(RoutePair)),
         ("InteractiveRouter.Drag45Degree", Run(Drag)),
         ("InteractiveRouter.DragFreeAngle", Run(DragFree)),

@@ -2,7 +2,7 @@
 use super::tools::{Lead, Leg, elbow45, elbow90};
 use crate::canvas::XY;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Corners {
     #[default]
     Sharp45,
