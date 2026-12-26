@@ -2059,6 +2059,10 @@ impl KicadBloodPane {
             Ok(read) => read,
             Err(e) => return self.message = Some(format!("3D: {e}")),
         };
+        let auto_focus = !self.keep_focus;
+        if let Some(viewer) = &self.viewer {
+            viewer.update(cx, |v, _| v.set_auto_focus(auto_focus));
+        }
         let task = cx.background_executor().spawn(async move { read() });
         cx.spawn(async move |this, cx| {
             let board = task.await;
@@ -2067,7 +2071,6 @@ impl KicadBloodPane {
                 match board {
                     Ok(board) => match &this.viewer {
                         Some(viewer) => {
-                            let auto_focus = !this.keep_focus;
                             viewer.update(cx, |v, cx| {
                                 v.set_auto_focus(auto_focus);
                                 v.sync_board_live(board, cx);
@@ -2075,7 +2078,6 @@ impl KicadBloodPane {
                         }
                         None => {
                             let forwarder = this.events.key_forwarder();
-                            let auto_focus = !this.keep_focus;
                             this.viewer = Some(cx.new(|_| {
                                 let mut view = viewer3d::Viewer3dView::new(board);
                                 view.set_key_forwarder(forwarder);
@@ -3690,7 +3692,11 @@ impl KicadBloodPane {
             let frame = path
                 .as_deref()
                 .and_then(|p| self.frame_at(p, cx))
-                .or_else(|| self.frames(cx).into_iter().find(|f| f.shown));
+                .or_else(|| {
+                    (self.mode() == EditorMode::Viewer3D)
+                        .then(|| self.frames(cx).into_iter().find(|f| f.kind == 5 && f.shown))
+                        .flatten()
+                });
             if self.events.forward_reserved_key(frame.as_ref(), &k.key, m.control, m.alt, m.shift, m.platform) {
                 return;
             }
