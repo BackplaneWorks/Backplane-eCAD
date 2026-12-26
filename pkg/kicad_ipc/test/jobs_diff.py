@@ -178,7 +178,7 @@ def answer(side, n, job, where, settings):
 
 
 def one_board(server, board):
-    bad, clock = [], [0.0, 0.0]
+    bad, ran, clock = [], 0, [0.0, 0.0]
     with tempfile.TemporaryDirectory(prefix="jobs", dir=os.environ.get("BP_TMP")) as root:
         sides = [Side(t, a, root, board) for t, a in (("k", [RUNTIME + "/bin/kicad-cli", "api-server"]), ("b", [server]))]
         try:
@@ -187,16 +187,19 @@ def one_board(server, board):
                     status, said, _, _ = s.ask(C + "OpenDocument", varint(8) + varint(3) + ld(2, s.path))
                     if "not ready" not in said: break
                     time.sleep(0.5)
-                if status != "AS_OK": return board, [("open", said)], clock
-                with open(s.path, encoding="utf-8") as f:
-                    gone = re.search(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(uuid "([^"]+)"', f.read())
-                if gone and EDIT:
+                if status != "AS_OK": return board, 0, [("open", said)], clock
+                if EDIT:
+                    with open(s.path, encoding="utf-8") as f:
+                        gone = re.search(r'\n\t\(segment\n(?:\t\t.*\n)*?\t\t\(uuid "([^"]+)"', f.read())
+                    if not gone:
+                        return board, 0, [("edit", "no segment found for EDIT=1")], clock
                     status, said, _, _ = s.ask(C + "DeleteItems", encode(C + "DeleteItems",
                         'header { document { type: DOCTYPE_PCB board_filename: "%s" } } item_ids { value: "%s" }' % (s.file, gone.group(1))))
                     if status == "AS_OK" and s.tag == "k":
                         status, said, _, _ = s.ask(C + "SaveDocument", encode(C + "SaveDocument", 'document { type: DOCTYPE_PCB board_filename: "%s" }' % s.file))
-                    if status != "AS_OK": return board, [("delete", said)], clock
+                    if status != "AS_OK": return board, 0, [("delete", said)], clock
             for n, (job, where, settings) in enumerate(JOBS):
+                ran += 1
                 got = []
                 for k, s in enumerate(sides):
                     t = time.monotonic()
@@ -214,9 +217,9 @@ def one_board(server, board):
                         x, y = (z[i][:90] if i < len(z) else b"end" for z in (a, b))
                         why.append(f"{f} line {i} of {len(a)}: {x!r} <> {y!r}")
                 if why: bad.append((f"{n} {job} {settings[:60]}", "\n    ".join(why[:6])))
-            return board, bad, clock
+            return board, ran, bad, clock
         except (EOFError, OSError) as e:
-            return board, bad + [("lost", repr(e))], clock
+            return board, ran, bad + [("lost", repr(e))], clock
         finally:
             for s in sides:
                 s.p.kill()
@@ -225,12 +228,17 @@ def one_board(server, board):
 
 if __name__ == "__main__":
     server, *boards = sys.argv[1:]
-    wrong, clock = 0, [0.0, 0.0]
+    ran_total, wrong, skipped, clock = 0, 0, 0, [0.0, 0.0]
     with ThreadPoolExecutor(int(os.environ.get("JOBS", "3"))) as pool:
-        for board, bad, spent in pool.map(lambda b: one_board(server, b), boards):
-            wrong += len(bad)
+        for board, ran, bad, spent in pool.map(lambda b: one_board(server, b), boards):
+            ran_total += ran
+            if ran == 0 and bad:
+                skipped += 1
+            else:
+                wrong += len(bad)
             clock = [a + b for a, b in zip(clock, spent)]
             for label, said in bad: print("DIFF", os.path.basename(board), label, "\n    " + said)
-    total = len(boards) * len(JOBS)
-    print(f"{total - wrong} of {total} jobs the same on {len(boards)} boards; KiCad {clock[0]:.1f} s, ours {clock[1]:.1f} s")
-    sys.exit(1 if wrong else 0)
+    ran_boards = len(boards) - skipped
+    skip_note = f" ({skipped} board(s) skipped)" if skipped else ""
+    print(f"{ran_total - wrong} of {ran_total} jobs the same on {ran_boards} boards{skip_note}; KiCad {clock[0]:.1f} s, ours {clock[1]:.1f} s")
+    sys.exit(1 if (wrong or skipped) else 0)
