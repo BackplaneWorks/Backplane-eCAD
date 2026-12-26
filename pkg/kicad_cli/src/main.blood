@@ -479,7 +479,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
     let domain = args[0]
     let fmt = args[2]
     let shared = fmt == "bom" || fmt == "pdf" || fmt == "svg" || fmt == "png"
-    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stpz" || fmt == "brep" || fmt == "xao" || fmt == "stl" || fmt == "ply" || fmt == "glb" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb" || fmt == "gencad" || fmt == "hyperlynx" || fmt == "stats" || fmt == "idf" || fmt == "ps" || fmt == "specctra" || fmt == "vrml" || fmt == "stackup")
+    let pcb = domain == "pcb" && (shared || fmt == "gerbers" || fmt == "drill" || fmt == "pos" || fmt == "dxf" || fmt == "step" || fmt == "stpz" || fmt == "brep" || fmt == "xao" || fmt == "stl" || fmt == "ply" || fmt == "glb" || fmt == "u3d" || fmt == "3dpdf" || fmt == "copper-json" || fmt == "ipcd356" || fmt == "ipc2581" || fmt == "odb" || fmt == "gencad" || fmt == "hyperlynx" || fmt == "stats" || fmt == "idf" || fmt == "ps" || fmt == "specctra" || fmt == "vrml" || fmt == "stackup")
     let sch = domain == "sch" && (shared || fmt == "python-bom" || fmt == "dxf" || fmt == "netlist" || fmt == "ps")
     if !pcb && !sch { return bridge(args) }
     if sch && fmt == "netlist" {
@@ -510,7 +510,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         let rc = kicad_cli.idf.run(args[3..args.len()])
         return if rc == 254 { bridge(args) } else { rc }
     }
-    if pcb && (fmt == "step" || fmt == "stpz" || fmt == "brep" || fmt == "xao" || fmt == "glb" || fmt == "stl" || fmt == "ply") {
+    if pcb && (fmt == "step" || fmt == "stpz" || fmt == "brep" || fmt == "xao" || fmt == "glb" || fmt == "stl" || fmt == "ply" || fmt == "u3d" || fmt == "3dpdf") {
         return match kicad_cli.export3d.run(fmt, args[3..args.len()]) { .Ok(rc) => rc, .Err(why) => bridge_reason(args, why) }
     }
     if pcb && fmt == "specctra" {

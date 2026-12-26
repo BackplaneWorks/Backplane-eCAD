@@ -63,8 +63,8 @@ priv fn export_3d(board: str, out: str, body: [u8], folded: bool) -> Reply needs
     let form = uint(body, 3)
     if form == 6 { return export_vrml(board, out, body) }
     // No format means STEP.
-    let forms: [str; 9] = ["step", "step", "stpz", "brep", "xao", "glb", "", "ply", "stl"]
-    if form > 8 { return job_err("3D export format $form is not supported headless") }
+    let forms: [str; 11] = ["step", "step", "stpz", "brep", "xao", "glb", "", "ply", "stl", "u3d", "3dpdf"]
+    if form > 10 { return job_err("3D export format $form is not supported headless") }
     let argv = arguments_3d(board, out, body, folded)
     provide { std.sys.Stdio.Capture(), std.tasks.Tasks.Deterministic } {
         let made = kicad_cli.export3d.run(forms[form], argv.view_of())

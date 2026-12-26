@@ -14,10 +14,10 @@ pub fn selected(sel: Selection, part: pcbnew.models3d.Model3DPlacement) -> bool 
     false
 }
 
-priv struct XYZ { x: f64, y: f64, z: f64 }
+struct XYZ { x: f64, y: f64, z: f64 }
 
 // glTF uses metres with Y up. Undo the axis change after placing the part.
-priv fn placed(p: [f32], i: u32, m: [f64]) -> XYZ {
+fn placed(p: [f32], i: u32, m: [f64]) -> XYZ {
     let j = i.to_u64()*3
     let x = p[j].to_f64()
     let y = p[j+1].to_f64()
@@ -28,6 +28,9 @@ priv fn placed(p: [f32], i: u32, m: [f64]) -> XYZ {
         z: 1000.0*(m[1]*x+m[5]*y+m[9]*z+m[13])
     }
 }
+
+/// Whether a matrix makes a part its mirror image.
+fn turned_inside_out(m: [f64]) -> bool { m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5]) < 0.0 }
 
 // OpenCASCADE cuts the rest off.
 priv fn channel(v: f32) -> i64 {
@@ -43,8 +46,7 @@ priv fn triangles(meshes: [Vec<GlbPrim>], nodes: [(str,u64,Vec<f64>)], ply: bool
     let surface: u64 = 0
     for node in nodes {
         // A part drawn as its mirror image keeps its outside out.
-        let m = node.2
-        let mirrored = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5]) < 0.0
+        let mirrored = turned_inside_out(node.2.view_of())
         for pr in meshes[node.1] {
             if pr.lines { continue }
             surface += 1

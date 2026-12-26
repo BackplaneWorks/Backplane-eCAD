@@ -31,6 +31,15 @@ fn flex_named(f: FlexBoard) -> Vec<(str, Look, pcbnew.fold_body.Solid)> {
     out
 }
 
+/// What KiCad shows a person for each solid, in the same order.
+fn flex_shown(f: FlexBoard) -> Vec<str> {
+    let plain = true
+    for x in f.solids { if x.role != .Rigid { plain = false } }
+    let out: Vec<str> = []
+    for (_name, l, _x) in flex_named(f) { out.push(match l.word { "PCB" => if plain { "Body" } else { "Rigid laminate" }, "Flex" => "Flex polyimide", _ => l.word.clone() }) }
+    out
+}
+
 /// Each solid with a mesh for each of its faces, as KiCad has them. None where a face cannot be cut into triangles.
 fn flex_meshes(f: FlexBoard) -> Option<Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)>> {
     let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []

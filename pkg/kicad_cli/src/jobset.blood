@@ -660,10 +660,10 @@ priv fn solid(settings: std.json.Value, p: Place, board: str) -> Runs {
     let bare = j_bool(settings, "board_only", false) || !j_bool(settings, "export_components", true)
     let fmt = or_word(j_str(settings, "format"), "step")
     if fmt == "unknown" { return .Wrong { msg: "Unknown export format" } }
-    if fmt != "step" && fmt != "stpz" && fmt != "brep" && fmt != "xao" && fmt != "stl" && fmt != "ply" && fmt != "glb" { return .Companion }
+    if fmt != "step" && fmt != "stpz" && fmt != "brep" && fmt != "xao" && fmt != "stl" && fmt != "ply" && fmt != "glb" && fmt != "u3d" && fmt != "pdf" { return .Companion }
     // KiCad knows no usual name for a packed one.
     if fmt == "stpz" && (p.name.is_empty() || p.name.ends_with("/")) { return .Companion }
-    let argv: Vec<str> = ["pcb", "export", fmt.clone(), "--force"]
+    let argv: Vec<str> = ["pcb", "export", if fmt == "pdf" { "3dpdf" } else { fmt.clone() }, "--force"]
     if !j_bool(settings, "export_board_body", true) { argv.push("--no-board-body") }
     if bare { argv.push("--board-only") } else {
         push_on(mut argv, settings, [("subst_models", true, "--subst-models")])

@@ -1,0 +1,83 @@
+/// A page with a 3D model a reader can turn, as `pcb export 3dpdf` writes it.
+namespace kicad_plot
+
+/// How wide the camera sees, in degrees.
+priv const SIGHT: str = "16.5"
+/// An A3 sheet on its side, in points.
+priv const SHEET: str = "[0 0 1190.52 841.896]"
+
+priv fn radians(d: f32) -> f64 { (d * 0.017453292519943295f32).to_f64() }
+
+/// Where a camera stands and how it is turned: KiCad's twelve numbers for looking at `target` from `far` away.
+fn camera(target: [f64; 3], far: f32, yaw: f32, pitch: f32, roll: f32) -> Vec<f32> {
+    let (y, p, r) = (radians(yaw), radians(pitch), radians(roll))
+    let (sy, cy) = (std.f64.sin(y).to_f32(), std.f64.cos(y).to_f32())
+    let (sp, cp) = (std.f64.sin(p).to_f32(), std.f64.cos(p).to_f32())
+    let (sr, cr) = (std.f64.sin(r).to_f32(), std.f64.cos(r).to_f32())
+    let out: Vec<f32> = [cy * cr + sy * sp * sr, sr * cp, -sy * cr + cy * sp * sr, -cy * sr + sy * sp * cr, cr * cp, sr * sy + cy * sp * cr, sy * cp, -sp, cy * cp]
+    for k in 0..3u64 { out.push(target[k].to_f32() - out[6 + k] * far) }
+    out
+}
+
+/// A PDF with the Universal 3D file `u3d`, seen as a whole from four sides. `low` and `high` are the corners of the box around it.
+pub fn write_model_pdf(u3d: [u8], low: [f64; 3], high: [f64; 3], info: PdfInfo) -> std.bytes.Bytes {
+    let p = new_pdf(info.ascii_hex, u3d.len() / 2 + 8192)
+    p.begin()
+    let tree = p.alloc()
+    let fonts = p.alloc()
+    let pictures = p.alloc()
+    let states = p.alloc()
+    let _scripts = p.alloc()
+    let (target, across): ([f64; 3], f64) = ([0.0, 0.0, 0.0], 0.0)
+    for k in 0..3u64 {
+        target[k] = (low[k] + high[k]) / 2.0
+        across += (high[k] - low[k]) * (high[k] - low[k])
+    }
+    let far = (std.f64.sqrt(across) * 3.0).to_f32()
+    let sight = p.new_object("<<\n/FOV $SIGHT\n/PS /Min\n/Subtype /P\n>>\n")
+    let views = ""
+    for (name, yaw, pitch, roll) in [("Default", 180.0f32, -75.0f32, 25.0f32), ("Top", 180.0, 0.0, 0.0), ("Bottom", 0.0, 0.0, 0.0), ("Front", 90.0, -90.0, 90.0)] {
+        let place = ""
+        for v in camera(target, far, yaw, pitch, roll) { place = "$place${if place.is_empty() { "" } else { " " }}${fixed_text(v.to_f64(), 6)}" }
+        let one = p.new_object("<<\n/Type /3DView\n/XN ($name)\n/IN ($name)\n/MS /M\n/C2W [$place]\n/CO ${fixed_text(far.to_f64(), 6)}\n/NR false\n/BG<<\n/Type /3DBG\n/Subtype /SC\n/CS /DeviceRGB\n/C [1.000000 1.000000 1.000000]>>\n/P $sight 0 R\n/LS<<\n/Type /3DLightingScheme\n/Subtype /CAD>>\n>>\n")
+        views = "$views$one 0 R "
+    }
+    let model = p.alloc()
+    let length = p.alloc()
+    let packed = std.compress.deflate.deflate_zlib(u3d)
+    p.open(model)
+    p.out.push_str("<<\n/Type /3D\n/Subtype /U3D\n/DV 0\n/VA [$views]\n/Length $length 0 R\n/Filter ${p.stream_filter()}\n>>\nstream\n")
+    p.stream_data(packed)
+    p.out.push_str("\nendstream\n")
+    p.close()
+    p.object(length, "${p.stream_len(packed.len())}\n")
+    let note = p.alloc()
+    let notes = p.new_object("[$note 0 R]\n")
+    let page = p.new_object("<<\n/Type /Page\n/Parent $tree 0 R\n/Resources <<\n    /ProcSet [/PDF /Text /ImageC /ImageB]\n    /Font $fonts 0 R\n    /XObject $pictures 0 R\n    /ExtGState $states 0 R >>\n/MediaBox $SHEET\n/Annots $notes 0 R>>\n")
+    p.object(note, "<<\n/Type /Annot\n/Subtype /3D\n/Rect $SHEET\n/NM (3D Annotation)\n/3DD $model 0 R\n/3DV 0\n/3DA<</A/PO/D/PC/TB true/NP true>>\n/3DI true\n/P $page 0 R\n>>\n")
+    let _go = p.new_object("<</S /GoTo /D [$page 0 R /Fit]\n>>\n")
+    p.object(tree, "<<\n/Type /Pages\n/Kids [\n$page 0 R\n]\n/Count 1\n>>\n")
+    // KiCad counts an outline it does not write.
+    let _outline = p.alloc()
+    let about = p.about(info)
+    let catalog = p.new_object("<<\n/Type /Catalog\n/Pages $tree 0 R\n/Version /1.5\n/PageMode /UseNone\n/PageLayout /SinglePage\n>>\n")
+    p.finish(catalog, about)
+}
+
+priv fn said(v: [f32]) -> str {
+    let out = ""
+    for x in v { out = "$out ${fixed_text(x.to_f64(), 6)}" }
+    out
+}
+
+test "the four views are KiCad's" {
+    // Of demos/ecc83/ecc83-pp.kicad_pcb, from KiCad 10.99.0-bp.17.4.
+    let at: [f64; 3] = [147.320015, -113.347504, 0.755]
+    let first = said(camera(at, 209.191681, 180.0, -75.0, 25.0))
+    assert first.starts_with(" -0.906308 0.109382 0.408218 0.422618 0.234570 0.875426 -0.000000 0.965926 -0.258819 147.3200")
+    assert first.ends_with(" 54.897797")
+    assert said(camera(at, 209.191681, 180.0, 0.0, 0.0)).starts_with(" -1.000000 0.000000 0.000000 0.000000 1.000000 -0.000000 -0.000000 -0.000000 -1.000000 147.3200")
+    let info = PdfInfo { creator: "KiCad 10.99.0", title: "a", date: "2026:12:26:03:37:26" }
+    let whole = write_model_pdf([1u8, 2, 3, 4], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], info).into_str_lossy()
+    assert whole.contains("\ntrailer\n<< /Size 20 /Root 19 0 R /Info 18 0 R >>\n") && whole.contains("/VA [7 0 R 8 0 R 9 0 R 10 0 R ]")
+}
