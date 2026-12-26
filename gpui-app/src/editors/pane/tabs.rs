@@ -172,7 +172,7 @@ impl KicadBloodPane {
         }
     }
     /// The one that was shown stays open, with its changes and all that can be undone.
-    fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
+    pub(super) fn put_library(&mut self, mode: EditorMode, library: Entity<LibraryEditor>) {
         self.parked_libraries.retain(|l| *l != library);
         if let Some(old) = self.libraries.insert(mode, library.clone())
             && old != library

@@ -1697,6 +1697,14 @@ impl KicadBloodPane {
                                 errors.push(format!("{} was changed here meanwhile, so it was not read again", doc.path.display()));
                                 continue;
                             }
+                            // Open already: it keeps its part, unit and view.
+                            let open = this.open_libraries().find(|l| is_file(&l.read(cx).doc.path, &doc.path)).cloned();
+                            if let Some(open) = open {
+                                open.update(cx, |l, cx| l.take(doc, cx));
+                                this.put_library(mode, open);
+                                last = Some(mode);
+                                continue;
+                            }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
                             let theme = this.theme;
                             editor.update(cx, |l, cx| l.set_theme(theme, cx));
