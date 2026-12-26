@@ -188,6 +188,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("tools.em_simulator", "EM Simulator (openEMS) — S-Parameters, Impedance, E-Field", "Tools", ""),
         CommandEntry::new("tools.em_simulate_selected", "Simulate Selected in EM Simulator", "Tools", ""),
         CommandEntry::new("tools.annotate", "Annotate Schematic", "Tools", ""),
+        CommandEntry::new("tools.reannotate", "Geographical Reannotate — Number the Board's Parts by Where They Are", "Tools", ""),
         CommandEntry::new("tools.assign_footprints", "Assign Footprints to Symbols", "Tools", ""),
         CommandEntry::new("tools.bom", "Symbol Fields Table — Edit Fields of Many Parts, Part List", "Tools", ""),
         CommandEntry::new(
@@ -498,7 +499,7 @@ fn command_icon(id: &str) -> Icon {
         "tool.mirror_vertical" => Icon::MirrorVertical,
         "tool.properties" | "edit.pad" => Icon::Properties,
         "tools.em_simulator" | "tools.em_simulate_selected" => Icon::Simulate,
-        "tools.annotate" => Icon::Annotate,
+        "tools.annotate" | "tools.reannotate" => Icon::Annotate,
         "tools.bom" | "tools.board_statistics" => Icon::Table,
         "tools.assign_footprints" => Icon::PlaceFootprint,
         "tools.update_pcb" => Icon::UpdatePcb,

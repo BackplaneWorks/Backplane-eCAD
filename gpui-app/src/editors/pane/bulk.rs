@@ -22,6 +22,8 @@ mod cleanup;
 mod cleanup_drawings;
 #[path = "options.rs"]
 mod options;
+#[path = "reannotate.rs"]
+mod reannotate;
 #[path = "renew.rs"]
 mod renew;
 #[path = "renew_parts.rs"]
@@ -50,6 +52,8 @@ pub(super) enum Kind {
     Own,
     /// Cleanup Graphics.
     Neaten,
+    /// Geographical Reannotate.
+    Numbers,
     /// Outset Items.
     Outset,
     /// Create from Selection.
@@ -86,6 +90,7 @@ impl Kind {
             Self::Own => ("Properties", Icon::Properties, "Apply"),
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
+            Self::Numbers => ("Geographical Reannotate", Icon::Annotate, "Renumber"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
             Self::Convert => ("Create from Selection", Icon::Polygon, "Create"),
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
@@ -189,6 +194,7 @@ pub(super) struct Form {
     own: item_form::Own,
     tidy: cleanup::Tidy,
     neat: cleanup_drawings::Neat,
+    numbers: reannotate::Numbers,
     brought: import_drawing::Brought,
     outset: outset::Outsets,
     convert: convert::Converts,
@@ -242,6 +248,7 @@ impl Form {
             own: Default::default(),
             tidy: Default::default(),
             neat: Default::default(),
+            numbers: Default::default(),
             brought: Default::default(),
             outset: Default::default(),
             convert: Default::default(),
@@ -346,7 +353,8 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
-            Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options => {}
+            // Laid out where the grid is known.
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -510,6 +518,7 @@ impl Form {
             Kind::Pad => self.pad_edit(),
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
+            Kind::Numbers => self.numbers_edit(),
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
@@ -758,6 +767,8 @@ impl KicadBloodPane {
         let copper_layers: Vec<String> = layers.iter().filter(|(_, cu)| *cu).map(|(n, _)| n.clone()).collect();
         let tidy = if kind == Kind::CleanUp { cleanup::Tidy::read(&mut sheet.doc)? } else { Default::default() };
         let neat = if kind == Kind::Neaten { cleanup_drawings::Neat::read(&mut sheet.doc)? } else { Default::default() };
+        let numbers = if kind == Kind::Numbers { reannotate::Numbers::read(&mut sheet.doc)? } else { Default::default() };
+        let grid = sheet.view.grid_mm;
         let revision = sheet.doc.revision();
         let mut form = Form {
             lines,
@@ -773,8 +784,12 @@ impl KicadBloodPane {
             drops,
             tidy,
             neat,
+            numbers,
             ..Form::new(kind, path, revision)
         };
+        if kind == Kind::Numbers {
+            form.lay_out_numbers(grid.into());
+        }
         form.lay_out(&layers);
         form.settle();
         self.bulk = Some(form);
@@ -876,6 +891,7 @@ impl KicadBloodPane {
             Kind::Delete => what.replacen("Deletes", "Deleted", 1),
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
+            Kind::Numbers => self.bulk.as_ref().map(Form::numbers_done).unwrap_or_default(),
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
@@ -1063,6 +1079,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
             )
             .children(preview)
             .child(rows)
+            .children(form.numbers_list(t))
             .child(
                 div()
                     .flex()

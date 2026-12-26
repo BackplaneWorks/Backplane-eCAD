@@ -53,6 +53,8 @@ pub(crate) mod arrange;
 pub(crate) mod bulk;
 #[path = "cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "reannotate.rs"]
+pub(crate) mod reannotate;
 #[path = "tidy_drawings.rs"]
 pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
@@ -2030,6 +2032,9 @@ impl Session for Doc {
     }
     fn drawings(&mut self) -> R<tidy_drawings::Drawings> {
         Doc::drawings(self)
+    }
+    fn numbered(&mut self) -> R<Vec<reannotate::Numbered>> {
+        Doc::numbered(self)
     }
     fn counting(&mut self, path: &Path) -> R<statistics::Counting> {
         Doc::counting(self, path)

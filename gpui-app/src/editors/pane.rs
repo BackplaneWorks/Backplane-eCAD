@@ -5486,6 +5486,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.tracks_vias" => return Some(Bulk(bulk::Kind::Tracks)),
         "edit.text_graphics" => return Some(Bulk(bulk::Kind::Ink)),
         "edit.global_delete" => return Some(Bulk(bulk::Kind::Delete)),
+        "tools.reannotate" => return Some(Bulk(bulk::Kind::Numbers)),
         "edit.cleanup_graphics" => return Some(Bulk(bulk::Kind::Neaten)),
         "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
         "edit.pad" => return Some(Bulk(bulk::Kind::Pad)),
