@@ -562,6 +562,25 @@ fn epro3_parse_symbol(
 
 fn epro3_spin_ccw(deg: i64) -> i64 { ((deg + 90) % 360 + 360) % 360 }
 
+fn epro3_page_file(id: i64, name: str) -> str { "${id}_${epro_escape_filename(name)}.kicad_sch" }
+
+/// The box on the root sheet for another page, the `n`th from the top.
+fn epro3_page_box(id: i64, name: str, n: i64) -> kicad_sexpr.Tree {
+    let sx: i64 = 200 * EPRO_MIL_NM
+    let sy: i64 = 200 * EPRO_MIL_NM + (150 * EPRO_MIL_NM + 200 * EPRO_MIL_NM) * n
+    .List([
+        kicad_sexpr.atom("sheet"),
+        epro_at_2(sx, sy),
+        kicad_sexpr.atoms("size", [epro_mm(500 * EPRO_MIL_NM), epro_mm(150 * EPRO_MIL_NM)]),
+        kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
+        .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["solid"])]),
+        .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
+        kicad_sexpr.strings("page", ["$id"]),
+        epro_prop_tree("Sheetname", name, sx, sy - 711600, 0, false, EproFont { halign: -1, valign: 1 }, false),
+        epro_prop_tree("Sheetfile", epro3_page_file(id, name), sx, sy + 150 * EPRO_MIL_NM + 584600, 0, false, EproFont { halign: -1, valign: -1 }, false),
+    ])
+}
+
 fn epro3_parse_sheet(
     paper: Paper,
     sym_map: Map<str, EproSymInfo>,
@@ -573,6 +592,7 @@ fn epro3_parse_sheet(
     blobs: Map<str, str>,
     mut heard: EsHeard,
     last: bool,
+    below: [kicad_sexpr.Tree],
 ) -> SchSheet fails { Broken } {
     let items: Vec<kicad_sexpr.Tree> = []
     let (has_bb, sbx0, sby0, sbx1, sby1) = (false, 0i64, 0i64, 0i64, 0i64)
@@ -1052,7 +1072,7 @@ fn epro3_parse_sheet(
         items.push(.List(move sym_items))
     }
 
-    epro_finished(items, looks, 200, heard.open, last)
+    epro_finished(items, looks, 200, heard.open, last, below)
 }
 
 /// Read an EasyEDA (JLCEDA) Pro v3 (.epro2 / .zip) schematic archive.
@@ -1209,27 +1229,18 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8], mut heard: EsHeard) -> Sch
         let page_uuid = sch_pages[si].2.clone()
         let page_name = sch_pages[si].3.clone()
         let pidx = places.lookup("SCH_PAGE $page_uuid") ?? continue
-        let page = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone(), blobs, mut heard, si + 1 == sch_pages.len())?
+        // The first page is the root sheet, which gets a box for each of the others before KiCad looks at its junctions.
+        let below: Vec<kicad_sexpr.Tree> = []
+        if !root_assigned { for k in si + 1..sch_pages.len() { if places.lookup("SCH_PAGE ${sch_pages[k].2}").is_some() { below.push(epro3_page_box(k.to_i64() + 1, sch_pages[k].3, below.len().to_i64())) } } }
+        let page = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone(), blobs, mut heard, si + 1 == sch_pages.len(), below)?
         if !root_assigned {
             root_items = page.items.clone()
             root_order = page.library_order.clone()
             root_page = "$sheet_id"
             root_assigned = true
         } else {
-            let fname = "${sheet_id}_${epro_escape_filename(page_name)}.kicad_sch"
-            let sx: i64 = 200 * EPRO_MIL_NM
-            let sy: i64 = 200 * EPRO_MIL_NM + (150 * EPRO_MIL_NM + 200 * EPRO_MIL_NM) * sub_idx
-            root_items.push(.List([
-                kicad_sexpr.atom("sheet"),
-                epro_at_2(sx, sy),
-                kicad_sexpr.atoms("size", [epro_mm(500 * EPRO_MIL_NM), epro_mm(150 * EPRO_MIL_NM)]),
-                kicad_sexpr.atoms("fields_autoplaced", ["yes"]),
-                .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["solid"])]),
-                .List([kicad_sexpr.atom("fill"), kicad_sexpr.atoms("color", ["0", "0", "0", "0"])]),
-                kicad_sexpr.strings("page", ["$sheet_id"]),
-                epro_prop_tree("Sheetname", page_name, sx, sy - 711600, 0, false, EproFont { halign: -1, valign: 1 }, false),
-                epro_prop_tree("Sheetfile", fname.clone(), sx, sy + 150 * EPRO_MIL_NM + 584600, 0, false, EproFont { halign: -1, valign: -1 }, false),
-            ]))
+            let fname = epro3_page_file(sheet_id, page_name)
+            root_items.push(epro3_page_box(sheet_id, page_name, sub_idx))
             page.file = fname
             sub_sheets.push(move page)
             sub_idx += 1

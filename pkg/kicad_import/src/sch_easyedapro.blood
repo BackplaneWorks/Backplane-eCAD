@@ -1284,15 +1284,15 @@ fn epro_parse_sheet(
         }
     }
 
-    epro_finished(created, looks, 0, heard.open, last)
+    epro_finished(created, looks, 0, heard.open, last, [])
 }
 
 /// The sheet on its page, with its junctions and the order in which KiCad comes to its symbols.
 /// The first of those that share a look gives the pins their names. The order is that of the tree before the junctions are made.
-fn epro_finished(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, margin_mils: i64, font: kicad_plot.Font, last: bool) -> SchSheet {
+fn epro_finished(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, margin_mils: i64, font: kicad_plot.Font, last: bool, below: [kicad_sexpr.Tree]) -> SchSheet {
     let laid = epro_adjust_page(items, looks, margin_mils, font)
     let done = epro_fixup_junctions(laid, looks)
-    let order = epro_symbol_order(laid, done, looks, font, last)
+    let order = epro_symbol_order(laid, done, looks, font, last, below)
     for k in 0..done.len() { if done[k].is("image") || done[k].is("bezier") { done[k] = done[k].without(["room", "bends"]) } }
     SchSheet { file: "", items: move done, library_order: move order }
 }
@@ -1307,9 +1307,9 @@ fn epro_room(mut m: SchMeasure, t: kicad_sexpr.Tree) -> SchBox {
 }
 
 /// The numbers of the sheet's symbols in the order of KiCad's tree, into which `laid` came one by one,
-/// then, on the sheet that was read last, each symbol off and on again as KiCad looks at the numbers of its parts,
+/// then the sheets `below` it, then, on the sheet that was read last, each symbol off and on again as KiCad looks at the numbers of its parts,
 /// then each junction that `done` has more, with the pieces of the wires it cuts. A wire keeps the place of its whole length.
-fn epro_symbol_order(laid: [kicad_sexpr.Tree], done: [kicad_sexpr.Tree], looks: Map<str, kicad_sexpr.Tree>, font: kicad_plot.Font, last: bool) -> Vec<u64> {
+fn epro_symbol_order(laid: [kicad_sexpr.Tree], done: [kicad_sexpr.Tree], looks: Map<str, kicad_sexpr.Tree>, font: kicad_plot.Font, last: bool, below: [kicad_sexpr.Tree]) -> Vec<u64> {
     let m = SchMeasure.new()
     m.fresh = true
     m.font = font.clone()
@@ -1332,13 +1332,17 @@ fn epro_symbol_order(laid: [kicad_sexpr.Tree], done: [kicad_sexpr.Tree], looks: 
         if e.set { o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i) }
     }
     if symbols.len() < 2 { return [] }
+    for k in 0..below.len() {
+        let (kind, e) = m.leaf(below[k], .List([]), "")
+        o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), laid.len() + k)
+    }
     if last {
         for i in o.items() { if rooms.lookup(i) is .Some(e) { if o.remove(i) { o.add(20, pt(e.x0, e.y0), pt(e.x1, e.y1), i) } } }
     }
     let spots: Vec<kicad_plot.P> = []
     for t in done { if t.is("junction") { spots.push(spot_of(t, "at")) } }
     spots.sort_by() { a, b => if a.x == b.x { a.y.cmp(b.y) } else { a.x.cmp(b.x) } }
-    let next = laid.len()
+    let next = laid.len() + below.len()
     for p in spots {
         let (kind, e) = m.leaf(epro_junction(p), .List([]), "")
         o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), next)
