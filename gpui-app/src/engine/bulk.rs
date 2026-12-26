@@ -206,15 +206,34 @@ fn glob_match(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn dru_layer_matches(rule_layer: &str, line: &Line) -> bool {
+fn dru_layer_matches(rule_layer: &str, active_layer: Option<&str>) -> bool {
     match rule_layer {
         "*" | "*.Cu" => true,
-        "outer" => line.on("F.Cu") || line.on("B.Cu"),
-        "inner" => {
-            line.class == Class::Through
-                || line.layers.iter().any(|l| l.starts_with("In") && l.ends_with(".Cu"))
+        "outer" => matches!(active_layer, Some("F.Cu" | "B.Cu")),
+        "inner" => active_layer.is_some_and(|l| l != "F.Cu" && l != "B.Cu" && l.ends_with(".Cu")),
+        other => active_layer == Some(other),
+    }
+}
+
+fn spanned_copper_layers(line: &Line, copper_layers: &[String]) -> Vec<String> {
+    let board_cu: Vec<String> = if copper_layers.is_empty() {
+        vec!["F.Cu".into(), "B.Cu".into()]
+    } else {
+        copper_layers.to_vec()
+    };
+    match line.class {
+        Class::Track => line.layers.first().cloned().into_iter().collect(),
+        Class::Through => board_cu,
+        Class::Blind | Class::Buried | Class::Micro => {
+            if line.layers.len() == 2 {
+                let (a, b) = (depth(&line.layers[0]), depth(&line.layers[1]));
+                let range = a.min(b)..=a.max(b);
+                board_cu.into_iter().filter(|l| range.contains(&depth(l))).collect()
+            } else {
+                line.layers.clone()
+            }
         }
-        other => line.on(other),
+        _ => line.layers.clone(),
     }
 }
 
@@ -303,6 +322,7 @@ struct DruEval<'a> {
     pos: usize,
     line: &'a Line,
     net_class: &'a str,
+    active_layer: Option<&'a str>,
 }
 
 impl<'a> DruEval<'a> {
@@ -399,36 +419,87 @@ impl<'a> DruEval<'a> {
                 let kind = if self.line.class == Class::Track { "Track" } else { "Via" };
                 rhs.eq_ignore_ascii_case(kind)
             }
-            "A.Layer" => dru_layer_matches(&rhs, self.line),
+            "A.Layer" => dru_layer_matches(&rhs, self.active_layer),
             _ => return None,
         };
         Some(if eq { matched } else { !matched })
     }
 }
 
-fn eval_dru_condition(expr: &str, line: &Line, net_class: &str) -> bool {
+fn eval_dru_condition(
+    expr: &str,
+    line: &Line,
+    net_class: &str,
+    active_layer: Option<&str>,
+) -> bool {
     let Some(toks) = tokenize_dru_expr(expr) else {
         return false;
     };
-    let mut ev = DruEval { toks: &toks, pos: 0, line, net_class };
+    let mut ev = DruEval { toks: &toks, pos: 0, line, net_class, active_layer };
     ev.parse_or().filter(|_| ev.pos == ev.toks.len()).unwrap_or(false)
 }
 
-fn eval_dru_constraint(
+#[derive(Clone, Copy, Debug, Default)]
+struct DruBounds {
+    min: Option<f64>,
+    opt: Option<f64>,
+    max: Option<f64>,
+}
+
+impl DruBounds {
+    /// KiCad `MINOPTMAX::Merge` (`drc/drc_rule.cpp:121-142`): largest min, smallest max,
+    /// and FIRST available opt.
+    fn merge(&mut self, other: Self) {
+        self.min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if self.opt.is_none() {
+            self.opt = other.opt;
+        }
+    }
+
+    /// KiCad `MINOPTMAX::PinnedOpt()` (`minoptmax.h`), falling back to `min` when no `opt` exists.
+    fn resolve(self, class_opt: Option<f64>) -> Option<f64> {
+        if let Some(o) = self.opt.or(class_opt) {
+            let mut pinned = o;
+            if let Some(lo) = self.min {
+                if pinned < lo {
+                    pinned = lo;
+                }
+            }
+            if let Some(hi) = self.max {
+                if pinned > hi {
+                    pinned = hi;
+                }
+            }
+            (pinned > 0.0).then_some(pinned)
+        } else {
+            self.min.filter(|&v| v > 0.0)
+        }
+    }
+}
+
+fn eval_dru_bounds_on_layer(
     rules: &[DruRule],
     kind: DruConstraintKind,
     line: &Line,
     net_class: &str,
-) -> Option<f64> {
-    let (mut min, mut opt, mut max) = (None, None, None);
+    active_layer: Option<&str>,
+) -> DruBounds {
+    let mut bounds = DruBounds::default();
     for rule in rules {
         if let Some(ref layer) = rule.layer {
-            if !dru_layer_matches(layer, line) {
+            if !dru_layer_matches(layer, active_layer) {
                 continue;
             }
         }
         if let Some(ref cond) = rule.condition {
-            if !eval_dru_condition(cond, line, net_class) {
+            if !eval_dru_condition(cond, line, net_class, active_layer) {
                 continue;
             }
         }
@@ -437,58 +508,64 @@ fn eval_dru_constraint(
                 continue;
             }
             if c.min.is_some() {
-                min = c.min;
+                bounds.min = c.min;
             }
             if c.opt.is_some() {
-                opt = c.opt;
+                bounds.opt = c.opt;
             }
             if c.max.is_some() {
-                max = c.max;
+                bounds.max = c.max;
             }
         }
     }
-    if let Some(o) = opt {
-        let mut pinned = o;
-        if let Some(lo) = min {
-            if pinned < lo {
-                pinned = lo;
-            }
-        }
-        if let Some(hi) = max {
-            if pinned > hi {
-                pinned = hi;
-            }
-        }
-        (pinned > 0.0).then_some(pinned)
-    } else {
-        min.filter(|&v| v > 0.0)
-    }
+    bounds
 }
 
 /// Resolves `"as the net class has it"` track width, honoring `.kicad_dru` `track_width` rules
-/// (KiCad `PCB_EDIT_FRAME::SetTrackSegmentWidth`, `edit_track_width.cpp:38-45`) before falling
-/// back to the net class width.
+/// (KiCad `PCB_EDIT_FRAME::SetTrackSegmentWidth`, `edit_track_width.cpp:38-45` and
+/// `drc_engine.cpp:333-336,1128-1149`) with the net class width as the seeded `opt`.
 pub fn resolve_track_width(
     rules: &[DruRule],
     line: &Line,
     net_class: &str,
     class_width: Option<f64>,
 ) -> Option<f64> {
-    eval_dru_constraint(rules, DruConstraintKind::TrackWidth, line, net_class).or(class_width)
+    let layer = line.layers.first().map(String::as_str);
+    let bounds = eval_dru_bounds_on_layer(rules, DruConstraintKind::TrackWidth, line, net_class, layer);
+    bounds.resolve(class_width)
 }
 
 /// Resolves `"as the net class has it"` via `(diameter, drill)`, honoring `.kicad_dru`
-/// `via_diameter` and `hole_size` rules before falling back to the net class via size.
+/// `via_diameter` per spanned copper layer (`pcb_track.cpp:725-766`, `drc_rule.cpp:121-142`)
+/// and `hole_size` once with `UNDEFINED_LAYER`, seeded with the net class via size.
 pub fn resolve_via_size(
     rules: &[DruRule],
     line: &Line,
     net_class: &str,
     class_via: Option<(f64, f64)>,
+    copper_layers: &[String],
 ) -> Option<(f64, f64)> {
-    let dru_dia = eval_dru_constraint(rules, DruConstraintKind::ViaDiameter, line, net_class);
-    let dru_hole = eval_dru_constraint(rules, DruConstraintKind::HoleSize, line, net_class);
-    let dia = dru_dia.or_else(|| class_via.map(|v| v.0))?;
-    let drill = dru_hole.or_else(|| class_via.map(|v| v.1))?;
+    let spanned = spanned_copper_layers(line, copper_layers);
+    let mut dia_bounds = DruBounds::default();
+    for layer in &spanned {
+        let b = eval_dru_bounds_on_layer(
+            rules,
+            DruConstraintKind::ViaDiameter,
+            line,
+            net_class,
+            Some(layer.as_str()),
+        );
+        dia_bounds.merge(b);
+    }
+    let hole_bounds = eval_dru_bounds_on_layer(
+        rules,
+        DruConstraintKind::HoleSize,
+        line,
+        net_class,
+        None,
+    );
+    let dia = dia_bounds.resolve(class_via.map(|v| v.0))?;
+    let drill = hole_bounds.resolve(class_via.map(|v| v.1))?;
     (dia > drill && drill > 0.0).then_some((dia, drill))
 }
 
@@ -683,7 +760,9 @@ mod tests {
 (rule "Outer vias"
   (layer "outer")
   (condition "A.hasNetclass('Pow*')")
-  (constraint via_diameter (opt 30mil))
+  (constraint via_diameter (opt 30mil)))
+(rule "Power via drill"
+  (condition "A.hasNetclass('Pow*')")
   (constraint hole_size (min 0.35mm)))
 (rule "Unsupported area rule"
   (priority 99)
@@ -691,7 +770,9 @@ mod tests {
   (constraint track_width (opt 0.1mm)))
 "#;
         let rules = parse_dru_rules(dru);
-        assert_eq!(rules.len(), 4);
+        assert_eq!(rules.len(), 5);
+        let two_cu: Vec<String> = ["F.Cu", "B.Cu"].map(String::from).into();
+        let four_cu: Vec<String> = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"].map(String::from).into();
         let gnd_f = Line { id: 1, class: Class::Track, net: "GND".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
         let gnd_b = Line { id: 2, class: Class::Track, net: "GND".into(), layers: vec!["B.Cu".into()], size: 0.25, drill: 0.0, locked: false };
         let sig_f = Line { id: 3, class: Class::Track, net: "SIG".into(), layers: vec!["F.Cu".into()], size: 0.25, drill: 0.0, locked: false };
@@ -703,8 +784,37 @@ mod tests {
         // Default net with no matching rule falls back to netclass width (0.25mm).
         assert_eq!(resolve_track_width(&rules, &sig_f, "Default", Some(0.25)), Some(0.25));
         // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
-        let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3))).unwrap();
+        let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), &two_cu).unwrap();
         assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);
+
+        // Partial rules seed the netclass opt (`drc_engine.cpp:333-336,1128-1149`):
+        // (max 0.30mm) caps class 0.50 -> 0.30; (min 0.20mm) keeps class 0.50 -> 0.50.
+        let max_only = parse_dru_rules(r#"(version 1) (rule "cap" (constraint track_width (max 0.30mm)))"#);
+        let min_only = parse_dru_rules(r#"(version 1) (rule "floor" (constraint track_width (min 0.20mm)))"#);
+        assert_eq!(resolve_track_width(&max_only, &sig_f, "Default", Some(0.50)), Some(0.30));
+        assert_eq!(resolve_track_width(&min_only, &sig_f, "Default", Some(0.50)), Some(0.50));
+
+        // Inner-only via rule does NOT apply on a 2-layer board (`pcb_track.cpp:736`),
+        // and does apply on a 4-layer board.
+        let inner_via = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (opt 0.9mm)))"#);
+        assert_eq!(resolve_via_size(&inner_via, &via_p, "Power", Some((0.6, 0.3)), &two_cu), Some((0.6, 0.3)));
+        assert_eq!(resolve_via_size(&inner_via, &via_p, "Power", Some((0.6, 0.3)), &four_cu), Some((0.9, 0.3)));
+
+        // Per-layer span merge (`drc_rule.cpp:121-142`): largest min, smallest max, FIRST opt.
+        // F.Cu opt 0.65, inner min 0.75, B.Cu opt 0.90 -> through via pins 0.65 to 0.75 (not 0.90);
+        // blind via F.Cu..In1.Cu ignores B.Cu too; blind via F.Cu..F.Cu ignores inner.
+        let span_dru = parse_dru_rules(
+            r#"(version 1)
+(rule "front" (layer "F.Cu") (constraint via_diameter (opt 0.65mm)))
+(rule "inner" (layer inner) (constraint via_diameter (min 0.75mm)))
+(rule "back"  (layer "B.Cu") (constraint via_diameter (opt 0.90mm)))
+"#,
+        );
+        assert_eq!(resolve_via_size(&span_dru, &via_p, "Power", Some((0.6, 0.3)), &four_cu), Some((0.75, 0.3)));
+        let blind_top = Line { id: 5, class: Class::Blind, net: "GND".into(), layers: vec!["F.Cu".into(), "In1.Cu".into()], size: 0.6, drill: 0.3, locked: false };
+        assert_eq!(resolve_via_size(&span_dru, &blind_top, "Power", Some((0.6, 0.3)), &four_cu), Some((0.75, 0.3)));
+        let blind_back = Line { id: 6, class: Class::Blind, net: "GND".into(), layers: vec!["In2.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, locked: false };
+        assert_eq!(resolve_via_size(&span_dru, &blind_back, "Power", Some((0.6, 0.3)), &four_cu), Some((0.90, 0.3)));
     }
 
     /// On KICAD_TEST_BOARD: F.Cu and B.Cu change places, tracks are deleted, each undone to the

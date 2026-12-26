@@ -170,6 +170,7 @@ pub(super) struct Form {
     selected: BTreeSet<u64>,
     classes: HashMap<String, NetSizes>,
     dru_rules: Vec<DruRule>,
+    copper_layers: Vec<String>,
     /// The sizes from Board Setup.
     widths: Vec<f64>,
     vias: Vec<(f64, f64)>,
@@ -221,6 +222,7 @@ impl Form {
             selected: BTreeSet::new(),
             classes: HashMap::new(),
             dru_rules: vec![],
+            copper_layers: vec![],
             widths: vec![],
             vias: vec![],
             fields: vec![],
@@ -391,18 +393,18 @@ impl Form {
     fn new_via(&self, l: &Line) -> Option<(f64, f64)> {
         let class = || self.classes.get(&l.net);
         match self.chosen("Via size / drill")? {
-            // A microvia only ever has the size of its class.
-            _ if l.class == Class::Micro => class()?.micro,
             CLASS => {
                 let info = class();
                 let class_name = info.map_or("Default", |c| c.class.as_str());
-                resolve_via_size(
-                    &self.dru_rules,
-                    l,
-                    class_name,
-                    info.and_then(|c| c.via),
-                )
+                let base = if l.class == Class::Micro {
+                    info.and_then(|c| c.micro)
+                } else {
+                    info.and_then(|c| c.via)
+                };
+                resolve_via_size(&self.dru_rules, l, class_name, base, &self.copper_layers)
             }
+            // A microvia only ever has the size of its class when a fixed via preset is chosen.
+            _ if l.class == Class::Micro => class()?.micro,
             text => self.vias.iter().copied().find(|(s, d)| format!("{} / {}", mm(*s), mm(*d)) == text),
         }
     }
@@ -723,6 +725,7 @@ impl KicadBloodPane {
         let mut layers: Vec<_> = sheet.layers.iter().collect();
         layers.sort_by_key(|l| (!l.copper, l.copper && l.name == BACK, l.copper && l.name != FRONT));
         let layers: Vec<(String, bool)> = layers.into_iter().map(|l| (l.name.clone(), l.copper)).collect();
+        let copper_layers: Vec<String> = layers.iter().filter(|(_, cu)| *cu).map(|(n, _)| n.clone()).collect();
         let tidy = if kind == Kind::CleanUp { cleanup::Tidy::read(&mut sheet.doc)? } else { Default::default() };
         let neat = if kind == Kind::Neaten { cleanup_drawings::Neat::read(&mut sheet.doc)? } else { Default::default() };
         let revision = sheet.doc.revision();
@@ -731,6 +734,7 @@ impl KicadBloodPane {
             selected: sheet.tools.selection.clone(),
             classes,
             dru_rules,
+            copper_layers,
             widths: board_setup::sizes(&path, "Track width").into_iter().map(|s| s[0]).collect(),
             vias: board_setup::sizes(&path, "Via size").into_iter().map(|s| (s[0], s[1])).collect(),
             ground,
