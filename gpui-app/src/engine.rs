@@ -623,6 +623,34 @@ pub fn unsaved_files() -> Vec<PathBuf> {
     }).collect();
     open.into_iter().filter(|(origin, _, kept)| *kept || origin.unsaved().unwrap_or(true)).map(|(_, path, _)| path).collect()
 }
+/// Schematic sheets with unsaved changes that no view has open: agents edit the sheets of an open schematic
+/// without opening them here. An error when the engine cannot say now, which is not the same as none.
+pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
+    let _turn = agents::person();
+    let docs = agents::snapshot_engine_docs()?;
+    let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
+    let open: Vec<_> = lock_opened().iter().filter(|o| o.origin.strong_count() > 0).map(|o| real(&o.place.path())).collect();
+    Ok(docs.modified_docs().iter()
+        .filter(|d| d.modified && d.kind == "sch" && !open.contains(&real(&d.path)))
+        .map(|d| d.path.clone())
+        .collect())
+}
+/// Saves those of these files that `unsaved_apart` still names. One that cannot be written does not keep the
+/// others from it.
+pub(crate) fn save_apart(files: &[PathBuf]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let _turn = agents::person();
+    let mut failed = vec![];
+    for file in files {
+        // A save takes the sheets below along.
+        if unsaved_apart()?.contains(file) && let Err(why) = agents::save_engine_document(file, "sch") {
+            failed.push(format!("{}: {why}", file.file_name().unwrap_or_default().to_string_lossy()));
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
 /// What the engine says of these files as they stand, with what is unsaved in those that are open. `None`
 /// when none is. Answers are kept by `input` and the first file's revision, so `input` has to tell apart
 /// what the others hold.

@@ -94,6 +94,8 @@ impl KicadBloodPane {
         if !self.idle_here(cx)
             || self.other_panes().iter().any(|p| !p.update(cx, |p, cx| p.idle_here(cx)))
             || self.group.all_guests().iter().any(|g| g.unsaved(cx))
+            || !self.unsaved_apart().is_empty()
+            || self.other_panes().iter().any(|p| !p.read(cx).unsaved_apart().is_empty())
         {
             return false;
         }
@@ -302,8 +304,12 @@ impl KicadBloodPane {
         let lost = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
             .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.unsaved_now())
             || self.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
+        let mut unsaved = self.apart_with(std::slice::from_ref(&path), cx);
+        if lost {
+            unsaved.insert(0, path);
+        }
         let id = self.tabs.all[at].clone();
-        self.before_closing(if lost { vec![path] } else { vec![] }, window, cx, move |this, window, cx| {
+        self.before_closing(unsaved, window, cx, move |this, window, cx| {
             if let Some(at) = this.tabs.all.iter().position(|t| t.is(id.mode, &id.path, id.instance.as_deref())) {
                 this.drop_tab(at, window, cx);
             }
@@ -425,7 +431,56 @@ impl KicadBloodPane {
                 sheet.doc.save()?;
             }
         }
+        let sheets: Vec<_> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "kicad_sch")).cloned().collect();
+        crate::engine::save_apart(&sheets)?;
         self.save_libraries(Some(files), cx)
+    }
+    fn schematic_files(&self) -> Vec<PathBuf> {
+        self.sheets.get(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values()).map(|s| s.doc.path().to_owned()).collect()
+    }
+    /// Whether a sheet that is not open belongs to this open one: by the hierarchy as it was read, or else by
+    /// its folder. In doubt it does, for the person is asked then and nothing is lost unseen.
+    fn belongs(&self, sheet: &Path, to: &Path) -> bool {
+        self.hierarchy.trees().any(|t| {
+            let has = |f: &Path| is_file(&t.root_file, f) || t.nodes.iter().any(|n| is_file(&n.file, f));
+            has(to) && has(sheet)
+        }) || {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+            real(to).parent().is_some_and(|dir| real(sheet).starts_with(dir))
+        }
+    }
+    /// Sheets that agents changed and nobody has open, of the schematics open here. When the engine cannot say
+    /// now, the first of these stands for them, so nothing that asks this takes it for saved.
+    pub(super) fn unsaved_apart(&self) -> Vec<PathBuf> {
+        self.apart_of(&self.schematic_files())
+    }
+    fn apart_of(&self, open: &[PathBuf]) -> Vec<PathBuf> {
+        if open.is_empty() {
+            return vec![];
+        }
+        match crate::engine::unsaved_apart() {
+            Ok(all) => all.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect(),
+            Err(_) => vec![open[0].clone()],
+        }
+    }
+    /// Those that no other open schematic of the group still answers for once these files are closed here.
+    fn apart_with(&self, closing: &[PathBuf], cx: &App) -> Vec<PathBuf> {
+        let mine: Vec<_> = self.schematic_files().into_iter().filter(|f| closing.contains(f)).collect();
+        let mut apart = self.apart_of(&mine);
+        if !apart.is_empty() {
+            let mut rest: Vec<_> = self.schematic_files().into_iter().filter(|f| !closing.contains(f)).collect();
+            rest.extend(self.other_panes().iter().flat_map(|p| p.read(cx).schematic_files()));
+            apart.retain(|f| !rest.iter().any(|to| self.belongs(f, to)));
+        }
+        apart
+    }
+    pub(super) fn save_apart(&self) -> Result<(), String> {
+        let open = self.schematic_files();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<_> = crate::engine::unsaved_apart()?.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect();
+        crate::engine::save_apart(&files)
     }
     /// Those among these files, or all. A file that somebody else changed is never written over: only its own
     /// Save asks for that.
@@ -442,6 +497,7 @@ impl KicadBloodPane {
     fn only_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
             .filter_map(|s| (s.doc.alone() && s.doc.unsaved_now()).then(|| s.doc.path().to_owned())).collect();
+        all.extend(self.apart_with(&self.schematic_files(), cx));
         all.extend(self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()));
         all
     }
