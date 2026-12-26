@@ -1176,8 +1176,11 @@ fn SchDesign.ora_join(mut d: SchDesign, mut l: OraLaid, spots: [eeschema.erc.Poi
 /// The way to a sheet as KiCad writes it, which leaves out the first.
 fn SchSheet.ora_below(h: SchSheet) -> str { let out = "/"; for i in 1..h.way.len() { out.push("${h.way[i]}/") }; out }
 
+/// The labels that KiCad only tries, each with its sheet and the item it comes before, and the items it adds after that.
+struct OraPassing { gone: Vec<(u64, u64, kicad_sexpr.Tree)> = [], late: Set<str> = Set.new() }
+
 /// Puts the wires and labels of all pages on their sheets: KiCad keeps no more labels than the nets need.
-fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) fails { Broken } {
+fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str, files: [str], done: [(OraPage, OraScope, u64)], lost: Set<(u64, u64)>) -> OraPassing fails { Broken } {
     let laid: Vec<OraLaid> = []
     for i in 0..wirings.len() { let one = d.ora_lay_sheet(wirings[i], source)?; laid.push(move one) }
     let spots: Vec<Vec<eeschema.erc.Point>> = []
@@ -1186,10 +1189,12 @@ fn SchDesign.ora_wire_sheets(mut d: SchDesign, wirings: [OraWiring], source: str
     for i in 0..laid.len() { d.ora_join(mut laid[i], spots[i], source, files[i])? }
     let (kept, repairs, nets) = d.ora_minimize(laid, source)?
     d.ora_count_renames(laid, nets, done, lost)
-    for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs)? }
+    let passing = OraPassing {}
+    for i in 0..laid.len() { d.ora_draw_sheet(laid[i], i, kept, repairs, mut passing)? }
+    passing
 }
 
-fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)]) fails { Broken } {
+fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<str>, repairs: [(u64, str, kicad_plot.P, str)], mut passing: OraPassing) fails { Broken } {
     let s = l.w.sheet
     // Of wires that lie on each other KiCad keeps the last.
     let last: Map<str, u64> = Map.new()
@@ -1203,13 +1208,16 @@ fn SchDesign.ora_draw_sheet(mut d: SchDesign, l: OraLaid, row: u64, kept: Set<st
     }
     let plain_look = "0|(effects (font (size 1.27 1.27)))"
     for t in l.tags {
-        let look = if !t.look.is_empty() { t.look.clone() } else if kept.contains(t.id) { plain_look.clone() } else { continue }
+        let look = if !t.look.is_empty() { t.look.clone() } else { plain_look.clone() }
         let bits = look.split("|")
+        let stays = !t.look.is_empty() || kept.contains(t.id)
+        let next = d.sheets[s].items.len()
         d.sheets[s].ora_add("(label ${quoted(t.text)} (at ${ora_iu_mm(t.at.x)} ${ora_iu_mm(t.at.y)} ${bits[0]}) ${look[bits[0].len() + 1..look.len()]} (uuid ${quoted(t.id)}))")?
+        if !stays { let gone = d.sheets[s].items.remove(next) catch { _ => fail broken("") }; passing.gone.push((s, next, move gone)) }
     }
     for i in 0..repairs.len() {
         let r = repairs[i]
-        if r.0 == row { d.sheets[s].ora_add("(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))")? }
+        if r.0 == row { passing.late.insert("$s/${d.sheets[s].items.len()}"); d.sheets[s].ora_add("(label ${quoted(r.1)} (at ${ora_iu_mm(r.2.x)} ${ora_iu_mm(r.2.y)} 0) (effects (font (size 1.27 1.27))) (uuid ${quoted(r.3)}))")? }
     }
     for i in 0..l.far.len() {
         let f = l.w.far[i]

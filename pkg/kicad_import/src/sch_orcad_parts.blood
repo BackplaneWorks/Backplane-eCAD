@@ -565,7 +565,8 @@ fn OraState.join_units(mut st: OraState, mut d: SchDesign) {
         }
         let look = "orcad_import:${ora_fix_lib_id(name)}"
         for i in 0..g.len() {
-            let t = d.sheets[g[i].sheet].items[g[i].item]
+            let t = d.sheets[g[i].sheet].items[g[i].item].clone()
+            st.first_unit.insert("${g[i].sheet}/${g[i].item}", t.value("unit", 0))
             d.sheets[g[i].sheet].items[g[i].item] = t.with("lib_id", kicad_sexpr.strings("lib_id", [look.clone()])).with("unit", kicad_sexpr.atoms("unit", ["${numbers[i]}"]))
             let spot = "${g[i].sheet}/${g[i].item}"
             if st.seen_with.lookup(spot) is .Some(had) { st.joined.insert(spot.clone(), had.units.clone()); st.put_back.push(spot) }
@@ -645,17 +646,17 @@ fn OraState.keep_looks(st: OraState, mut d: SchDesign) fails { Broken } {
 
 /// Where a sheet has different looks of one library symbol, the library keeps that of the symbol KiCad comes to first. It
 /// goes by the tree of the sheet's items, so by the order they were put there; joined symbols were taken off and put back.
-fn OraState.order_symbols(st: OraState, mut d: SchDesign) {
+fn OraState.order_symbols(st: OraState, mut d: SchDesign, before: Map<str, kicad_sexpr.Tree>, passing: OraPassing) {
     let ruler = SchMeasure.new()
     for s in 0..d.sheets.len() {
         let met: Map<str, str> = Map.new()
         let mixed = false
-        let steps: Vec<(u64, u64)> = []
+        let steps: Vec<(u64, u64, u64)> = []
         let number: Map<u64, u64> = Map.new()
         for i in 0..d.sheets[s].items.len() {
             let t = d.sheets[s].items[i]
             if !sch_drawn(t) && !t.is("no_connect") && !t.is("bus_entry") { continue }
-            let step: u64 = match t.head() { "junction" => 1, "bus_entry" => 2, "wire" | "bus" => 3, "label" | "global_label" | "hierarchical_label" => 4, _ => 5 }
+            let step: u64 = match t.head() { "junction" => 1, "bus_entry" => 2, "wire" | "bus" => 3, "label" | "global_label" | "hierarchical_label" => if passing.late.contains("$s/$i") { 7 } else { 4 }, _ => 5 }
             if t.is("symbol") {
                 number.insert(i, number.len())
                 let (id, key) = (t.value("lib_id", 0), ora_look_key(t))
@@ -663,13 +664,28 @@ fn OraState.order_symbols(st: OraState, mut d: SchDesign) {
                 met.insert(move id, move key)
                 if st.joined.contains("$s/$i") { step = 6 }
             }
-            steps.push((step, i))
+            steps.push((step, i, 0))
         }
+        for k in 0..passing.gone.len() { if passing.gone[k].0 == s { steps.push((4, passing.gone[k].1, k + 1)) } }
         if !mixed { continue }
-        steps.sort_by() { a, b => if std.num.min(a.0, 5) == std.num.min(b.0, 5) { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        steps.sort_by() { a, b =>
+            let (x, y) = (if a.0 == 6 { 5 } else { a.0 }, if b.0 == 6 { 5 } else { b.0 })
+            // A label that goes again came before the item it is noted with.
+            let (p, q) = (if a.2 == 0 { 0xffffffff } else { a.2 }, if b.2 == 0 { 0xffffffff } else { b.2 })
+            x.cmp(y).then(a.1.cmp(b.1)).then(p.cmp(q))
+        }
         let o = kicad_plot.ItemOrder.new()
         let late: Map<str, (i64, SchBox, u64)> = Map.new()
-        for (step, i) in steps {
+        let cleared = false
+        let labels: Vec<(i64, SchBox, u64)> = []
+        for (step, i, k) in steps {
+            if k > 0 {
+                let (kind, e) = ruler.leaf(passing.gone[k - 1].2, .List([]), "")
+                o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), ORA_PASSING + k)
+                labels.push((kind, e, ORA_PASSING + k))
+                continue
+            }
+            if step == 7 && !cleared { cleared = true; st.settle_order(mut o, late, labels, s, passing) }
             let t = d.sheets[s].items[i]
             let key = ora_look_key(t)
             let (kind, e) = ruler.leaf(t, d.looks.lookup(key) ?? .List([]), key)
@@ -680,15 +696,32 @@ fn OraState.order_symbols(st: OraState, mut d: SchDesign) {
                 e = ruler.item(t).grown(if pen > 0 { pen } else { 1524 })
             }
             if !e.set { continue }
-            o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i)
+            let was = e.clone()
+            if step == 6 {
+                // KiCad put it there as the symbol of its unit alone.
+                let spot = "$s/$i"
+                if before.lookup(spot) is .Some(look) { let (_, own) = ruler.leaf(t.with("unit", kicad_sexpr.atoms("unit", [st.first_unit.lookup(spot) ?? "1"])), look, "before $spot"); if own.set { was = own } }
+            }
+            o.add(kind, pt(was.x0, was.y0), pt(was.x1, was.y1), i)
+            if step == 4 { labels.push((kind, e.clone(), i)) }
             if step == 6 { late.insert("$s/$i", (kind, e, i)) }
         }
-        for spot in st.put_back { if late.lookup(spot) is .Some((kind, e, i)) { let _ = o.remove(i); o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i) } }
+        if !cleared { st.settle_order(mut o, late, labels, s, passing) }
         let out: Vec<u64> = []
         for i in o.items() { if number.lookup(i) is .Some(k) { out.push(k) } }
         d.sheets[s].library_order = move out
     }
 }
+
+/// Puts the joined symbols back as they are now, then the labels in their final places, and takes off the labels that were only tried.
+fn OraState.settle_order(st: OraState, mut o: kicad_plot.ItemOrder, late: Map<str, (i64, SchBox, u64)>, labels: [(i64, SchBox, u64)], s: u64, passing: OraPassing) {
+    for spot in st.put_back { if late.lookup(spot) is .Some((kind, e, i)) { let _ = o.remove(i); o.add(kind, pt(e.x0, e.y0), pt(e.x1, e.y1), i) } }
+    for l in labels { let _ = o.remove(l.2); o.add(l.0, pt(l.1.x0, l.1.y0), pt(l.1.x1, l.1.y1), l.2) }
+    for k in 0..passing.gone.len() { if passing.gone[k].0 == s { let _ = o.remove(ORA_PASSING + k + 1) } }
+}
+
+/// Where the numbers of labels begin that are not on the sheet in the end.
+const ORA_PASSING: u64 = 0x100000000
 
 /// KiCad finds each pin of the file again by its number and place; tells which it cannot.
 fn OraState.unmapped_pins(st: OraState, inst: OraPlacedInst, unit: OraUnitInfo) -> Vec<u64> {

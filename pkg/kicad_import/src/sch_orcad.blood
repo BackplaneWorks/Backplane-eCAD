@@ -107,6 +107,7 @@ struct OraState {
     /// The symbols on sheets that `join_units` gave another library symbol, with the units of the one before.
     joined: Map<str, Vec<OraUnitInfo>> = Map.new()
     put_back: Vec<str> = []
+    first_unit: Map<str, str> = Map.new()
     /// The library symbol of each symbol on a sheet and the units it had then.
     seen_with: Map<str, OraSeen> = Map.new()
     keeps: Map<u64, OraKeep> = Map.new()
@@ -1136,10 +1137,10 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
     let names: Vec<str> = []
     for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
-    design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
+    let passing = design.ora_wire_sheets(st.wirings, st.source_id, names, st.done, st.lost)?
     let before: Map<str, kicad_sexpr.Tree> = Map.new()
     for k in st.joined.keys() { if st.joined.lookup(k) is .Some(units) { before.insert(k.clone(), ora_build_lib_symbol_tree(st.lib, st.syms, OraLibEntry { name: "X", units })?) } }
     design.ora_name_items(st.source_id, before)
-    st.order_symbols(mut design)
+    st.order_symbols(mut design, before, passing)
     move design
 }
