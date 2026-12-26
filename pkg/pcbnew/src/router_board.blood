@@ -211,6 +211,10 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
     let at = b.geo.pts.len()
     let id = b.geo.seg(pcbnew.geom.pt(s.a.x,s.a.y), pcbnew.geom.pt(s.b.x,s.b.y), (s.trace.width+1)/2)
     let test_prim = b.geo.prims[id]
+    // ITEM::collideSimple takes 1 nm off the clearance: a hull lies exactly on
+    // it, and a way along one must not count as touching what it goes round.
+    let slim = test_prim
+    slim.r = std.num.max(0,slim.r-1)
     let found: Vec<(u64,i64)> = []
     let slot = b.items.len()
     let valid = true
@@ -271,7 +275,7 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
             found.push((i,gap))
             continue
         }
-        if strikes(b,test_prim,e,limit) { found.push((i,gap)) }
+        if strikes(b,if walking && !e.exact { slim } else { test_prim },e,limit) { found.push((i,gap)) }
     }
     if !idx.compiled.is_empty() {
         if source != pcbnew.board.NONE { b.items.swap(source,b.items.len()-1) }

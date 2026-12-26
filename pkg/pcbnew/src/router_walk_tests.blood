@@ -1,13 +1,13 @@
 namespace pcbnew.router;
 
-priv fn dragged_past(line: str,other: str,to: Point) -> Option<Vec<Point>> {
+priv fn dragged_past(line: str,other: str,to: Point,short: bool = true) -> Option<Vec<Point>> {
     let src = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) ${other} (segment ${line} (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"seed\")))"
     let .Ok(b) = try pcbnew.board.parse(src) else { return .None }
     let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
     let seed: Option<u64> = .None
     for i in 0..b.items.len() { if b.items[i].uuid == "seed" { seed = .Some(i) } }
     let .Some(i) = seed else { return .None }
-    let .Some(plan) = drag_segment(mut b,idx,i,to) else { return .None }
+    let .Some(plan) = drag_segment(mut b,idx,i,to,short) else { return .None }
     .Some(vertices(plan.changed))
 }
 
@@ -61,6 +61,33 @@ test "drag of a track beside its own rounded corner goes around a via as KiCad d
            (via (at 3.87 6.347) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "") (uuid "o"))"#,pt(4000000,6500000)) ==
         .Some([pt(4217157,4282843),pt(4217157,5810273),pt(4495000,6088116),pt(4495000,6605884),pt(4128884,6972000),pt(3611116,6972000),
                pt(3569558,6930442),pt(3500000,7000000),pt(1500000,7000000)])
+}
+
+test "drag among copper of several nets goes around it as KiCad does" {
+    // Two pads of no net count as one net, which needs no room between them.
+    let pads = r#"(footprint "p" (layer "F.Cu") (uuid "f") (at 6.819 4.374) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (uuid "o")))
+        (segment (start 7.486 3.386) (end 7.986 2.886) (width 0.25) (layer "F.Cu") (net "") (uuid "t"))
+        (footprint "p" (layer "F.Cu") (uuid "g") (at 5.452 3.808) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (uuid "q")))"#
+    assert dragged_past("(start 2.5 2.5) (end 6.5 6.5)",pads,pt(6500000,4500000)) ==
+        .Some([pt(2500000,2500000),pt(5958173,2500000),pt(7594000,4135827),pt(7594000,4612173),pt(6500000,5706173),pt(6500000,6500000)])
+    // The ways along two hulls that lie on the clearance to the nanometer.
+    let near = r#"(via (at 10.13 1.384) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "o"))
+        (footprint "p" (layer "F.Cu") (uuid "f") (at 8.849 1.366) (pad "1" smd circle (at 0 0) (size 0.7 0.7) (layers "F.Cu") (net "C") (uuid "q")))"#
+    assert dragged_past("(start 10 2.5) (end 6.5 2.5)",near,pt(10000000,1000000)) ==
+        .Some([pt(10000000,2500000),pt(9541000,2041000),pt(6959000,2041000),pt(6500000,2500000)])
+    let two = r#"(footprint "p" (layer "F.Cu") (uuid "f") (at 5.374 3.89) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (net "B") (uuid "o")))
+        (via (at 6.558 4.737) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "C") (uuid "v"))
+        (footprint "p" (layer "F.Cu") (uuid "g") (at 6.126 3.585) (pad "1" smd oval (at 0 0) (size 0.9 0.5) (layers "F.Cu") (uuid "q")))"#
+    assert dragged_past("(start 2 2) (end 5 5)",two,pt(5000000,3500000)) ==
+        .Some([pt(2000000,2000000),pt(2947173,2000000),pt(4599000,3651827),pt(4599000,4128173),pt(5000000,4529173),pt(5000000,5000000)])
+}
+
+test "drag does not reach the cursor where the way around an arc comes back to it, as in KiCad" {
+    // The hull lies 11 nm inside the clearance: too near to be done, too
+    // little to be turned back. KiCad then steps back from the cursor.
+    assert dragged_past("(start 4.5 6.5) (end 4.5 2.5)",
+        r#"(segment (start 4.5 2.5) (end 6 2.5) (width 0.25) (layer "F.Cu") (net "A") (uuid "lead"))
+           (arc (start 3.299301 4.294036) (mid 3.415732 4.609257) (end 3.298318 4.924113) (width 0.2) (layer "F.Cu") (net "") (uuid "o"))"#,pt(3500000,5000000),false).is_none()
 }
 
 test "a path that crosses itself is found and one that only bends is not" {

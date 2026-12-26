@@ -358,9 +358,10 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 | On the grid | 349 of 350 | A track dragged along itself: KiCad joins two pieces of one line, the copper is the same |
 | Off the grid, odd angles | 296 of 304 | In 6 KiCad snaps the cursor to the axes through the start of the drag, before the router sees it. In 2 one corner is 1 nm away |
 | Other copper in the way | 140 of 140 | |
-| Right onto vias, tracks and pads | 696 of 700 | In 2 KiCad takes the longer way around although the shorter one is free; the cause is not known. 1 joins two pieces of one line. 1 was a lost mouse action of the script, the same when repeated |
-| Right onto arcs | 231 of 280 | In 48 the cursor had no clear place. KiCad then halves the way back to the last place that worked, so where it ends depends on how the mouse moved. With the same movement ours gives the same line, within 10 nm. 1 is the same line for a place that KiCad's halving reaches and the tried movements do not |
-| Right onto rule areas | 278 of 280 | In 2 KiCad takes a way that ours takes for a cursor a little further on; the cause is not known |
+| Right onto vias, tracks and pads | 699 of 700 | Joins two pieces of one line |
+| Onto two to four of them close together, of several nets | 420 of 420 | |
+| Right onto arcs | 292 of 350 | In 56 the cursor had no clear place. KiCad then halves the way back to the last place that worked, so where it ends depends on how the mouse moved. With the same movement ours gives the same line, within 10 nm. 2 are the same line for a place that KiCad's halving reaches and the tried movements do not |
+| Right onto rule areas | 348 of 350 | KiCad cuts a rule area into triangles. When the track meets two of them at the same distance, the one with the lower memory address goes first. The same two drags copied across one board came out as ours in 63 of 70 and 39 of 46 copies, the other way in the rest |
 | Tracks with rounded corners of their own | 256 of 256, 116 of them right onto other copper | Counted the same: an arc that KiCad cuts in two |
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
 | Loose ends of single shapes | 7 of 7 | |

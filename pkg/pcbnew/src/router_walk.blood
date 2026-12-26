@@ -641,6 +641,12 @@ priv fn misses(line: Vec<Point>,box: Bounds) -> bool {
 
 const MOST_MEMBERS: u64 = 2048
 
+// Graphics, texts and the board's edge are of no net at all.
+priv fn has_net(b: pcbnew.board.Board,e: Obstacle) -> bool {
+    let kind = b.items[e.item].kind
+    e.kind == .Clearance && (kind == .Pad || kind == .Via || kind == .Track || kind == .Arc || (kind == .Shape && e.net > 0))
+}
+
 // TOPOLOGY::AssembleCluster: all copper without room for the track between.
 // None when it is too much.
 priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u64,t: Trace,margin: i64,gone: Set<u64>) -> Option<Vec<u64>> {
@@ -667,6 +673,8 @@ priv fn cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,start: u6
                     if !(if top.exact { strikes(b,b.geo.prims[e.prim],top,0) } else { strikes(b,b.geo.prims[top.prim],e,0) }) { continue }
                 } else {
                     if e.net != top.net && b.items[e.item].kind == .Track && b.items[top.item].kind == .Track { continue }
+                    // Two of one net need no clearance, and to KiCad `no net` is a net.
+                    if e.net == top.net && has_net(b,e) && has_net(b,top) { continue }
                     if pcbnew.geom.prim_gap(b.geo,b.geo.prims[top.prim],b.geo.prims[e.prim],margin).d >= (margin-1).to_f64() { continue }
                 }
                 let _ = known.insert(j)
@@ -697,20 +705,39 @@ priv fn group(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,hit: (u64,i
 }
 
 priv fn past_cluster(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: Vec<Point>,g: u64,t: Trace,clockwise: bool) -> Option<Vec<Point>> {
-    let out = simplify_points(line,w.held)
-    let own = own_contact(out)
+    let out = line.clone()
+    let own: Option<Point> = .None
+    // Straight points go before each hull and not after the last one: the
+    // merge that follows a drag may have to keep one of them.
+    let fresh = true
     for n in 0..w.groups[g].len() {
         let j = w.groups[g][n]
         let .Some(k) = wide_hull(mut w,mut b,idx,j,t) else { return .None }
+        if fresh { out = simplify_points(out,w.held); own = own_contact(out); fresh = false }
         // A path that does not meet itself stays as it is past this one.
         if own.is_none() && misses(out,w.boxes[k]) { continue }
         if w.left == 0 { return .None }
         w.left -= 1
         let .Some(next) = past_hull(out,w.shapes[k],own,clockwise) else { return .None }
-        out = simplify_points(next,w.held)
-        own = own_contact(out)
+        out = move next
+        fresh = true
     }
     .Some(move out)
+}
+
+// Whether a line misses the clearance by more than the board's DRC tolerance,
+// which KiCad allows everywhere but in the search for the next obstacle.
+priv fn too_near(mut b: pcbnew.board.Board,line: Vec<Point>,e: Obstacle,gap: i64,t: Trace) -> bool {
+    if gap <= 500 { return true }
+    for s in as_line(line,t) {
+        let n = b.geo.pts.len()
+        let i = b.geo.seg(plane(s.a),plane(s.b),(t.width+1)/2)
+        let d = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],gap).d
+        let _ = try b.geo.prims.pop()
+        b.geo.pts.truncate(n)
+        if d < (gap-501).to_f64() { return true }
+    }
+    false
 }
 
 /// The way round for a line that hits something, with the same two ends.
@@ -750,7 +777,9 @@ priv fn walk_past(mut w: Walks,mut b: pcbnew.board.Board,idx: BoardIndex,line: V
         if choice.is_empty() { return .None }
         // Not back into what was passed before.
         let back = false
-        for hit in in_the_way(mut w,mut b,idx,choice[0],t,around.gone) ?? [] { if done.contains(hit.0) { back = true } }
+        for hit in in_the_way(mut w,mut b,idx,choice[0],t,around.gone) ?? [] {
+            if done.contains(hit.0) && too_near(mut b,choice[0],part(w,idx,hit.0),hit.1,t) { back = true; break }
+        }
         let pick: u64 = if back { 1 } else { 0 }
         if pick >= choice.len() { return .None }
         now = choice[pick].clone()

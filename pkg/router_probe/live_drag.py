@@ -8,7 +8,7 @@ KICAD is the folder with bin/pcbnew of the version to compare with, PROBE a buil
 file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at odd angles too), up to 299 with other copper
 in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right onto other copper,
 up to 599 onto arcs, up to 699 onto rule areas, from 700 on with
-rounded corners of their own (odd ones right onto other copper). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+rounded corners of their own (odd ones right onto other copper), from 800 on onto copper of several nets close together. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
 home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
@@ -154,7 +154,10 @@ def board(cases):
             o.append('(segment (start %.6f %.6f) (end %.6f %.6f) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *b, c.get('w', 0.25), i + 1, uid(i, k)))
         for k, t in enumerate(c.get('extra', [])):
             t = re.sub(r'%([-\d.]+),([-\d.]+)%', lambda m: '%.6f %.6f' % place(i, (float(m[1]), float(m[2]))), t)
-            o.append(t.replace('OTHER', str(len(cases) + i + 1)).replace('NET', str(i + 1)).replace('UUID', uid(i, 100 + k)))
+            for word, by in (('OTHER', 0), ('THIRD', 1), ('FOURTH', 2)):
+                n = (i + by) % len(cases); t = re.sub(r'\(net %s "NAME"\)' % word, '(net %d "b%d")' % (len(cases) + n + 1, n), t).replace(word, str(len(cases) + n + 1))
+            t = t.replace('(net 0 "NAME")', '')
+            o.append(t.replace('NET', str(i + 1)).replace('UUID', uid(i, 100 + k)))
     return '\n'.join(o) + ')\n'
 
 
@@ -295,6 +298,28 @@ def walled(seed, n=70):
             elif k == 3: obs.append('(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd %s (at 0 0) (size %s) (layers "F.Cu")%s))' % (*a, *r.choice([('rect', '0.8 0.5', ''), ('circle', '0.7 0.7', ''), ('oval', '0.9 0.5', ''), ('roundrect', '0.8 0.6', ' (roundrect_rratio 0.25)')])))
             else: obs.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "F.Cu") (net 0) (uuid "UUID"))' % (*a, *b))
         if obs: c['extra'] += obs; out.append(c)
+    return out
+
+
+def crowded(seed):
+    """dragged right onto two to four pads, vias and tracks of several nets close together"""
+    r = random.Random(seed); out = []
+    for c in make(seed + 7000, 900):
+        if len(out) == 70: break
+        obs = []; x, y = c['to']; far = []
+        for t in range(80):
+            if len(obs) == 2 + seed % 3: break
+            m = (x, y) if not far else r.choice(far); near = 0.4 if not far else 1.3
+            a = (round(m[0] + r.uniform(-near, near), 3), round(m[1] + r.uniform(-near, near), 3)); k = r.randrange(4); h = r.choice([(1, 0), (0, 1), (1, 1), (1, -1)]); l = r.randint(1, 3) / 2
+            b = a if k in (0, 3) else (round(a[0] + h[0] * l, 3), round(a[1] + h[1] * l, 3)); net = r.choice(['OTHER', 'THIRD', 'FOURTH', '0'])
+            if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for v in (a, b)): continue
+            if min(gap(a, b, p, q) for p, q in zip(c['pts'], c['pts'][1:])) < 0.95: continue
+            if any(math.dist(a, v) < 0.75 or math.dist(b, v) < 0.75 for v in far): continue
+            far += [a, b]
+            if k == 0: obs.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net %s) (uuid "UUID"))' % (*a, net))
+            elif k == 3: obs.append('(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd %s (at 0 0) (size %s) (layers "F.Cu")%s (net %s "NAME")))' % (*a, *r.choice([('rect', '0.8 0.5', ''), ('circle', '0.7 0.7', ''), ('oval', '0.9 0.5', ''), ('roundrect', '0.8 0.6', ' (roundrect_rratio 0.25)')]), net))
+            else: obs.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "F.Cu") (net %s) (uuid "UUID"))' % (*a, *b, net))
+        if len(obs) > 1: c['extra'] += obs; out.append(c)
     return out
 
 
@@ -508,7 +533,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded)(n)
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])
