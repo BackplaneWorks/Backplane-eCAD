@@ -49,9 +49,9 @@ priv fn torn(bytes: [u8], board: bool) -> Option<(str, u64, u64)> {
 
 /// Texts of a library that KiCad takes for empty when they are not UTF-8, by their list and their place in it. Each was
 /// measured (test/parity/project_downgrade_rest.py).
-priv const LIBRARY_EMPTIED: str = " generator#1 generator_version#1 property#2 unit_name#1 text#1 name#1 number#1 fp_text#2 group#1 pad#1 "
+priv const LIBRARY_EMPTIED: str = " footprint#1 generator#1 generator_version#1 property#2 unit_name#1 text#1 name#1 number#1 fp_text#2 group#1 pad#1 "
 /// The same as if the whole list were not there.
-priv const LIBRARY_DROPPED: str = " alternate#1 descr#1 tags#1 model#1 net_tie_pad_groups#1 "
+priv const LIBRARY_DROPPED: str = " descr#1 tags#1 model#1 net_tie_pad_groups#1 "
 
 /// A library as KiCad understands it when some of its texts are not UTF-8, or nothing when we do not know how it does.
 priv fn library_letters(bytes: [u8]) -> Option<str> {
@@ -94,7 +94,7 @@ priv fn library_letters(bytes: [u8]) -> Option<str> {
             kept = at
         } else { return .None }
     }
-    if gone.is_some() || !open.is_empty() { return .None }
+    if gone.is_some() || !open.is_empty() || at == 0 || bytes[at - 1] != ')' { return .None }
     out.push_bytes(bytes[kept..at])
     (try out.to_str()).ok()
 }
@@ -131,4 +131,5 @@ priv fn with_letter(s: str) -> Vec<u8> {
 test "texts of a library that are not UTF-8 are emptied or left out" {
     assert (library_letters(with_letter("(footprint \"X\" (descr \"~\") (property \"V\" \"a~\" (at 0 0)) (pad \"~\" smd)) more")) ?? "") == "(footprint \"X\"  (property \"V\" \"\" (at 0 0)) (pad \"\" smd))"
     assert library_letters(with_letter("(footprint \"X\" (layer \"~\"))")).is_none() && library_letters(with_letter("(footprint \"X\" (descr \"~\")")).is_none()
+    assert library_letters(bytes_of("")).is_none() && library_letters(bytes_of("\n  \n")).is_none()
 }

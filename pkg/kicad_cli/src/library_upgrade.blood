@@ -54,23 +54,33 @@ priv fn plus(t: kicad_sexpr.Tree, x: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     .List(move items)
 }
 
-/// A symbol derived from another has no drawings of its own.
+/// A symbol derived from another has no drawings of its own, and all the fields that KiCad knows itself.
 priv fn derived(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if t.find("extends") is .None { return t.clone() }
     let out = t.without(["symbol"])
-    let known = false
-    for x in out.parts() { if is_list(x, "property") && x.arg(0) == "Description" { known = true } }
-    if !known {
-        let rows: Vec<kicad_sexpr.Tree> = []
-        let added = false
-        for x in out.parts() {
-            rows.push(x.clone())
-            if added || !is_list(x, "property") || x.arg(0) != "Datasheet" { continue }
-            added = true
-            rows.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted("Description"), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
-                node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()]))
+    let last = "Value"
+    for name in ["Footprint", "Datasheet", "Description"] {
+        let known = false
+        let after: Option<u64> = .None
+        let items = out.items()
+        for i in 0..items.len() {
+            if !is_list(items[i], "property") { continue }
+            if items[i].arg(0) == name { known = true }
+            if items[i].arg(0) == last { after = .Some(i) }
         }
-        out = .List(move rows)
+        let place = after ?? continue
+        if !known {
+            let rows: Vec<kicad_sexpr.Tree> = []
+            for i in 0..items.len() {
+                rows.push(items[i].clone())
+                if i == place {
+                    rows.push(.List([kicad_sexpr.atom("property"), kicad_sexpr.quoted(name), kicad_sexpr.quoted(""), kicad_sexpr.atoms("at", ["0", "0", "0"]),
+                        node("show_name", "no"), node("do_not_autoplace", "no"), node("hide", "yes"), plain_effects()]))
+                }
+            }
+            out = .List(move rows)
+        }
+        last = name.clone()
     }
     if out.find("embedded_fonts") is .None { out = plus(out, node("embedded_fonts", "no")) }
     out
