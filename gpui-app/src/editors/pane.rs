@@ -10169,7 +10169,10 @@ mod run_checks_idle_tests {
             if no_locked.is_enabled(crate::ui::FilterCategory::LockedItems) {
                 no_locked.toggle(crate::ui::FilterCategory::LockedItems);
             }
-            let with_locked = crate::ui::SelectionFilterState::default();
+            let mut with_locked = no_locked.clone();
+            with_locked.toggle(crate::ui::FilterCategory::LockedItems);
+            assert!(!no_locked.is_enabled(crate::ui::FilterCategory::LockedItems));
+            assert!(with_locked.is_enabled(crate::ui::FilterCategory::LockedItems));
             sheet.tools.set_mode(Mode::Delete);
             for flt in [&no_locked, &with_locked] {
                 // Unlocked member D at (20, 30) in group with locked B must be refused.
@@ -10193,8 +10196,28 @@ mod run_checks_idle_tests {
                     "Mode::Delete on locked footprint pad must refuse"
                 );
             }
-            // Loose unlocked graphic line at (50..55, 50) is still deletable.
+            // Locked non-pad graphic line E at (50..55, 50) is only pickable when LockedItems is ON,
+            // and guard_delete_locked must still refuse deleting it.
             let id_e = sheet.doc.find("55555555-5555-4555-8555-555555555555").unwrap();
+            sheet.doc.apply(&Edit::SetProperty { id: id_e, key: "Locked".into(), value: "yes".into() }).unwrap();
+            sheet.refresh().unwrap();
+            let edits_e_off = {
+                let (tools, mut pick) = sheet.picking(&no_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            assert!(edits_e_off.is_empty(), "locked graphic must not pick with LockedItems off");
+            let edits_e_on = {
+                let (tools, mut pick) = sheet.picking(&with_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            assert!(!edits_e_on.is_empty(), "locked graphic should pick with LockedItems on");
+            assert!(
+                super::guard_delete_locked(&mut sheet, edits_e_on).is_err(),
+                "Mode::Delete on locked non-pad graphic must still refuse when LockedItems is on"
+            );
+            sheet.doc.undo().unwrap();
+            sheet.refresh().unwrap();
+            // Loose unlocked graphic line at (50..55, 50) is still deletable.
             let edits_e = {
                 let (tools, mut pick) = sheet.picking(&no_locked);
                 tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
