@@ -136,6 +136,33 @@ pub fn read_easyeda(name: str, data: [u8]) -> Board fails { Broken } {
     out
 }
 
+/// Like `read_easyeda`, using `pens` to measure outline-font texts inside footprint courtyards.
+pub fn read_easyeda_with_fonts(name: str, data: [u8], mut pens: Pens) -> Board needs { std.sys.Fs } fails { Broken } {
+    let doc = easy_document(name, data)? ?? fail broken("")
+    let head = doc.get_view("head") ?? fail broken("")
+    let e = Easy { board: Board.new(), nets: Map.new(), zero: Zero { x: easy_coordinate(head, "x")?, y: easy_coordinate(head, "y")? } }
+    e.board.thick = 1600000
+    e.board.set_easy_layers(easy_texts(doc, "layers")?)?
+    e.board.set_easy_drc_rules(doc)
+    let all = blank_foot("", pt(0, 0), F_FAB)
+    let shapes: Vec<str> = if doc.get_view("shape") is .Some(_) { easy_texts(doc, "shape")? } else { [] }
+    for s in shapes {
+        let res = if s.starts_with("LIB~") { try e.easy_part_with_fonts(s, mut pens) } else { try e.record(mut all, s, true) }
+        if res is .Err(Broken { what }) {
+            if what.is_empty() { fail broken("") }
+            fail broken("Error loading board '$name': $what")
+        }
+    }
+    join_shapes(mut all.drawn, EDGE, 1500000)
+    let out = e.board.clone()
+    out.drawn = all.drawn.clone()
+    out.words = all.texts.clone()
+    out.zones = all.zones.clone()
+    out.groups = all.groups.clone()
+    out.settle_on_sheet()
+    out
+}
+
 /// Populates the Default netclass from EasyEDA Standard `DRCRULE.Default` (`pcb_io_easyeda_plugin.cpp:197-240`).
 fn Board.set_easy_drc_rules(mut b: Board, doc: std.json.Value) {
     b.pro.omit_meta_filename = true

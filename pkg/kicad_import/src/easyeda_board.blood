@@ -216,7 +216,6 @@ fn Easy.easy_pour(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Br
         if on_board { z.fills.push((layer, area.fractured())) }
     }
     z.priority = 100 - lead_number(at_field(r, 13))
-    if z.priority < 0 { fail broken("") }
     z.thin = if at_field(r, 17) == "none" { 0 } else { std.num.max(30000, easy_length(r[1])?.to_i64()) }
     z.spoke = if r.len() > 18 { std.num.max(easy_length(r[18])?.to_i64(), z.thin) } else { z.thin }
     f.zones.push(z)
@@ -241,9 +240,9 @@ fn Easy.easy_text(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Br
     if valued { f.value = w; return }
     // KiCad makes a hidden text and never puts it anywhere.
     if at_field(r, 12) == "none" { return }
-    // KiCad measures outline fonts or text variables for the part's courtyard; defer those.
+    // KiCad measures text variables for the part's courtyard; defer those.
     w.free = !on_board
-    if !on_board && YARD_LAYERS.any({ k => k == layer }) && (!w.face.is_empty() || w.text.contains("$${")) { fail broken("") }
+    if !on_board && YARD_LAYERS.any({ k => k == layer }) && w.text.contains("$${") { fail broken("") }
     f.texts.push(w)
 }
 
@@ -373,11 +372,10 @@ fn Easy.easy_model(mut e: Easy, mut f: Foot, a: Attrs) fails { Broken } {
     f.shapes.push(Shape3 { file: "$${KIPRJMOD}/EASYEDA_MODELS/${file_escaped(title)}.step", offset, turn, opacity: 1.0, outside: true })
 }
 
-/// A part. Its own things come after its head, each where it is on the board.
-fn Easy.easy_part(mut e: Easy, text: str) fails { Broken } {
+fn Easy.easy_part_body(mut e: Easy, text: str) -> Option<(Foot, kicad_plot.P)> fails { Broken } {
     let rows = text.replace("#@$", "\n").split("\n")
     let head = rows[0].split("~")
-    if head.len() < 4 { return }
+    if head.len() < 4 { return .None }
     if head.len() < 8 { fail broken("") }
     let own = Zero { x: easy_number(head[1])?, y: easy_number(head[2])? }
     let turn = if head[4].is_empty() { 0.0 } else { easy_number(head[4])? }
@@ -400,7 +398,10 @@ fn Easy.easy_part(mut e: Easy, text: str) fails { Broken } {
     for k in 1..rows.len() { if rows[k].starts_with("LIB~") { fail broken("") }; e.record(mut f, rows[k], false)? }
     e.zero = board_zero
     join_shapes(mut f.drawn, EDGE, 1500000)
-    f.add_yard()
+    .Some((f, place))
+}
+
+fn Easy.easy_part_finish(mut e: Easy, move f: Foot, place: kicad_plot.P) {
     if !f.texts.any({ t => t.layer == F_FAB && t.text == "$${REFERENCE}" }) {
         let w = plain_words("$${REFERENCE}", F_FAB, pt(0, 0), 500000, 100000)
         w.angle = f.angle
@@ -408,11 +409,23 @@ fn Easy.easy_part(mut e: Easy, text: str) fails { Broken } {
     }
     f.to_own_frame()
     f.at = place
-    e.board.foots.push(f)
+    e.board.foots.push(move f)
 }
 
-/// The box KiCad draws around a part that comes without a courtyard.
-fn Foot.add_yard(mut f: Foot) {
+/// A part. Its own things come after its head, each where it is on the board.
+fn Easy.easy_part(mut e: Easy, text: str) fails { Broken } {
+    let .Some((f, place)) = e.easy_part_body(text)? else { return }
+    f.add_yard()
+    e.easy_part_finish(move f, place)
+}
+
+fn Easy.easy_part_with_fonts(mut e: Easy, text: str, mut pens: Pens) needs { std.sys.Fs } fails { Broken } {
+    let .Some((f, place)) = e.easy_part_body(text)? else { return }
+    f.add_yard_with_fonts(mut pens)
+    e.easy_part_finish(move f, place)
+}
+
+fn Foot.yard_geometry(f: Foot) -> Reach4 {
     let r = Reach4 { x0: 0, y0: 0, x1: 0, y1: 0, any: false }
     let on = layers_of(YARD_LAYERS)
     let g = f.clone()
@@ -428,6 +441,13 @@ fn Foot.add_yard(mut f: Foot) {
     }
     for p in f.pads { if p.layers.both(on).count() > 0 { let q = p.clone(); q.at = g.outside(g.seen_from(p.at)); r.pad(q) } }
     for z in f.zones { if z.layers.both(on).count() > 0 { for ring in z.rings { for p in ring.points() { let q = g.outside(p); r.meet(q.x, q.y) } } } }
+    r
+}
+
+/// The box KiCad draws around a part that comes without a courtyard.
+fn Foot.add_yard(mut f: Foot) {
+    let r = f.yard_geometry()
+    let on = layers_of(YARD_LAYERS)
     if f.texts.any({ w => on.has(w.layer) && !w.hidden && !w.text.is_empty() }) {
         let font = kicad_plot.Font.new()
         for w in f.texts {
@@ -438,6 +458,23 @@ fn Foot.add_yard(mut f: Foot) {
                 let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
                 r.meet(q.x, q.y)
             }
+        }
+    }
+    f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a: pt(r.x0 - 250000, r.y0 - 250000), m: pt(0, 0), b: pt(r.x1 + 250000, r.y1 + 250000), width: 50000, pen: 1 })
+}
+
+fn Foot.add_yard_with_fonts(mut f: Foot, mut pens: Pens) needs { std.sys.Fs } {
+    let r = f.yard_geometry()
+    let on = layers_of(YARD_LAYERS)
+    for w in f.texts {
+        if !on.has(w.layer) || w.hidden || w.text.is_empty() { continue }
+        let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+        let lbl = w.label(w.at)
+        if !w.face.is_empty() { lbl.face = pens.font.face_named(w.face, w.bold, w.italic, pens.places) }
+        let box = pens.font.text_box(lbl, pen, true)
+        for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
+            let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
+            r.meet(q.x, q.y)
         }
     }
     f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a: pt(r.x0 - 250000, r.y0 - 250000), m: pt(0, 0), b: pt(r.x1 + 250000, r.y1 + 250000), width: 50000, pen: 1 })
