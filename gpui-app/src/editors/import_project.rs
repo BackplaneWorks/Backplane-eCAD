@@ -47,6 +47,23 @@ fn with_companions(file: &Path) -> Vec<PathBuf> {
     all.extend(other);
     all
 }
+/// The files that the sheet symbols of an Altium schematic name, in lower case. The records are
+/// lines, or end in a zero byte; one symbol can name several files, with or without extension.
+fn sheets_in(schematic: &[u8]) -> Vec<String> {
+    let mut found = vec![];
+    for record in schematic.split(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        let record = String::from_utf8_lossy(record);
+        let field = |key: &str| record.split('|').filter_map(|f| f.split_once('=')).find(|f| f.0.eq_ignore_ascii_case(key)).map(|f| f.1);
+        if field("RECORD") != Some("33") {
+            continue;
+        }
+        let files = field("%UTF8%TEXT").or_else(|| field("TEXT")).unwrap_or_default();
+        for file in files.split(';').map(|f| f.trim().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase()).filter(|f| !f.is_empty()) {
+            found.push(if file.ends_with(".schdoc") { file } else { file + ".schdoc" });
+        }
+    }
+    found
+}
 /// The boards and the schematics of an Altium project that no other sheet contains.
 fn altium_documents(project: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read(project) else { return vec![] };
@@ -58,11 +75,10 @@ fn altium_documents(project: &Path) -> Vec<PathBuf> {
     }
     let is = |p: &PathBuf, what: &str| extension(p).ends_with(what);
     let sheets: Vec<_> = found.iter().filter(|p| is(p, "schdoc")).cloned().collect();
-    let bodies: Vec<_> = sheets.iter().map(|p| std::fs::read(p).unwrap_or_default().to_ascii_lowercase()).collect();
+    let named: Vec<_> = sheets.iter().map(|p| sheets_in(&std::fs::read(p).unwrap_or_default())).collect();
     let inside = |sheet: &PathBuf| {
-        // A sheet symbol names its file, with or without the extension's capitals.
-        let wanted = name(sheet).to_ascii_lowercase().into_bytes();
-        sheets.iter().zip(&bodies).any(|(other, body)| other != sheet && body.windows(wanted.len()).any(|w| w == wanted))
+        let own = name(sheet).to_lowercase();
+        sheets.iter().zip(&named).any(|(other, named)| other != sheet && named.contains(&own))
     };
     let tops: Vec<_> = sheets.iter().filter(|s| !inside(s)).cloned().collect();
     // Sheets that contain each other have no top.
@@ -725,10 +741,17 @@ mod tests {
         assert_eq!(names(&with_companions(&sheet)), ["a.SCH", "a.brd"]);
         // An Altium project: the sheets inside others come with those, and what is gone is left out.
         write("B.PcbDoc", "");
-        write("top.SchDoc", "|FILENAME=Power.schdoc|");
+        write("top.SchDoc", "|RECORD=33|TEXT=Power.schdoc");
         write("power.SchDoc", "");
         let project = write("p.PrjPcb", "[Document1]\r\nDocumentPath=power.SchDoc\r\n[Document2]\r\nDocumentPath=.\\top.SchDoc\r\nDocumentPath=gone.SchDoc\r\nDocumentPath=b.PCBDOC\r\nDocumentPath=notes.txt\r\n");
         assert_eq!(names(&with_companions(&project)), ["B.PcbDoc", "top.SchDoc"]);
+        // Only a sheet symbol makes a sheet part of another, and only by its whole name.
+        write("top.SchDoc", "|RECORD=4|TEXT=Power.SchDoc\r\n|RECORD=33|TEXT=sub\\AuxPower.SchDoc;bus|UNIQUEID=X\0|RECORD=28|TEXT=see Power.SchDoc");
+        write("AuxPower.SchDoc", "");
+        write("Bus.SchDoc", "");
+        let listed = ["top", "AuxPower", "power", "Bus"].map(|n| format!("DocumentPath={n}.SchDoc\r\n")).concat();
+        assert_eq!(names(&with_companions(&write("q.PrjPcb", &listed))), ["top.SchDoc", "power.SchDoc"]);
+        assert_eq!(sheets_in("\0|RECORD=33|Text=?|%UTF8%Text=Küche.SchDoc\0".as_bytes()), ["küche.schdoc"]);
         assert_eq!(names(&with_companions(&write("b.PrjPcb", "[Design]\r\n"))), ["B.PcbDoc"]);
         assert_eq!(names(&with_companions(&write("none.PrjPcb", ""))), ["none.PrjPcb"]);
     }

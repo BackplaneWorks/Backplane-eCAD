@@ -679,6 +679,26 @@ impl HierarchyNavState {
             self.aside.push(Aside { tree, active_path, back_stack, forward_stack });
         }
     }
+    fn take_back(&mut self, i: usize) {
+        let next = self.aside.remove(i);
+        self.put_aside();
+        (self.tree, self.active_path) = (Some(next.tree), next.active_path);
+        (self.back_stack, self.forward_stack) = (next.back_stack, next.forward_stack);
+    }
+    /// The tree of the schematic whose first sheet is `root`, at the sheet where one was in it.
+    pub fn show_project(&mut self, root: &Path) -> Followed {
+        let real = root.canonicalize().ok();
+        let is = |t: &HierarchyTree| t.root_file == root || real.is_some() && t.root_file.canonicalize().ok() == real;
+        if self.tree.as_ref().is_some_and(is) {
+            return Followed::Here;
+        }
+        if let Some(i) = self.aside.iter().rposition(|a| is(&a.tree)) {
+            self.take_back(i);
+            return Followed::Back;
+        }
+        self.put_aside();
+        Followed::Nowhere
+    }
     /// The tree goes with the schematic on screen: that of `file`, by preference one that has it at
     /// `instance`, as two schematics can share a sheet.
     pub fn follow(&mut self, file: &Path, instance: Option<&str>) -> Followed {
@@ -689,10 +709,7 @@ impl HierarchyNavState {
                 return Followed::Here;
             }
             if let Some(i) = self.aside.iter().rposition(|a| has(&a.tree, at)) {
-                let next = self.aside.remove(i);
-                self.put_aside();
-                (self.tree, self.active_path) = (Some(next.tree), next.active_path);
-                (self.back_stack, self.forward_stack) = (next.back_stack, next.forward_stack);
+                self.take_back(i);
                 self.sync_open_file(file);
                 return Followed::Back;
             }
@@ -1368,6 +1385,14 @@ mod tests {
         assert_eq!(two.tree.as_ref().unwrap().root_file, alias_root);
         assert_eq!(two.follow(&own_root, Some("/")), Followed::Back);
         assert_eq!(two.active_path, "/");
+        // Choosing a project keeps the sheet one is at, also when it is the one shown already.
+        two.enter_sheet("/ch1-uuid").unwrap();
+        assert_eq!((two.show_project(&own_root), two.active_path.as_str()), (Followed::Here, "/ch1-uuid"));
+        assert_eq!((two.show_project(&dir.join("sub/../alias.kicad_sch")), two.active_path.as_str()), (Followed::Back, "/"));
+        assert_eq!((two.show_project(&own_root), two.active_path.as_str()), (Followed::Back, "/ch1-uuid"));
+        // A sheet inside of the one shown is not its project.
+        assert_eq!(two.show_project(&direct), Followed::Nowhere);
+        assert_eq!(two.follow(&own_root, Some("/")), Followed::Back);
         // One that no tree has shows none, rather than that of another.
         assert_eq!(two.follow(&dir.join("other.kicad_sch"), None), Followed::Nowhere);
         assert!(two.tree.is_none() && two.trees().count() == 2 && two.active_instance().is_none());
@@ -1532,5 +1557,10 @@ fn separate_project_roots_share_a_child() {
     assert_eq!(nav.active_node().unwrap().page, "3");
     assert!(!nav.can_leave());
     nav.go_back().unwrap();
+    assert_eq!(nav.active_path, path);
+    // The board is that of the first root, also for the other's copy of the shared sheet.
+    let root = nav.tree.as_ref().unwrap().root_file.clone();
+    assert_eq!((nav.show_project(&root), nav.active_path.as_str()), (Followed::Here, path.as_str()));
+    nav.sync_open_file(&root.with_file_name("shared1.kicad_sch"));
     assert_eq!(nav.active_path, path);
 }
