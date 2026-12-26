@@ -3224,27 +3224,7 @@ impl KicadBloodPane {
                 self.message = Some(format!("Applied pad settings to {n} pad(s)"));
             }
             QuickAction::PushPadSettings => {
-                if self.mode() != EditorMode::Pcb {
-                    return Err("Push Pad Settings is available on boards only".into());
-                }
-                let (sheet, filter) = self.picked()?;
-                if sheet.tools.busy() {
-                    return Err("Finish or cancel the active tool first".into());
-                }
-                sheet.leave_locked(filter)?;
-                if sheet.tools.selection.len() != 1 {
-                    return Err("Push Pad Settings: select a single pad".into());
-                }
-                let pad_id = *sheet.tools.selection.iter().next().unwrap();
-                if !crate::engine::is_pad(pad_id) {
-                    return Err("Push Pad Settings: select a single pad".into());
-                }
-                let n = sheet
-                    .doc
-                    .push_pad_settings_from(pad_id, crate::engine::PushPadFilter::default())?;
-                sheet.refresh()?;
-                self.sync();
-                self.message = Some(format!("Pushed pad settings to {n} pad(s)"));
+                self.open_push_pad()?;
             }
         }
         Ok(())

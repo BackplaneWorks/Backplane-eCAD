@@ -179,6 +179,21 @@ pub(crate) struct PushPadFilter {
     pub(crate) match_type: bool,
 }
 
+impl PushPadFilter {
+    /// KiCad 17.4 `DIALOG_PUSH_PAD_PROPERTIES_BASE` (`dialog_push_pad_properties_base.cpp:26-42`):
+    /// all five filter checkboxes default to ON, scoped to the current footprint.
+    pub(crate) const fn kicad_default() -> Self {
+        Self {
+            same_footprints: false,
+            match_shape: true,
+            match_size: true,
+            match_orient: true,
+            match_layers: true,
+            match_type: true,
+        }
+    }
+}
+
 fn pad_size_xy(pad: &Sexpr) -> Option<(f64, f64)> {
     let s = pad.get("size")?;
     let w = s.items().get(1)?.text().parse::<f64>().ok()?;
@@ -195,6 +210,11 @@ fn expand_layer_token(tok: &str, out: &mut std::collections::BTreeSet<String>) {
         "*.Cu" => {
             out.insert("F.Cu".into());
             out.insert("B.Cu".into());
+            for i in 1..=30 {
+                out.insert(format!("In{i}.Cu"));
+            }
+        }
+        "*In.Cu" => {
             for i in 1..=30 {
                 out.insert(format!("In{i}.Cu"));
             }
@@ -775,22 +795,59 @@ mod tests {
         .unwrap();
         assert_eq!(n_sz, 1);
 
-        // 3b. Layer wildcard expansion: `"F&B.Cu" "*.Mask"` matches `"F.Cu" "B.Cu" "F.Mask" "B.Mask"`.
+        // 3b. Layer wildcard expansion: `"F&B.Cu" "*.Mask"` matches `"F.Cu" "B.Cu" "F.Mask" "B.Mask"`,
+        // and `"*In.Cu" "F&B.Cu"` matches `"*.Cu"` (`pcb_io_kicad_sexpr_parser.cpp:130-134`).
         let lay_fp = parse(
             r#"(footprint "TH" (at 0 0 0) (uuid "fp-lay")
                 (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "F&B.Cu" "*.Mask") (uuid "p-l1"))
                 (pad "2" thru_hole circle (at 2.54 0) (size 1.5 1.5) (drill 0.8) (layers "F.Cu" "B.Cu" "F.Mask" "B.Mask") (uuid "p-l2"))
+                (pad "3" thru_hole circle (at 5.08 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu") (uuid "p-l3"))
+                (pad "4" thru_hole circle (at 7.62 0) (size 1.5 1.5) (drill 0.8) (layers "*In.Cu" "F&B.Cu") (uuid "p-l4"))
             )"#,
         )
         .unwrap();
         let (_, n_lay) = plan_push_pad_settings(
-            &[lay_fp],
+            &[lay_fp.clone()],
             "fp-lay",
             "p-l1",
             PushPadFilter { match_layers: true, ..PushPadFilter::default() },
         )
         .unwrap();
         assert_eq!(n_lay, 1);
+        let (_, n_in) = plan_push_pad_settings(
+            &[lay_fp],
+            "fp-lay",
+            "p-l3",
+            PushPadFilter { match_layers: true, ..PushPadFilter::default() },
+        )
+        .unwrap();
+        assert_eq!(n_in, 1);
+
+        // 3c. KiCad default filters (all five ON): pushing an SMD signal pad on a connector with
+        // two NPTH mounting holes leaves both holes untouched with their drills intact.
+        let conn_fp = parse(
+            r#"(footprint "USB_C" (at 0 0 0) (uuid "fp-usb")
+                (pad "1" smd roundrect (at -1 0) (size 0.3 1.0) (layers "F.Cu" "F.Paste" "F.Mask") (clearance 0.15) (uuid "p-sig1"))
+                (pad "2" smd roundrect (at -0.5 0) (size 0.3 1.0) (layers "F.Cu" "F.Paste" "F.Mask") (uuid "p-sig2"))
+                (pad "" np_thru_hole circle (at -3 0) (size 1.2 1.2) (drill 1.2) (layers "*.Cu" "*.Mask") (uuid "p-mh1"))
+                (pad "" np_thru_hole circle (at 3 0) (size 1.2 1.2) (drill 1.2) (layers "*.Cu" "*.Mask") (uuid "p-mh2"))
+            )"#,
+        )
+        .unwrap();
+        let (put_conn, n_conn) = plan_push_pad_settings(
+            &[conn_fp],
+            "fp-usb",
+            "p-sig1",
+            PushPadFilter::kicad_default(),
+        )
+        .unwrap();
+        assert_eq!(n_conn, 1);
+        let pads_after: Vec<_> = put_conn[0].all("pad").collect();
+        assert_eq!(pads_after[1].get("clearance").unwrap().arg(0), "0.15");
+        assert_eq!(pads_after[2].arg(1), "np_thru_hole");
+        assert_eq!(pads_after[2].get("drill").unwrap().arg(0), "1.2");
+        assert_eq!(pads_after[3].arg(1), "np_thru_hole");
+        assert_eq!(pads_after[3].get("drill").unwrap().arg(0), "1.2");
 
         // 4. KiCad 17.4 `(transform (translate ...) (rotate R))` footprints, SMD `(drill (offset ...))`,
         // destination `sim_electrical_type`, and PTH `backdrill`/`tertiary_drill`/`front/back_post_machining`.
