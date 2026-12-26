@@ -69,10 +69,13 @@ def compare_case(name, blood_cli, kicad_cli, args_fn):
             elif fn.endswith(".kicad_prl"):
                 if json.load(open(pb)) != json.load(open(pk)):
                     diffs.append(f"{fn} differs")
+            elif fn.endswith(".kicad_dru"):
+                if open(pb).read() != open(pk).read():
+                    diffs.append(f"{fn} differs")
         return diffs
 
 
-def make_minimal_t3001(path):
+def make_minimal_t3001(path, with_pour=False):
     """Build a minimal TARGET 3001! v31 file containing both a 2-layer board and a schematic sheet."""
     def lstr(s):
         b = s.encode("cp1252")
@@ -85,6 +88,8 @@ def make_minimal_t3001(path):
         return base(1, comp=comp, sig=sig, x=x1, y=y1, layer=layer) + struct.pack("<iiiiBB", x2, y2, w, 0, 0, 1)
     def pad(x, y, w, h, drill, shape, layer, number=1, sig=0, comp=0):
         return base(3, comp=comp, sig=sig, x=x, y=y, layer=layer) + struct.pack("<fBiiiiiH", 0.0, shape, w, h, 0, drill, 0, number)
+    def rect(x, y, w, h, layer, sig=0, comp=0):
+        return base(5, comp=comp, sig=sig, x=x, y=y, layer=layer) + struct.pack("<iif", h, w, 0.0)
     def pkg(x, y, name, layer=21, comp=1):
         return base(9, comp=comp, x=x, y=y, layer=layer) + struct.pack("<fBB", 0.0, 0, 1) + lstr(name) + lstr("") + struct.pack("<i", 0)
     def sym(x, y, name, comp=1):
@@ -111,6 +116,8 @@ def make_minimal_t3001(path):
         line(9 * MM, 7 * MM, 15 * MM, 7 * MM, 250000, 16, sig=1),
         line(35 * MM, 50 * MM, 45 * MM, 50 * MM, 150000, 1, sig=1),
     ]
+    if with_pour:
+        sig1_elems.append(rect(2 * MM, 2 * MM, 16 * MM, 11 * MM, 14, sig=1))
     sig1 = bytes([22]) + struct.pack("<H", 1) + lstr("VCC") + struct.pack("<III", 0, 0, 0) + elist(sig1_elems)
     out = bytearray(struct.pack("<HBBBBBB", 31, 0, 0, 0, 0, 0, 0))
     out += elist(outline) + struct.pack("<I", 1) + comp1 + struct.pack("<I", 1) + sig1
@@ -203,19 +210,20 @@ def main():
     else:
         print("SAME    existing_pro_merge")
 
-    # Combined single-file TARGET 3001! board + schematic project import
-    total += 1
-    with tempfile.TemporaryDirectory(prefix="proj_imp_t3001_") as td:
-        t_path = os.path.join(td, "combo.t3001")
-        make_minimal_t3001(t_path)
-        tdiffs = compare_case("t3001_combined", blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "tproj"), t_path])
-        if tdiffs:
-            failed += 1
-            print("DIFFERS t3001_combined:")
-            for df in tdiffs:
-                print(f"  {df}")
-        else:
-            print("SAME    t3001_combined")
+    # Combined single-file TARGET 3001! board + schematic project import (plain & with copper pour + .kicad_dru)
+    for cname, with_pour in [("t3001_combined", False), ("t3001_combined_pour", True)]:
+        total += 1
+        with tempfile.TemporaryDirectory(prefix=f"proj_imp_{cname}_") as td:
+            t_path = os.path.join(td, "combo.t3001")
+            make_minimal_t3001(t_path, with_pour=with_pour)
+            tdiffs = compare_case(cname, blood_cli, kicad_cli, lambda d: ["-o", os.path.join(d, "tproj"), t_path])
+            if tdiffs:
+                failed += 1
+                print(f"DIFFERS {cname}:")
+                for df in tdiffs:
+                    print(f"  {df}")
+            else:
+                print(f"SAME    {cname}")
 
     # SolidWorks PCB (.SWPcbDoc) project import
     alt_pcb = os.path.join(qa, "pcbnew/plugins/altium/issue24847/PCB1.PcbDoc")
