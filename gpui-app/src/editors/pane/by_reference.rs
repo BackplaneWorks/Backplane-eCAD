@@ -18,6 +18,17 @@ fn meant(typed: &str) -> &str {
 }
 
 impl Sheet {
+    /// Select this with the group it is in. As in KiCad an entered group that does not have it is left.
+    fn choose_with_group(&mut self, id: u64) -> Result<Vec<u64>, String> {
+        if let Some(entered) = self.entered_group
+            && !self.doc.group_leaves(&[entered])?.contains(&id)
+        {
+            self.entered_group = None;
+        }
+        let whole = self.doc.promote_in_group(&[id], self.entered_group)?;
+        self.tools.choose(&whole);
+        Ok(whole)
+    }
     /// These footprints by the boxes around them without texts, as KiCad's `GetBoundingBox( false )`.
     pub(super) fn bodies(&mut self, ids: &[u64]) -> Result<Vec<pack::Part>, String> {
         let notes: Vec<i32> = self.layers.iter().filter(|l| matches!(l.name.as_str(), "Cmts.User" | "Dwgs.User" | "Eco1.User" | "Eco2.User")).map(|l| l.id).collect();
@@ -102,9 +113,7 @@ impl KicadBloodPane {
         let sheet = self.board()?.0;
         let found = sheet.doc.spots(&[], true)?.into_iter().find(|p| p.reference.as_ref().is_some_and(|r| r.to_lowercase() == name));
         let part = found.ok_or_else(|| format!("There is no footprint {}", meant(typed)))?;
-        // As in KiCad its group goes with it.
-        let whole = sheet.doc.promote_in_group(&[part.id], sheet.entered_group)?;
-        sheet.tools.choose(&whole);
+        let whole = sheet.choose_with_group(part.id)?;
         self.leave_locked()?;
         if whole.len() == 1 {
             return self.carry(whole);
@@ -140,5 +149,48 @@ impl KicadBloodPane {
         let (tools, mut pick) = sheet.picking(filter);
         tools.pick_up_spread(spread, &mut pick);
         pick.error.take().map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{listed, meant};
+
+    #[test]
+    fn a_line_of_the_list_means_its_reference() {
+        assert_eq!((meant(&listed("R1", "10k (1%)")), meant(" r1 "), meant("")), ("R1", "r1", ""));
+    }
+
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn a_footprint_comes_with_its_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.kicad_pcb");
+        let uuid = |n: usize| format!("40000000-0000-4000-8000-{n:012}");
+        let part = |n: usize| format!("(footprint \"x:y\" (layer \"F.Cu\") (uuid \"{}\") (at {n}0 10) (pad \"1\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (uuid \"{}\")))", uuid(n), uuid(n + 10));
+        let line = |n: usize, more: &str| format!("(gr_line (start {n}0 20) (end {n}4 23) {more}(stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"{}\"))", uuid(n));
+        let group = |n: usize, of: [usize; 2]| format!("(group \"G{n}\" (uuid \"{}\") (members \"{}\" \"{}\"))", uuid(n), uuid(of[0]), uuid(of[1]));
+        let all = [part(1), part(2), part(3), line(4, "(locked yes) "), line(5, ""), line(6, ""), group(7, [1, 4]), group(8, [2, 5]), group(9, [3, 6])].join(" ");
+        std::fs::write(&file, format!("(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0)) {all})")).unwrap();
+        let mut sheet = super::Sheet::new(super::Sheet::load(&file, None).unwrap());
+        let id: Vec<u64> = (0..10).map(|n| if n == 0 { 0 } else { sheet.doc.find(&uuid(n)).unwrap() }).collect();
+        let filter = crate::ui::SelectionFilterState::default();
+        let sorted = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v
+        };
+        // Another group is entered: it is left, and what is locked in its own keeps the footprint there.
+        sheet.entered_group = Some(id[9]);
+        assert_eq!(sorted(sheet.choose_with_group(id[1]).unwrap()), sorted(vec![id[1], id[4]]));
+        assert_eq!(sheet.entered_group, None);
+        assert!(sheet.leave_locked(&filter).is_err());
+        // Nothing locked: all of its group goes.
+        sheet.entered_group = Some(id[9]);
+        assert_eq!(sorted(sheet.choose_with_group(id[2]).unwrap()), sorted(vec![id[2], id[5]]));
+        assert_eq!(sheet.leave_locked(&filter), Ok(0));
+        // Inside its own group it is by itself.
+        sheet.entered_group = Some(id[7]);
+        assert_eq!(sheet.choose_with_group(id[1]).unwrap(), [id[1]]);
+        assert_eq!((sheet.leave_locked(&filter), sheet.entered_group), (Ok(0), Some(id[7])));
     }
 }

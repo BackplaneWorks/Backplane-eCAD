@@ -58,7 +58,7 @@ pub(super) fn many(n: usize, one: &str) -> String {
 impl Sheet {
     /// How many of the selection it no longer has, as they are locked. As in KiCad a group with something locked in it
     /// stays as a whole.
-    fn leave_locked(&mut self, filter: &ui::SelectionFilterState) -> Result<usize, String> {
+    pub(super) fn leave_locked(&mut self, filter: &ui::SelectionFilterState) -> Result<usize, String> {
         const LOCKED: &str = "It is locked. L unlocks it";
         if filter.is_enabled(ui::FilterCategory::LockedItems) {
             return Ok(0);
