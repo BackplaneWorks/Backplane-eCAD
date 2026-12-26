@@ -312,6 +312,7 @@ struct EproSymInfo {
     val_y: i64 = 0
     val_font: EproFont = EproFont {}
     val_hide: bool = false
+    val_show: bool = false
     desc_default: str = ""
     lib_props: Set<str>
     part_units: Map<str, i64>
@@ -524,6 +525,7 @@ fn epro_parse_symbol(
     let val_y: i64 = 0
     let val_font = EproFont {}
     let val_hide = false
+    let val_show = false
     let ref_hide = false
     let kw_text = ""
     let desc_text = epro_normalize_text(desc)
@@ -536,6 +538,7 @@ fn epro_parse_symbol(
         if u1_attrs.lookup("Global Net Name") is .Some(ga) {
             val_text = ga.value.clone()
             val_hide = !(ga.key_vis || ga.val_vis)
+            val_show = ga.key_vis
             if ga.has_pos { val_x = epro_far(ga.x)?; val_y = epro_far(ga.y)? }
             val_font = epro_font_style(font_styles, ga.font_style, val_text, 0, 0, mut heard)?
         }
@@ -643,7 +646,7 @@ fn epro_parse_symbol(
     sym_items.push(kicad_sexpr.atoms("in_bom", ["yes"]))
     sym_items.push(kicad_sexpr.atoms("on_board", ["yes"]))
     sym_items.push(epro_prop_tree("Reference", ref_text, 0, 0, 0, false, EproFont {}, ref_hide))
-    sym_items.push(epro_prop_tree("Value", val_text.clone(), val_x, val_y, 0, false, val_font, val_hide))
+    sym_items.push(epro_prop_tree("Value", val_text.clone(), val_x, val_y, 0, val_show, val_font, val_hide))
     let fp_field = if fp_title.is_empty() { "$lib_name:" } else { "$lib_name:$fp_title" }
     sym_items.push(epro_prop_tree("Footprint", fp_field.clone(), 0, 0, 0, false, EproFont {}, true))
     let ds_val = ""
@@ -684,6 +687,7 @@ fn epro_parse_symbol(
         val_y,
         val_font,
         val_hide,
+        val_show,
         desc_default: desc_text,
         lib_props,
         part_units,
@@ -1069,7 +1073,7 @@ fn epro_parse_sheet(
                 let val = sinfo.value_default.clone()
                 let global_net = ""
                 let spot = epro_sym_pt(comp_x, comp_y, rot, comp_mirror, sinfo.val_x, sinfo.val_y)
-                let (vx, vy, vdeg, vf, vhide, vshow) = (spot.0, spot.1, 0i64, sinfo.val_font.clone(), sinfo.val_hide, false)
+                let (vx, vy, vdeg, vf, vhide, vshow) = (spot.0, spot.1, 0i64, sinfo.val_font.clone(), sinfo.val_hide, sinfo.val_show)
                 let given = false
                 if attrs.lookup("Global Net Name") is .Some(ga) {
                     if !ga.value.is_empty() {
@@ -1257,6 +1261,9 @@ fn epro_parse_sheet(
                     }
                     let deg = epro_quarters(na.rot) * 90
                     let f = epro_font_style(font_styles, na.font_style, na.value, -1, 1, mut heard)?
+                    // KiCad turns a label by its direction, which a style sets back to the left.
+                    let styled = if font_styles.lookup(na.font_style) is .Some(st) { cells(st) >= 12 } else { false }
+                    if !styled && deg != 0 { deg = 360 - deg; if deg != 90 { f.halign = 1 } }
                     epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, nx, ny)
                     created.push(.List([
                         kicad_sexpr.atom("label"),

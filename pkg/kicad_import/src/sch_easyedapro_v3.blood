@@ -966,7 +966,8 @@ fn epro3_parse_sheet(
                     let fo = epro_field_orient(rot, comp_mirror, sa.rot, epro3_font_style(sv, v_out, mut heard))
                     vdeg = fo.0; vf = fo.1
                 } else {
-                    vhide = false
+                    // As its library has it, where a value of the device's own is hidden.
+                    vhide = sinfo.val_hide || !(comp_attrs.lookup("Value") ?? "").is_empty()
                 }
             }
             sym_items.push(epro_prop_tree("Value", v_out, vx, vy, vdeg, vshow, vf, vhide))

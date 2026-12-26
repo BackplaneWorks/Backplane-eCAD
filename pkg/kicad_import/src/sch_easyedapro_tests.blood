@@ -372,3 +372,25 @@ test "easyedapro turns a part by the quarters its angle begins, and not below ze
     for angle in [0.0f64, 1.0, 90.0, 91.0, 270.0, 360.0, -1.0, -90.0] { quarters.push(epro_quarters(angle)) }
     assert quarters == [0, 1, 1, 2, 3, 0, 0, 0]
 }
+
+test "easyedapro turns a net's label without a style by its direction, and shows the name of a power symbol's value" {
+    let proj = r#"{
+        "schematics": { "s1": { "name": "Main", "sheets": [ { "id": 1, "name": "Page1" } ] } },
+        "symbols": { "gnd": { "title": "GND", "type": 18 } },
+        "footprints": {}, "devices": { "d": { "title": "D", "attributes": {} } }
+    }"#
+    let gnd = "[\"DOCTYPE\",\"SYMBOL\",\"1.1\"]\n[\"HEAD\",{\"symbolType\":18}]\n[\"PART\",\"GND.1\",{}]\n[\"ATTR\",\"a\",\"\",\"Global Net Name\",\"GND\",10,1,0,-10,0,\"\",0]\n[\"PIN\",\"p1\",1,1,0,0,10,270,null,0,0]"
+    let sheet = "[\"DOCTYPE\",\"SCH\",\"1.1\"]\n[\"COMPONENT\",\"c\",\"GND.1\",500,500,0,0,{},0]\n[\"ATTR\",\"cs\",\"c\",\"Symbol\",\"gnd\",0,0,null,null,0,\"\",0]\n[\"ATTR\",\"cd\",\"c\",\"Device\",\"d\",0,0,null,null,0,\"\",0]"
+    for turn in [0i64, 90, 180, 270] { sheet.push("\n[\"WIRE\",\"w$turn\",[[$turn,0,$turn,50]],\"\",0]\n[\"ATTR\",\"n$turn\",\"w$turn\",\"NET\",\"N$turn\",0,1,$turn,0,$turn,\"none\",0]") }
+    let heard = EsHeard {}
+    let d = read_sch_easyeda_pro("net.epro", epro_make_zip([("project.json", proj), ("SYMBOL/gnd.esym", gnd), ("SHEET/s1/1.esch", sheet)]), mut heard)?
+    let seen: Vec<str> = []
+    let shown = false
+    for it in d.sheets[0].items {
+        if it.is("label") { seen.push("${it.arg(0)} ${it.value("at", 2)} ${(it.find("effects") ?? .List([])).value("justify", 0)}") }
+        if it.is("symbol") { for x in it.parts() { if x.is("property") && x.arg(0) == "Value" { shown = x.value("show_name", 0) == "yes" } } }
+    }
+    seen.sort()
+    assert seen == ["N0 0 left", "N180 180 right", "N270 90 left", "N90 270 right"]
+    assert shown
+}
