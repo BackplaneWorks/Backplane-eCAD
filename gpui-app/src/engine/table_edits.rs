@@ -390,17 +390,9 @@ pub(crate) fn plan_table_edit(table: &Sexpr, op: TableOp, cursor: Option<[f64; 2
         TableOp::UnmergeCell => {
             let target = hit
                 .and_then(|(r, c)| owner_of(&all, rows, cols, r, c))
-                .filter(|&(_, _, w, h)| w > 1 || h > 1)
-                .or_else(|| {
-                    (0..rows).find_map(|r| {
-                        (0..cols).find_map(|c| {
-                            let (w, h) = cell_span(all[r * cols + c]);
-                            (w > 1 || h > 1).then_some((r, c, w, h))
-                        })
-                    })
-                });
+                .filter(|&(_, _, w, h)| w > 1 || h > 1);
             let Some((r0, c0, w, h)) = target else {
-                return Err("Unmerge Cell: no merged cell found in this table".into());
+                return Err("Unmerge Cell: point at a merged cell".into());
             };
             let mut grid: Vec<Vec<Sexpr>> = (0..rows)
                 .map(|r| (0..cols).map(|c| all[r * cols + c].clone()).collect())
@@ -661,7 +653,11 @@ mod tests {
         assert_eq!(table_cells(&promoted)[0].arg(0), "TopSpan");
         assert_eq!(cell_span(table_cells(&promoted)[0]), (1, 1));
 
-        // Unmerge on covered cell (0, 1) unmerges the owning cell (0, 0).
+        // Unmerge refuses on ordinary unmerged cell B2 (15,7), outside cursor, or None;
+        // succeeds on covered cell A2 (2,7) by resolving its owning merge A1:A2.
+        assert!(plan_table_edit(&merged, TableOp::UnmergeCell, Some([15.0, 7.0])).is_err());
+        assert!(plan_table_edit(&merged, TableOp::UnmergeCell, Some([50.0, 7.0])).is_err());
+        assert!(plan_table_edit(&merged, TableOp::UnmergeCell, None).is_err());
         let TableEditOutcome::Updated(split) = plan_table_edit(&merged, TableOp::UnmergeCell, Some([2.0, 7.0])).unwrap() else {
             panic!("expected updated");
         };

@@ -3351,17 +3351,28 @@ impl KicadBloodPane {
                                 os.push(".csv");
                                 (std::path::PathBuf::from(os), true)
                             };
-                            if appended && final_path.exists() {
-                                format!(
-                                    "Export Table to CSV: {} already exists — select it with .csv to overwrite",
-                                    final_path.display()
-                                )
-                            } else {
-                                let shown = final_path.display().to_string();
-                                match cx.background_executor().spawn(async move { std::fs::write(&final_path, csv) }).await {
-                                    Ok(()) => format!("Exported table CSV to {shown}"),
-                                    Err(e) => format!("Export Table to CSV failed ({shown}): {e}"),
-                                }
+                            let shown = final_path.display().to_string();
+                            match cx
+                                .background_executor()
+                                .spawn(async move {
+                                    if appended {
+                                        use std::io::Write;
+                                        let mut f = std::fs::OpenOptions::new()
+                                            .write(true)
+                                            .create_new(true)
+                                            .open(&final_path)?;
+                                        f.write_all(csv.as_bytes())
+                                    } else {
+                                        std::fs::write(&final_path, csv)
+                                    }
+                                })
+                                .await
+                            {
+                                Ok(()) => format!("Exported table CSV to {shown}"),
+                                Err(e) if appended && e.kind() == std::io::ErrorKind::AlreadyExists => format!(
+                                    "Export Table to CSV: {shown} already exists — select it with .csv to overwrite"
+                                ),
+                                Err(e) => format!("Export Table to CSV failed ({shown}): {e}"),
                             }
                         }
                         Ok(Err(e)) => format!("Export Table to CSV failed: {e}"),
