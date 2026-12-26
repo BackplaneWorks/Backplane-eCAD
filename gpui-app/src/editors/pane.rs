@@ -3083,8 +3083,8 @@ impl KicadBloodPane {
                 sheet.doc.path().to_owned()
             };
             if mode == EditorMode::Schematic {
-                readable(&path)?;
-                let (target_set, has_subsheets) = sheets_now_in(&path, None, &hierarchy_files);
+                let text = schematic_text(&path)?;
+                let (target_set, has_subsheets) = sheets_now_in(&path, Some((&path, &text)), &hierarchy_files);
                 if let Some(names) = unsaved_names(&target_set) {
                     return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
                 }
@@ -5639,7 +5639,7 @@ fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]
             Some((path, text)) if is_file(file, path) => text.to_owned(),
             _ => std::fs::read_to_string(file).unwrap_or_default(),
         };
-        super::sexpr::parse(&text).map_err(|e| e.to_string()).inspect_err(|_| unread = true)
+        parse_schematic(&text).inspect_err(|_| unread = true)
     });
     let whole = !unread && tree.as_ref().is_ok_and(|t| t.nodes.iter().all(|n| !n.missing));
     let several = tree.as_ref().is_ok_and(|t| t.nodes.len() > 1);
@@ -5648,11 +5648,14 @@ fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]
     (files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect(), several)
 }
 
-/// Why the root of a schematic cannot be read, if it cannot.
-fn readable(root: &Path) -> Result<(), String> {
-    let why = |e: String| format!("Cannot read {}: {e}", root.display());
-    let text = std::fs::read_to_string(root).map_err(|e| why(e.to_string()))?;
-    super::sexpr::parse(&text).map(drop).map_err(|e| why(e.to_string()))
+fn parse_schematic(text: &str) -> Result<super::sexpr::Sexpr, String> {
+    let tree = super::sexpr::parse(text).map_err(|e| e.to_string())?;
+    if tree.key() == "kicad_sch" { Ok(tree) } else { Err("it is not a schematic".into()) }
+}
+/// The text of a schematic, or why it cannot be read.
+fn schematic_text(root: &Path) -> Result<String, String> {
+    let read = std::fs::read_to_string(root).map_err(|e| e.to_string()).and_then(|t| parse_schematic(&t).map(|_| t));
+    read.map_err(|e| format!("Cannot read {}: {e}", root.display()))
 }
 
 fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -7500,11 +7503,13 @@ mod tests {
         assert!(several("(kicad_sch)"));
         std::fs::remove_file(&project).unwrap();
         // A root that is gone or broken is told by its path.
-        assert!(readable(&root_sch).is_ok());
+        assert!(schematic_text(&root_sch).is_ok());
         let gone = sch_dir.path().join("gone.kicad_sch");
-        assert!(readable(&gone).unwrap_err().contains("gone.kicad_sch"));
-        std::fs::write(&gone, "(kicad_sch").unwrap();
-        assert!(readable(&gone).unwrap_err().contains("gone.kicad_sch"));
+        assert!(schematic_text(&gone).unwrap_err().contains("gone.kicad_sch"));
+        for wrong in ["(kicad_sch", "()", "(kicad_pcb)"] {
+            std::fs::write(&gone, wrong).unwrap();
+            assert!(schematic_text(&gone).unwrap_err().contains("gone.kicad_sch"), "{wrong}");
+        }
         // The open sheet counts as it is on screen, here without the one inside, or with another.
         assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).0.len(), 2);
         let with_other = std::fs::read_to_string(&sub_sch).unwrap().replace("leaf.", "other.");
