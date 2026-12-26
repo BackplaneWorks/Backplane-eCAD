@@ -32,6 +32,8 @@ enum Does {
     Mils(bool),
     /// Closer or further about the middle of the window.
     Zoom(bool),
+    /// Pan the viewport in screen pixels.
+    Pan(i8, i8),
     Redraw,
     /// To another sheet.
     Go(Where),
@@ -39,6 +41,16 @@ enum Does {
     Finding(bool),
     PlanNote,
     PlanSplit,
+    PlanDecide(PlanStep),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanStep {
+    Wider,
+    Narrower,
+    Earlier,
+    Later,
+    Delete,
+    Lock,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Where {
@@ -110,6 +122,18 @@ const COMMON: &[(&str, Does)] = {
         ("Control.mils", Mils(true)),
         ("Checker.nextMarker", Finding(true)),
         ("Checker.prevMarker", Finding(false)),
+        ("Control.showFootprintBrowser", Run(Page(EditorMode::Footprint))),
+        ("Control.showSymbolBrowser", Run(Page(EditorMode::Symbol))),
+        ("Control.centerContents", Run(Fit)),
+        ("Control.centerSelection", Run(FitSelection)),
+        ("Control.panLeft", Pan(1, 0)),
+        ("Control.panRight", Pan(-1, 0)),
+        ("Control.panUp", Pan(0, 1)),
+        ("Control.panDown", Pan(0, -1)),
+        ("Interactive.deleteTool", Run(Delete)),
+        ("Interactive.findNextMarker", Finding(true)),
+        ("Interactive.selectSetRect", Run(Cancel)),
+        ("SuiteControl.openPreferences", Id("file.editing_options")),
     ]
 };
 
@@ -216,6 +240,16 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("NavigateTool.forward", Go(Where::Forward)),
         ("NavigateTool.next", Go(Where::Next)),
         ("NavigateTool.previous", Go(Where::Previous)),
+        ("InteractiveDrawing.drawPolygon", Shape(GraphicKind::Poly)),
+        ("EditorControl.selectOnPCB", Id("view.cross_probe")),
+        ("EditorControl.highlightNetTool", Run(Highlight)),
+        ("EditorControl.saveCurrSheetCopyAs", Run(SaveAs)),
+        ("EditorControl.generateBOMLegacy", Id("tools.bom")),
+        ("EditorControl.importFPAssignments", Id("tools.assign_footprints")),
+        ("EditorControl.ddImportGraphics", Run(ImportGraphics)),
+        ("EditorControl.ddAddImage", Run(Picture)),
+        ("InteractiveSelection.SelectNode", Run(SelectConnection)),
+        ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
     ]
 };
 
@@ -372,6 +406,28 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveRouter.CycleRouterMode", Way(None)),
         ("Plan.addNote", PlanNote),
         ("Plan.splitGroup", PlanSplit),
+        ("Plan.toggleShowPlan", Run(PlanView)),
+        ("Plan.wider", PlanDecide(PlanStep::Wider)),
+        ("Plan.narrower", PlanDecide(PlanStep::Narrower)),
+        ("Plan.routeEarlier", PlanDecide(PlanStep::Earlier)),
+        ("Plan.routeLater", PlanDecide(PlanStep::Later)),
+        ("Plan.deleteItems", PlanDecide(PlanStep::Delete)),
+        ("Plan.toggleLock", PlanDecide(PlanStep::Lock)),
+        ("InteractiveSelection.SelectOnSchematic", Id("view.cross_probe")),
+        ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
+        ("EditorControl.highlightNetSelection", Run(Highlight)),
+        ("EditorControl.toggleNetHighlight", Run(Highlight)),
+        ("EditorControl.showNet", Id("view.nets")),
+        ("EditorControl.showConstraintsPanel", Id("file.board_setup")),
+        ("DRETool.drcRuleEditor", Id("file.board_setup")),
+        ("InteractiveDrawing.ddImportGraphics", Run(ImportGraphics)),
+        ("InteractiveEdit.filletTracks", Id("shape.fillet")),
+        ("InteractiveEdit.changeTrackWidth", Id("edit.tracks_vias")),
+        ("InteractiveEdit.packAndMoveFootprints", Run(MoveEach)),
+        ("InteractiveRouter.SelectLayerPair", Run(LayerToggle)),
+        ("Control.changeTrackLayerNext", Run(LayerNext)),
+        ("Control.changeTrackLayerPrev", Run(LayerPrevious)),
+        ("Control.zoneDisplayToggle", Object("Zones")),
     ]
 };
 
@@ -494,7 +550,28 @@ impl KicadBloodPane {
             Does::Mils(on) => if self.ui.status_bar.use_mils != on { self.act(UiAction::ToggleUnits, window, cx) },
             Does::PlanNote => self.act(UiAction::AddPlanNote, window, cx),
             Does::PlanSplit => self.act(UiAction::SplitPlanGroup, window, cx),
+            Does::PlanDecide(step) => {
+                if let Some(view) = self.ui.plan.view.clone().filter(|v| !v.selected.is_empty()) {
+                    use crate::plan::{Change, Decision};
+                    let ids = view.selected.clone();
+                    let decision = match step {
+                        PlanStep::Wider => Decision::Shape(Change::Widen { ids, by: 1.2 }),
+                        PlanStep::Narrower => Decision::Shape(Change::Widen { ids, by: 1. / 1.2 }),
+                        PlanStep::Earlier => Decision::Shape(Change::Order { ids, later: false }),
+                        PlanStep::Later => Decision::Shape(Change::Order { ids, later: true }),
+                        PlanStep::Delete => Decision::Shape(Change::Delete(ids)),
+                        PlanStep::Lock => Decision::Lock(ids),
+                    };
+                    self.act(UiAction::DecidePlan(decision), window, cx);
+                }
+            }
             Does::Redraw => cx.notify(),
+            Does::Pan(dx, dy) => {
+                if let Ok(sheet) = self.sheet() {
+                    sheet.view.pan([f64::from(dx) * 120., f64::from(dy) * 120.]);
+                }
+                cx.notify();
+            }
             Does::Go(to) => self.go_to_sheet(to, window, cx),
             Does::Finding(next) => self.step_finding(mode, next, window, cx),
             Does::Shape(kind) => {
