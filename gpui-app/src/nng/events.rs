@@ -34,7 +34,39 @@ pub enum Kind {
     Comment = 19,
     Edited = 20,
     Progress = 24,
+    ChecksDone = 27,
     Notice = 29,
+}
+
+/// Outcome of a `RunChecks` run, KiCad's `Checks` (`ET_CHECKS_DONE`, field 9).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checks {
+    pub kind: u8,
+    pub errors: u64,
+    pub warnings: u64,
+    pub exclusions: u64,
+    pub unconnected: u64,
+    pub cancelled: bool,
+    pub progress_id: u64,
+    pub document_modified: bool,
+    pub error: String,
+}
+
+impl Checks {
+    pub(super) fn encode(&self) -> Vec<u8> {
+        [
+            count(1, self.kind.into()),
+            count(2, self.errors),
+            count(3, self.warnings),
+            count(4, self.exclusions),
+            count(5, self.unconnected),
+            count(6, self.cancelled.into()),
+            count(7, self.progress_id),
+            count(8, self.document_modified.into()),
+            text(9, &self.error),
+        ]
+        .concat()
+    }
 }
 
 /// An editor, KiCad's `FrameInfo`.
@@ -199,6 +231,11 @@ impl Teller {
     /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
     pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {
         self.queue.begin(frame, title, cancellable)
+    }
+    /// A `RunChecks` finished, failed, or was cancelled (`ET_CHECKS_DONE`).
+    pub fn checks_done(&self, frame: Option<&Frame>, checks: &Checks) {
+        self.queue.state().push(Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
+        self.queue.rang.notify_all();
     }
     /// These editors are open now, one of a kind. Tells what changed.
     pub fn frames(&self, now: Vec<Frame>) {
@@ -443,5 +480,49 @@ mod tests {
         assert_eq!(status(&ask(FRAMES, &[])), 5);
         assert_eq!(status(b"\x07"), 3);
         assert_eq!(status(&ask(NEXT, &[8])), 3);
+    }
+
+    #[test]
+    fn checks_done_follows_progress_and_encodes_all_fields() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        let pcb = frame(1, "board", true);
+        let job = pane.job(Some(pcb.clone()), "Running DRC", true);
+        let id = job.id();
+        assert_eq!(id, 1);
+        assert!(queue.cancel(id));
+        assert!(!job.keep());
+        drop(job);
+        pane.checks_done(
+            Some(&pcb),
+            &Checks {
+                kind: 1,
+                errors: 2,
+                warnings: 3,
+                exclusions: 1,
+                unconnected: 4,
+                cancelled: true,
+                progress_id: id,
+                document_modified: true,
+                error: "stopped".into(),
+            },
+        );
+        let body = queue.next(0, Duration::ZERO, 16);
+        let (events, next, lost) = read(&body);
+        assert_eq!((next, lost), (3, false));
+        let kinds: Vec<u64> = events.iter().map(|e| e.1).collect();
+        assert_eq!(kinds, [24, 24, 27]);
+        let mut last_ev = Vec::new();
+        plan::fields(&body, |key, _, data| if key == 10 { last_ev = data.to_vec() }).unwrap();
+        let checks = part(&last_ev, 9).unwrap();
+        assert_eq!(crate::engine::agents::number(checks, 1), 1);
+        assert_eq!(crate::engine::agents::number(checks, 2), 2);
+        assert_eq!(crate::engine::agents::number(checks, 3), 3);
+        assert_eq!(crate::engine::agents::number(checks, 4), 1);
+        assert_eq!(crate::engine::agents::number(checks, 5), 4);
+        assert_eq!(crate::engine::agents::number(checks, 6), 1);
+        assert_eq!(crate::engine::agents::number(checks, 7), id);
+        assert_eq!(crate::engine::agents::number(checks, 8), 1);
+        assert_eq!(part(checks, 9).unwrap(), b"stopped");
     }
 }

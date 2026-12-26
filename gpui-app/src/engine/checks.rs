@@ -256,6 +256,7 @@ fn erc_on_a_shared_project() {
         revision: 0,
         shown: Some(("project_b".into(), "/b3f257ad-640c-4beb-bc70-dea79d3e6f3f/03fd8cff-6eb0-4392-9ef3-50dc68f78e90".into())),
         project_dir: Some(sample.join("project_b")),
+        parity: false,
     }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
@@ -335,6 +336,7 @@ pub struct Check {
     /// The project and place of the copy that was open.
     shown: Option<(String, String)>,
     project_dir: Option<PathBuf>,
+    parity: bool,
 }
 
 pub struct Report {
@@ -582,6 +584,7 @@ impl Document {
             revision: self.engine.revision(),
             shown: self.shown_copy(),
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
+            parity: false,
         })
     }
     /// Whether the document has changed since the check began.
@@ -601,6 +604,10 @@ impl Document {
 }
 
 impl Check {
+    pub fn with_parity(mut self, parity: bool) -> Self {
+        self.parity = parity;
+        self
+    }
     pub fn run(self) -> Result<Report, String> {
         self.run_until(&Stop::default())
     }
@@ -808,6 +815,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         revision,
         shown,
         project_dir,
+        parity,
     } = check;
     let within = project_of(shown.clone());
     let live = super::agents::strip_verbatim_prefix(
@@ -875,6 +883,12 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             fs::copy(from, input.with_extension(ext)).map_err(|e| e.to_string())?;
         }
     }
+    if args[0] == "pcb" && parity {
+        let sch = path.with_extension("kicad_sch");
+        if sch.is_file() {
+            fs::copy(&sch, input.with_extension("kicad_sch")).map_err(|e| e.to_string())?;
+        }
+    }
     for table in ["fp-lib-table", "sym-lib-table"] {
         let from = base.join(table);
         if from.try_exists().map_err(|e| e.to_string())? {
@@ -918,8 +932,11 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    cmd.args(args)
-        .args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
+    cmd.args(args);
+    if args[0] == "pcb" && parity {
+        cmd.arg("--schematic-parity");
+    }
+    cmd.args(["--severity-all", "--format", "json", "--units", "mm", "--output"])
         .arg(&report)
         .arg(&input);
     let output = progress::output(&mut cmd, stop)
@@ -1289,7 +1306,7 @@ fn secondary_top_opens_its_project() {
     assert_eq!(nav.tree.as_ref().unwrap().count(), 4);
     assert_eq!(nav.active_instance().unwrap().1, "/ccc7e5dc-77b6-4792-b9b6-8eaa039374d5");
     let report = Check { text, path, revision: 0, shown: nav.active_instance(),
-        project_dir: root.parent().map(Path::to_owned) }.run().unwrap();
+        project_dir: root.parent().map(Path::to_owned), parity: false }.run().unwrap();
     assert!(!report.root);
     let sheets = report.data["sheets"].as_array().unwrap();
     let counts: Vec<_> = sheets.iter().map(|s| (

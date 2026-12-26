@@ -101,6 +101,9 @@ pub struct Job {
     stop: Stop,
 }
 impl Job {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     /// `fraction` is 0 to 1, or -1. An empty detail keeps the last one.
     pub fn update(&self, fraction: f64, detail: &str) {
         let mut state = self.queue.state();

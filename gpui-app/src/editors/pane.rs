@@ -1077,6 +1077,8 @@ pub struct KicadBloodPane {
     filling: bool,
     /// The same as the hosts see it.
     fill_job: Option<Job>,
+    /// DRC or ERC is running on another thread.
+    checking: bool,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1389,6 +1391,7 @@ impl KicadBloodPane {
             transactions: HashMap::new(),
             filling: false,
             fill_job: None,
+            checking: false,
             expiring: false,
             behind: false,
             reviewed: None,
@@ -1691,6 +1694,8 @@ impl KicadBloodPane {
         self.loading = Some(path.clone());
         self.load_seq += 1;
         let seq = self.load_seq;
+        let title = format!("Loading {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+        let job = self.events.job(None, &title, true);
         let project = path.with_extension("kicad_pro");
         if project.is_file() && self.project.read(cx).project().is_none_or(|p| p.file != project) {
             self.project.update(cx, |p, cx| p.load(project, cx));
@@ -1701,7 +1706,17 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let (loaded, read_ms) = task.await;
             let _ = this.update(cx, |this, cx| {
+                let withdraw_loaded = |items: Vec<Result<(EditorMode, Loaded), String>>, cx: &mut Context<Self>| {
+                    for one in items {
+                        if let Ok((_, Loaded::Sheet(mut sheet))) = one {
+                            sheet.0.withdraw();
+                            cx.background_executor().spawn(async move { drop(sheet.0) }).detach();
+                        }
+                    }
+                };
                 if this.loading.as_ref() != Some(&path) || this.load_seq != seq {
+                    withdraw_loaded(loaded, cx);
+                    drop(job);
                     // A later open took over.
                     if let Some(reply) = reply {
                         reply.reply_err("Another file was opened meanwhile");
@@ -1709,6 +1724,16 @@ impl KicadBloodPane {
                     return;
                 }
                 this.loading = None;
+                if !job.keep() {
+                    withdraw_loaded(loaded, cx);
+                    drop(job);
+                    let msg = "Loading was cancelled";
+                    match reply {
+                        Some(reply) => reply.reply_err(msg),
+                        None => this.message = Some(msg.into()),
+                    }
+                    return cx.notify();
+                }
                 let mut errors = Vec::new();
                 let mut last = None;
                 for one in loaded {
@@ -2567,6 +2592,13 @@ impl KicadBloodPane {
     /// Runs KiCad's rules on a copy of the document, off the UI thread: it takes seconds.
     fn check(&mut self, mode: EditorMode, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         const CHECKING: &str = "Checking the design rules...";
+        if self.checking {
+            let e = if mode == EditorMode::Pcb { "DRC is already running" } else { "ERC is already running" };
+            return match reply {
+                Some(reply) => reply.reply_err(e),
+                None => self.message = Some(e.into()),
+            };
+        }
         let started = self
             .sheets
             .get_mut(&mode)
@@ -2581,6 +2613,7 @@ impl KicadBloodPane {
                 };
             }
         };
+        self.checking = true;
         self.message = Some(CHECKING.into());
         cx.notify();
         let frame = self.frame_at(&path, cx);
@@ -2590,6 +2623,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.checking = false;
                 if this.message.as_deref() == Some(CHECKING) {
                     this.message = None;
                 }
@@ -2658,6 +2692,175 @@ impl KicadBloodPane {
             .collect();
         self.ui.show_erc_drc = true;
         Ok(count)
+    }
+
+    fn route_checks(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { unreachable!() };
+        let kind = params["kind"].as_u64().unwrap_or(0) as u8;
+        let refill_zones = params["refill_zones"].as_bool().unwrap_or(false);
+        let parity = params["parity"].as_bool().unwrap_or(false);
+        let mode = match kind {
+            1 => EditorMode::Pcb,
+            2 => EditorMode::Schematic,
+            _ => return request.reply_ok(json!({"status": 3, "error": "RunChecks requires frame kind FK_PCB (1) or FK_SCH (2)"})),
+        };
+        match self.pane_with(mode, cx) {
+            None => request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())})),
+            Some(Some(peer)) => {
+                window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.run_checks(request, mode, kind, refill_zones, parity, cx)));
+            }
+            Some(None) => self.run_checks(request, mode, kind, refill_zones, parity, cx),
+        }
+    }
+
+    /// KiCad's `RunChecks`: returns a `progress_id` at once, emits `ET_PROGRESS` (cancellable via
+    /// `CancelProgress`), and finishes with `ET_CHECKS_DONE`.
+    fn run_checks(
+        &mut self,
+        request: IpcEnvelope,
+        mode: EditorMode,
+        kind: u8,
+        refill_zones: bool,
+        parity: bool,
+        cx: &mut Context<Self>,
+    ) {
+        const CHECKING: &str = "Checking the design rules...";
+        if self.overlaid() {
+            return request.reply_ok(json!({"status": 7, "error": "a dialog or prompt is open"}));
+        }
+        if self.loading.is_some() {
+            return request.reply_ok(json!({"status": 7, "error": "a document is loading"}));
+        }
+        if self.checking {
+            let why = if mode == EditorMode::Pcb { "DRC is already running" } else { "ERC is already running" };
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        if self.filling || self.plan_hand.is_some() || !self.transactions.is_empty() {
+            return request.reply_ok(json!({"status": 7, "error": "another task is already running"}));
+        }
+        let Some(sheet) = self.sheets.get_mut(&mode) else {
+            return request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())}));
+        };
+        if sheet.tools.busy() || sheet.tools.turning().is_some() {
+            let why = if mode == EditorMode::Pcb {
+                "a tool is active in the PCB editor"
+            } else {
+                "a tool is active in the schematic editor"
+            };
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        let path = sheet.doc.path().to_owned();
+        let document_modified = sheet.doc.dirty();
+        let initial = if mode == EditorMode::Pcb && refill_zones {
+            sheet.doc.start_fill().map(Err)
+        } else {
+            sheet.doc.start_check().map(|c| Ok(c.with_parity(parity)))
+        };
+        let initial = match initial {
+            Ok(work) => work,
+            Err(e) => return request.reply_ok(json!({"status": 9, "error": e})),
+        };
+        let frame = self.frame_at(&path, cx);
+        let title = if mode == EditorMode::Pcb { "Running DRC" } else { "Running ERC" };
+        let job = self.events.job(frame.clone(), title, true);
+        let progress_id = job.id();
+        let stop = job.stop();
+        self.checking = true;
+        self.message = Some(CHECKING.into());
+        request.reply_ok(json!({"status": 0, "progress_id": progress_id}));
+        cx.notify();
+
+        let finish_path = path.clone();
+        let finish = move |this: &mut Self,
+                           job: Job,
+                           result: Result<crate::engine::Report, String>,
+                           cx: &mut Context<Self>| {
+            this.checking = false;
+            if this.message.as_deref() == Some(CHECKING) {
+                this.message = None;
+            }
+            let kept = job.keep();
+            let mut summary = crate::nng::events::Checks {
+                kind,
+                cancelled: !kept,
+                progress_id,
+                document_modified,
+                ..Default::default()
+            };
+            if kept {
+                let applied = result.and_then(|report| {
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == finish_path);
+                    let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
+                    this.show_report(mode, &report)?;
+                    if outdated {
+                        this.message = Some("The document changed during the check; run it again".into());
+                    }
+                    Ok(())
+                });
+                match applied {
+                    Ok(()) => {
+                        for v in &this.ui.erc_drc.violations {
+                            match v.severity {
+                                ui::ViolationSeverity::Error => summary.errors += 1,
+                                ui::ViolationSeverity::Warning => summary.warnings += 1,
+                                ui::ViolationSeverity::Unconnected => summary.unconnected += 1,
+                                ui::ViolationSeverity::Excluded => summary.exclusions += 1,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.message = Some(e.clone());
+                        summary.error = e;
+                    }
+                }
+            }
+            // Drop job first so ET_PROGRESS(done=true) precedes ET_CHECKS_DONE.
+            drop(job);
+            this.events.checks_done(frame.as_ref(), &summary);
+            cx.notify();
+        };
+
+        cx.spawn(async move |this, cx| {
+            let check = match initial {
+                Ok(check) => Ok(check),
+                Err(fill) => {
+                    job.update(-1., "Refilling all zones...");
+                    let filled = cx.background_executor().spawn(async move { fill.run() }).await;
+                    let mut next = Err("The editor closed during the check".to_string());
+                    let _ = this.update(cx, |this, cx| {
+                        if stop.asked() {
+                            next = Err(crate::nng::progress::STOPPED.into());
+                            return;
+                        }
+                        next = filled.and_then(|filled| {
+                            let sheet = this
+                                .sheets
+                                .get_mut(&EditorMode::Pcb)
+                                .filter(|s| s.doc.path() == path)
+                                .ok_or("The board was closed while its zones were being filled")?;
+                            let made = sheet.doc.finish_fill(None, filled)?;
+                            sheet.shared.record(HUMAN_ACTOR_ID, "fill_zones", made);
+                            this.refresh(EditorMode::Pcb)?;
+                            this.sync();
+                            this.sheets
+                                .get_mut(&EditorMode::Pcb)
+                                .ok_or("The board was closed during the check")?
+                                .doc
+                                .start_check()
+                                .map(|c| c.with_parity(parity))
+                        });
+                        cx.notify();
+                    });
+                    next
+                }
+            };
+            let report = match check {
+                Ok(check) => cx.background_executor().spawn(async move { check.run_until(&stop) }).await,
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |this, cx| finish(this, job, report, cx));
+        })
+        .detach();
     }
 
     /// Runs the Blood command-line exporter on the saved file.
@@ -4319,6 +4522,9 @@ impl KicadBloodPane {
         }
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "document.reload") {
             return self.route_reload(request, window, cx);
+        }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "checks.run") {
+            return self.route_checks(request, window, cx);
         }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
