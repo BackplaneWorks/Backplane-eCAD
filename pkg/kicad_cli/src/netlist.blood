@@ -227,7 +227,7 @@ priv fn export_for(path: str, format: str, home: Option<eeschema.erc.LibraryHome
 
 /// KiCad's own netlist as an s-expression or as XML. `gone` has the symbols that are off the board where that is not
 /// what the model says.
-priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, sexpr: bool, gone: Option<Set<u64>>, wired: Option<eeschema.erc.Model>) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
+priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, sexpr: bool, gone: Option<Set<u64>>, wired: Option<eeschema.erc.Model>, for_bom: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     let model = l.model.clone()
     migrate_symbols(mut model, home, path)
     for k in 0..model.symbols.len() { kicad_cli.bom_table.settle_fields(mut model.symbols[k].fields) }
@@ -235,7 +235,7 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
     more.gone = gone.clone()
     more.wired = wired.clone()
     if sexpr { more.resolved = resolved_texts(model, more, path, texts, l)? }
-    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr, l.known.text_vars)
+    let d = export_doc(model, more, path, model.root.name, timestamp(), sexpr, l.known.text_vars, for_bom)
     if sexpr { return doc_tree(d).pretty() }
     let o = std.bytes.Bytes.with_capacity(65536)
     o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -245,7 +245,7 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
 
 priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, mut talk: Talk) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
-    if format == "kicadsexpr" || format == "kicadxml" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None)? }
+    if format == "kicadsexpr" || format == "kicadxml" || format == "pythonbom" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None, format == "pythonbom")? }
     if format == "pads" || format == "cadstar" { return legacy_text(l.model, timestamp(),format == "pads") }
     if format == "orcadpcb2" {
         let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
@@ -576,6 +576,63 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, st
     for w in told { std.sys.Stdio.write_out(std.bytes.of_str("$w\n")) ?? () }
     for w in said { std.sys.Stdio.eprintln(w) }
     code
+}
+
+pub fn run_python_bom(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let said: Vec<str> = []
+    let told: Vec<str> = []
+    let code = export_python_bom(args, mut said, mut told)
+    for w in told { std.sys.Stdio.write_out(std.bytes.of_str("$w\n")) ?? () }
+    for w in said { std.sys.Stdio.eprintln(w) }
+    code
+}
+
+/// Writes the legacy Python-BOM XML (`sch export python-bom`, `GNL_OPT_BOM`).
+priv fn export_python_bom(args: [str], mut said: Vec<str>, mut told: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let input = ""
+    let output = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return 0
+        } else if a == "-o" || a == "--output" {
+            if i + 1 < args.len() { output = kicad_cli.paths.portable(args[i + 1]); i += 2 } else { i += 1 }
+        } else if a.starts_with("--output=") {
+            output = kicad_cli.paths.portable(a[9..a.len()].clone())
+            i += 1
+        } else if a.starts_with("-o=") {
+            output = kicad_cli.paths.portable(a[3..a.len()].clone())
+            i += 1
+        } else if a.starts_with("-") {
+            said.push("Unknown argument: $a")
+            return 1
+        } else {
+            input = kicad_cli.paths.portable(a)
+            i += 1
+        }
+    }
+    if input.is_empty() { return 1 }
+    let why = kicad_cli.plot.why_no_schematic(input, "Schematic file does not exist or is not accessible")
+    if !why.is_empty() {
+        for w in why { said.push(w.clone()) }
+        return 3
+    }
+    let name = "${file_stem(input)}-bom.xml"
+    if output.is_empty() { output = name }
+    else if output.ends_with("/") { output = std.path.join(output, name) }
+    else if (try std.sys.Fs.stat(output)).ok() is .Some(st) && st.kind == std.sys.FileKind.Dir {
+        output = std.path.join(output, name)
+    }
+    let home: Option<eeschema.erc.LibraryHome> = .Some(kicad_cli.erc.packaged_home())
+    input = whole_path(input)
+    let talk = Talk {}
+    let text = export_for(input, "pythonbom", home, mut talk) catch { _ => return 1 }
+    let code = write_netlist(.Some(text), output, "", mut said)
+    if code != 0 { return code }
+    for w in talk.warnings { told.push(w.clone()) }
+    told.push("Wrote bill of materials to '$output'.")
+    0
 }
 
 /// Writes the netlist. `said` takes the errors the person should hear, and `told` the rest.

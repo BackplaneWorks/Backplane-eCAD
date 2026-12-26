@@ -628,9 +628,33 @@ priv fn off_the_board(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
     out
 }
 
-priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool) -> Doc {
+/// The symbol or the sheet it is on is excluded from BOM.
+priv fn bom_leaves_out(model: eeschema.erc.Model, more: Extras) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let sheets: Vec<bool> = []
+    for k in 0..model.sheets.len() { sheets.push(above(model, more, k).flags[0]) }
+    for sym in model.symbols {
+        let gone = !sym.in_bom || sheets[sym.sheet]
+        if more.facts.get_view(facts_place(more, model.sheets[sym.sheet])) is .Some(facts) {
+            if facts.placed.get_view(sym.id) is .Some(p) && !p.in_bom { gone = true }
+        }
+        if gone { let _ = out.insert("${sym.sheet} ${sym.id}") }
+    }
+    out
+}
+
+priv fn off_the_bom(model: eeschema.erc.Model, more: Extras) -> Set<u64> {
+    if more.gone is .Some(gone) { return gone.clone() }
+    let out: Set<u64> = Set.new()
+    let left = bom_leaves_out(model, more)
+    for i in 0..model.symbols.len() { if left.contains("${model.symbols[i].sheet} ${model.symbols[i].id}") { let _ = out.insert(i) } }
+    out
+}
+
+priv fn nets_doc(model: eeschema.erc.Model, more: Extras, sexpr: bool, for_bom: bool = false) -> Doc {
     let d = doc("nets", [])
-    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), if sexpr { board_leaves_out(model, more) } else { Set.new() }, true))
+    let left = if sexpr { board_leaves_out(model, more) } else if for_bom { bom_leaves_out(model, more) } else { Set.new() }
+    let rows = pad_rows(model, more, collect_rows(more.wired.clone() ?? model.clone(), left, true))
     // Each format sorts by the name it writes.
     if sexpr { rows.sort_by { a, b => str_num_cmp(a.name, b.name) } }
     else { rows.sort_by { a, b => str_num_cmp(a.name.replace("{slash}", "/"), b.name.replace("{slash}", "/")) } }
@@ -726,10 +750,11 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     d
 }
 
-priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool, known: Map<str, str>) -> Doc {
+priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: str, now: str, sexpr: bool, known: Map<str, str>, for_bom: bool = false) -> Doc {
     let top = doc("export", [("version", "E")])
     top.kids.push(design_doc(model, more, path, now, known))
-    let parts = parts_of(model, if sexpr { off_the_board(model, more) } else { Set.new() })
+    let gone = if sexpr { off_the_board(model, more) } else if for_bom { off_the_bom(model, more) } else { Set.new() }
+    let parts = parts_of(model, gone)
     let comps = doc("components", [])
     let copies: Map<str, LibCopy> = Map.new()
     // library, part, name of the copy
@@ -777,7 +802,7 @@ priv fn export_doc(model: eeschema.erc.Model, more: Extras, path: str, project: 
         known.kids.push(one)
     }
     top.kids.push(known)
-    top.kids.push(nets_doc(model, more, sexpr))
+    top.kids.push(nets_doc(model, more, sexpr, for_bom))
     if sexpr {
         let all = chains_doc(model, more)
         if !all.kids.is_empty() { top.kids.push(all) }

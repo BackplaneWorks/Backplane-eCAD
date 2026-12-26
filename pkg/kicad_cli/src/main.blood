@@ -462,6 +462,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         let rc = kicad_cli.netlist.run(args[3..args.len()])
         return if rc == 254 { bridge(args) } else { rc }
     }
+    if sch && fmt == "python-bom" {
+        let rc = kicad_cli.netlist.run_python_bom(args[3..args.len()])
+        return if rc == 254 { bridge(args) } else { rc }
+    }
     if sch && fmt == "dxf" {
         let rc = kicad_cli.plot.schematic_dxf(args)
         return if rc == kicad_cli.plot.BRIDGE { bridge(args) } else { rc }
@@ -1132,47 +1136,6 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             let done = kicad_cli.odb.export_odb(given, out_path, odb_words.lookup("--compression") ?? "zip", if odb_product.is_empty() { stem } else { odb_product }, want, mut told)
             for line in told { let _ = try std.sys.Stdio.write_out("$line\n") }
             if done is .Err(why) { std.sys.Stdio.eprintln(why); return 2 }
-            return 0
-        }
-    }
-
-    if domain == "sch" {
-        let sch = kicad_cli.model.checked_schematic(src, stem) catch {
-            kicad_sexpr.Bad { at } => {
-                std.sys.Stdio.eprintln("error: invalid schematic at byte $at in $input_path")
-                return 1
-            }
-        }
-        if fmt == "python-bom" {
-            let flat_syms = Vec.new<kicad_cli.model.SchSymbol>()
-            let root_path = if sch.uuid.is_empty() { "/" } else { "/${sch.uuid}" }
-            let si: u64 = 0
-            while si < sch.symbols.len() {
-                flat_syms.push(kicad_cli.model.resolve_symbol_for_path(sch.symbols[si], root_path))
-                si = si + 1
-            }
-            let base_dir = dir_of(input_path)
-            si = 0
-            while si < sch.sheets.len() {
-                let sh = sch.sheets[si]
-                let child_file = kicad_cli.paths.join(base_dir, sh.file)
-                let child_path = if sh.uuid.is_empty() { root_path.clone() } else { "${root_path}/${sh.uuid}" }
-                collect_hierarchy(child_file, child_path, 1, mut flat_syms)
-                si = si + 1
-            }
-            let merged = kicad_cli.model.SchModel {
-                name: sch.name.clone(),
-                uuid: sch.uuid.clone(),
-                version: sch.version,
-                symbols: flat_syms,
-                sheets: Vec.new<kicad_cli.model.SchSheet>(),
-                wires: Vec.new<kicad_cli.model.GrLine>(),
-                junctions: Vec.new<kicad_cli.model.Pt>(),
-                labels: Vec.new<kicad_cli.model.GrText>(),
-            }
-            let dest = if out_path.is_empty() { "${stem}-bom.xml" } else { out_path.clone() }
-            let content = kicad_cli.bom.export_sch_bom_xml(merged, input_path)
-            if !write_or_err(dest, content) { return 1 }
             return 0
         }
     }

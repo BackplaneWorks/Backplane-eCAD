@@ -246,3 +246,45 @@ test "netlist export preserves prior output on missing variant placements or emp
         assert std.sys.Fs.read_text("/prior.net")? == "previous"
     }
 }
+
+test "sch export python-bom uses GNL_OPT_BOM exclusions, default -bom.xml name, and KiCad XML schema" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Process.Test } {
+        let sch = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "00000000-0000-4000-8000-000000000001")
+  (lib_symbols
+    (symbol "Device:R" (in_bom yes) (on_board yes)
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2")))))
+  (symbol (lib_id "Device:R") (at 25.4 25.4 0) (unit 1) (in_bom yes) (on_board no) (uuid "00000000-0000-4000-8000-000000000010")
+    (property "Reference" "R1" (at 27.94 25.4 0))
+    (property "Value" "10k" (at 27.94 27.94 0))
+    (pin "1" (uuid "00000000-0000-4000-8000-000000000011"))
+    (pin "2" (uuid "00000000-0000-4000-8000-000000000012")))
+  (symbol (lib_id "Device:R") (at 38.1 25.4 0) (unit 1) (in_bom no) (on_board yes) (uuid "00000000-0000-4000-8000-000000000020")
+    (property "Reference" "R2" (at 40.64 25.4 0))
+    (property "Value" "20k" (at 40.64 27.94 0))
+    (pin "1" (uuid "00000000-0000-4000-8000-000000000021"))
+    (pin "2" (uuid "00000000-0000-4000-8000-000000000022")))
+  (wire (pts (xy 25.4 21.59) (xy 38.1 21.59)) (stroke (width 0) (type default)) (uuid "00000000-0000-4000-8000-000000000030"))
+  (label "VIN" (at 30.48 21.59 0) (uuid "00000000-0000-4000-8000-000000000031")))"#
+        std.sys.Fs.write("/pb.kicad_sch", std.bytes.of_str(sch))?
+        std.sys.Fs.make_dir_all("/out")?
+        let said: Vec<str> = []
+        let told: Vec<str> = []
+        assert export_python_bom(["-o", "/out", "/pb.kicad_sch"], mut said, mut told) == 0
+        assert said.is_empty()
+        assert told.contains("Wrote bill of materials to '/out/pb-bom.xml'.")
+        let xml = std.sys.Fs.read_text("/out/pb-bom.xml")?
+        // Full XML schema: design/sheet/title_block, libparts, libraries, nets
+        assert xml.contains("<export version=\"E\">") && xml.contains("<tool>Eeschema 10.99.0-bp.17.4</tool>")
+        assert xml.contains("<title_block>") && xml.contains("<libparts>") && xml.contains("<libraries/>") && xml.contains("<nets>")
+        // R1 (in_bom yes, on_board no) IS kept; R2 (in_bom no, on_board yes) is excluded from both components and nets.
+        assert xml.contains("<comp ref=\"R1\">") && !xml.contains("<comp ref=\"R2\">")
+        assert xml.contains("<node ref=\"R1\" pin=\"1\"") && !xml.contains("<node ref=\"R2\"")
+        // Missing schematic exits 3 with KiCad's message
+        let bad_said: Vec<str> = []
+        let bad_told: Vec<str> = []
+        assert export_python_bom(["/nope.kicad_sch"], mut bad_said, mut bad_told) == 3
+        assert bad_said == ["Schematic file does not exist or is not accessible"]
+    }
+}
