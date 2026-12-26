@@ -458,17 +458,15 @@ priv fn generated(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     // A pattern has no name of its own.
     if t.find("name") is .Some(_) && kicad_sexpr.unquote(t.value("name", 0)) != "Tuning Pattern" { return generated(t.with("name", .List([kicad_sexpr.atom("name"), kicad_sexpr.quoted("Tuning Pattern")]))) }
     if t.find("min_amplitude") is .None { return generated(after(t, ["max_amplitude"], [node("min_amplitude", "0.2")])) }
-    if t.find("is_time_domain") is .Some(_) {
-        let same: Vec<kicad_sexpr.Tree> = []
-        for x in t.parts() { same.push(if is_list(x, "last_tuning") { node("last_tuning_length", "0") } else { x.clone() }) }
-        return .List(move same)
-    }
+    // Without a delay KiCad takes the length it read last, the longest one.
     let free = most == "1000000"
+    let timed = t.find("is_time_domain") is .Some(_)
+    let delayed = t.find("target_delay") is .Some(_) || t.find("target_length") is .None || most.is_empty()
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() {
         if is_list(x, "last_tuning") { out.push(node("last_tuning_length", "0")); continue }
-        if is_list(x, "last_diff_pair_gap") { out.push(node("is_time_domain", "no")) }
-        if is_list(x, "target_length") && !most.is_empty() {
+        if is_list(x, "last_diff_pair_gap") && !timed { out.push(node("is_time_domain", "no")) }
+        if is_list(x, "target_length") && !delayed {
             out.push(node("target_delay", most))
             out.push(node("target_delay_max", if free { most.clone() } else { length(number(most) + 0.1) }))
             out.push(node("target_delay_min", if free { "0" } else { length(number(most) - 0.1) }))
@@ -1179,6 +1177,97 @@ priv fn by_kind(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
 
 priv fn is_drawing(head: str) -> bool { head.starts_with("gr_") || head == "image" || head == "table" || head == "barcode" || head == "target" || head == "point" }
 
+priv fn has_word(words: [str], w: str) -> bool {
+    for x in words { if x == w { return true } }
+    false
+}
+
+/// What the layers of a board's items are found by.
+struct LayerFinder { rows: Vec<kicad_sexpr.Tree>, by_id: Map<str, u64>, copper: Vec<str>, front: bool, back: bool }
+
+/// The numbers of all layers of an item, those of its members for a group. `deep` ends groups that hold each other.
+priv fn LayerFinder.of(f: LayerFinder, t: kicad_sexpr.Tree, deep: u64, mut found: Vec<str>) {
+    let head = t.head()
+    if head == "group" || head == "generated" {
+        if head == "generated" { found.push(layer_place(t)) }
+        let members = t.find("members") ?? return
+        if deep > 20 { return }
+        for i in 1..members.parts().len() { if f.by_id.lookup(members.arg(i - 1)) is .Some(k) { f.of(f.rows[k], deep + 1, mut found) } }
+        return
+    }
+    if head == "via" {
+        let ends = t.find("layers") ?? return
+        let inside = false
+        // Its masks go by its own copper, not by that of its neighbours.
+        let own: Vec<str> = []
+        let through = t.arg(0) != "blind" && t.arg(0) != "buried" && t.arg(0) != "micro"
+        for name in f.copper {
+            let end = name == ends.arg(0) || name == ends.arg(1)
+            if through || end || inside { own.push(layer_number(name)) }
+            if end { inside = !inside }
+        }
+        for side in [("F.Cu", "F.Mask", "front", f.front), ("B.Cu", "B.Mask", "back", f.back)] {
+            let tented = side.3
+            if t.find("tenting") is .Some(said) { if said.value(side.2, 0) == "yes" { tented = true } else if said.value(side.2, 0) == "no" { tented = false } }
+            if !tented && has_word(own, layer_number(side.0)) { found.push(layer_number(side.1)) }
+        }
+        for l in own { found.push(l.clone()) }
+        return
+    }
+    let all = layers_place(t)
+    for i in 0..all.len() / 3 { found.push(all[3 * i..3 * i + 3].clone()) }
+}
+
+/// A group or pattern with its members by their ids. A tuning pattern lies on the
+/// layer of its tracks; a stack or field of vias keeps its own.
+priv fn LayerFinder.settled(f: LayerFinder, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let members = t.find("members") ?? return t.clone()
+    let ids: Vec<str> = []
+    let layer = ""
+    for i in 1..members.parts().len() {
+        let id = members.arg(i - 1)
+        if layer.is_empty() && f.by_id.lookup(id) is .Some(k) { if f.rows[k].is("segment") || f.rows[k].is("arc") { layer = f.rows[k].value("layer", 0); if layer.is_empty() { layer = f.rows[k].value("layers", 0) } } }
+        ids.push(move id)
+    }
+    ids.sort()
+    let out = t.with("members", kicad_sexpr.strings("members", ids))
+    if t.is("generated") && t.value("type", 0) == "tuning_pattern" && !layer.is_empty() { out.with("layer", kicad_sexpr.strings("layer", [layer])) } else { out }
+}
+
+/// Groups and tuning patterns go by the layers of what they hold, then by their ids.
+priv fn groups_in_order(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
+    let kinds: Vec<u64> = []
+    let some = false
+    for x in items { let k = kind_rank(x); if k == 6 || k == 7 { some = true; kinds.push(k) } else { kinds.push(0) } }
+    if !some { return items }
+    let f = LayerFinder { rows: items.clone(), by_id: Map.new(), copper: [], front: true, back: true }
+    for i in 0..items.len() {
+        if items[i].is("setup") { if items[i].find("tenting") is .Some(t) { f.front = t.value("front", 0) != "no"; f.back = t.value("back", 0) != "no" } }
+        if items[i].is("layers") { for row in items[i].parts() { if row is .List(_) && row.arg(0).ends_with(".Cu") { f.copper.push(row.arg(0)) } } }
+        if !items[i].value("uuid", 0).is_empty() { f.by_id.insert(items[i].value("uuid", 0), i) }
+    }
+    for i in 0..items.len() { if kinds[i] > 0 { items[i] = f.settled(items[i]) } }
+    let out: Vec<kicad_sexpr.Tree> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if kinds[i] == 0 { out.push(taken(mut items, i)); i += 1; continue }
+        let keys: Vec<str> = []
+        let kind = kinds[i]
+        while i < items.len() && kinds[i] == kind {
+            let found: Vec<str> = []
+            f.of(items[i], 0, mut found)
+            found.sort()
+            let layers = ""
+            for j in 0..found.len() { if j == 0 || found[j] != found[j - 1] { layers.push(found[j]) } }
+            keys.push("$layers ${items[i].value("uuid", 0)} ${wide(i, 9)}")
+            i += 1
+        }
+        keys.sort()
+        for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
+    }
+    out
+}
+
 priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
     if t is .Atom(_) { return 0 }
     let head = t.head()
@@ -1351,19 +1440,62 @@ priv fn within_reach(s: str) -> str {
     if v > 2147.483637 { "2147.483637" } else if v < -2147.483637 { "-2147.483637" } else { s.clone() }
 }
 
+/// Whether an arc has its points in a row, or is so flat that its centre lies where KiCad's numbers do not go. A
+/// closed one is neither.
+priv fn flat_arc(t: kicad_sexpr.Tree) -> bool {
+    if t.find("start").is_none() || t.find("mid").is_none() || t.find("end").is_none() { return false }
+    let (a, m, b) = (corner_at(t, "start"), corner_at(t, "mid"), corner_at(t, "end"))
+    if a.x == b.x && a.y == b.y { return false }
+    if (a.x == m.x && a.y == m.y) || (b.x == m.x && b.y == m.y) { return true }
+    let c = kicad_plot.whole_center(a, m, b)
+    let (least, most) = (-2147483548.0f64, 2147483547.0f64)
+    if !(c.x >= least && c.x <= most && c.y >= least && c.y <= most) { return true }
+    // Products of a board's lengths in nanometres stay below 2 to the 63rd.
+    (m.x - a.x) * (b.y - a.y) == (m.y - a.y) * (b.x - a.x)
+}
+
+/// `v` as it is left in the 32 bits KiCad has for a length.
+priv fn in_word(v: i64) -> i64 {
+    let whole: i64 = 4294967296
+    let r = (v + 2147483648) % whole
+    (if r < 0 { r + whole } else { r }) - 2147483648
+}
+
+/// Whether KiCad swaps the ends of an arc: it turns one way round from the first to the last, and does where the whole
+/// nanometres it comes to half way are further from the middle given than from the centre. For a radius near 2 m its
+/// numbers run over on the way.
+pub fn ends_swapped(a: kicad_plot.P, m: kicad_plot.P, b: kicad_plot.P) -> bool {
+    let c = kicad_plot.whole_center(a, m, b)
+    let (cx, cy) = (std.f64.round(c.x).to_i64(), std.f64.round(c.y).to_i64())
+    let (ax, ay) = (in_word(a.x - cx).to_f64(), in_word(a.y - cy).to_f64())
+    let from = std.f64.atan2(ay, ax)
+    let sweep = std.f64.atan2(in_word(b.y - cy).to_f64(), in_word(b.x - cx).to_f64()) - from
+    if sweep <= 0.0 { sweep += 6.283185307179586 }
+    let (sin, cos) = (std.f64.sin(sweep / 2.0), std.f64.cos(sweep / 2.0))
+    let x = in_word(std.f64.round(ax * cos - ay * sin).to_i64() + cx)
+    let y = in_word(std.f64.round(ay * cos + ax * sin).to_i64() + cy)
+    let (dx, dy) = (in_word(x - m.x).to_f64(), in_word(y - m.y).to_f64())
+    let (rx, ry) = (in_word(x - cx).to_f64(), in_word(y - cy).to_f64())
+    dx * dx + dy * dy > rx * rx + ry * ry
+}
+
+/// A track arc, or the straight track KiCad reads for one whose points give no centre.
+priv fn track_arc(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if !t.is("arc") || !flat_arc(t) { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("segment")]
+    let items = t.items()
+    for i in 1..items.len() { if !is_list(items[i], "mid") { out.push(items[i].clone()) } }
+    .List(move out)
+}
+
 /// KiCad keeps arcs in one direction; three points in a row are a line.
 priv fn one_way(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
     if !t.head().ends_with("_arc") { return t.clone() }
     let start = t.find("start") ?? return t.clone()
-    let mid = t.find("mid") ?? return t.clone()
     let end = t.find("end") ?? return t.clone()
-    let x = number(start.arg(0))
-    let y = number(start.arg(1))
-    let ends_x = number(end.arg(0)) - x
-    let ends_y = number(end.arg(1)) - y
-    let turn = (number(mid.arg(0)) - x) * ends_y - (number(mid.arg(1)) - y) * ends_x
-    if turn > 0.0 || (ends_x == 0.0 && ends_y == 0.0) { return t.clone() }
-    if turn < 0.0 {
+    if t.find("mid").is_none() { return t.clone() }
+    if !flat_arc(t) {
+        if !ends_swapped(corner_at(t, "start"), corner_at(t, "mid"), corner_at(t, "end")) { return t.clone() }
         return t.with("start", kicad_sexpr.atoms("start", [end.arg(0), end.arg(1)])).with("end", kicad_sexpr.atoms("end", [start.arg(0), start.arg(1)]))
     }
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom(if t.head() == "gr_arc" { "gr_line" } else { "fp_line" })]
@@ -1587,7 +1719,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
                 out.push(layers(x))
             }
             "footprint" => out.push(zones_on_layers(footprint(x, nets, version < ZONES_LOCAL)?, copper)),
-            "segment" | "arc" => out.push(nets.on_track(x)?),
+            "segment" | "arc" => out.push(nets.on_track(track_arc(x))?),
             "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" => out.push(nets.on(x)?),
             "via" => out.push(nets.on_track(if version < VIAS_FOLLOW { via(x) } else { x.clone() })?),
             "zone" => {
@@ -1627,7 +1759,7 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
     let bytes: [u8] = src
     for b in bytes { mark = (mark ^ b.to_u64()).wrapping_mul(1099511628211) }
     let ready: kicad_sexpr.Tree = with_ids(.List(move out), "${src.len()} $mark")
-    let done: kicad_sexpr.Tree = .List(in_order(by_kind(arranged(tracks_in_order(opened(move ready), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], [])), false))
+    let done: kicad_sexpr.Tree = .List(groups_in_order(in_order(by_kind(arranged(tracks_in_order(opened(move ready), places), ["version", "generator", "generator_version", "general", "paper", "title_block", "layers", "setup", "property"], [])), false)))
     if !src.contains("(embedded_files") { return Upgraded { tree: move done, nets: move places } }
     let known: Map<str, str> = Map.new()
     checksums(done, mut known)
@@ -1644,6 +1776,26 @@ priv fn all(t: kicad_sexpr.Tree, name: str) -> Vec<kicad_sexpr.Tree> {
     let out: Vec<kicad_sexpr.Tree> = []
     for x in t.parts() { if is_list(x, name) { out.push(x.clone()) } }
     out
+}
+
+test "groups go by all layers of what they hold, those of inner groups too" {
+    let t = upgraded(r#"(segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 1) (uuid "00000000-0000-0000-0000-0000000000a1"))
+        (gr_line (start 0 5) (end 1 5) (stroke (width 0.2) (type solid)) (layer "B.SilkS") (uuid "00000000-0000-0000-0000-0000000000a2"))
+        (group "outer" (uuid "00000000-0000-0000-0000-0000000000b1") (members "00000000-0000-0000-0000-0000000000b2" "00000000-0000-0000-0000-0000000000a1")) (group "inner" (uuid "00000000-0000-0000-0000-0000000000b2") (members "00000000-0000-0000-0000-0000000000a2")) (group "plain" (uuid "00000000-0000-0000-0000-0000000000b3") (members "00000000-0000-0000-0000-0000000000a3"))
+        (segment (start 0 1) (end 1 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "00000000-0000-0000-0000-0000000000a3"))"#)
+    let names = ""
+    for g in all(t, "group") { names.push("${g.arg(0)} ") }
+    assert names == "plain outer inner "
+}
+
+test "a tuning pattern takes the layer of its tracks, a stack of vias keeps its own" {
+    let t = upgraded(r#"(segment (start 0 0) (end 1 0) (width 0.2) (layer "B.Cu") (net 1) (uuid "00000000-0000-0000-0000-0000000000a1"))
+        (segment (start 0 1) (end 1 1) (width 0.2) (layer "B.Cu") (net 1) (uuid "00000000-0000-0000-0000-0000000000a2"))
+        (generated (uuid "00000000-0000-0000-0000-0000000000b1") (type tuning_pattern) (name "T") (layer "F.Cu") (members "00000000-0000-0000-0000-0000000000a1"))
+        (generated (uuid "00000000-0000-0000-0000-0000000000b2") (type via_stack) (name "V") (layer "F.Cu") (members "00000000-0000-0000-0000-0000000000a2"))"#)
+    let said = ""
+    for g in all(t, "generated") { said.push("${g.value("type", 0)} ${g.value("layer", 0)} ") }
+    assert said == "via_stack F.Cu tuning_pattern B.Cu "
 }
 
 test "upgrade writes a zone ID after its layer and before its hatch" {

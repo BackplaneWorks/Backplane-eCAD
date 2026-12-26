@@ -607,14 +607,20 @@ priv fn Work.group(w: Work, t: kicad_sexpr.Tree) -> Option<kicad_sexpr.Tree> {
 
 /// What a tuning pattern says of its length, as KiCad 9 keeps it.
 priv fn last_reading(t: kicad_sexpr.Tree) -> str fails { kicad_cli.upgrade.NoUpgrade } {
-    let length = nm(t.value("last_tuning_length", 0))
-    if length == 0 { return "" }
-    if length < 0 || t.value("is_time_domain", 0) == "yes" { fail refuse("a tuning pattern measured in time") }
+    // KiCad writes a short one like 1.1e-05.
+    let signed = near((std.num.parse_f64(t.value("last_tuning_length", 0)) ?? 0.0) * 1000000.0)
+    if signed == 0 { return "" }
+    let minus = if signed < 0 { "-" } else { "" }
+    let length = if signed < 0 { -signed } else { signed }
+    if t.value("is_time_domain", 0) == "yes" { fail refuse("a tuning pattern measured in time") }
     let state = match t.value("last_status", 0) { "too_long" => "too long", "too_short" => "too short", "tuned" => "tuned", _ => "unknown" }
-    if length < 50 { return if length < 10 { "$length.000e-06 mm ($state)" } else { "${length / 10}.${length % 10}00e-05 mm ($state)" } }
-    let tenth = (length + 50) / 100
+    if length < 50 { return if length < 10 { "$minus$length.000e-06 mm ($state)" } else { "$minus${length / 10}.${length % 10}00e-05 mm ($state)" } }
+    // Rounded as C prints it: by the binary number, which lies beside most halves.
+    let tenth = length / 100
+    let past = std.f64.fma(length.to_f64() / 1000000.0, 20000.0, -(2 * tenth + 1).to_f64())
+    if past > 0.0 || (past == 0.0 && tenth % 2 == 1) { tenth += 1 }
     let rest = "${tenth % 10000}"
-    "${tenth / 10000}.${"0".repeat(4 - rest.len())}$rest mm ($state)"
+    "$minus${tenth / 10000}.${"0".repeat(4 - rest.len())}$rest mm ($state)"
 }
 
 priv fn Work.generated(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
@@ -710,8 +716,9 @@ priv fn Work.footprint(w: Work, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
         if name == "property" { out.push(w.text_of(x, f).without(["locked"])); continue }
         if name.starts_with("fp_") || name == "image" || name == "table" || name == "barcode" || name == "dimension" || name == "target" {
             if drawings.is_empty() { at = out.len() }
-            let y = if name == "table" { w.table(x) } else if name == "fp_text" { w.text_of(x, f) } else { w.shape(x, f) }
-            drawings.push((f.place(x, w.v9), move y))
+            let there = if name == "fp_arc" { f.placed_arc(x) } else { x.clone() }
+            let y = if name == "table" { w.table(x) } else if name == "fp_text" { w.text_of(x, f) } else { w.shape(there, f) }
+            drawings.push((f.place(there, w.v9), move y))
             continue
         }
         if name == "pad" { out.push(w.pad(x)); continue }
@@ -739,6 +746,18 @@ priv fn Work.text_of(w: Work, t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree
     if f.square { return x }
     if x.find("at") is .Some(a) { return x.with("at", f.moved(a, .Back)) }
     x
+}
+
+/// An arc with its ends as KiCad 10 and before took them, from where it lies on the board. That tells only for an arc
+/// of a few nanometres.
+priv fn Frame.placed_arc(f: Frame, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let start = t.find("start") ?? return t.clone()
+    let mid = t.find("mid") ?? return t.clone()
+    let end = t.find("end") ?? return t.clone()
+    let spots: Vec<kicad_plot.P> = []
+    for p in [start.clone(), mid, end.clone()] { let (x, y) = f.out(nm(p.arg(0)), nm(p.arg(1))); spots.push(kicad_plot.P { x, y }) }
+    if !kicad_cli.upgrade.ends_swapped(spots[0], spots[1], spots[2]) { return t.clone() }
+    t.with("start", kicad_sexpr.atoms("start", [end.arg(0), end.arg(1)])).with("end", kicad_sexpr.atoms("end", [start.arg(0), start.arg(1)]))
 }
 
 /// A footprint's shape, whose points KiCad 10 and before took back from the board. One just made there
