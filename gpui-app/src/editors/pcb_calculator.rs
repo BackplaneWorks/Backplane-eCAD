@@ -327,8 +327,12 @@ fn symmetric_stripline_z0(width_mm: f64, total_height_mm: f64, thickness_mm: f64
     (z0.is_finite() && z0 > 0.0).then_some(z0)
 }
 
-/// Centered coupled stripline (differential pair) even/odd impedance, matching KiCad's
-/// `common/transline_calculations/coupled_stripline.cpp` (Cohn 1954/1955).
+/// Centered coupled stripline (differential pair) even/odd impedance (Cohn 1954/1955 with
+/// KiCad 17.4's dielectric `eta = ZF0 / sqrt(er)` scaling for `S/T < 5`).
+///
+/// Uses textbook elliptic-integral modulus `K(k)` (`b = sqrt(1 - k²)`) and centered
+/// `symmetric_stripline_z0(H)`, rather than KiCad's Qucs-derived `b = sqrt(1 - arg)`
+/// convention and `H ± T` harmonic mean.
 pub fn coupled_stripline_z0(
     width_mm: f64,
     gap_mm: f64,
@@ -474,8 +478,9 @@ fn elliptic_k(k: f64) -> f64 {
 }
 
 /// Coplanar waveguide (air-backed `CPW` or ground-backed `CPWG`) characteristic impedance and
-/// effective permittivity, matching KiCad's `common/transline_calculations/coplanar.cpp`
-/// (Ghione & Naldi 1983/1984 conformal mapping + Gupta finite-thickness correction).
+/// effective permittivity (Ghione & Naldi 1983/1984 conformal mapping + Gupta finite-thickness
+/// correction, using textbook elliptic-integral modulus `K(k)` with `b = sqrt(1 - k²)` rather
+/// than KiCad's Qucs-derived `b = sqrt(1 - arg)`).
 pub fn coplanar_z0(
     width_mm: f64,
     gap_mm: f64,
@@ -4739,7 +4744,7 @@ mod tests {
     }
 
     #[test]
-    fn coupled_microstrip_and_stripline_match_kicad_formulas() {
+    fn coupled_microstrip_and_stripline_match_textbook_formulas() {
         // Coupled microstrip (FR4 4.5, H = 0.20 mm, T = 0.035 mm, W = 0.25 mm, S = 0.20 mm):
         // Z0e > Z0o, Zdiff = 2*Z0o, Zcomm = Z0e/2, 0 < k < 1, er_eff_even > er_eff_odd
         let cms = solve_coupled_line(false, 0.25, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
@@ -4753,8 +4758,9 @@ mod tests {
         let cms90 = solve_coupled_line(false, w90, 0.20, 0.20, 0.035, 4.5, 90.0).unwrap();
         assert!((cms90.z_diff_ohm - 90.0).abs() < 0.1);
 
-        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm)
-        // Forward KiCad oracle at S = 0.15 mm (S/T < 5) and S = 0.20 mm (S/T >= 5)
+        // Coupled stripline (FR4 4.5, B = 0.50 mm, T = 0.035 mm, W = 0.15 mm):
+        // Cohn 1954/1955 with textbook modulus K(k) and centered lineImpedance(H)
+        // at S = 0.15 mm (S/T < 5) and S = 0.20 mm (S/T >= 5)
         let csl = solve_coupled_line(true, 0.15, 0.15, 0.50, 0.035, 4.5, 100.0).unwrap();
         assert!((csl.z0_even_ohm - 59.265_639_716).abs() < 1e-6);
         assert!((csl.z0_odd_ohm - 41.134_429_306).abs() < 1e-6);
