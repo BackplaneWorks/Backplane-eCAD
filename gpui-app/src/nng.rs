@@ -12,6 +12,7 @@ pub(crate) mod chrome;
 pub(crate) mod comment;
 mod ems;
 pub mod events;
+pub(crate) mod keys;
 mod plan;
 pub mod progress;
 mod reload;
@@ -114,7 +115,7 @@ pub fn converse(
         let set_chrome = kind(&request) == Some(chrome::SET);
         let field_sim = ems::ours(&request);
         let show = !field_sim && matches!(kind(&request), Some(show::SHOW | show::SELECT));
-        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL));
+        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES | progress::CANCEL | keys::SET));
         let probe =
             (review_cmd.is_some() || select || run || comment || reload || check || set_theme || set_chrome || show || event || field_sim || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
@@ -180,6 +181,7 @@ pub fn converse(
                     Some(events::NEXT) => events::next(&request, &reply, client.events(), false),
                     // The editor may be busy with that very job, so it is not asked.
                     Some(progress::CANCEL) => progress::cancel(&request, &reply, client.events()),
+                    Some(keys::SET) => keys::set(&request, &reply, client.events()),
                     _ => plan::response(&reply, "kiapi.backplane.embed.GetFramesResponse", &client.events().frames()),
                 }
             } else {

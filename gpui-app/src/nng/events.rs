@@ -37,6 +37,7 @@ pub enum Kind {
     Progress = 24,
     ChecksDone = 27,
     Notice = 29,
+    ReservedKey = 30,
 }
 
 /// Outcome of a `RunChecks` run, KiCad's `Checks` (`ET_CHECKS_DONE`, field 9).
@@ -123,7 +124,6 @@ struct Activity {
     tool_name: String,
 }
 
-#[derive(Default)]
 pub(super) struct State {
     /// Each with its number, the oldest first.
     events: VecDeque<(u64, Vec<u8>)>,
@@ -144,6 +144,31 @@ pub(super) struct State {
     pub(super) last_job: u64,
     /// Active `ThemeMode` set via `SetTheme` (`GetFramesResponse.theme`, field 8).
     theme_mode: u8,
+    /// Host-reserved key chords (`SetReservedKeys`, `GetFramesResponse.reserved_keys` field 6).
+    reserved_keys: Vec<keys::Chord>,
+    /// True once a host explicitly called `SetReservedKeys`.
+    reserved_keys_set: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+            last: 0,
+            frames: Vec::new(),
+            frame_input: std::collections::HashMap::new(),
+            tools: std::collections::HashMap::new(),
+            seen: Vec::new(),
+            polled: None,
+            shut: false,
+            address: String::new(),
+            jobs: Vec::new(),
+            last_job: 0,
+            theme_mode: 0,
+            reserved_keys: keys::defaults(),
+            reserved_keys_set: false,
+        }
+    }
 }
 
 impl State {
@@ -244,6 +269,20 @@ impl Queue {
         self.rang.notify_all();
         state.last
     }
+    /// Replace the host-reserved key chords atomically, returning normalized strings.
+    pub(super) fn set_reserved_keys(&self, chords: &[String]) -> Result<Vec<String>, String> {
+        let mut parsed = Vec::with_capacity(chords.len());
+        for text in chords {
+            let chord = keys::parse_chord(text)
+                .ok_or_else(|| format!("cannot parse key chord '{text}'"))?;
+            parsed.push(chord);
+        }
+        let normalized: Vec<String> = parsed.iter().map(|c| c.text.clone()).collect();
+        let mut state = self.state();
+        state.reserved_keys = parsed;
+        state.reserved_keys_set = true;
+        Ok(normalized)
+    }
     /// The body of a `GetFramesResponse`.
     pub(super) fn frames(&self) -> Vec<u8> {
         self.frames_at(Instant::now())
@@ -255,6 +294,9 @@ impl Queue {
             .iter()
             .flat_map(|(pane, f)| field(1, &state.encode_frame(Some(*pane), f, now)))
             .collect();
+        for chord in &state.reserved_keys {
+            out.extend(field(6, chord.text.as_bytes()));
+        }
         out.extend(text(7, &state.address));
         out.extend(count(8, state.theme_mode.into()));
         out.extend(state.progress());
@@ -290,6 +332,40 @@ impl Teller {
         state.theme_mode = mode;
         state.push(Kind::ThemeChanged, None, detail, &[]);
         self.queue.rang.notify_all();
+    }
+    /// If a host is listening (or explicitly configured reserved keys) and this keystroke matches
+    /// a reserved chord, emit `ET_RESERVED_KEY` (30) and return `true`.
+    pub fn forward_reserved_key(
+        &self,
+        frame: Option<&Frame>,
+        key: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+    ) -> bool {
+        let Some((modifiers, key_code)) = keys::gpui_key_to_wx(key, control, alt, shift, platform) else {
+            return false;
+        };
+        let mut state = self.queue.state();
+        let active = state.reserved_keys_set
+            || state.polled.is_some_and(|at| at.elapsed() < LISTENING);
+        if !active {
+            return false;
+        }
+        let Some((index, chord)) = state
+            .reserved_keys
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.modifiers == modifiers && c.key_code == key_code)
+            .map(|(i, c)| (i, c.clone()))
+        else {
+            return false;
+        };
+        let more = field(11, &keys::encode_reserved_key(index, &chord));
+        state.push_for(Some(self.pane), Kind::ReservedKey, frame, &chord.text, &more);
+        self.queue.rang.notify_all();
+        true
     }
     /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
     pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {
@@ -789,5 +865,26 @@ mod tests {
         let (events, _, _) = read(&body);
         assert_eq!(events, [(3, 17, String::new())]);
         assert_eq!(part(part(&body, 1).unwrap(), 4), Some(&b"kicad"[..]));
+    }
+
+    #[test]
+    fn reserved_key_forwards_only_when_host_listens_or_configured() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        let pcb = frame(1, "board", true);
+        pane.frames(vec![pcb.clone()]);
+        // Standalone (no poll, no SetReservedKeys): Ctrl+K is not intercepted.
+        assert!(!pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
+        // Once a host polls NextEvents, default Ctrl+K (index 0) is intercepted and emitted as ET_RESERVED_KEY (30).
+        let before = read(&queue.next(0, Duration::ZERO, 64)).1;
+        assert!(pane.forward_reserved_key(Some(&pcb), "k", true, false, false, false));
+        let body = queue.next(before, Duration::ZERO, 16);
+        let ev = part(&body, 1).unwrap();
+        assert_eq!(crate::engine::agents::number(ev, 2), 30);
+        let rk = part(ev, 11).unwrap();
+        assert_eq!(crate::engine::agents::number(rk, 1), 0);
+        assert_eq!(crate::engine::agents::number(rk, 2), u64::from(b'K'));
+        assert_eq!(crate::engine::agents::number(rk, 3), u64::from(keys::MOD_CONTROL));
+        assert_eq!(part(rk, 5).unwrap(), b"Ctrl+K");
     }
 }

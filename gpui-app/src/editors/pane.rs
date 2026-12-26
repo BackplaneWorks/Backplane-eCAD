@@ -3541,6 +3541,11 @@ impl KicadBloodPane {
             }
             return;
         }
+        let path = self.sheet().ok().map(|s| s.doc.path().to_owned());
+        let frame = path.as_deref().and_then(|p| self.frame_at(p, cx));
+        if self.events.forward_reserved_key(frame.as_ref(), &k.key, m.control, m.alt, m.shift, m.platform) {
+            return;
+        }
         if self.mode() == EditorMode::Schematic {
             if m.alt && k.key == "backspace" {
                 if let Some(parent_file) = self.hierarchy.leave_sheet() {
