@@ -12,7 +12,7 @@ use super::schematic_dialogs::{
     self, AnnotateAction, AnnotateDialogState, SpiceSimAction,
     SpiceSimState, UpdatePcbAction, UpdatePcbDialogState,
 };
-use super::schematic_hierarchy::{self, HierarchyAction, HierarchyNavState};
+use super::schematic_hierarchy::{self, Followed, HierarchyAction, HierarchyNavState, HierarchyTree};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
@@ -1571,7 +1571,7 @@ impl KicadBloodPane {
 
     /// Swap an already-open parked `.kicad_sch` into the active `EditorMode::Schematic` slot
     /// without dropping or refusing unsaved edits on the previously active sheet.
-    fn activate_parked_schematic(&mut self, path: &Path) -> bool {
+    fn activate_parked_schematic(&mut self, path: &Path, instance: Option<&str>) -> bool {
         if self
             .sheets
             .get(&EditorMode::Schematic)
@@ -1581,7 +1581,7 @@ impl KicadBloodPane {
             if self.sheets.get_mut(&EditorMode::Schematic).is_some_and(|s| s.doc.written_elsewhere() && !s.doc.dirty()) {
                 return false;
             }
-            self.hierarchy.sync_open_file(path);
+            self.follow_schematic(path, instance);
             return true;
         }
         let key = self
@@ -1604,10 +1604,32 @@ impl KicadBloodPane {
                 let prev_path = prev.doc.path().to_path_buf();
                 self.parked_schematics.insert(prev_path, prev);
             }
-            self.hierarchy.sync_open_file(path);
+            self.follow_schematic(path, instance);
             return true;
         }
         false
+    }
+    /// The tree of the schematic `path`, which is on screen now, with what is unsaved. What works on
+    /// the whole project takes its files from there.
+    fn follow_schematic(&mut self, path: &Path, instance: Option<&str>) {
+        match self.hierarchy.follow(path, instance) {
+            Followed::Here => {}
+            Followed::Back => {
+                let read = self.reread_tree();
+                self.say(read);
+            }
+            Followed::Nowhere => {
+                // A sheet opened by itself still belongs to its schematic.
+                let root = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| crate::engine::root_sheet(path, &t));
+                match root.and_then(|r| HierarchyTree::from_root(&r)) {
+                    Ok(tree) if !tree.find_by_file(path).is_empty() => {
+                        self.hierarchy.show_tree(tree);
+                        self.hierarchy.sync_open_file(path);
+                    }
+                    _ => _ = self.hierarchy.load_root(path),
+                }
+            }
+        }
     }
 
     /// Synchronously activate (or load and park the previous) `.kicad_sch` sheet for cross-probing.
@@ -1616,7 +1638,7 @@ impl KicadBloodPane {
         path: &Path,
         instance_path: Option<&str>,
     ) -> Result<(), String> {
-        if !self.activate_parked_schematic(path) {
+        if !self.activate_parked_schematic(path, instance_path) {
             let loaded = Sheet::load(path, self.canvas_frame.get())?;
             if let Some(prev) = self.sheets.insert(EditorMode::Schematic, Sheet::new(loaded)) {
                 let prev_path = prev.doc.path().to_path_buf();
@@ -1624,11 +1646,10 @@ impl KicadBloodPane {
                     self.parked_schematics.insert(prev_path, prev);
                 }
             }
+            self.follow_schematic(path, instance_path);
         }
         if let Some(inst) = instance_path {
             let _ = self.hierarchy.enter_sheet(inst);
-        } else {
-            self.hierarchy.sync_open_file(path);
         }
         self.follow_tab();
         Ok(())
@@ -1636,7 +1657,7 @@ impl KicadBloodPane {
 
     /// Opens off the UI thread. A project opens its schematic and its board.
     pub fn open(&mut self, path: PathBuf, reply: Option<IpcEnvelope>, cx: &mut Context<Self>) {
-        if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path) {
+        if path.extension().is_some_and(|e| e == "kicad_sch") && self.activate_parked_schematic(&path, None) {
             self.message = None;
             self.enter(EditorMode::Schematic, cx);
             if let Some(reply) = reply {
@@ -1815,25 +1836,7 @@ impl KicadBloodPane {
                             if mode == EditorMode::Schematic {
                                 if let Some(sch_sheet) = this.sheets.get(&EditorMode::Schematic) {
                                     let sch_path = sch_sheet.doc.path().to_path_buf();
-                                    let already_in_tree = this
-                                        .hierarchy
-                                        .tree
-                                        .as_ref()
-                                        .is_some_and(|t| !t.find_by_file(&sch_path).is_empty());
-                                    if already_in_tree {
-                                        this.hierarchy.sync_open_file(&sch_path);
-                                    } else {
-                                        // A sheet opened by itself still belongs to its schematic.
-                                        let root = std::fs::read_to_string(&sch_path).map_err(|e| e.to_string());
-                                        let root = root.and_then(|t| crate::engine::root_sheet(&sch_path, &t));
-                                        if root.is_ok_and(|r| this.hierarchy.load_root(&r).is_ok())
-                                            && this.hierarchy.tree.as_ref().is_some_and(|t| !t.find_by_file(&sch_path).is_empty())
-                                        {
-                                            this.hierarchy.sync_open_file(&sch_path);
-                                        } else {
-                                            let _ = this.hierarchy.load_root(&sch_path);
-                                        }
-                                    }
+                                    this.follow_schematic(&sch_path, None);
                                 }
                             }
                             // Findings about the document this one replaced.
@@ -4707,7 +4710,7 @@ impl KicadBloodPane {
                 .find(|p| Path::new(doc_name) == p.as_path() || p.file_name().is_some_and(|f| f == doc_name))
                 .cloned();
             if let Some(parked_path) = parked_match {
-                let _ = self.activate_parked_schematic(&parked_path);
+                let _ = self.activate_parked_schematic(&parked_path, None);
             }
         }
         let target = self.target(document.as_deref(), changes);

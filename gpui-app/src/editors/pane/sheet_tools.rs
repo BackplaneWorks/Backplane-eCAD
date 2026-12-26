@@ -188,7 +188,7 @@ impl KicadBloodPane {
     }
     /// The files of all sheets drawn here that are still on some sheet.
     pub(super) fn make_sheets(&mut self) -> Result<(), String> {
-        let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| &t.nodes).map(|n| n.file.clone()).collect();
+        let shown: Vec<PathBuf> = self.hierarchy.trees().flat_map(|t| &t.nodes).map(|n| n.file.clone()).collect();
         let wanted: Vec<PathBuf> = self.hierarchy.new_files.iter().filter(|f| shown.contains(f)).cloned().collect();
         wanted.iter().try_for_each(|f| self.make_sheet(f))
     }

@@ -82,7 +82,13 @@ impl KicadBloodPane {
                 self.enter(mode, cx);
                 self.message = note;
             }
-            Err(why) => self.message = Some(why),
+            Err(why) => {
+                // Nothing was gone to, so the tree is that of the schematic shown.
+                if let Some(shown) = self.sheets.get(&EditorMode::Schematic).map(|s| s.doc.path().to_owned()) {
+                    self.follow_schematic(&shown, None);
+                }
+                self.message = Some(why);
+            }
         }
     }
     /// The parts selected, or else the net of what is selected, or else the net that stands out.
@@ -117,11 +123,13 @@ impl KicadBloodPane {
     }
     fn probe_schematic(&mut self) -> Result<Option<String>, String> {
         let target = self.chosen(EditorMode::Pcb)?;
-        if self.hierarchy.tree.is_none() {
-            let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path().to_owned();
-            let root = [Some(board.clone()), only_project(&board)].into_iter().flatten().map(|p| p.with_extension("kicad_sch"));
-            let root = root.into_iter().find(|p| p.is_file()).ok_or("This board has no schematic beside it")?;
-            self.hierarchy.load_root(&root)?;
+        // That of the board, whatever other schematic is on screen.
+        let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?.doc.path().to_owned();
+        let root = [Some(board.clone()), only_project(&board)].into_iter().flatten().map(|p| p.with_extension("kicad_sch")).find(|p| p.is_file());
+        match root {
+            Some(root) => self.follow_schematic(&root, None),
+            None if self.hierarchy.tree.is_none() => return Err("This board has no schematic beside it".into()),
+            None => {}
         }
         let parts = match target {
             Target::Parts(parts) => parts,
@@ -162,7 +170,10 @@ impl KicadBloodPane {
     /// The sheet on screen if the net is on it, or else that of the first part on the net.
     fn probe_net(&mut self, net: String) -> Result<(), String> {
         self.show_active_copy()?;
-        let here = self.sheets.get_mut(&EditorMode::Schematic).map(|s| s.go_to_net(&net)).transpose()?;
+        // Another schematic may have a net of that name, too.
+        let tree = self.hierarchy.tree.as_ref();
+        let own = self.sheets.get_mut(&EditorMode::Schematic).filter(|s| tree.is_some_and(|t| !t.find_by_file(s.doc.path()).is_empty()));
+        let here = own.map(|s| s.go_to_net(&net)).transpose()?;
         if here != Some(true) {
             let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board first")?;
             let on = board.doc.net_items(&net)?;

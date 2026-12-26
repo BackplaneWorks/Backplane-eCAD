@@ -88,7 +88,7 @@ impl KicadBloodPane {
         if let Some((file, instance)) = page {
             // Keep a reused sheet on the copy where Page Settings was applied.
             // Never load a replacement document just to show a history step.
-            if self.activate_parked_schematic(&file) {
+            if self.activate_parked_schematic(&file, Some(&instance)) {
                 if self.hierarchy.tree.as_ref().and_then(|t| t.find_by_path(&instance))
                     .is_some_and(|n| n.file == file)
                 {

@@ -784,9 +784,10 @@ impl KicadBloodPane {
         let split = self.group.is_split();
         let ready = self.now().is_some();
         let shown = ready || self.library_here(cx).is_some();
-        let tree = self.hierarchy.tree.as_ref();
         let tabs: Vec<_> = self.tabs.all.iter().enumerate().map(|(i, tab)| {
-            let node = tab.instance.as_ref().and_then(|p| tree?.find_by_path(p));
+            // Tabs can be of several schematics.
+            let place = tab.instance.as_ref().and_then(|p| self.hierarchy.trees().find_map(|t| Some((t, t.find_by_path(p).filter(|n| n.file == tab.path)?))));
+            let (tree, node) = place.unzip();
             let file = tab.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             // A sheet goes by its name, and one that is used in several places also by the sheet above.
             let name = match (node, tree) {

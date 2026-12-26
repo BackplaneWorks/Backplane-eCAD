@@ -625,6 +625,25 @@ pub struct HierarchyNavState {
     pub filter: String,
     /// Files of sheets drawn here, which are made when the schematic is saved.
     pub new_files: Vec<PathBuf>,
+    /// The trees of other schematics that are open here, as they were left.
+    pub aside: Vec<Aside>,
+}
+/// The tree of a schematic that is not on screen, and where one was in it.
+#[derive(Debug, Clone)]
+pub struct Aside {
+    pub tree: HierarchyTree,
+    active_path: String,
+    back_stack: Vec<String>,
+    forward_stack: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// The file is in the tree that was shown.
+    Here,
+    /// The tree that has the file is shown again. Its sheets may have changed since.
+    Back,
+    /// No tree has it, so none is shown.
+    Nowhere,
 }
 
 impl Default for HierarchyNavState {
@@ -637,18 +656,53 @@ impl Default for HierarchyNavState {
             sidebar_open: true,
             filter: String::new(),
             new_files: Vec::new(),
+            aside: Vec::new(),
         }
     }
 }
 
 impl HierarchyNavState {
     pub fn load_root(&mut self, root_sch: &Path) -> Result<(), String> {
-        let tree = HierarchyTree::from_root(root_sch)?;
-        self.tree = Some(tree);
-        self.active_path = "/".to_string();
-        self.back_stack.clear();
-        self.forward_stack.clear();
+        self.show_tree(HierarchyTree::from_root(root_sch)?);
         Ok(())
+    }
+    /// Shows the first sheet of `tree`. The tree of another schematic is kept aside.
+    pub fn show_tree(&mut self, tree: HierarchyTree) {
+        self.put_aside();
+        self.aside.retain(|a| a.tree.root_file != tree.root_file);
+        self.tree = Some(tree);
+    }
+    fn put_aside(&mut self) {
+        let (back_stack, forward_stack) = (std::mem::take(&mut self.back_stack), std::mem::take(&mut self.forward_stack));
+        let active_path = std::mem::replace(&mut self.active_path, "/".to_string());
+        if let Some(tree) = self.tree.take() {
+            self.aside.push(Aside { tree, active_path, back_stack, forward_stack });
+        }
+    }
+    /// The tree goes with the schematic on screen: that of `file`, by preference one that has it at
+    /// `instance`, as two schematics can share a sheet.
+    pub fn follow(&mut self, file: &Path, instance: Option<&str>) -> Followed {
+        let has = |tree: &HierarchyTree, at: Option<&str>| tree.find_by_file(file).iter().any(|n| at.is_none_or(|i| n.instance_path == i));
+        for at in [instance, None] {
+            if self.tree.as_ref().is_some_and(|t| has(t, at)) {
+                self.sync_open_file(file);
+                return Followed::Here;
+            }
+            if let Some(i) = self.aside.iter().rposition(|a| has(&a.tree, at)) {
+                let next = self.aside.remove(i);
+                self.put_aside();
+                (self.tree, self.active_path) = (Some(next.tree), next.active_path);
+                (self.back_stack, self.forward_stack) = (next.back_stack, next.forward_stack);
+                self.sync_open_file(file);
+                return Followed::Back;
+            }
+        }
+        self.put_aside();
+        Followed::Nowhere
+    }
+    /// The tree on screen and the others.
+    pub fn trees(&self) -> impl Iterator<Item = &HierarchyTree> {
+        self.tree.iter().chain(self.aside.iter().map(|a| &a.tree))
     }
 
     /// Sync active path when the user opens a `.kicad_sch` file directly (e.g. from project tree).
@@ -1298,6 +1352,29 @@ mod tests {
         assert_eq!(copies.active_path, "/");
         copies.sync_open_file(&other);
         assert_eq!(copies.active_path, "/a1");
+
+        // Another schematic beside it: each has its own tree, and comes back where it was left.
+        let own_root = nav.tree.as_ref().unwrap().root_file.clone();
+        let mut two = nav.clone();
+        two.enter_sheet("/ch1-uuid").unwrap();
+        two.load_root(&alias_root).unwrap();
+        assert_eq!((two.tree.as_ref().unwrap().root_file.clone(), two.active_path.as_str(), two.can_go_back()), (alias_root.clone(), "/", false));
+        assert_eq!(two.trees().count(), 2);
+        // The sheet they share is that of the tree on screen, unless the other's copy is asked for.
+        assert_eq!(two.follow(&direct, None), Followed::Here);
+        assert_eq!(two.follow(&direct, Some("/ch1-uuid")), Followed::Back);
+        assert_eq!((two.tree.as_ref().unwrap().root_file.clone(), two.active_path.as_str(), two.can_go_back()), (own_root.clone(), "/ch1-uuid", true));
+        assert_eq!(two.follow(&alias_root, None), Followed::Back);
+        assert_eq!(two.tree.as_ref().unwrap().root_file, alias_root);
+        assert_eq!(two.follow(&own_root, Some("/")), Followed::Back);
+        assert_eq!(two.active_path, "/");
+        // One that no tree has shows none, rather than that of another.
+        assert_eq!(two.follow(&dir.join("other.kicad_sch"), None), Followed::Nowhere);
+        assert!(two.tree.is_none() && two.trees().count() == 2 && two.active_instance().is_none());
+        assert_eq!(two.follow(&own_root, None), Followed::Back);
+        // The same schematic read again does not become a second one.
+        two.load_root(&own_root).unwrap();
+        assert_eq!(two.trees().count(), 2);
 
         let ch1_file = nav.enter_sheet("/ch1-uuid").unwrap();
         assert_eq!(ch1_file, dir.join("channel.kicad_sch"));
