@@ -1705,8 +1705,9 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
 /// Whether KiCad draws the letters of the board's own texts anew when it reads `src`.
 pub fn wants_letters(src: str) -> bool { src.contains("(render_cache") && !is_current(src, true) }
 
-/// The board `tree` with the letters of its own texts drawn anew, or nothing where that changes none.
-pub fn letters_anew(tree: kicad_sexpr.Tree, pro: str, path: str, places: kicad_plot.FontPlaces) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } {
+/// The board `tree` with the letters of its own texts drawn anew, or nothing where that changes none. Texts that ask
+/// the time need a `world`, `words` are variables KiCad has itself, and version control is asked about `asks`.
+pub fn letters_anew(tree: kicad_sexpr.Tree, pro: str, path: str, places: kicad_plot.FontPlaces, world: Option<kicad_doc.text_math.World> = .None, words: Vec<(str, str)> = [], asks: str = "") -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } {
     // Refresh board text as one batch. Keep the original outlines when a
     // font cannot be resolved or a string has no replacement polygons.
     let parts = tree.items()
@@ -1724,8 +1725,9 @@ pub fn letters_anew(tree: kicad_sexpr.Tree, pro: str, path: str, places: kicad_p
     if pro.is_empty() {
         for x in tree.parts() { if x.is("property") { vars.push((x.arg(0), x.arg(1))) } }
     }
+    for x in words { vars.push(x.clone()) }
     let font = kicad_plot.Font.new()
-    let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, places, path, .None, vars) else { return .None }
+    let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, places, path, world, vars, false, false, asks) else { return .None }
     let fresh = kicad_sexpr.tree(now) catch { _ => return .None }
     let out = tree.items()
     for i in 0..out.len() {

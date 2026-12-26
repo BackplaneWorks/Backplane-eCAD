@@ -93,7 +93,7 @@ fn TextPlan.note(mut p: TextPlan, t: OwnedText, now: Option<Option<str>>) {
 }
 
 /// The plan for the sheet file `path`, or for one library symbol `part`.
-priv fn plan_texts(t: kicad_sexpr.Tree, path: str, part: str, known: Option<eeschema.erc.OlderTexts>, v9: bool) -> TextPlan needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn plan_texts(t: kicad_sexpr.Tree, path: str, part: str, known: Option<eeschema.erc.OlderTexts>, v9: bool, at: Reading = Reading {}) -> TextPlan needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let p = TextPlan { said: Map.new() }
     let w = TextWalk { said: Map.new() }
     let _ = w.over(t, .Page, part, "")
@@ -105,7 +105,7 @@ priv fn plan_texts(t: kicad_sexpr.Tree, path: str, part: str, known: Option<eesc
             if one.id.is_empty() && !(one.owner is .Page | .Titles) { fail refuse("a new text on an item without an id") }
             p.note(one, o.said(path, one.owner, one.id, one.text))
         } else if newer_text(one.text.replace("\\", "\\\\"), v9) {
-            let .Some(o) = alone(shown.lookup(one.part) ?? t.clone(), v9) else { fail refuse("a library symbol whose texts cannot be read") }
+            let .Some(o) = alone(shown.lookup(one.part) ?? t.clone(), v9, at, one.text) else { fail refuse("a library symbol whose texts cannot be read") }
             p.note(one, o.said_in_part(one.text))
         }
     }
@@ -121,13 +121,47 @@ priv fn plan_texts(t: kicad_sexpr.Tree, path: str, part: str, known: Option<eesc
 }
 
 /// A design with nothing but one library symbol, placed once, to ask what that says of itself.
-priv fn alone(part: kicad_sexpr.Tree, v9: bool) -> Option<eeschema.erc.OlderTexts> needs { std.sys.Fs } {
+priv fn alone(part: kicad_sexpr.Tree, v9: bool, at: Reading, text: str) -> Option<eeschema.erc.OlderTexts> needs { std.sys.Fs } {
     let id = "00000000-0000-4000-8000-00000000000"
     let placed = "(symbol (lib_id ${kicad_sexpr.quoted(part.arg(0)).raw()}) (at 0 0 0) (unit 1) (uuid \"${id}2\"))"
     let file = "/$id/part.kicad_sch"
     let texts: Map<str, str> = Map.new()
     texts.insert(file.clone(), "(kicad_sch (version 20260830) (generator \"eeschema\") (uuid \"${id}1\") (paper \"A4\") (lib_symbols ${part.pretty()}) $placed)")
-    eeschema.erc.OlderTexts.open(file, texts, v9)
+    let .Some(o) = eeschema.erc.OlderTexts.open(file, texts, v9, at.world) else { return .None }
+    if text.contains("vcs") { ask_control(mut o, [("", OwnedText { owner: .Page, part: "", id: "", text: text.clone() })], at) }
+    .Some(o)
+}
+
+/// The design at `path`, told the time and what its texts ask of version control. `texts` go before the files of those names.
+fn older_design(path: str, texts: Map<str, str>, v9: bool, at: Reading) -> Option<eeschema.erc.OlderTexts> needs { std.sys.Fs } {
+    let .Some(o) = eeschema.erc.OlderTexts.open(path, texts, v9, at.world, at.hash) else { return .None }
+    let all = o.mentions("vcs")
+    let found: Vec<(str, OwnedText)> = []
+    // What a variable asks is not told where a text only names it.
+    for v in o.variables() { if v.contains("vcs") { found.push(("", OwnedText { owner: .Page, part: "", id: "", text: v.clone() })) } }
+    for file in o.files() {
+        let src = texts.lookup(file) ?? std.sys.Fs.read_text(file) ?? ""
+        if !all && !src.contains("vcs") { continue }
+        let w = TextWalk { said: Map.new() }
+        let _ = w.over(kicad_sexpr.tree(src) catch { _ => continue }, .Page, "", "")
+        for one in w.found { if one.part.is_empty() { found.push((file.clone(), OwnedText { owner: one.owner, part: "", id: one.id.clone(), text: one.text.clone() })) } }
+    }
+    ask_control(mut o, found, at)
+    .Some(o)
+}
+
+/// Asks version control for all that `found` wants to know, each with the file it stands in.
+priv fn ask_control(mut o: eeschema.erc.OlderTexts, found: Vec<(str, OwnedText)>, at: Reading) needs { std.sys.Fs } {
+    if found.is_empty() { return }
+    for _ in 0..12 {
+        let news = false
+        for x in found {
+            for q in o.questions(x.0, x.1.owner, x.1.id, x.1.text) {
+                if (try kicad_plot.vcs_answer(q.name, q.args, at.asks)).ok() is .Some(v) { if o.learn(q.key(), v) { news = true } }
+            }
+        }
+        if !news { return }
+    }
 }
 
 test "texts new to KiCad 9 are written out, or stop the export" {

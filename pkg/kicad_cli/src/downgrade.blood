@@ -29,6 +29,8 @@ pub struct Ask {
     pub force: bool = false
     pub dry: bool = false
     pub omit: bool = false
+    /// When and where the export runs, for texts that ask.
+    pub at: Reading = Reading {}
 }
 
 /// The command line, or why it is left to KiCad.
@@ -145,6 +147,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
     }
     let library = plain_path(a.libraries)
     let wrong = if !library.is_empty() && led_kind(library) != .Some(.Dir) { "The library folder '${a.libraries}' does not exist." } else if taken { TAKEN.clone() } else { "" }
+    a.at = reading_here(input, own_project(input))
     let losses: Vec<Loss> = []
     let code = if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); BAD_ARGS } else if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
     if !a.report.is_empty() {
@@ -166,7 +169,7 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     let message = board_choice(mut src, a.variant)?
     if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
-    let at = reading_here(input)
+    let at = reading_here(input, own_project(input))
     let done = downgrade_board(src, project, target, a.omit, a.dry, at)?
     losses = done.losses.clone()
     beside.lower(false, target, a, mut losses, at)?

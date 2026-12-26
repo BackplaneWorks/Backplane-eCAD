@@ -5,7 +5,7 @@ namespace kicad_cli.downgrade;
 
 /// The library `src` for `target`, and what it loses. `omit` leaves out what could only be approximated.
 /// `by_depth` puts each symbol after the one it derives from, as KiCad does for the libraries of a project.
-pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = false) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = false, at: Reading = Reading {}) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.sheet < "20260101"
     let newer = newer_text(src, v9)
     let plans: Map<str, TextPlan> = Map.new()
@@ -15,7 +15,7 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
     let bare: Vec<kicad_sexpr.Tree> = []
     for x in (kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }).parts() {
         if !x.is("symbol") { bare.push(x.clone()); continue }
-        if newer { plans.insert(x.arg(0), plan_texts(x, "", x.arg(0), .None, v9)?) }
+        if newer { plans.insert(x.arg(0), plan_texts(x, "", x.arg(0), .None, v9, at)?) }
         let n: Map<str, u64> = Map.new()
         if mapped(x) { add(mut n, "Pin-to-pad maps") }
         bare.push(on.part(unlocked(x.without(["pin_maps", "associated_footprints"]), mut n), mut n)?)
@@ -172,7 +172,7 @@ fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut 
             let src = read_file(whole)?
             // The report passes over a broken library. Only a copy fails on it.
             if a.dry && (try kicad_sexpr.tree(src)).is_err() { continue }
-            let done = if sym { downgrade_symbols(src, target, a.omit, true)? } else { downgrade_footprint(src, "", target, a.omit, at)? }
+            let done = if sym { downgrade_symbols(src, target, a.omit, true, at)? } else { downgrade_footprint(src, "", target, a.omit, at)? }
             merge_losses(mut losses, done.losses)
             if kept { c.files.push((name.clone(), std.bytes.of_str(done.text))) }
         } else if kept && !c.to.is_empty() { c.files.push((name.clone(), std.sys.Fs.read(whole) catch { _ => fail refuse("a file that cannot be read") })) }
@@ -236,12 +236,12 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let blocked = false
     if sym {
         let src = std.sys.Fs.read_text(input) catch { _ => fail refuse("a file that cannot be read") }
-        let done = downgrade_symbols(src, target, a.omit)?
+        let done = downgrade_symbols(src, target, a.omit, false, reading_here("", ""))?
         losses = done.losses.clone()
         files.push(("", std.bytes.of_str(done.text)))
     } else {
         let entries = std.sys.Fs.list(input) catch { _ => { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS } }
-        let at = reading_here("")
+        let at = reading_here("", "")
         for e in entries {
             if working_file(e.name) { continue }
             let path = "$input/${e.name}"

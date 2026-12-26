@@ -16,6 +16,8 @@ SAFE = ["plain", "${BUS}", "A[${N}..0]", "${U1:VALUE}", "D[1..${N}]", "${VALUE}"
 NEW = ["@{1+2}", "R@{2*3+1}", "@{${N}+1}", "@{${#}*2}", "${PROPERTY.Value}", "${PROPERTY.Reference}", "${U1:PROPERTY.Value}", "${U9:PROPERTY.Value}", "${SYMBOL_IS_POWER}",
        "${U1:SYMBOL_IS_POWER}", "x${SUM}y", "${DEEP}", "@{\"a\" + \"b\"}", "@{bad(}", "@{1/0}", "@{${NOPE}+1}", "${PROPERTY.Nothing}", "@{upper(\"${VALUE}\")}", "${U1:VALUE}@{4}", "${PROPERTY.Pin_Count}",
        "@{if(1>2, 3, 4)} ${VALUE}", "${COMPANY}", "${TITLE}@{2}", "@{upper(\"${SHEETNAME}${SHEETPATH}\")}", "@{\"${U1:VALUE}\"}", "@{\"${N}${Note}\"}"]
+WORLD = ["@{today()}", "@{today()+7}", "@{upper(\"${CURRENT_DATE}\")}", "@{\"${CURRENT_DATE}\"}", "${CURRENT_DATE} @{1+1}", "@{vcsbranch()}", "@{vcsidentifier(7)}", "@{vcsidentifier()}", "@{\"${VCSSHORTHASH}\"}",
+         "@{\"${VCSHASH}\"}", "${VCSHASH} @{1+1}", "${WHEN}", "@{\"${WHEN}\"}", "${BRANCH}", "x@{\"${BRANCH}${VCSSHORTHASH}\"}", "@{vcscommitdate()}", "@{vcsfileidentifier(\"README.md\", ${N})}", "@{upper(\"${BRANCH}\")}", "@{vcsnothing()}"]
 STUCK = ["\\${VALUE}", "\\@{1+1}", "${ESC}", "@{1+1", "${OLD:PROPERTY.Value}"]
 VARS = {"PLAIN": "pv", "N": "4", "SUM": "@{2+2}", "DEEP": "${SUM}-${N}", "ESC": "\\${N}", "BUS": "B[00..3]"}
 
@@ -86,19 +88,29 @@ def design(share):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ours"); p.add_argument("kicad"); p.add_argument("--seed", type=int, default=1); p.add_argument("--count", type=int, default=60); p.add_argument("--keep")
+    p.add_argument("--world", action="store_true", help="texts that ask the time and version control; the designs are in a repository of their own")
     a, more = p.parse_known_args()
     rnd.seed(a.seed)
+    if a.world:
+        NEW[:] = WORLD + NEW[:4]
+        VARS.update({"WHEN": "@{today()}", "BRANCH": "@{vcsbranch()}"})
     top = a.keep or tempfile.mkdtemp(prefix="texts-", dir=os.environ.get("BP_TMP"))
     listed, libs = [], []
     for i in range(a.count):
         folder = os.path.join(top, f"t{i}")
         os.makedirs(folder, exist_ok=True)
-        for name, text in design([0.1, 0.2, 0.5][i % 3]).items():
+        files = design([0.1, 0.2, 0.5][i % 3])
+        if a.world and rnd.random() < 0.2:
+            del files["top.kicad_pro"]
+        for name, text in files.items():
             open(os.path.join(folder, name), "w").write(text)
         listed.append(os.path.join(folder, "top.kicad_sch"))
         libs.append(os.path.join(folder, "part.kicad_sym"))
         open(libs[-1], "w").write(f'(kicad_symbol_lib (version {made.VERSION}) (generator "kicad_symbol_editor") (generator_version "10.99") {parts(0.5)[0].replace(chr(34) + "T:A", chr(34) + "A")})')
     open(os.path.join(top, "all.txt"), "w").write("\n".join(listed))
+    if a.world:
+        for c in (["init", "-q", "-b", "designs"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "all"]):
+            subprocess.run(["git", "-C", top, *c], check=True)
     tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downgrade_diff.py")
     bad = 0
     with ThreadPoolExecutor(5) as pool:

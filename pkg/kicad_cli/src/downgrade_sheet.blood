@@ -614,24 +614,21 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     }
     let design: Option<eeschema.erc.OlderTexts> = .None
     if h.newer || newer_text(sorted_json(project.json, 0), v9) {
-        design = eeschema.erc.OlderTexts.open(path, given_texts(h.given), v9)
+        design = older_design(path, given_texts(h.given), v9, a.at)
     }
     let plans: Vec<TextPlan> = []
     for l in h.leaves {
         let plan = TextPlan { said: Map.new() }
         if design.is_some() {
             let raw = h.given.lookup(l.path) ?? kicad_sexpr.tree(std.sys.Fs.read_text(l.path) ?? "") catch { _ => fail refuse("a file that cannot be read") }
-            plan = plan_texts(raw, l.path, "", design, v9)?
-            // The time and version control are not asked here.
-            let all = "${raw.pretty()} ${sorted_json(project.json, 0)}"
-            if plan.written > 0 && (all.contains("CURRENT_") || all.contains("VCS")) { fail refuse("a time or a version to be written out") }
+            plan = plan_texts(raw, l.path, "", design, v9, a.at)?
         }
         plan.tell(mut losses)
         plans.push(move plan)
         let n = l.early.clone()
         sheet_tally(l.tree, "", mut n, v9)?
         if n.contains(BY_NAME) {
-            if design.is_none() { design = eeschema.erc.OlderTexts.open(path, given_texts(h.given), v9) }
+            if design.is_none() { design = older_design(path, given_texts(h.given), v9, a.at) }
             let .Some(d) = design else { fail refuse("a design whose texts cannot be read") }
             let odd = bus_names(l.tree, l.path, d, v9)?
             for _ in 0..odd { add(mut n, OTHER) }
@@ -714,7 +711,7 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { from_root(output) })
     if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
     let done = lower_sheets(a, input, target, mut losses)?
-    if done.counted { beside.lower(true, target, a, mut losses)? }
+    if done.counted { beside.lower(true, target, a, mut losses, a.at)? }
     if done.counted { say_losses(losses) }
     for s in done.said { std.sys.Stdio.eprintln(s) }
     if done.code != 0 || a.dry { return done.code }

@@ -8,14 +8,17 @@ pub enum TextOwner { Sheet, Symbol, Label, Page, Titles }
 /// Answers for the texts of one design. For KiCad 9 (`v9`) expressions and escapes are new too.
 pub struct OlderTexts { world: World, v9: bool }
 
-/// The design at `root`, with `texts` in place of the files of those names.
-pub fn OlderTexts.open(root: str, texts: Map<str, str>, v9: bool) -> Option<OlderTexts> needs { std.sys.Fs } {
+/// The design at `root`, with `texts` in place of the files of those names. `clock` tells the time, and `words` go before
+/// the variables of the project.
+pub fn OlderTexts.open(root: str, texts: Map<str, str>, v9: bool, clock: kicad_doc.text_math.World = kicad_doc.text_math.World {}, words: Vec<(str, str)> = []) -> Option<OlderTexts> needs { std.sys.Fs } {
     let path = std.path.normalize(root)
     let pro = "${path.replace(".kicad_sch", "")}.kicad_pro"
     let given = texts.lookup(pro)
     if given.is_none() { given = (try std.sys.Fs.read_text(pro)).ok() }
     let settings = Settings.new()
     if given is .Some(t) { settings = Settings.parse(t) catch { _ => Settings.new() } }
+    settings.world = clock.clone()
+    for x in words { settings.text_vars.insert(x.0.clone(), x.1.clone()) }
     let screens = load_screens_with_settings(path, texts, settings) catch { BadSheet { .. } => { return .None } }
     let (_, asker) = Model.build_asked(move screens, settings, leaf(path).replace(".kicad_sch", ""))
     let world = asker.world.clone()
@@ -39,6 +42,42 @@ pub fn OlderTexts.open(root: str, texts: Map<str, str>, v9: bool) -> Option<Olde
         world.sheets[i].page = move page
     }
     .Some(OlderTexts { world, v9 })
+}
+
+/// The files of the design, each once.
+pub fn OlderTexts.files(o: OlderTexts) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in o.world.screens { out.push(s.file.clone()) }
+    out
+}
+
+/// What the variables of the project say.
+pub fn OlderTexts.variables(o: OlderTexts) -> Vec<str> { o.world.settings.text_vars.values() }
+
+/// Whether a variable of the project has `what` in it.
+pub fn OlderTexts.mentions(o: OlderTexts, what: str) -> bool {
+    for v in o.world.settings.text_vars.values_view() { if v.contains(what) { return true } }
+    false
+}
+
+/// What a text of the sheet file `file` still asks of version control, on each sheet that shows it. An answer can lead
+/// to another question.
+pub fn OlderTexts.questions(o: OlderTexts, file: str, owner: TextOwner, id: str, text: str) -> Vec<kicad_doc.text_math.Asked> {
+    let asked: Vec<kicad_doc.text_math.Asked> = []
+    let path = std.path.normalize(file)
+    for i in 0..o.world.sheets.len() {
+        if !file.is_empty() && o.world.screens[o.world.sheets[i].screen].file != path { continue }
+        let .Some(scope) = o.scope(owner, id, i) else { continue }
+        let _ = kicad_doc.text_vars.marked_in(text, 0, o.world.settings.world, mut asked) { key, level => o.world.lookup(scope, key, level) }
+    }
+    asked
+}
+
+/// Adds what version control says, and tells whether that is new.
+pub fn OlderTexts.learn(mut o: OlderTexts, key: str, text: str) -> bool {
+    if o.world.settings.world.answers.contains(key) { return false }
+    o.world.settings.world.answers.insert(key.clone(), text.clone())
+    true
 }
 
 priv fn newer_name(token: str) -> bool {
@@ -200,5 +239,7 @@ pub fn OlderTexts.said_in_part(o: OlderTexts, text: str) -> Option<Option<str>> 
     if !o.newer(text, NONE, []) { return .None }
     if (o.v9 && escaped(text)) || o.world.screens[0].symbols.is_empty() { return .Some(.None) }
     let scope = o.world.symbol_scope(o.world.screens[0].symbols[0], 0, Placed { reference: "", with_unit: "", unit: 1, found: true }, 0).library()
-    .Some(o.written_out(text, scope, NONE))
+    // A library knows no clock but that of expressions.
+    let now = o.written_out(text.replace(r"${CURRENT_", r"${NOT_CURRENT_"), scope, NONE)
+    .Some(if now is .Some(v) { .Some(v.replace(r"${NOT_CURRENT_", r"${CURRENT_")) } else { .None })
 }

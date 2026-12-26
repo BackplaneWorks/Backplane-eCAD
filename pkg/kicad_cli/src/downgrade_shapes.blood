@@ -64,7 +64,10 @@ priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<
 priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, at: Reading, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let b = pcbnew.board.parse(t.pretty()) catch { _ => fail refuse("board with barcodes") }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => fail refuse("barcode project variables") } }
-    pcbnew.board.stand_in(mut b, at.path, board_vars(t), if at.library { .None } else { .Some(project_vars(project)) }, at.library)
+    let known = board_vars(t)
+    for x in at.hash { known.push(x.clone()) }
+    pcbnew.board.stand_in(mut b, at.path, known, if at.library { .None } else { .Some(project_vars(project)) }, at.library)
+    if !at.library { pcbnew.board.tell(mut b, at.world) }
     printed_codes(t, b, mut gone)?
 }
 

@@ -18,6 +18,8 @@ NEW = ["@{1+2}", "R@{2*3+1}", "@{${N}+1}", "@{1mm}", "@{100mils}", "@{1/0}", "@{
        "${U1:PROPERTY.Value}", "${U1:PROPERTY.Layer} ${VALUE}", "${U9:PROPERTY.Value}", "${U1:VALUE}@{4}", "${DRILL_SITES}", "${DRILL_OPERATIONS}/${DRILL_GROUPS}", "@{${DRILL_SITES}*2}", "@{\"${ROW}${COL}${ADDR}\"}",
        "@{upper(\"${Note}\")}", "${Note}", "@{\"${NET_NAME(1)}\"}", "@{\"${PIN_NAME(1)}|${FOOTPRINT_NAME}|${FOOTPRINT_LIBRARY}\"}", "@{\"[${VARIANT}]\"}", "@{\"${PROJECTNAME}\"}", "a{slash}b@{1}",
        "@{if(1>2, 3, 4)} ${VALUE}", "@{\"${COMMENT1}\"}", "@{\"a\" + \"b\"}", "@{\"${DNP}${EXCLUDE_FROM_BOM}\"}", "${OWN}", "@{\"${NET_CLASS(1)}\"}"]
+WORLD = ["@{today()}", "@{today()+7}", "@{upper(\"${CURRENT_DATE}\")}", "@{\"${CURRENT_DATE}\"}", "${CURRENT_DATE} @{1+1}", "@{vcsbranch()}", "@{vcsidentifier(7)}", "@{vcsidentifier()}", "@{\"${VCSSHORTHASH}\"}",
+         "@{\"${VCSHASH}\"}", "${VCSHASH} @{1+1}", "${WHEN}", "@{\"${WHEN}\"}", "${BRANCH}", "x@{\"${BRANCH}${VCSSHORTHASH}\"}", "@{vcscommitdate()}", "@{vcsfileidentifier(\"README.md\", ${N})}", "@{upper(\"${BRANCH}\")}", "@{vcsnothing()}"]
 STUCK = ["\\${VALUE}", "\\@{1+1}", "${ESC}", "@{1+1", "@{\"${U9:VALUE}\"}", "\\${A}@{100mils}"]
 VARS = {"PLAIN": "pv", "N": "4", "SUM": "@{2+2}", "DEEP": "${SUM}-${N}", "ESC": "\\${N}", "ALL": "${DRILL_SITES}", "CELL": "${ADDR}", "TITLE": "of the project"}
 # What nobody can write out stops the whole board, so most boards go without.
@@ -149,9 +151,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ours"); p.add_argument("kicad"); p.add_argument("--seed", type=int, default=1); p.add_argument("--count", type=int, default=60)
     p.add_argument("--share", type=float, default=0); p.add_argument("--keep"); p.add_argument("--face", default="")
+    p.add_argument("--world", action="store_true", help="texts that ask the time and version control; the designs are in a repository of their own")
     a, more = p.parse_known_args()
     rnd.seed(a.seed)
     face = a.face
+    if a.world:
+        NEW[:] = WORLD + NEW[:4]
+        VARS.update({"WHEN": "@{today()}", "BRANCH": "@{vcsbranch()}"})
     top = a.keep or tempfile.mkdtemp(prefix="boards-", dir=os.environ.get("BP_TMP"))
     listed, libs = [], []
     for i in range(a.count):
@@ -171,6 +177,9 @@ def main():
             for r in pool.map(lambda f: subprocess.run([a.kicad, "pcb" if f.endswith("pcb") else "fp", "upgrade", "--force", f], capture_output=True, text=True), some):
                 if r.returncode:
                     print("a design KiCad cannot read:", r.args[-1], r.stderr[-200:])
+    if a.world:
+        for c in (["init", "-q", "-b", "designs"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "all"]):
+            subprocess.run(["git", "-C", top, *c], check=True)
     bad = crashed = 0
     with ThreadPoolExecutor(5) as pool:
         for path, target, both in pool.map(library, [(a.ours, a.kicad, f, t) for f in libs for t in ("10.0", "9.0")]):

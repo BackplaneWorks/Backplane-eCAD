@@ -295,7 +295,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     if !why.is_empty() { out.said = "Could not read the board to check compatibility.\n\n$why"; return out }
     // What is converted, by name. All else is copied.
     let made: Map<str, str> = Map.new()
-    let here = reading_here("${if a.dry { dir } else { to }}/$pcb")
+    let here = reading_here("${if a.dry { dir } else { to }}/$pcb", "${if a.dry { dir } else { to }}/$stem.kicad_pro")
     if has_board {
         check_companion("$dir/$pcb")?
         let board = read_file("$dir/$pcb")?
@@ -315,7 +315,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     }
     if has_sheets {
         let losses: Vec<Loss> = []
-        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone(), home: a.home.clone() }, "$dir/$sch", target, mut losses)?
+        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone(), home: a.home.clone(), at: here.clone() }, "$dir/$sch", target, mut losses)?
         merge_losses(mut out.losses, losses)
         if !done.counted {
             out.said = "Could not read the schematic to check compatibility.\n"
@@ -344,7 +344,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         }
     }
     for f in at_end(files, ".kicad_sym") {
-        let done = downgrade_symbols(read_file("$dir/$f")?, target, a.omit, true)?
+        let done = downgrade_symbols(read_file("$dir/$f")?, target, a.omit, true, here)?
         merge_losses(mut out.losses, done.losses)
         made.insert(f.clone(), done.text.clone())
     }
