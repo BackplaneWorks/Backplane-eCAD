@@ -156,7 +156,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
     code
 }
 
-priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     if !a.variant.is_empty() && target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
     let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { kicad_cli.paths.parent(from_root(output)) })
     if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
@@ -166,9 +166,10 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     let project = std.sys.Fs.read_text("$stem.kicad_pro") ?? ""
     let message = board_choice(mut src, a.variant)?
     if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
-    let done = downgrade_board(src, project, target, a.omit, a.dry)?
+    let at = reading_here(input)
+    let done = downgrade_board(src, project, target, a.omit, a.dry, at)?
     losses = done.losses.clone()
-    beside.lower(false, target, a, mut losses)?
+    beside.lower(false, target, a, mut losses, at)?
     let warning = kicad_cli.upgrade.fill_warning(src)
     kicad_cli.upgrade.say_fills(warning.clone(), 1)
     let blocked = false
@@ -181,7 +182,7 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     let made = Made {}
     if !made.create(kicad_cli.paths.parent(from_root(output)), false) { made.undo(); std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
-    let wrong = beside.save(mut made)
+    let wrong = if done.lost { "Could not export the downgraded board." } else { beside.save(mut made) }
     if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
     kicad_cli.paths.save_bytes(output, std.bytes.of_str(done.text)) catch { _ => { made.undo(); std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
     // KiCad reads the board again to check what it saved.

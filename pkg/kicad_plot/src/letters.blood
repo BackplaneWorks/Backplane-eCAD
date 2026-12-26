@@ -22,7 +22,8 @@ fn push_mm(mut out: std.bytes.Bytes, v: i64) {
 
 /// An angle as KiCad writes it, without the end of a whole number.
 fn whole_angle(deg: f64) -> str {
-    let s = "$deg"
+    // No minus before a nought.
+    let s = "${deg + 0.0}"
     if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
 }
 
@@ -60,7 +61,7 @@ pub fn with_letters(text: str, variant: str, project: str, places: FontPlaces, p
 }
 
 /// The same with fonts that stay open, for many texts one after the other. With `hidden`, texts nobody sees get letters too, as when KiCad saves.
-pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false) -> Option<str> needs { std.sys.Fs } {
+pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places: FontPlaces, path: str = "", world: Option<kicad_doc.text_math.World> = .None, defines: Vec<(str, str)> = [], hidden: bool = false, alone: bool = false) -> Option<str> needs { std.sys.Fs } {
     // Most boards have no such text, and saved ones have the letters of each.
     let faces = count_of(text, "(face ")
     if faces == 0 { return .None }
@@ -68,6 +69,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
     let b = pcbnew.board.parse_variant(text, variant) catch { _ => return .None }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => return .None } }
     if !path.is_empty() { pcbnew.board.name_file(mut b, path) }
+    b.boardless = alone
     for x in defines { pcbnew.board.define(mut b, x.0, x.1) }
     if world is .Some(w) { tell_board(mut b, path, w) }
     let nodes = kicad_sexpr.parse(text) catch { _ => return .None }
@@ -77,6 +79,8 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
     for i in 0..b.items.len() {
         let node = b.items[i].node
         if node >= nodes.len() || !nodes[node].list { continue }
+        // The words of a dimension stand in a text of its own.
+        if b.items[i].kind == .Dimension { node = kicad_sexpr.child(text, nodes, node, "gr_text") ?? continue }
         // A text box breaks its lines with the currently resolved font. KiCad
         // invalidates saved polygons when those breaks change (GetRenderCache).
         let start = nodes[node].end - 1
@@ -94,7 +98,7 @@ pub fn letters_by(mut font: Font, text: str, variant: str, project: str, places:
         }
         let .Some(q) = pcbnew.board.outline_request(b, i) else {
             // KiCad notes that an empty text has no letters.
-            if b.items[i].kind is .Text | .Field {
+            if b.items[i].kind is .Text | .Field | .Dimension | .TextBox {
                 let t = b.texts[b.items[i].sub]
                 if t.visible && !t.family.is_empty() && !t.family.starts_with(STROKE_NAME) && pcbnew.board.shown(b, i).is_empty() && kicad_sexpr.child(text, nodes, node, "render_cache").is_none() {
                     added.push((start, " (render_cache \"\" ${whole_angle(t.style.deg)})", end))

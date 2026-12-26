@@ -9,7 +9,8 @@ pub enum Fate { Lower, Drop, Block, Keep, Skip }
 /// One line of the report.
 pub struct Loss { pub fate: Fate, pub what: str, pub note: str, pub count: u64 }
 
-pub struct Lowered { pub text: str, pub losses: Vec<Loss> }
+/// With `lost`, KiCad sees only on writing that the copy cannot be made.
+pub struct Lowered { pub text: str, pub losses: Vec<Loss>, pub lost: bool = false }
 
 /// The older KiCad to write for.
 pub struct Target { pub name: str, pub id: str, pub board: str, pub sheet: str }
@@ -810,9 +811,9 @@ priv fn new_words(s: str, v9: bool) -> bool {
 
 /// `src` for the older KiCad, or why this cannot do it. `project` is the text of its project file.
 /// With `omit`, what could only be approximated is left out.
-pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: bool, at: Reading = Reading {}) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.board < "20260101"
-    if new_words(src, v9) || new_words(project, v9) { fail kicad_cli.upgrade.NoUpgrade { what: "text the older version reads differently" } }
+    let newer = new_words(src, v9) || new_words(project, v9)
     // Filled before the upgrade, which drops numbers of the stackup that KiCad still shows.
     let filled: Option<str> = if src.contains("(stackup_table") { kicad_plot.refreshed_charts(src, "", project) catch { kicad_plot.Unsupported { what } => fail refuse(what) } } else { .None }
     let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9)?
@@ -831,6 +832,15 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         if s.find("pcbplotparams") is .Some(p) { if p.value("outputformat", 0) == "6" { losses.push(Loss { fate: .Drop, what: "PNG plot selection", note: "The unsupported plot format is reset to Gerber.", count: 1 }) } }
     }
     let blocked = false
+    if newer {
+        // The report comes from the board alone. The project counts when it is written.
+        let seen = lower_texts(now.tree, .None, v9, at)?
+        if seen.stuck > 0 {
+            blocked = true
+            losses.push(Loss { fate: .Block, what: "Unresolved post-target text", count: seen.stuck, note: "Affected property variables or expressions could not be safely resolved." })
+        }
+        if seen.written > 0 { losses.push(Loss { fate: .Drop, what: "Post-target text variables", count: seen.written, note: "Affected displayed text is resolved to its current value and loses dynamic evaluation." }) }
+    }
     if !omit && target.board < "20260818" && n.lookup("Styled graphic line endings") is .Some(count) {
         blocked = true
         losses.push(Loss { fate: .Block, what: "Styled graphic line endings", count, note: "Dashed, colored, or unresolved-width line endings cannot be faithfully converted. The omission policy can remove just the endpoint embellishments." })
@@ -846,13 +856,18 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         losses.push(Loss { fate: fate, what: r.what.clone(), note: move note, count: count })
     }
     if blocked || dry { return Lowered { text: "", losses: move losses } }
+    if newer {
+        let done = lower_texts(now.tree, .Some(project.clone()), v9, at)?
+        if done.stuck > 0 && !at.library { return Lowered { text: "", losses: move losses, lost: true } }
+        now.tree = done.tree.clone()
+    }
     let copper: u64 = 0
     if now.tree.find("layers") is .Some(l) { for x in l.parts() { if x.parts().len() > 1 && x.parts()[1].text().ends_with(".Cu") { copper += 1 } } }
     let w = Work { v9: v9, copper: copper, omit: omit, gone: Map.new(), nets: Map.new(), sums: old_sums(now.tree)? }
     let gone: Map<str, Vec<str>> = Map.new()
     if !omit && target.board < "20260818" && n.contains("Graphic line endings") { now.tree = flatten_endings(now.tree, project)? }
     if !omit && n.contains("Live stackup tables") { now.tree = flatten_stack_tables(now.tree, mut gone) }
-    if v9 && !omit && n.contains("Barcodes") { now.tree = flatten_codes(now.tree, project, mut gone)? }
+    if v9 && !omit && n.contains("Barcodes") { now.tree = flatten_codes(now.tree, project, at, mut gone)? }
     note_gone(now.tree, w, mut gone)
     if n.contains("Ellipse graphics") || (v9 && n.contains("Rounded rectangles")) {
         let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }

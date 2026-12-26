@@ -75,9 +75,9 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
 }
 
 /// The footprint file `src` for `target`. `name` is that of its file, or empty to keep its own.
-pub fn downgrade_footprint(src: str, name: str, target: Target, omit: bool) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn downgrade_footprint(src: str, name: str, target: Target, omit: bool, at: Reading = Reading {}) -> Lowered needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.board < "20260101"
-    let done = downgrade_board(kicad_cli.upgrade.footprint_on_board(src)?, "", target, omit, false)?
+    let done = downgrade_board(kicad_cli.upgrade.footprint_on_board(src)?, "", target, omit, false, Reading { path: "", world: at.world.clone(), places: at.places.clone(), library: true })?
     if done.text.is_empty() { return done }
     let board = kicad_sexpr.tree(done.text) catch { _ => fail refuse("a file that cannot be read") }
     let f = board.find("footprint") ?? fail refuse("a footprint that is lost")
@@ -158,7 +158,7 @@ fn LibraryCopy.of(from: str, into: str) -> LibraryCopy needs { std.sys.Fs } {
 
 /// Reads the folder, lowers its symbols or footprints and adds what they lose. KiCad counts the libraries in
 /// the folders of other programs, too, but does not copy those.
-fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut losses: Vec<Loss>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut losses: Vec<Loss>, at: Reading = Reading {}) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     if c.from.is_empty() { return }
     for part in c.from.split("/") { if working_folder(part) { fail refuse("libraries in a backup folder") } }
     let names: Vec<str> = []
@@ -172,7 +172,7 @@ fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut 
             let src = read_file(whole)?
             // The report passes over a broken library. Only a copy fails on it.
             if a.dry && (try kicad_sexpr.tree(src)).is_err() { continue }
-            let done = if sym { downgrade_symbols(src, target, a.omit, true)? } else { downgrade_footprint(src, "", target, a.omit)? }
+            let done = if sym { downgrade_symbols(src, target, a.omit, true)? } else { downgrade_footprint(src, "", target, a.omit, at)? }
             merge_losses(mut losses, done.losses)
             if kept { c.files.push((name.clone(), std.bytes.of_str(done.text))) }
         } else if kept && !c.to.is_empty() { c.files.push((name.clone(), std.sys.Fs.read(whole) catch { _ => fail refuse("a file that cannot be read") })) }
@@ -217,7 +217,7 @@ fn LibraryCopy.save(c: LibraryCopy, mut made: Made) -> str needs { std.sys.Fs } 
 }
 
 /// `sym downgrade` and `fp downgrade`.
-pub fn run_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn run_library(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
     if !a.variant.is_empty() || !a.json.is_empty() || !a.libraries.is_empty() { fail refuse("option --variant, --libraries or --report-json") }
     let sym = args[0] == "sym"
@@ -241,6 +241,7 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
         files.push(("", std.bytes.of_str(done.text)))
     } else {
         let entries = std.sys.Fs.list(input) catch { _ => { std.sys.Stdio.eprintln("The library folder '$input' does not exist."); return BAD_ARGS } }
+        let at = reading_here("")
         for e in entries {
             if working_file(e.name) { continue }
             let path = "$input/${e.name}"
@@ -250,7 +251,7 @@ pub fn run_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
                 continue
             }
             let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a file that cannot be read") }
-            let done = downgrade_footprint(src, e.name[0..e.name.len() - 10], target, a.omit)?
+            let done = downgrade_footprint(src, e.name[0..e.name.len() - 10], target, a.omit, at)?
             merge_losses(mut losses, done.losses)
             files.push((e.name.clone(), std.bytes.of_str(done.text)))
         }

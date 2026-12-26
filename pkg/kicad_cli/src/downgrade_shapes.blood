@@ -15,8 +15,9 @@ priv fn barcode_ink(b: pcbnew.board.Board, i: u64) -> kicad_plot.PolySet {
         ink.add(pts)
     }
     // A polygon stores one outline. Join holes to it with cuts so the QR
-    // finder rings keep their unprinted centres.
-    (move ink).fractured()
+    // finder rings keep their unprinted centres. KiCad simplifies twice, which
+    // decides at which of two corners a hole is joined.
+    (move ink).simplified().fractured()
 }
 
 priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
@@ -60,9 +61,10 @@ priv fn printed_codes(t: kicad_sexpr.Tree, b: pcbnew.board.Board, mut gone: Map<
     .List(move out)
 }
 
-priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn flatten_codes(t: kicad_sexpr.Tree, project: str, at: Reading, mut gone: Map<str, Vec<str>>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let b = pcbnew.board.parse(t.pretty()) catch { _ => fail refuse("board with barcodes") }
     if !project.is_empty() { pcbnew.board.read_project(mut b, project) catch { _ => fail refuse("barcode project variables") } }
+    pcbnew.board.stand_in(mut b, at.path, board_vars(t), if at.library { .None } else { .Some(project_vars(project)) }, at.library)
     printed_codes(t, b, mut gone)?
 }
 

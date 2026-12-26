@@ -506,6 +506,10 @@ pub struct Board {
     pub vars: Map<str, str>
     /// The board's file, for `${FILENAME}` and its like; empty when nobody said.
     pub file: str = ""
+    /// Texts only know their own footprint, as in a library.
+    pub boardless: bool = false
+    /// Read without a project, so its title block stands for what it says and no more.
+    pub projectless: bool = false
     /// The time and what version control says, for the texts that ask. See `tell`.
     pub world: kicad_doc.text_math.World = kicad_doc.text_math.World {}
     /// Counted when a text may ask for them.

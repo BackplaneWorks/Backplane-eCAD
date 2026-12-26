@@ -264,7 +264,7 @@ priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { kicad_cli.upgra
 priv fn below(path: str, dir: str) -> str { if path.starts_with("$dir/") { path[dir.len() + 1..path.len()].clone() } else { "" } }
 
 /// What becomes of the project `stem` in the folder `dir`. `to` is the folder for the copy.
-priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Plan needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Plan needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
     let out = Plan {}
     let v9 = target.id == "9.0"
     let files: Vec<str> = []
@@ -295,18 +295,20 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     if !why.is_empty() { out.said = "Could not read the board to check compatibility.\n\n$why"; return out }
     // What is converted, by name. All else is copied.
     let made: Map<str, str> = Map.new()
+    let here = reading_here("${if a.dry { dir } else { to }}/$pcb")
     if has_board {
         check_companion("$dir/$pcb")?
         let board = read_file("$dir/$pcb")?
         let message = board_choice(mut board, a.variant)?
         if !message.is_empty() && message != BASE_BOARD { out.said = "Could not read the board to check compatibility.\n\n$message"; return out }
         out.fills = kicad_cli.upgrade.fill_warning(board)
-        let done = downgrade_board(board, project, target, a.omit, a.dry)?
+        let done = downgrade_board(board, project, target, a.omit, a.dry, here)?
+        if done.lost { fail refuse("texts that only its project makes new to the older version") }
         merge_losses(mut out.losses, done.losses)
         made.insert(pcb.clone(), done.text.clone())
     }
     for f in at_end(files, ".kicad_mod") {
-        let done = downgrade_footprint(read_file("$dir/$f")?, "", target, a.omit)?
+        let done = downgrade_footprint(read_file("$dir/$f")?, "", target, a.omit, here)?
         merge_losses(mut out.losses, done.losses)
         made.insert(f.clone(), done.text.clone())
     }
