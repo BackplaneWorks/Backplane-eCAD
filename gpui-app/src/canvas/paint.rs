@@ -768,8 +768,8 @@ pub(super) fn draw(w: &mut Window, cx: &gpui::App, view: &Viewport, scene: &Scen
         batch.line(color, [a - u, b - v], [a + u, b + v], 1.25);
         batch.line(color, [a - v, b + u], [a + v, b - u], 1.25);
     }
-    if let Some(cursor) = view.cursor.filter(|_| view.force_cursor || view.tool_active) {
-        let [a, b] = t.project(view.magnet.unwrap_or(view.snap(cursor))).map(f64::floor);
+    if let Some(shown) = view.display_cursor().filter(|_| view.force_cursor || view.tool_active) {
+        let [a, b] = t.project(shown).map(f64::floor);
         let color = if light { 0x164f63c0 } else { 0xcbf1ffa0 };
         match view.crosshair {
             super::CrosshairMode::Small => {

@@ -233,8 +233,6 @@ struct Sheet {
     grid_overrides: bulk::GridOverrides,
     /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
     net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
-    /// True after keyboard cursor stepping until the pointer moves (`common_tools.cpp:118`).
-    keyboard_cursor_active: bool,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -708,7 +706,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, keyboard_cursor_active: false };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -3907,7 +3905,7 @@ impl KicadBloodPane {
             sheet.scene.active_layer = sheet.layers.iter().find(|l| l.name == sheet.tools.layer).map(|l| l.id);
         }
         sheet.view.tool_active = !matches!(sheet.tools.mode(), Mode::Select);
-        status.cursor_mm = sheet.view.cursor.map_or(status.cursor_mm, |c| sheet.view.magnet.unwrap_or(sheet.view.snap(c)));
+        status.cursor_mm = sheet.view.display_cursor().unwrap_or(status.cursor_mm);
         status.origin_mm = sheet.view.origin;
         status.zoom_pct = sheet.view.px_per_mm() / 4. * 100.;
 
@@ -6252,13 +6250,13 @@ impl KicadBloodPane {
                     sheet.view.active_grid_mm(),
                 );
                 sheet.view.magnet = None;
-                if !sheet.keyboard_cursor_active
+                if !sheet.view.keyboard_cursor
                     && !sel_ids.is_empty()
                     && let Some([x0, y0, x1, y1]) = sheet.scene.bounds_of(&sel_ids)
                 {
                     sheet.view.cursor = Some([(x0 + x1) * 0.5, (y0 + y1) * 0.5]);
                 }
-                sheet.keyboard_cursor_active = true;
+                sheet.view.keyboard_cursor = true;
                 let raw_next = sheet.view.step_cursor_by(dx, dy, fast, step_grid);
                 let target = if step_grid.is_finite() && step_grid > 0. {
                     std::array::from_fn(|i| {
@@ -6966,7 +6964,7 @@ impl KicadBloodPane {
             None
         };
         let Ok(sheet) = self.sheet() else { return };
-        sheet.keyboard_cursor_active = false;
+        sheet.view.keyboard_cursor = false;
         if let Some(from) = from {
             let d = e.position - from;
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
@@ -10909,7 +10907,7 @@ mod run_checks_idle_tests {
     }
 
     #[test]
-    fn selection_cursor_grid_prefers_via_over_track_over_current() {
+    fn selection_cursor_grid_takes_max_effective_spacing_without_fallthrough() {
         use super::{EditorMode, Scene, bulk, canvas};
         let mut scene = Scene::new(vec![
             canvas::Item { id: 1, layer: 0, color: 0, shape: canvas::Shape::Line([0., 0.], [10., 0.], 0.25) },
@@ -10919,16 +10917,40 @@ mod run_checks_idle_tests {
         let mut ov = bulk::GridOverrides::for_mode(EditorMode::Pcb);
         ov.tracks = Some(0.2);
         ov.vias = Some(0.4);
+        ov.graphics = Some(0.1);
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[], ov, true, 0.5), 0.5);
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.2);
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.4);
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[2, 1], ov, true, 0.5), 0.4);
         assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, false, 0.5), 0.5);
+        // Reversed spacings (track 0.4, via 0.2): max is still 0.4 in both orders (`grid_helper.cpp:494-507`).
+        ov.tracks = Some(0.4);
+        ov.vias = Some(0.2);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[2, 1], ov, true, 0.5), 0.4);
+        // Blank via contributes current 0.5; lone blank track contributes current 0.5 (never falls through to graphics 0.1).
+        ov.tracks = Some(0.2);
+        ov.vias = None;
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.5);
+        ov.tracks = None;
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.5);
+        // Schematic: wire 0.254 vs connected symbol 1.27 takes max 1.27; wire alone takes 0.254.
+        let mut sch = Scene::new(vec![
+            canvas::Item { id: 10, layer: 0, color: 0, shape: canvas::Shape::Line([0., 0.], [5., 0.], 0.15) },
+            canvas::Item { id: 11, layer: 0, color: 0, shape: canvas::Shape::Rect([5., 5.], [4., 4.], 0., 0.) },
+        ]);
+        sch.classes = [canvas::class::TRACKS, canvas::class::FRONT].into();
+        let mut sch_ov = bulk::GridOverrides::for_mode(EditorMode::Schematic);
+        sch_ov.wires = Some(0.254);
+        sch_ov.connected = Some(1.27);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Schematic, &sch, &[10], sch_ov, true, 1.27), 0.254);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Schematic, &sch, &[10, 11], sch_ov, true, 1.27), 1.27);
     }
 }
 
 /// Resolve the grid step for keyboard cursor control from the active selection when grid overrides
-/// are enabled (`grid_helper.cpp:494-507`), prioritizing Via > Track > Connected > Text > Graphics > Current.
+/// are enabled (`grid_helper.cpp:494-507`), taking the maximum effective spacing across selected items
+/// (where a disabled/blank category override contributes `current_mm` and never falls through).
 fn selection_cursor_grid(
     mode: EditorMode,
     scene: &Scene,
@@ -10941,45 +10963,47 @@ fn selection_cursor_grid(
         return current_mm;
     }
     let sel: HashSet<u64> = selection.iter().copied().collect();
-    let mut cls_mask: u16 = 0;
+    let mut by_id: HashMap<u64, u16> = HashMap::new();
     let items = scene.items();
     for (i, item) in items.iter().enumerate() {
         if sel.contains(&item.id) {
-            cls_mask |= scene.classes.get(i).copied().unwrap_or(0);
+            *by_id.entry(item.id).or_default() |= scene.classes.get(i).copied().unwrap_or(0);
         }
     }
     for &(shape_idx, piece_id) in scene.pieces.iter() {
         if sel.contains(&piece_id) {
-            cls_mask |= scene.classes.get(shape_idx as usize).copied().unwrap_or(0);
+            *by_id.entry(piece_id).or_default() |= scene.classes.get(shape_idx as usize).copied().unwrap_or(0);
         }
     }
-    if mode == EditorMode::Pcb {
-        if cls_mask & canvas::class::VIAS != 0
-            && let Some(g) = overrides.vias
-        {
-            return g;
-        }
-        if cls_mask & canvas::class::TRACKS != 0
-            && let Some(g) = overrides.tracks
-        {
-            return g;
-        }
-        if cls_mask & (canvas::class::PADS | canvas::class::FRONT | canvas::class::BACK) != 0
-            && let Some(g) = overrides.connected
-        {
-            return g;
-        }
-        if cls_mask & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES) != 0
-            && let Some(g) = overrides.text
-        {
-            return g;
-        }
-        if cls_mask != 0
-            && cls_mask & canvas::class::ZONES == 0
-            && let Some(g) = overrides.graphics
-        {
-            return g;
-        }
+    if by_id.is_empty() {
+        return current_mm;
     }
-    current_mm
+    let mut best: f64 = 0.0;
+    for cls in by_id.into_values() {
+        let item_grid = if mode == EditorMode::Pcb {
+            if cls & canvas::class::VIAS != 0 {
+                overrides.vias.unwrap_or(current_mm)
+            } else if cls & canvas::class::TRACKS != 0 {
+                overrides.tracks.unwrap_or(current_mm)
+            } else if cls & (canvas::class::PADS | canvas::class::FRONT | canvas::class::BACK) != 0 {
+                overrides.connected.unwrap_or(current_mm)
+            } else if cls & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES) != 0 {
+                overrides.text.unwrap_or(current_mm)
+            } else if cls & canvas::class::ZONES != 0 {
+                current_mm
+            } else {
+                overrides.graphics.unwrap_or(current_mm)
+            }
+        } else if cls & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES | canvas::class::DIRECTIVES) != 0 {
+            overrides.text.unwrap_or(current_mm)
+        } else if cls & canvas::class::TRACKS != 0 {
+            overrides.wires.unwrap_or(current_mm)
+        } else if cls & (canvas::class::FRONT | canvas::class::BACK | canvas::class::PADS) != 0 {
+            overrides.connected.unwrap_or(current_mm)
+        } else {
+            overrides.graphics.unwrap_or(current_mm)
+        };
+        best = best.max(item_grid);
+    }
+    if best > 0.0 { best } else { current_mm }
 }

@@ -49,6 +49,9 @@ pub struct Viewport {
     pub drill_at: XY,
     /// Where a click goes when that is not the nearest grid point.
     pub magnet: Option<XY>,
+    /// True after keyboard cursor stepping until the pointer moves; preserves the exact stepped target
+    /// without re-snapping to `active_grid_mm()`.
+    pub keyboard_cursor: bool,
     /// Mirror X around the viewport center (`pcbnew.Control.flipBoard`).
     pub flipped: bool,
     /// Crosshair style (`common.Control.cursor*Crosshairs`).
@@ -93,6 +96,7 @@ impl Default for Viewport {
             grid_at: [0.; 2],
             drill_at: [0.; 2],
             magnet: None,
+            keyboard_cursor: false,
             flipped: false,
             crosshair: CrosshairMode::Full,
             force_cursor: true,
@@ -314,6 +318,12 @@ impl Viewport {
         self.center = at;
         self.scale = s;
         true
+    }
+    /// Cursor position shown in crosshairs and status bar: honors `magnet`, preserves the exact
+    /// keyboard-stepped target while `keyboard_cursor` is active, otherwise snaps to `active_grid_mm()`.
+    pub fn display_cursor(&self) -> Option<XY> {
+        let c = self.cursor?;
+        Some(self.magnet.unwrap_or_else(|| if self.keyboard_cursor { c } else { self.snap(c) }))
     }
     /// Step the canvas cursor by 1x or 10x `active_grid_mm()` (`common.Control.cursor{Up,Down,Left,Right}{,Fast}`,
     /// matching KiCad `COMMON_TOOLS::CursorControl`), inverting horizontal world direction when `self.flipped`
@@ -655,4 +665,12 @@ fn step_cursor_honors_grid_fast_and_flipped_x() {
     v.cursor = Some([3., 0.]);
     assert_eq!(v.step_cursor(1, 0, true), [8., 0.]); // crosses x = 5 edge
     assert_eq!(v.camera().0, [8., 0.]);
+    // With keyboard_cursor active, display_cursor preserves the exact target (e.g. 5.2 on 0.2 track grid)
+    // instead of re-snapping to current grid 0.5 (5.0).
+    v.grid_mm = 0.5;
+    v.cursor = Some([5.2, 0.]);
+    v.keyboard_cursor = true;
+    assert_eq!(v.display_cursor(), Some([5.2, 0.]));
+    v.keyboard_cursor = false;
+    assert_eq!(v.display_cursor(), Some([5.0, 0.]));
 }
