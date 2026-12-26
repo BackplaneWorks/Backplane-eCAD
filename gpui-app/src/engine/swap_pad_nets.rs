@@ -421,6 +421,25 @@ fn pad_board_xy(fp: &Sexpr, pad: &Sexpr) -> Option<[f64; 2]> {
     ])
 }
 
+fn copper_layer_rank(name: &str) -> Option<u8> {
+    match name {
+        "F.Cu" => Some(0),
+        "B.Cu" => Some(31),
+        _ => {
+            let num = name.strip_prefix("In")?.strip_suffix(".Cu")?.parse::<u8>().ok()?;
+            (1..=30).contains(&num).then_some(num)
+        }
+    }
+}
+
+fn rank_to_copper_layer(rank: u8) -> String {
+    match rank {
+        0 => "F.Cu".into(),
+        31 => "B.Cu".into(),
+        n => format!("In{n}.Cu"),
+    }
+}
+
 fn expand_copper_layers(node: &Sexpr) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut add = |tok: &str| match tok {
@@ -449,17 +468,114 @@ fn expand_copper_layers(node: &Sexpr) -> BTreeSet<String> {
         add(&l.arg(0));
     }
     if let Some(ls) = node.get("layers") {
-        for c in ls.items().iter().skip(1) {
-            add(&c.text());
+        let toks: Vec<String> = ls.items().iter().skip(1).map(|c| c.text()).collect();
+        // KiCad vias specify a copper layer span `(layers "F.Cu" "B.Cu")` that connects every
+        // intermediate inner copper layer between the two endpoints.
+        if node.key() == "via" && toks.len() == 2
+            && let (Some(r0), Some(r1)) = (copper_layer_rank(&toks[0]), copper_layer_rank(&toks[1]))
+        {
+            for r in r0.min(r1)..=r0.max(r1) {
+                out.insert(rank_to_copper_layer(r));
+            }
+            return out;
+        }
+        for t in &toks {
+            add(t);
         }
     }
     out
+}
+
+#[derive(Clone, Copy)]
+struct OrientedArea {
+    center: [f64; 2],
+    hx: f64,
+    hy: f64,
+    cos: f64,
+    sin: f64,
+    circle: bool,
+}
+
+impl OrientedArea {
+    fn to_local(&self, p: [f64; 2]) -> [f64; 2] {
+        let dx = p[0] - self.center[0];
+        let dy = p[1] - self.center[1];
+        [dx * self.cos + dy * self.sin, -dx * self.sin + dy * self.cos]
+    }
+
+    fn dist_to_pt(&self, p: [f64; 2]) -> f64 {
+        let l = self.to_local(p);
+        if self.circle {
+            (l[0].hypot(l[1]) - self.hx).max(0.0)
+        } else {
+            (l[0].abs() - self.hx).max(0.0).hypot((l[1].abs() - self.hy).max(0.0))
+        }
+    }
+
+    fn dist_to_seg(&self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        let la = self.to_local(a);
+        let lb = self.to_local(b);
+        if self.circle {
+            return (pt_seg_dist([0.0, 0.0], la, lb) - self.hx).max(0.0);
+        }
+        // Check if segment intersects or lies inside axis-aligned box [-hx..hx, -hy..hy].
+        let mut t0 = 0.0f64;
+        let mut t1 = 1.0f64;
+        let dx = lb[0] - la[0];
+        let dy = lb[1] - la[1];
+        let mut clip = |p: f64, q: f64| -> bool {
+            if p.abs() < 1e-12 {
+                return q >= 0.0;
+            }
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 { return false; }
+                if r > t0 { t0 = r; }
+            } else {
+                if r < t0 { return false; }
+                if r < t1 { t1 = r; }
+            }
+            true
+        };
+        if clip(-dx, la[0] + self.hx)
+            && clip(dx, self.hx - la[0])
+            && clip(-dy, la[1] + self.hy)
+            && clip(dy, self.hy - la[1])
+        {
+            return 0.0;
+        }
+        let corners = [
+            [-self.hx, -self.hy],
+            [self.hx, -self.hy],
+            [self.hx, self.hy],
+            [-self.hx, self.hy],
+        ];
+        let mut best = self.dist_to_pt(a).min(self.dist_to_pt(b));
+        for c in corners {
+            best = best.min(pt_seg_dist(c, la, lb));
+        }
+        best
+    }
+
+    fn corners_world(&self) -> [[f64; 2]; 4] {
+        let cs = [
+            [-self.hx, -self.hy],
+            [self.hx, -self.hy],
+            [self.hx, self.hy],
+            [-self.hx, self.hy],
+        ];
+        cs.map(|[lx, ly]| [
+            self.center[0] + lx * self.cos - ly * self.sin,
+            self.center[1] + lx * self.sin + ly * self.cos,
+        ])
+    }
 }
 
 struct CopperGeom {
     target: SwapTarget,
     net: NetId,
     layers: BTreeSet<String>,
+    area: Option<OrientedArea>,
     pts: Vec<[f64; 2]>,
     segs: Vec<([f64; 2], [f64; 2])>,
     radius: f64,
@@ -476,11 +592,80 @@ fn pt_seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - (a[0] + t * vx)).hypot(p[1] - (a[1] + t * vy))
 }
 
+fn segs_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], u: [f64; 2], v: [f64; 2]| {
+        (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0])
+    };
+    let d1 = cross(a0, a1, b0);
+    let d2 = cross(a0, a1, b1);
+    let d3 = cross(b0, b1, a0);
+    let d4 = cross(b0, b1, a1);
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+fn seg_seg_dist(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> f64 {
+    if segs_intersect(a0, a1, b0, b1) {
+        return 0.0;
+    }
+    pt_seg_dist(a0, b0, b1)
+        .min(pt_seg_dist(a1, b0, b1))
+        .min(pt_seg_dist(b0, a0, a1))
+        .min(pt_seg_dist(b1, a0, a1))
+}
+
+fn areas_touch(a: &OrientedArea, b: &OrientedArea, tol: f64) -> bool {
+    if a.circle && b.circle {
+        return (a.center[0] - b.center[0]).hypot(a.center[1] - b.center[1]) <= a.hx + b.hx + tol;
+    }
+    if a.circle {
+        return b.dist_to_pt(a.center) <= a.hx + tol;
+    }
+    if b.circle {
+        return a.dist_to_pt(b.center) <= b.hx + tol;
+    }
+    let ca = a.corners_world();
+    let cb = b.corners_world();
+    for i in 0..4 {
+        if a.dist_to_seg(cb[i], cb[(i + 1) % 4]) <= tol {
+            return true;
+        }
+        if b.dist_to_seg(ca[i], ca[(i + 1) % 4]) <= tol {
+            return true;
+        }
+    }
+    false
+}
+
 fn geoms_touch(a: &CopperGeom, b: &CopperGeom) -> bool {
     if a.layers.is_disjoint(&b.layers) {
         return false;
     }
-    let tol = a.radius.max(b.radius) + 0.02;
+    let eps = 0.02;
+    if let (Some(aa), Some(ab)) = (&a.area, &b.area) {
+        return areas_touch(aa, ab, eps);
+    }
+    if let Some(aa) = &a.area {
+        let tol = b.radius + eps;
+        if b.pts.iter().any(|&p| aa.dist_to_pt(p) <= tol) {
+            return true;
+        }
+        if b.segs.iter().any(|&(s0, s1)| aa.dist_to_seg(s0, s1) <= tol) {
+            return true;
+        }
+        return false;
+    }
+    if let Some(ab) = &b.area {
+        let tol = a.radius + eps;
+        if a.pts.iter().any(|&p| ab.dist_to_pt(p) <= tol) {
+            return true;
+        }
+        if a.segs.iter().any(|&(s0, s1)| ab.dist_to_seg(s0, s1) <= tol) {
+            return true;
+        }
+        return false;
+    }
+    let tol = a.radius + b.radius + eps;
     for &pa in &a.pts {
         for &pb in &b.pts {
             if (pa[0] - pb[0]).hypot(pa[1] - pb[1]) <= tol {
@@ -500,7 +685,59 @@ fn geoms_touch(a: &CopperGeom, b: &CopperGeom) -> bool {
             }
         }
     }
+    for &(sa0, sa1) in &a.segs {
+        for &(sb0, sb1) in &b.segs {
+            if seg_seg_dist(sa0, sa1, sb0, sb1) <= tol {
+                return true;
+            }
+        }
+    }
     false
+}
+
+fn tessellate_arc(start: [f64; 2], mid: [f64; 2], end: [f64; 2], steps: usize) -> Vec<([f64; 2], [f64; 2])> {
+    let ax = start[0];
+    let ay = start[1];
+    let bx = mid[0];
+    let by = mid[1];
+    let cx = end[0];
+    let cy = end[1];
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-9 {
+        return vec![(start, mid), (mid, end)];
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ax - ux).hypot(ay - uy);
+    let a0 = (ay - uy).atan2(ax - ux);
+    let am = (by - uy).atan2(bx - ux);
+    let a1 = (cy - uy).atan2(cx - ux);
+    let norm = |t: f64| t.rem_euclid(std::f64::consts::TAU);
+    let ccw_m = norm(am - a0);
+    let ccw_1 = norm(a1 - a0);
+    let sweep = if ccw_m <= ccw_1 { ccw_1 } else { ccw_1 - std::f64::consts::TAU };
+    let n = steps.max(4);
+    let mut prev = start;
+    let mut segs = Vec::with_capacity(n);
+    for i in 1..=n {
+        let p = if i == n {
+            end
+        } else {
+            let ang = a0 + sweep * (i as f64 / n as f64);
+            [ux + r * ang.cos(), uy + r * ang.sin()]
+        };
+        segs.push((prev, p));
+        prev = p;
+    }
+    segs
+}
+
+fn is_shape_filled(item: &Sexpr) -> bool {
+    item.get("fill")
+        .is_some_and(|f| matches!(f.arg(0).as_str(), "yes" | "solid"))
 }
 
 /// Build connected `SwapTarget` lists for each selected pad via layer-aware geometric BFS over
@@ -525,19 +762,31 @@ fn connected_copper_islands(
                 continue;
             }
             let Some(xy) = pad_board_xy(fp, pad) else { continue };
-            let radius = pad
+            let (hx, hy) = pad
                 .get("size")
-                .and_then(|s| Some(0.5 * s.num(0)?.max(s.num(1)?)))
-                .unwrap_or(0.25);
+                .and_then(|s| Some((0.5 * s.num(0)?, 0.5 * s.num(1)?)))
+                .unwrap_or((0.25, 0.25));
+            let rot_deg = pad.get("at").and_then(|a| a.num(2)).unwrap_or(0.0);
+            let rad = -rot_deg.to_radians();
+            let (sin, cos) = rad.sin_cos();
+            let area = OrientedArea {
+                center: xy,
+                hx,
+                hy,
+                cos,
+                sin,
+                circle: pad.arg(2) == "circle",
+            };
             let target = SwapTarget::Pad { fp: fp_i, pad: pad_i };
             target_to_node.insert(target, nodes.len());
             nodes.push(CopperGeom {
                 target,
                 net,
                 layers,
-                pts: vec![xy],
+                area: Some(area),
+                pts: vec![],
                 segs: vec![],
-                radius,
+                radius: 0.0,
             });
         }
     }
@@ -554,9 +803,16 @@ fn connected_copper_islands(
         if layers.is_empty() {
             continue;
         }
+        let mut area = None;
         let mut pts = Vec::new();
         let mut segs = Vec::new();
-        let mut radius = 0.05;
+        let stroke_half = item
+            .get("width")
+            .and_then(|w| w.num(0))
+            .or_else(|| item.at(&["stroke", "width"]).and_then(|w| w.num(0)))
+            .map(|w| 0.5 * w)
+            .unwrap_or(0.1);
+        let mut radius = stroke_half;
         match item.key() {
             "segment" | "gr_line" => {
                 if let (Some(a), Some(b)) = (item.xy("start"), item.xy("end")) {
@@ -564,25 +820,15 @@ fn connected_copper_islands(
                     pts.push(b);
                     segs.push((a, b));
                 }
-                radius = item
-                    .get("width")
-                    .and_then(|w| w.num(0))
-                    .or_else(|| item.at(&["stroke", "width"]).and_then(|w| w.num(0)))
-                    .map(|w| 0.5 * w)
-                    .unwrap_or(0.1);
             }
             "arc" | "gr_arc" => {
-                if let Some(a) = item.xy("start") {
+                if let (Some(a), Some(m), Some(b)) =
+                    (item.xy("start"), item.xy("mid"), item.xy("end"))
+                {
+                    segs = tessellate_arc(a, m, b, 24);
                     pts.push(a);
-                }
-                if let Some(m) = item.xy("mid") {
                     pts.push(m);
-                }
-                if let Some(b) = item.xy("end") {
                     pts.push(b);
-                }
-                if pts.len() >= 2 {
-                    segs.push((pts[0], *pts.last().unwrap()));
                 }
             }
             "via" => {
@@ -591,12 +837,52 @@ fn connected_copper_islands(
                 }
                 radius = item.get("size").and_then(|s| s.num(0)).map(|s| 0.5 * s).unwrap_or(0.3);
             }
-            "gr_rect" | "gr_circle" => {
-                if let Some(a) = item.xy("start").or_else(|| item.xy("center")) {
-                    pts.push(a);
+            "gr_circle" => {
+                if let (Some(c), Some(e)) = (item.xy("center"), item.xy("end")) {
+                    let r = (e[0] - c[0]).hypot(e[1] - c[1]);
+                    if is_shape_filled(item) {
+                        area = Some(OrientedArea {
+                            center: c,
+                            hx: r + stroke_half,
+                            hy: r + stroke_half,
+                            cos: 1.0,
+                            sin: 0.0,
+                            circle: true,
+                        });
+                    } else {
+                        let n = 32usize;
+                        let mut prev = [c[0] + r, c[1]];
+                        for i in 1..=n {
+                            let ang = std::f64::consts::TAU * (i as f64 / n as f64);
+                            let p = [c[0] + r * ang.cos(), c[1] + r * ang.sin()];
+                            segs.push((prev, p));
+                            prev = p;
+                        }
+                    }
                 }
-                if let Some(b) = item.xy("end") {
-                    pts.push(b);
+            }
+            "gr_rect" => {
+                if let (Some(a), Some(b)) = (item.xy("start"), item.xy("end")) {
+                    let min_x = a[0].min(b[0]);
+                    let max_x = a[0].max(b[0]);
+                    let min_y = a[1].min(b[1]);
+                    let max_y = a[1].max(b[1]);
+                    if is_shape_filled(item) {
+                        area = Some(OrientedArea {
+                            center: [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)],
+                            hx: 0.5 * (max_x - min_x) + stroke_half,
+                            hy: 0.5 * (max_y - min_y) + stroke_half,
+                            cos: 1.0,
+                            sin: 0.0,
+                            circle: false,
+                        });
+                    } else {
+                        let c0 = [min_x, min_y];
+                        let c1 = [max_x, min_y];
+                        let c2 = [max_x, max_y];
+                        let c3 = [min_x, max_y];
+                        segs.extend([(c0, c1), (c1, c2), (c2, c3), (c3, c0)]);
+                    }
                 }
             }
             "gr_poly" | "gr_curve" => {
@@ -613,12 +899,12 @@ fn connected_copper_islands(
             }
             _ => {}
         }
-        if pts.is_empty() {
+        if area.is_none() && pts.is_empty() && segs.is_empty() {
             continue;
         }
         let target = SwapTarget::Copper(ci);
         target_to_node.insert(target, nodes.len());
-        nodes.push(CopperGeom { target, net, layers, pts, segs, radius });
+        nodes.push(CopperGeom { target, net, layers, area, pts, segs, radius });
     }
 
     let mut result = Vec::with_capacity(selected_pads.len());
@@ -947,6 +1233,55 @@ mod tests {
         assert!(!nets_zero.read_item_net(&pad_named_zero).is_unconnected());
         assert_eq!(nets_zero.read_item_net(&pad_named_zero).name, "0");
         assert!(nets_zero.read_item_net(&pad_unconn).is_unconnected());
+    }
+
+    #[test]
+    fn connected_copper_islands_astra2_four_geometry_controls() {
+        let nets = board_nets();
+        // (1) Rect 3x0.4 mm at origin must NOT reach a 0.2 mm track from (-5, 1) to (5, 1) across 0.7 mm gap.
+        let fp_rect = parse(
+            r#"(footprint "U" (at 0 0) (pad "1" smd rect (at 0 0) (size 3 0.4) (layers "F.Cu") (net 1 "SIG_A")))"#,
+        )
+        .unwrap();
+        let trk_far = parse(
+            r#"(segment (start -5 1) (end 5 1) (width 0.2) (layer "F.Cu") (net 1))"#,
+        )
+        .unwrap();
+        let isl1 = connected_copper_islands(&nets, &[fp_rect], &[trk_far], &[(0, 0)]);
+        assert!(isl1[0].is_empty(), "3x0.4 pad should not reach track at y=1");
+
+        // (2) 1x1 pad at origin must NOT reach semicircle (-5, 0) via (0, 5) to (5, 0).
+        let fp_sq = parse(
+            r#"(footprint "U" (at 0 0) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG_A")))"#,
+        )
+        .unwrap();
+        let arc = parse(
+            r#"(arc (start -5 0) (mid 0 5) (end 5 0) (width 0.2) (layer "F.Cu") (net 1))"#,
+        )
+        .unwrap();
+        let isl2 = connected_copper_islands(&nets, std::slice::from_ref(&fp_sq), &[arc], &[(0, 0)]);
+        assert!(isl2[0].is_empty(), "1x1 pad at origin should not reach semicircle arc");
+
+        // (3) 1x1 pad at origin must NOT reach unfilled gr_circle centered at origin, radius 5.
+        let circle = parse(
+            r#"(gr_circle (center 0 0) (end 5 0) (stroke (width 0.2) (type solid)) (fill none) (layer "F.Cu") (net 1))"#,
+        )
+        .unwrap();
+        let isl3 = connected_copper_islands(&nets, std::slice::from_ref(&fp_sq), &[circle], &[(0, 0)]);
+        assert!(isl3[0].is_empty(), "1x1 pad at origin should not reach unfilled circle of radius 5");
+
+        // (4) Through via at origin `(layers "F.Cu" "B.Cu")` MUST reach an In1.Cu trace starting at origin.
+        let via = parse(
+            r#"(via (at 0 0) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))"#,
+        )
+        .unwrap();
+        let in1_trk = parse(
+            r#"(segment (start 0 0) (end 5 0) (width 0.2) (layer "In1.Cu") (net 1))"#,
+        )
+        .unwrap();
+        let isl4 = connected_copper_islands(&nets, &[fp_sq], &[via, in1_trk], &[(0, 0)]);
+        assert!(isl4[0].contains(&SwapTarget::Copper(0)), "pad should reach through via");
+        assert!(isl4[0].contains(&SwapTarget::Copper(1)), "through via should reach In1.Cu trace");
     }
 
     #[test]
