@@ -391,6 +391,7 @@ pub fn render_export_dialog(
         .flex()
         .items_center()
         .justify_center()
+        .occlude()
         .bg(theme.overlay_backdrop())
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cb_close(UiAction::CloseExportDialog, window, cx);
