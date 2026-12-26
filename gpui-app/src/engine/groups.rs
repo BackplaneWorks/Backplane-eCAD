@@ -186,18 +186,27 @@ impl Groups {
     /// Promote selected items to their highest group strictly below `entered` (outermost group
     /// when `entered` is `None`), expanding each promoted group to its leaf items while leaving
     /// direct members of `entered` (and ungrouped items) as-is.
+    /// Deduplicates candidate groups so touching selection of a large group runs in O(N).
     pub(super) fn promote_in_group(
         &self,
         ids: &[u64],
         entered: Option<u64>,
         owner: impl Fn(u64) -> Option<u64>,
     ) -> Vec<u64> {
+        if self.count.is_empty() {
+            return ids.to_vec();
+        }
+        let children = self.children_map();
+        let mut checked_groups: HashSet<u64> = HashSet::new();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for &id in ids {
             let check = owner(id).unwrap_or(id);
             if let Some(sub) = self.child_group_in(check, entered) {
-                for leaf in self.leaves(&[sub]) {
+                if !checked_groups.insert(sub) {
+                    continue;
+                }
+                for (leaf, _) in self.leaves_with_depth_from(&children, sub) {
                     if seen.insert(leaf) {
                         out.push(leaf);
                     }

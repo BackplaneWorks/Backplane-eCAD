@@ -449,7 +449,7 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let item_bounds = visible_item_bounds(self.scene);
+        let item_bounds = cached_item_bounds(self.scene);
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
@@ -477,7 +477,7 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        let item_bounds = visible_item_bounds(self.scene);
+        let item_bounds = cached_item_bounds(self.scene);
         let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
             let mut merged: Option<Rect> = None;
             for &(leaf, depth) in leaves {
@@ -524,19 +524,66 @@ impl Picker for Pick<'_> {
     }
 }
 
-/// Precompute per-item visible bounding boxes in a single O(S) pass over `scene.items()`.
-fn visible_item_bounds(scene: &Scene) -> HashMap<u64, Rect> {
+/// Precompute per-item bounding boxes in a single O(S) pass using `Scene::boxes()`,
+/// including hidden shapes just as `Scene::among()` does for whole IDs.
+fn cached_item_bounds(scene: &Scene) -> HashMap<u64, Rect> {
     let mut out: HashMap<u64, Rect> = HashMap::new();
-    for (i, item) in scene.items().iter().enumerate() {
-        if !scene.shows(i) {
-            continue;
-        }
-        let b = item.bounds();
+    for (item, &b) in scene.items().iter().zip(scene.boxes()) {
         out.entry(item.id)
             .and_modify(|cur| *cur = shared::union(*cur, b))
             .or_insert(b);
     }
     out
+}
+
+/// Resolve and guard `Edit::Delete` edits produced by `Mode::Delete` clicks (`pcb_control.cpp:856-891`):
+/// - Resolves clicked pads/pins to their owning footprint/symbol (`in_place_of_pins`) before group
+///   promotion (`promote_in_group`), emitting board-level/group IDs rather than raw pad IDs.
+/// - Always refuses if any target item or member of its enclosing group is locked, even when
+///   `LockedItems` is enabled in the selection filter.
+fn guard_delete_locked(
+    sheet: &mut Sheet,
+    edits: Vec<Edit>,
+) -> Result<Vec<Edit>, String> {
+    if !edits.iter().any(|e| matches!(e, Edit::Delete { .. })) {
+        return Ok(edits);
+    }
+    let entered = sheet.entered_group;
+    let mut out = Vec::with_capacity(edits.len());
+    for edit in edits {
+        match edit {
+            Edit::Delete { ids } => {
+                let mut whole = Vec::new();
+                let mut piece_ids = Vec::new();
+                for id in ids {
+                    for taken in if crate::engine::is_piece(id) {
+                        sheet.doc.in_place_of_pins(&[id])?
+                    } else {
+                        vec![id]
+                    } {
+                        if crate::engine::is_piece(taken) {
+                            if sheet.doc.kind(taken)?.1 {
+                                return Err("It is locked. L unlocks it".into());
+                            }
+                            piece_ids.push(taken);
+                        } else {
+                            whole.push(taken);
+                        }
+                    }
+                }
+                let mut resolved = sheet.doc.promote_in_group(&whole, entered)?;
+                for &id in &resolved {
+                    if sheet.doc.kind(id)?.1 {
+                        return Err("It is locked. L unlocks it".into());
+                    }
+                }
+                resolved.extend(piece_ids);
+                out.push(Edit::Delete { ids: resolved });
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
 }
 
 /// Ids whose combined visible outline lies in `area`, or overlaps it when `touching`.
@@ -6333,7 +6380,14 @@ impl KicadBloodPane {
         }
         let (tools, mut pick) = sheet.picking(filter);
         let edits = tools.down(raw, at, e.click_count, mods, &mut pick);
-        let error = pick.error;
+        let mut error = pick.error;
+        let edits = match guard_delete_locked(sheet, edits) {
+            Ok(edits) => edits,
+            Err(why) => {
+                error.get_or_insert(why);
+                vec![]
+            }
+        };
         self.message = error;
         self.commit(edits);
         self.sync();
@@ -9941,6 +9995,7 @@ mod run_checks_idle_tests {
             (footprint "R" (layer "F.Cu") (uuid "44444444-4444-4444-8444-444444444444") (at 20 30)
                 (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (uuid "44444444-4444-4444-8444-444444444445"))
             )
+            (gr_line (start 50 50) (end 55 50) (stroke (width 0.5) (type solid)) (layer "F.Cu") (uuid "55555555-5555-4555-8555-555555555555"))
             (group "Inner" (uuid "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
                 (members "11111111-1111-4111-8111-111111111111" "22222222-2222-4222-8222-222222222222")
             )
@@ -10047,7 +10102,65 @@ mod run_checks_idle_tests {
             assert!(pick.whole_contained_lasso(in_lasso, &partial_cw).is_empty());
         }
 
-        // 6. Removing both members of Inner while entered in Inner clears entered_group on refresh.
+        // 6. Mode::Delete always refuses locked items/groups (both LockedItems off AND on),
+        //    and resolves pad clicks to their owning footprint ID (pcb_control.cpp:856-891).
+        {
+            use crate::editors::tools::{Edit, Mode};
+            sheet.entered_group = None;
+            sheet.doc.apply(&Edit::SetProperty { id: id_b, key: "Locked".into(), value: "yes".into() }).unwrap();
+            sheet.refresh().unwrap();
+            let mut no_locked = crate::ui::SelectionFilterState::default();
+            if no_locked.is_enabled(crate::ui::FilterCategory::LockedItems) {
+                no_locked.toggle(crate::ui::FilterCategory::LockedItems);
+            }
+            let with_locked = crate::ui::SelectionFilterState::default();
+            sheet.tools.set_mode(Mode::Delete);
+            for flt in [&no_locked, &with_locked] {
+                // Unlocked member D at (20, 30) in group with locked B must be refused.
+                let edits_d = {
+                    let (tools, mut pick) = sheet.picking(flt);
+                    tools.down([20.0, 30.0], [20.0, 30.0], 1, Default::default(), &mut pick)
+                };
+                assert!(!edits_d.is_empty());
+                assert!(
+                    super::guard_delete_locked(&mut sheet, edits_d).is_err(),
+                    "Mode::Delete on unlocked D in group with locked B must refuse"
+                );
+                // Locked footprint B's pad at (30, 10) must also be refused.
+                let edits_b = {
+                    let (tools, mut pick) = sheet.picking(flt);
+                    tools.down([30.0, 10.0], [30.0, 10.0], 1, Default::default(), &mut pick)
+                };
+                assert!(!edits_b.is_empty());
+                assert!(
+                    super::guard_delete_locked(&mut sheet, edits_b).is_err(),
+                    "Mode::Delete on locked footprint pad must refuse"
+                );
+            }
+            // Loose unlocked graphic line at (50..55, 50) is still deletable.
+            let id_e = sheet.doc.find("55555555-5555-4555-8555-555555555555").unwrap();
+            let edits_e = {
+                let (tools, mut pick) = sheet.picking(&no_locked);
+                tools.down([52.0, 50.0], [52.0, 50.0], 1, Default::default(), &mut pick)
+            };
+            let ok_e = super::guard_delete_locked(&mut sheet, edits_e).unwrap();
+            assert!(matches!(ok_e.as_slice(), [Edit::Delete { ids }] if ids == &[id_e]));
+            // Raw pad edit resolves to its owning footprint ID (never a raw pad ID).
+            let pad_c = sheet
+                .scene
+                .pieces
+                .iter()
+                .map(|p| p.1)
+                .find(|&id| crate::engine::is_pad(id) && sheet.doc.owner(id).ok() == Some(id_c))
+                .unwrap();
+            let ok_pad = super::guard_delete_locked(&mut sheet, vec![Edit::Delete { ids: vec![pad_c] }]).unwrap();
+            assert!(matches!(ok_pad.as_slice(), [Edit::Delete { ids }] if ids == &[id_c]));
+            sheet.tools.set_mode(Mode::Select);
+            sheet.doc.undo().unwrap();
+            sheet.refresh().unwrap();
+        }
+
+        // 7. Removing both members of Inner while entered in Inner clears entered_group on refresh.
         sheet.entered_group = Some(gid_inner);
         sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_inner))).unwrap();
         sheet.refresh().unwrap();
