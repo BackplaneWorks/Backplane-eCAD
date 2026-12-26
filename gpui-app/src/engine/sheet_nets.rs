@@ -56,7 +56,7 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
     }
 }
 
-/// Every `(KEY …)` in the text of a sheet, without reading all of it.
+/// Everything that begins with `start` in the text of a sheet, without reading all of it.
 fn all_in(text: &str, start: &str) -> Vec<Sexpr> {
     let one = |from: &str| {
         let (mut depth, mut quoted, mut escaped) = (0, false, false);
@@ -82,9 +82,13 @@ fn all_in(text: &str, start: &str) -> Vec<Sexpr> {
 fn aliases_in(text: &str) -> Vec<Sexpr> {
     all_in(text, "(bus_alias ")
 }
-/// The files of the sheets in a sheet, as it names them.
+/// The file that a sheet symbol names.
+fn file_of(sheet: &Sexpr) -> Option<String> {
+    sheet.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1)).filter(|f| !f.is_empty())
+}
+/// The files of the sheets in a sheet. A part can have a field of that name, too.
 fn below(text: &str) -> Vec<String> {
-    ["(property \"Sheetfile\"", "(property \"Sheet file\""].iter().flat_map(|p| all_in(text, p)).map(|p| p.arg(1)).filter(|f| !f.is_empty()).collect()
+    ["(sheet ", "(sheet\n", "(sheet\r", "(sheet\t", "(sheet("].iter().flat_map(|s| all_in(text, s)).filter_map(|s| file_of(&s)).collect()
 }
 
 /// KiCad knows a bus alias on every sheet of a project, whichever sheet it is in or in the project's own list.
@@ -107,8 +111,7 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
             continue;
         }
         let inside = if path == real(file) {
-            let named = |s: &Sexpr| s.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1));
-            tree.all("sheet").filter_map(named).filter(|f| !f.is_empty()).collect()
+            tree.all("sheet").filter_map(file_of).collect()
         } else {
             let text = match beside.iter().find(|s| s.path == path) {
                 Some(open) => open.origin.text().ok().and_then(|t| String::from_utf8(t).ok()),

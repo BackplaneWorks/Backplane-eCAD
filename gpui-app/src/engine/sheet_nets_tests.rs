@@ -48,7 +48,8 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     // The root names a sheet in another folder, and that one names the root again.
     write("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias("DATA", "ROOT")));
     write("sub/child.kicad_sch", sheet(&["../sub/deep.kicad_sch", "../root.kicad_sch"], &alias("OLD", "X")));
-    write("sub/deep.kicad_sch", sheet(&[], &alias("DATA", "DEEP")));
+    let part = r#"(symbol (lib_id "L:P") (property "Reference" "U1") (property "Sheetfile" "other.kicad_sch"))"#;
+    write("sub/deep.kicad_sch", sheet(&[], &(alias("DATA", "DEEP") + part)));
     write("top.kicad_sch", sheet(&[], &alias("TOP", "X")));
     // Neither of these is of the project.
     write("other.kicad_sch", sheet(&[], &alias("DATA", "WRONG")));
@@ -72,6 +73,13 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     let root = || sheet(&["sub/child.kicad_sch"], "");
     assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP LISTED=A,B\"C NEW=X OLD=Y TOP=X");
     assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "LISTED=A,B\"C OLD=Y TOP=X");
+}
+
+#[test]
+fn only_a_sheet_names_a_sheet() {
+    let of = |text: &str| super::below(text).join(" ");
+    assert_eq!(of("(kicad_sch (sheet\n\t(at 0 0)\n\t(property \"Sheetfile\" \"a.kicad_sch\"))(sheet (property \"Sheet file\" \"b\"))(sheet_instances (path \"/\")))"), "b a.kicad_sch");
+    assert_eq!(of(r#"(kicad_sch (symbol (property "Sheetfile" "x.kicad_sch")) (sheet (property "Sheetfile" "")))"#), "");
 }
 
 #[test]
