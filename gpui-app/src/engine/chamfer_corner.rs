@@ -175,19 +175,25 @@ pub(crate) fn plan_chamfer_corner(
     Ok(out)
 }
 
-fn sexpr_mentions_uuid(node: &Sexpr, target: &str) -> bool {
-    match node {
-        Sexpr::Atom(a) => a.trim_matches('"') == target,
-        Sexpr::List(items) => items.iter().any(|n| sexpr_mentions_uuid(n, target)),
-    }
+fn constraint_has_vertex_member_for(constraint: &Sexpr, item_uuid: &str) -> bool {
+    let Some(members) = constraint.get("members") else {
+        return false;
+    };
+    members
+        .all("member")
+        .any(|m| m.arg(0) == item_uuid && m.arg(1) == "vertex")
 }
 
-fn board_has_vertex_constraint_for(root: &Sexpr, item_uuid: &str) -> bool {
+/// True if any board-level or footprint-level `(constraint (members (member "<uuid>" vertex ...)))`
+/// references `item_uuid` with a `vertex` anchor (`constraint_builder.cpp:1203-1257`,
+/// `pcb_io_kicad_sexpr.cpp:1823,3164-3186`). Non-vertex anchors (e.g. `center`) do not block.
+pub(crate) fn board_has_vertex_constraint_for(root: &Sexpr, item_uuid: &str) -> bool {
     if item_uuid.is_empty() {
         return false;
     }
     root.all("constraint")
-        .any(|c| sexpr_mentions_uuid(c, item_uuid))
+        .chain(root.all("footprint").flat_map(|fp| fp.all("constraint")))
+        .any(|c| constraint_has_vertex_member_for(c, item_uuid))
 }
 
 impl Doc {
@@ -208,11 +214,10 @@ impl Doc {
             String::new()
         };
         let has_constraint = if expr.key() == "gr_poly" && !item_uuid.is_empty() {
-            self.written_out()
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|t| crate::editors::sexpr::parse(&t).ok())
-                .is_some_and(|root| board_has_vertex_constraint_for(&root, &item_uuid))
+            let bytes = self.written_out()?;
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let root = crate::editors::sexpr::parse(&text).map_err(|e| e.to_string())?;
+            board_has_vertex_constraint_for(&root, &item_uuid)
         } else {
             false
         };
@@ -297,5 +302,15 @@ mod tests {
         assert!(plan_chamfer_corner(&arc_poly, [20.0, 20.0], false, false).is_err());
         let rect = parse(r#"(gr_rect (start 0 0) (end 10 10) (layer "F.SilkS"))"#).unwrap();
         assert!(plan_chamfer_corner(&rect, [0.0, 0.0], false, false).is_err());
+
+        // Constraint lookup matches `vertex` anchor on both board and footprint constraints,
+        // and ignores non-vertex anchors like `center`.
+        let board_v = parse(r#"(kicad_pcb (constraint (type coincident) (members (member "u1" vertex 1))))"#).unwrap();
+        assert!(board_has_vertex_constraint_for(&board_v, "u1"));
+        assert!(!board_has_vertex_constraint_for(&board_v, "u2"));
+        let fp_v = parse(r#"(kicad_pcb (footprint "U1" (constraint (type coincident) (members (member "u1" vertex 0)))))"#).unwrap();
+        assert!(board_has_vertex_constraint_for(&fp_v, "u1"));
+        let center_only = parse(r#"(kicad_pcb (constraint (type coincident) (members (member "u1" center))))"#).unwrap();
+        assert!(!board_has_vertex_constraint_for(&center_only, "u1"));
     }
 }
