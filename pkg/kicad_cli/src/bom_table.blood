@@ -951,7 +951,7 @@ fn read_request(args: [str], ending: str) -> Option<Request> needs { std.sys.Std
         }
         if flag { continue }
         if !has {
-            if i >= args.len() || args[i].len() > 1 && args[i].starts_with("-") { return .None }
+            if i >= args.len() || kicad_cli.usage.is_named(args[i]) { return .None }
             value = args[i].clone()
             i += 1
         }

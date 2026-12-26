@@ -208,7 +208,7 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         } else if flag == "--background" {
             let v = take_val(args, flag, inline, mut i)?.lower()
             if !v.is_empty() && v != "default" && v != "transparent" && v != "opaque" {
-                return .Err("Invalid background '$v'")
+                return .Err("Invalid background")
             }
             o.background = move v
         } else if flag == "--quality" {
@@ -245,33 +245,33 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
             o.has_zoom = true
         } else if flag == "--pan" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pan '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid pan format") }
             o.pan = vec
             o.has_pan = true
         } else if flag == "--pivot" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --pivot '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid pivot format") }
             o.pivot = vec
             o.has_pivot = true
         } else if flag == "--rotate" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid --rotate '$v'") }
+            let .Some(vec) = parse_vec3(v) else { return .Err("Invalid rotation format") }
             o.rotate = vec
         } else if flag == "--light-top" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-top '$v'") }
+            let .Some(c) = parse_light(v) else { return .Err("Invalid light top intensity format") }
             o.light_top = c
         } else if flag == "--light-bottom" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-bottom '$v'") }
+            let .Some(c) = parse_light(v) else { return .Err("Invalid light bottom intensity format") }
             o.light_bottom = c
         } else if flag == "--light-side" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-side '$v'") }
+            let .Some(c) = parse_light(v) else { return .Err("Invalid light side intensity format") }
             o.light_side = c
         } else if flag == "--light-camera" {
             let v = take_val(args, flag, inline, mut i)?
-            let .Some(c) = parse_light(v) else { return .Err("Invalid --light-camera '$v'") }
+            let .Some(c) = parse_light(v) else { return .Err("Invalid light camera intensity format") }
             o.light_camera = c
         } else if flag == "--light-side-elevation" {
             let v = take_val(args, flag, inline, mut i)?
@@ -298,9 +298,6 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
         || (o.has_margin && o.focus.is_empty() && o.focus_bbox.is_empty())
         || ((!o.focus.is_empty() || !o.focus_bbox.is_empty()) && (o.has_zoom || o.has_pan || o.has_pivot)) {
         return .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
-    }
-    if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
-        return .Err("Invalid image dimensions")
     }
     .Ok(move o)
 }
@@ -1031,6 +1028,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             return 1
         }
     }
+    if o.width <= 0 || o.height <= 0 || o.width > 16384 || o.height > 16384 || o.width * o.height > 67108864 {
+        std.sys.Stdio.eprintln("Invalid image dimensions")
+        return 1
+    }
     if o.variants.len() > 1 && !out_template.contains(r#"${VARIANT}"#) {
         std.sys.Stdio.eprintln(r#"When specifying multiple variants, the output path must contain ${VARIANT} to generate separate output files for each variant."#)
         return 1
@@ -1054,7 +1055,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
         let board = kicad_cli.model.checked_board(board_src, stem) catch {
             kicad_sexpr.Bad { at } => {
-                std.sys.Stdio.eprintln("Failed to load board: invalid board at byte $at in '${o.input}'.")
+                std.sys.Stdio.eprintln("Failed to load board")
                 return 3
             }
         }

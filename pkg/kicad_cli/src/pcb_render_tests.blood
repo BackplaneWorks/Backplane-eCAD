@@ -20,7 +20,12 @@ test "pcb_render parses CLI options and rejects invalid dimensions or sides" {
     let ok = parse_args(["--width", "640", "--height", "480", "--side", "top", "--rotate", "-45,0,45", "--perspective", "--background", "opaque", "--use-board-stackup-colors", "-o", "/out.png", "/b.kicad_pcb"])
     assert ok is .Ok(o) && o.width == 640 && o.height == 480 && o.side == "top" && o.perspective && o.background == "opaque" && o.use_stackup_colors && o.rotate.x == -45.0 && o.rotate.z == 45.0
 
-    assert parse_args(["--width", "0", "/b.kicad_pcb"]) is .Err(_)
+    // KiCad looks at the format of the picture before its size, so `run` refuses the size.
+    assert parse_args(["--width", "0", "/b.kicad_pcb"]) is .Ok(z) && z.width == 0
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture(), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/b.kicad_pcb", std.bytes.of_str("(kicad_pcb (version 20240108))")) ?? ()
+        assert run(["--width", "0", "-o", "/o.png", "/b.kicad_pcb"]) == 1
+    }
     assert parse_args(["--side", "invalid", "/b.kicad_pcb"]) is .Err(_)
     assert parse_args(["--zoom", "-1", "/b.kicad_pcb"]) is .Err(_)
     assert parse_args(["--light-side-elevation", "95", "/b.kicad_pcb"]) is .Err(_)

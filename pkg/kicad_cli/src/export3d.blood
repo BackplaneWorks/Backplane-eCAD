@@ -345,7 +345,7 @@ priv fn looked_over(board: kicad_cli.model.BoardModel, a: Asked, rc: u8) -> u8 n
         if !kicad_cli.paths.write_export(a.w.report, text) { return WRONG }
     }
     if missing.is_empty() { return rc }
-    std.sys.Stdio.eprintln("Required 3D model(s) missing for reference(s): ${std.text.join(missing, ", ")}\n")
+    std.sys.Stdio.eprintln("Required 3D model(s) missing for reference(s): ${std.text.join(missing, ", ")}")
     WRONG
 }
 
@@ -356,7 +356,7 @@ priv fn grid_origin(src: str) -> (i64, i64) {
     (kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 0)), kicad_cli.model.mm_to_nm(kicad_cli.model.child_arg(src, nodes, setup, "grid_origin", 1)))
 }
 
-const NO_OUTLINE: str = "Warning: Board outline is malformed. Run DRC for a full analysis.\n"
+const NO_OUTLINE: str = "Warning: Board outline is malformed. Run DRC for a full analysis."
 
 pub fn run(fmt: str, args: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let rc = exported(fmt, args) catch { Stopped { stop } => match stop { .Code(rc) => return .Ok(rc), .KiCad(why) => return .Err(why) } }
@@ -364,6 +364,7 @@ pub fn run(fmt: str, args: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys
 }
 
 priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let begun = std.sys.Clock.now()
     let w = wished(fmt, args)?
     let src = std.sys.Fs.read_text(w.input) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed to read ${w.input}"); fail code(BAD_ARGS) }
@@ -387,8 +388,8 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     // KiCad reads no further than the end of the board, whatever comes after it.
     if (try kicad_cli.model.checked_root(src, "kicad_pcb")) is .Err(_) { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
     let (board, nodes) = kicad_cli.model.checked_export_board(src, stem, false, .None, keep) catch {
-        kicad_sexpr.Bad { at } => {
-            std.sys.Stdio.eprintln("Failed to load board: invalid board at byte $at in '${w.input}'.")
+        kicad_sexpr.Bad { .. } => {
+            std.sys.Stdio.eprintln("Failed to load board")
             fail code(3)
         }
     }
@@ -435,6 +436,10 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
         else if fmt == "brep" || fmt == "xao" { shape(fmt, board, flex, selection, mut a)? }
         else if fmt == "glb" { glb(board, nodes, flex, selection, mut a)? }
         else { triangles(fmt, mut board, flex, selection, mut a)? }
+    // A model that could not be read makes the code another, and the file is there all the same.
+    let name = if fmt == "glb" { "Binary GLTF" } else { fmt.upper() }
+    let took = kicad_plot.fixed_text((std.sys.Clock.now() - begun).to_f64() / 1000000000.0, 3)
+    std.sys.Stdio.write_out(std.bytes.of_str("$name file '${a.dest}' created.\n\nExport time $took s\n")) ?? ()
     looked_over(board, a, rc)
 }
 
@@ -447,7 +452,7 @@ priv fn painted(move flex: Option<kicad_cli.step.FlexBoard>, rigid: Option<[f64;
 }
 
 priv fn warn_of_outline(board: kicad_cli.model.BoardModel) needs { std.sys.Stdio } {
-    if kicad_cli.step.profiles(board, 16).is_empty() { std.sys.Stdio.write_out(std.bytes.of_str(NO_OUTLINE)) ?? () }
+    if kicad_cli.step.profiles(board, 16).is_empty() { std.sys.Stdio.eprintln(NO_OUTLINE) }
 }
 
 priv fn written(path: str, move data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Stopped } {

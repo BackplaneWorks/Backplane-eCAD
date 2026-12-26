@@ -200,7 +200,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
             let value = ""
             if inline_value is .Some(v) { value = v }
-            else if i < args.len() && !args[i].starts_with("-") {
+            else if i < args.len() && !kicad_cli.usage.is_named(args[i]) {
                 value = args[i].clone()
                 i += 1
             }

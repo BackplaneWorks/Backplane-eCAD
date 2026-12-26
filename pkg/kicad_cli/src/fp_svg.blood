@@ -138,8 +138,7 @@ pub fn plot_one_footprint(
     if layers.is_empty() {
         for layer in default_fp_layer_ids() { runs.push([layer]) }
     } else {
-        let .Some(all) = b.pick(layers) else { return .Err("unknown layer") }
-        for layer in all {
+        for layer in b.pick_all(layers).0 {
             if !b.keeps(layer) { continue }
             runs.push([layer])
         }
@@ -255,7 +254,7 @@ pub fn is_valid_footprint(src: str) -> bool {
 
 pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let lib_path = ""
-    let out_dir = "."
+    let out_dir = ""
     let only_fp = ""
     let layers_arg = ""
     let theme = ""
@@ -457,6 +456,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     let font = kicad_plot.Font.new()
     let date = timestamp()
     let lost_theme = if black_and_white { "" } else { kicad_plot.board_theme(opts.theme, places).1 }
+
+    // KiCad says which layers it doesn't know, once, and plots the others.
+    if !layers.is_empty() && !mods.is_empty() {
+        if (try kicad_plot.board_from(wrap_footprint_as_board(loaded.lookup(mods[0]) ?? ""), "x.kicad_pcb", opts.clone())).ok() is .Some(b) {
+            for wrong in b.pick_all(layers).1 { std.sys.Stdio.write_out("Invalid layer name '$wrong'\n") ?? () }
+        }
+    }
 
     for name in mods {
         let fp_text = loaded.lookup(name) ?? ""

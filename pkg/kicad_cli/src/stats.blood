@@ -570,7 +570,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             }
             if v == "json" { opts.json = true }
             else if v == "report" { opts.json = false }
-            else { std.sys.Stdio.eprintln("Invalid format: $v"); return 1 }
+            else { std.sys.Stdio.eprintln("Invalid report format"); return 1 }
             i += 1
         } else if a == "--units" || a.starts_with("--units=") {
             let v = if a.starts_with("--units=") { a[8..a.len()].clone() } else {
@@ -580,7 +580,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             }
             if v == "in" { opts.inches = true }
             else if v == "mm" { opts.inches = false }
-            else { std.sys.Stdio.eprintln("Invalid units: $v"); return 1 }
+            else { std.sys.Stdio.eprintln("Invalid units specified"); return 1 }
             i += 1
         } else if a == "--exclude-footprints-without-pads" {
             opts.exclude_footprints_without_pads = true
@@ -603,10 +603,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
     let leaf = kicad_cli.paths.leaf(input_path)
     let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
-    let dest = if !out_path.is_empty() { out_path } else if opts.json { "$stem-stats.json" } else { "$stem-stats.txt" }
+    let dest = if !out_path.is_empty() { out_path } else if opts.json { "${stem}_statistics.json" } else { "${stem}_statistics.rpt" }
     let raw = std.sys.Fs.read_text(input_path) catch { _ => { std.sys.Stdio.eprintln("Board file does not exist or is not accessible"); return 3 } }
     let _ = try kicad_plot.board_nodes(mut raw)
-    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board: invalid board in '$input_path'."); return 3 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return 3 } }
     let project = std.sys.Fs.read_text("${if input_path.ends_with(".kicad_pcb") { input_path[0..input_path.len() - 10].clone() } else { input_path.clone() }}.kicad_pro") ?? ""
     let (gaps, most) = net_gaps(b, project)
     let (areas, thick) = try {
@@ -632,7 +632,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     } }
     let data = compute(b, areas, thick, opts)
     let text = if opts.json { format_json(kicad_cli.date_words.iso_now(), data, b.names, stem, stem, opts.inches) } else { format_report(kicad_cli.date_words.long_now(), data, b.names, stem, stem, opts.inches) }
-    if !kicad_cli.paths.write_export(dest, text) { return 1 }
+    if !kicad_cli.paths.ensure_parent(dest) || !kicad_cli.paths.publish(dest, text) {
+        std.sys.Stdio.eprintln("Failed to create file '$dest'.")
+        return 4
+    }
     let _ = try std.sys.Stdio.write_out("Wrote board statistics to '$dest'.\n")
     0
 }

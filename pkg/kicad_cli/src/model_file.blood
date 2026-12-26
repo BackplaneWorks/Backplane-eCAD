@@ -80,7 +80,7 @@ pub fn whole_step(text: str) -> bool {
 }
 
 /// The last words of an export that has nothing to write.
-pub fn nothing_made(dest: str, format: str) -> str { "No valid PCB assembly; cannot create output file '$dest'.\n\n** Error writing $format file. **\n" }
+pub fn nothing_made(dest: str, format: str) -> str { "No valid PCB assembly; cannot create output file '$dest'.\n\n** Error writing $format file. **" }
 
 priv fn two_bytes(raw: [u8], k: u64) -> u64 { raw[k].to_u64() + raw[k + 1].to_u64() * 256 }
 

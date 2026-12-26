@@ -523,7 +523,7 @@ pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         }
         opts.origin = "user"
     }
-    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board: invalid board in '$input_path'."); return 3 } }
+    let b = pcbnew.board.parse(raw) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return 3 } }
     let heights = explicit_heights(raw)
     if !opts.explicit_height {
         let dir = kicad_cli.paths.parent(input_path)
@@ -545,9 +545,16 @@ pub fn run(input: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, s
         if opts.no_dnp && fp.dnp || opts.no_unspecified && !fp.attr.contains("through_hole") && !fp.attr.contains("smd") { continue }
         std.sys.Stdio.eprintln("Could not generate extruded body for ${fp.reference}")
     }
+    let _ = try std.sys.Stdio.write_out("Exporting board shape\n")
+    for f in 0..b.fps.len() {
+        let fp = b.fps[f]
+        if !bodies.contains(f) || opts.no_dnp && fp.dnp || opts.no_unspecified && !fp.attr.contains("through_hole") && !fp.attr.contains("smd") { continue }
+        let _ = try std.sys.Stdio.write_out("Exported extruded body for footprint ${fp.reference}\n")
+    }
     let res = export_idf(b, leaf, bodies, opts, edges_box(raw, input_path))
     if !kicad_cli.paths.write_export(emn_path, res.emn) { return 1 }
     if !kicad_cli.paths.write_export(emp_path, res.emp) { return 1 }
+    let _ = try std.sys.Stdio.write_out("Wrote IDF board file to $emn_path\nWrote IDF library file to $emp_path\nSuccessfully created IDFv3 files\n")
     0
 }
 

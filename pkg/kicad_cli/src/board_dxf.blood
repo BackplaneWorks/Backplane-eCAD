@@ -307,7 +307,7 @@ pub fn flat_dxf(move c: kicad_plot.Canvas, inches: bool) -> std.bytes.Bytes {
 /// `Thu Dec 24 15:39:43 2026`
 pub fn today_in_words() -> str needs { std.sys.Clock } { date_words() }
 
-struct BoardDxfWish { inches: bool = true, contours: bool = false, polygons: bool = false, edges: bool = false, words: bool = false, drill_origin: bool = false, untold: bool = false, wrong_units: bool = false, rest: Vec<str> = [] }
+struct BoardDxfWish { inches: bool = true, contours: bool = false, polygons: bool = false, edges: bool = false, words: bool = false, drill_origin: bool = false, wrong_units: bool = false, rest: Vec<str> = [] }
 
 // Takes out what only a DXF file has. A job can ask for polygons without contours, contours without polygons,
 // and DXF's own texts: `--polygon-mode`, `--edges-only`, `--dxf-texts`. What is left reads as for a PDF.
@@ -328,7 +328,6 @@ priv fn read_dxf_wish(args: [str]) -> Option<BoardDxfWish> {
         } else { w.rest.push(a.clone()) }
     }
     // Without a word on it, every layer gets a file of its own, in the folder given.
-    w.untold = !many && !single
     if many || !single { w.rest.push("--mode-separate") }
     .Some(w)
 }
@@ -343,9 +342,6 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     r.board.popups = false
     let b = load_board(mut r) catch { kicad_plot.Unsupported { what } => return give_up(what) }
     if !settle_out(mut r, b) { return give_up("this output path") }
-    if w.untold {
-        let _ = try std.sys.Stdio.write_out("\u{1b}[33;1mThis command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.\u{1b}[0m\n\u{1b}[33;1mThe new behavior will match --mode-multi\u{1b}[0m\n")
-    }
     let .Some((all, common)) = picked(b, r) else { return 1 }
     // Copper the board lacks has no file or part of one, but is drawn where it is a common layer.
     let runs: Vec<Vec<u64>> = []
@@ -370,7 +366,7 @@ pub fn board_dxf(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.C
             for l in move drawn { pages[0].1.push(move l) }
             continue
         }
-        let path = if r.many { std.path.join(if r.out.is_empty() { "." } else { r.out.clone() }, "$stem-${file_part(b.title_of(runs[i][0]))}.dxf") } else if r.out.is_empty() {
+        let path = if r.many { std.path.join(r.out, "$stem-${file_part(b.title_of(runs[i][0]))}.dxf") } else if r.out.is_empty() {
             "$stem.dxf"
         } else { r.out.clone() }
         let _ = paths.insert(path.clone())

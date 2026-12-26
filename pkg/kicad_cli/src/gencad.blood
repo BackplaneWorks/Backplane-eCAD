@@ -49,8 +49,6 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let project = std.sys.Fs.read_text("$base.kicad_pro") ?? ""
     if dest.is_empty() {
         dest = "$stem.cad"
-    } else if dest.ends_with("/") || ((try std.sys.Fs.stat(dest)).ok() is .Some(st) && st.kind == .Dir) {
-        dest = kicad_cli.paths.join(dest, "$stem.cad")
     }
     let nodes = kicad_plot.board_nodes(mut src) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return 3 } }
     let old = kicad_plot.with_via_drills(kicad_plot.with_known_layers(src), project)
@@ -69,7 +67,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         if !kicad_cli.plot.bridge_enabled() { std.sys.Stdio.eprintln("not written natively: $what") }
         return kicad_cli.plot.BRIDGE
     } }
-    if !kicad_cli.paths.write_export(dest, text) { return 1 }
+    // KiCad takes a folder's name for the file's, and fails before it looks at the outline.
+    if !kicad_cli.paths.publish(dest, text) {
+        std.sys.Stdio.eprintln("Failed to create file '$dest'.")
+        return 2
+    }
+    if opts.outline is .None || (opts.outline is .Some(o) && o.0.polys.is_empty()) {
+        std.sys.Stdio.eprintln("Error: Board outline is malformed. Run DRC for a full analysis.")
+    }
     let _ = try std.sys.Stdio.write_out("Successfully created genCAD file\n")
     0
 }

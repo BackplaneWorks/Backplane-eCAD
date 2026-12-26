@@ -743,11 +743,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
         std.sys.Stdio.eprintln("Failed to load board")
         return 3
     } }
-    let hyp = export_board(board, abs_board, outline_of(src, nodes), has_setup(src, nodes), loose_in_order(src, nodes, board))
-    let ok = kicad_cli.paths.write_export(out_path, hyp)
+    let outline = outline_of(src, nodes)
+    if !outline.1 { std.sys.Stdio.eprintln("Error: Board outline is malformed. Run DRC for a full analysis.") }
+    let hyp = export_board(board, abs_board, outline, has_setup(src, nodes), loose_in_order(src, nodes, board))
+    let ok = kicad_cli.paths.publish(out_path, hyp)
     if !ok {
         std.sys.Stdio.eprintln("Failed to write Hyperlynx file '${out_path}'")
-        return 2
+        return 4
     }
     std.sys.Stdio.write_out("Wrote Hyperlynx file to '${out_path}'.\n") ?? ()
     0

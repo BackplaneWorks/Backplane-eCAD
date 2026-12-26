@@ -11,6 +11,17 @@ fn basename_stem(path: str) -> str {
     last
 }
 
+// Says which names in a list of layers KiCad doesn't know.
+fn say_unknown_layers(list: str, board: kicad_cli.model.BoardModel) needs { std.sys.Stdio } {
+    for raw in list.split(",") {
+        let name = raw.trim()
+        if raw.is_empty() || kicad_plot.layer_number(name) != kicad_plot.NO_LAYER || !parse_layers_arg(name, board).is_empty() { continue }
+        let known = false
+        for i in 0..128 { if (i < 64 || i % 2 == 1) && kicad_plot.layer_title(i) == name { known = true } }
+        if !known { std.sys.Stdio.write_out(std.bytes.of_str("Invalid layer name '$name'\n")) ?? () }
+    }
+}
+
 fn parse_layers_arg(s: str, board: kicad_cli.model.BoardModel) -> Vec<str> {
     let out = Vec.new<str>()
     if s.is_empty() {
@@ -98,6 +109,14 @@ fn write_or_err(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Std
         std.sys.Stdio.eprintln("error: failed to write ${path}")
     }
     ok
+}
+
+// Writes a file and says so. What to say when that fails is up to each command, as in KiCad.
+fn wrote(path: str, content: str, said: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !kicad_cli.paths.ensure_parent(path) { return false }
+    kicad_cli.paths.put_bytes(path, std.bytes.of_str(content)) catch { _ => return false }
+    std.sys.Stdio.write_out(std.bytes.of_str("$said\n")) ?? ()
+    true
 }
 
 fn write_bytes_or_err(path: str, move content: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -910,7 +929,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
         if loaded is .None { let _ = (try kicad_plot.board_nodes(mut src)).ok() }
         let (board, board_nodes) = loaded ?? kicad_cli.model.checked_export_board(src, stem, ipc_anonymous || fmt == "ipc2581" && !ipc_words.is_empty(), settle_project, keep_nodes, fmt == "ipc2581") catch {
             kicad_sexpr.Bad { at } => {
-                std.sys.Stdio.eprintln("Failed to load board: invalid board at byte $at in '$input_path'.")
+                std.sys.Stdio.eprintln("Failed to load board")
                 return 3
             }
         }
@@ -959,6 +978,8 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
                     if !common.contains(name) { common.push(name.clone()) }
                 }
             }
+            say_unknown_layers(layers_arg, board)
+            say_unknown_layers(common_arg, board)
             layers = kicad_cli.gerber.job_order(layers, board.copper_layers)
             let files = match kicad_cli.gerber.layer_files(board, layers, opts.protel_ext, std.os.windows() || std.os.macos()) {
                 .Ok(names) => move names
@@ -1066,7 +1087,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
                     content = kicad_cli.pos_gerber.export_positions(mut plot, board, side_arg == "back", exclude_dnp, exclude_bom, pos_edge)?
                 } catch { kicad_plot.Unsupported { what } => { trouble = what } }
                 if !trouble.is_empty() { return bridge_reason(args, "$trouble in a placement file") }
-                if !write_or_err(dest, content) { return 1 }
+                if !wrote(dest, content, "Wrote $side_arg position data to '$dest'.") { return 4 }
                 return 0
             }
             let dest = if !out_path.is_empty() { out_path.clone() } else if format_arg == "csv" { "$stem.csv" } else { "$stem.pos" }
@@ -1078,7 +1099,7 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
                 smd_only: smd_only,
             }
             let content = kicad_cli.pos.export_pos(board, opts)
-            if !write_or_err(dest, content) { return 1 }
+            if !wrote(dest, content, "Wrote position data to '$dest'.") { return 4 }
             return 0
         }
 
@@ -1100,7 +1121,10 @@ priv fn run_one(args: [str], mut fonts: Set<str>) -> u8 needs { std.sys.Fs, std.
             let dest = if out_path.is_empty() { "${stem}.d356" } else { out_path.clone() }
             let opts = kicad_cli.ipcd356.IpcD356Options { metric: !inches && units_arg == "mm" && false }
             let d356 = kicad_cli.ipcd356.export_ipcd356(board, opts)
-            if !write_or_err(dest, d356) { return 1 }
+            if !wrote(dest, d356, "Successfully created IPC-D-356 file") {
+                std.sys.Stdio.eprintln("Failed to create IPC-D-356 file")
+                return 4
+            }
             return 0
         }
 
@@ -1183,6 +1207,8 @@ pub fn main() -> u8 {
                 if !a.err.is_empty() { std.sys.Stdio.eprintln(a.err) }
                 return a.code
             }
+            args = kicad_cli.usage.spelled(args)
+            if kicad_cli.usage.refused(args) is .Some(code) { return code }
         }
         provide { kicad_cli.kicad_text.AsKiCad() } { run_cli(args) }
     }
