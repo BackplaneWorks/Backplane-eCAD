@@ -309,6 +309,20 @@ struct WalkState {
     alias_texts: HashMap<PathBuf, String>,
 }
 
+fn normalize_sheet_ref(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+fn sheet_file_prop(sheet: &crate::editors::sexpr::Sexpr) -> Option<String> {
+    let field = sheet.all("property").find(|f| {
+        matches!(
+            f.arg(0).trim().to_ascii_lowercase().as_str(),
+            "sheetfile" | "sheet file"
+        )
+    })?;
+    Some(normalize_sheet_ref(&field.arg(1)))
+}
+
 fn sheets(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
@@ -319,11 +333,7 @@ fn sheets(
 ) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
-        let field = sheet
-            .all("property")
-            .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
-            .ok_or("Missing sheet filename")?;
-        let name = field.arg(1);
+        let name = sheet_file_prop(sheet).ok_or("Missing sheet filename")?;
         snapshot_sheet(live, open_sheets, state, src, scratch, &name)?;
     }
     Ok(())
@@ -337,7 +347,8 @@ fn snapshot_sheet(
     scratch: &Path,
     name: &str,
 ) -> Result<(), String> {
-    let name = Path::new(name);
+    let name = normalize_sheet_ref(name);
+    let name = Path::new(&name);
     if name
         .components()
         .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
@@ -411,8 +422,8 @@ fn collect_hierarchy_paths(
         && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
     {
         for top in tops {
-            if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                let p = Path::new(name);
+            if let Some(name) = top["filename"].as_str().map(normalize_sheet_ref).filter(|s| !s.is_empty()) {
+                let p = Path::new(&name);
                 if p.components()
                     .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
                     || p.extension().is_none_or(|e| e != "kicad_sch")
@@ -465,13 +476,9 @@ fn collect_sheet_paths(
 ) -> Result<(), String> {
     let Ok(tree) = parse(text) else { return Ok(()) };
     for sheet in tree.all("sheet") {
-        let Some(field) = sheet
-            .all("property")
-            .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
-        else {
+        let Some(name_str) = sheet_file_prop(sheet) else {
             continue;
         };
-        let name_str = field.arg(1);
         let name = Path::new(&name_str);
         if name
             .components()
@@ -2001,6 +2008,23 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
     let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
     assert_eq!(fs::read_to_string(staged_child).unwrap(), "(kicad_sch (live_child))");
     assert_eq!(fs::read_to_string(staged_new).unwrap(), "(kicad_sch (live_new))");
+
+    // Case-insensitive property name, trimmed whitespace, and Windows backslash separator
+    // all normalize consistently across both CLI staging and direct ERC hierarchy walk.
+    let sub_dir = base.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_child = sub_dir.join("win_child.kicad_sch");
+    fs::write(&sub_child, "(kicad_sch (win_disk))").unwrap();
+    let win_root_text = r#"(kicad_sch (sheet (property "SheetFile" " sub\\win_child.kicad_sch ")))"#;
+    let win_scratch = temp.path().join("win_scratch");
+    let mut win_stage = WalkState::default();
+    sheets((&root_canon, win_root_text), &HashMap::new(), &mut win_stage, &base, &win_scratch, win_root_text).unwrap();
+    assert_eq!(fs::read_to_string(snapshot_path(&win_scratch, &sub_child).unwrap()).unwrap(), "(kicad_sch (win_disk))");
+    assert!(win_stage.seen.contains(&normalize_sheet_path(&sub_child)));
+
+    let mut win_walk = WalkState::default();
+    collect_hierarchy_paths(&root_path, win_root_text, &HashMap::new(), &mut win_walk).unwrap();
+    assert!(win_walk.seen.contains(&normalize_sheet_path(&sub_child)));
 }
 
 #[test]
