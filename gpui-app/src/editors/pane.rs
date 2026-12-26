@@ -1082,6 +1082,44 @@ fn host_marker_color(severity: u8) -> u32 {
     }
 }
 
+/// Normalize host marker coordinates to editor internal units: PCB is exact 1 nm, while
+/// KiCad's schematic editor uses 100 nm internal units (`api_handler_sch.cpp:3500,3740`).
+fn normalize_host_marker_nm(mode: EditorMode, x_nm: i64, y_nm: i64) -> ([i64; 2], XY) {
+    let [x, y] = if mode == EditorMode::Schematic {
+        [
+            ((x_nm as f64 / 100.0).round() as i64) * 100,
+            ((y_nm as f64 / 100.0).round() as i64) * 100,
+        ]
+    } else {
+        [x_nm, y_nm]
+    };
+    ([x, y], [x as f64 / 1e6, y as f64 / 1e6])
+}
+
+/// Infer a schematic host marker's KIID `sheet_path` in item order then hierarchy order
+/// (`api_handler_sch.cpp:3480–3495`), independent of which sheet is currently displayed.
+fn infer_schematic_sheet_path(
+    items: &[String],
+    tree_copies: &[(String, &super::sexpr::Sexpr)],
+) -> Option<String> {
+    for uuid in items {
+        for (copy_path, sexpr) in tree_copies {
+            if sexpr_item_bounds(sexpr, uuid).is_some() {
+                return Some(copy_path.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Retain only host marker sets whose canonical board or schematic root is still open in some pane.
+fn prune_host_markers(
+    map: &mut HashMap<HostMarkerKey, std::collections::BTreeMap<String, Vec<HostMarkerEntry>>>,
+    live: &HashSet<HostMarkerKey>,
+) {
+    map.retain(|k, _| live.contains(k));
+}
+
 fn host_sheet_matches(marker_path: &str, active_kicad_path: &str, root_uuid: &str) -> bool {
     if marker_path.is_empty() {
         return true;
@@ -2054,6 +2092,7 @@ impl KicadBloodPane {
                                     && !this.other_panes().iter().any(|p| has_open_sheet_in_tree(p.read(cx)));
                                 if reopened_fresh {
                                     this.forget_markers_for(EditorMode::Schematic, &new_path, None, cx);
+                                    this.forget_host_markers_for(EditorMode::Schematic, &new_path, cx);
                                 }
                                 // Park any other open schematic sheet instead of refusing dirty edits.
                                 if let Some(old) = this.sheets.remove(&EditorMode::Schematic) {
@@ -2073,6 +2112,18 @@ impl KicadBloodPane {
                                 if this.unsaved_in(mode) {
                                     errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
                                     continue;
+                                }
+                                if mode == EditorMode::Pcb {
+                                    let has_open_pcb = |pane: &Self| {
+                                        pane.sheets
+                                            .get(&EditorMode::Pcb)
+                                            .is_some_and(|s| is_file(s.doc.path(), &new_path))
+                                    };
+                                    let reopened_fresh = !has_open_pcb(this)
+                                        && !this.other_panes().iter().any(|p| has_open_pcb(p.read(cx)));
+                                    if reopened_fresh {
+                                        this.forget_host_markers_for(EditorMode::Pcb, &new_path, cx);
+                                    }
                                 }
                                 if let Some(old) = this.sheets.get_mut(&mode) {
                                     old.doc.withdraw();
@@ -2955,6 +3006,77 @@ impl KicadBloodPane {
             _ => None,
         }
     }
+    fn open_host_marker_keys(&self) -> Vec<HostMarkerKey> {
+        let mut keys = Vec::new();
+        if let Some(sheet) = self.sheets.get(&EditorMode::Pcb) {
+            let p = sheet.doc.path().to_path_buf();
+            keys.push(HostMarkerKey::Pcb(p.canonicalize().unwrap_or(p)));
+        }
+        let open_sch: Vec<&Path> = self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .into_iter()
+            .chain(self.parked_schematics.values())
+            .map(|s| s.doc.path())
+            .collect();
+        for p in open_sch {
+            let mut matched = false;
+            for tree in self.hierarchy.trees() {
+                if is_file(&tree.root_file, p) || !tree.find_by_file(p).is_empty() {
+                    let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                    keys.push(HostMarkerKey::Schematic(root));
+                    matched = true;
+                }
+            }
+            if !matched {
+                let root = self.schematic_root_path().unwrap_or_else(|| p.to_path_buf());
+                keys.push(HostMarkerKey::Schematic(root.canonicalize().unwrap_or(root)));
+            }
+        }
+        keys
+    }
+    fn forget_host_markers_for(&mut self, mode: EditorMode, path: &Path, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        match mode {
+            EditorMode::Pcb => {
+                keys.push(HostMarkerKey::Pcb(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())));
+            }
+            EditorMode::Schematic => {
+                for tree in self.hierarchy.trees() {
+                    if is_file(&tree.root_file, path) || !tree.find_by_file(path).is_empty() {
+                        let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
+                        keys.push(HostMarkerKey::Schematic(root));
+                    }
+                }
+                keys.push(HostMarkerKey::Schematic(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())));
+            }
+            _ => return,
+        }
+        if self.group.main.entity_id() == self.id() {
+            for key in keys {
+                self.host_markers.remove(&key);
+            }
+        } else {
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, _| {
+                    for key in keys {
+                        m.host_markers.remove(&key);
+                    }
+                });
+            });
+        }
+    }
+    fn prune_closed_host_markers(&mut self, cx: &App) {
+        if self.host_markers.is_empty() {
+            return;
+        }
+        let mut live: HashSet<HostMarkerKey> = self.open_host_marker_keys().into_iter().collect();
+        for peer in self.other_panes() {
+            live.extend(peer.read(cx).open_host_marker_keys());
+        }
+        prune_host_markers(&mut self.host_markers, &live);
+    }
     fn active_kicad_sheet_path(&self) -> (String, String) {
         let Some(tree) = self.hierarchy.tree.as_ref() else {
             return (String::new(), String::new());
@@ -3148,10 +3270,11 @@ impl KicadBloodPane {
                     }
                 }
             } else if !items.is_empty() && (!has_at_nm || sheet_path.is_empty()) {
-                // First check the currently loaded schematic sheet for exact rendered bounds.
-                if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
+                // Use the currently loaded schematic sheet only for exact rendered geometry;
+                // sheet_path inference follows item order then hierarchy order (`api_handler_sch.cpp:3480–3495`).
+                let mut found_here = false;
+                if !has_at_nm && let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
                     let mut ids = Vec::new();
-                    let mut found_here = false;
                     for uuid in &items {
                         if let Ok(item_id) = sheet.doc.find(uuid)
                             && sheet.doc.uuid(item_id).is_ok_and(|u| u.eq_ignore_ascii_case(uuid))
@@ -3166,21 +3289,21 @@ impl KicadBloodPane {
                     if let Some(b) = sheet.scene.bounds_of(&ids) {
                         merge(&mut item_bounds, b);
                     }
-                    if found_here && sheet_path.is_empty() && !active_kicad.is_empty() {
+                }
+                if sheet_path.is_empty() {
+                    if let Some(inferred) = infer_schematic_sheet_path(&items, &tree_copies) {
+                        sheet_path = inferred;
+                    } else if tree_copies.is_empty() && found_here && !active_kicad.is_empty() {
                         sheet_path = active_kicad.clone();
                     }
                 }
-                // Also scan the full hierarchy (for items on other sheets or when sheet_path is inferred).
-                for uuid in &items {
-                    for (copy_path, sexpr) in &tree_copies {
-                        if let Some(b) = sexpr_item_bounds(sexpr, uuid) {
-                            if !has_at_nm && copy_path != &active_kicad {
-                                merge(&mut item_bounds, b);
-                            } else if !has_at_nm && item_bounds.is_none() {
-                                merge(&mut item_bounds, b);
-                            }
-                            if sheet_path.is_empty() {
-                                sheet_path = copy_path.clone();
+                if !has_at_nm {
+                    for uuid in &items {
+                        for (copy_path, sexpr) in &tree_copies {
+                            if let Some(b) = sexpr_item_bounds(sexpr, uuid) {
+                                if copy_path != &active_kicad || item_bounds.is_none() {
+                                    merge(&mut item_bounds, b);
+                                }
                             }
                         }
                     }
@@ -3190,11 +3313,11 @@ impl KicadBloodPane {
             let (at_nm, at_mm) = if has_at_nm {
                 let x_nm = m["x_nm"].as_i64().unwrap_or(0);
                 let y_nm = m["y_nm"].as_i64().unwrap_or(0);
-                ([x_nm, y_nm], [x_nm as f64 / 1e6, y_nm as f64 / 1e6])
+                normalize_host_marker_nm(mode, x_nm, y_nm)
             } else if let Some([x0, y0, x1, y1]) = item_bounds {
                 let cx = (x0 + x1) * 0.5;
                 let cy = (y0 + y1) * 0.5;
-                ([(cx * 1e6).round() as i64, (cy * 1e6).round() as i64], [cx, cy])
+                normalize_host_marker_nm(mode, (cx * 1e6).round() as i64, (cy * 1e6).round() as i64)
             } else {
                 // Nowhere to draw it (matches KiCad `api_handler_pcb.cpp:3733` / `api_handler_sch.cpp:3506`).
                 continue;
@@ -6568,6 +6691,9 @@ impl KicadBloodPane {
         self.ui.status_bar.drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         // The main pane answers for all.
         let answers = if self.group.main.entity_id() == self.id() { None } else { self.group.main.upgrade() };
+        if answers.is_none() {
+            self.prune_closed_host_markers(cx);
+        }
         let has_any_host = answers
             .as_ref()
             .map_or(!self.host_markers.is_empty(), |m| !m.read(cx).host_markers.is_empty());
@@ -8351,5 +8477,55 @@ mod run_checks_idle_tests {
         assert_eq!(sexpr_item_bounds(&sch, "22222222-2222-2222-2222-222222222222"), Some([10.0, 20.0, 30.0, 40.0]));
         assert_eq!(sexpr_item_bounds(&sch, "33333333-3333-3333-3333-333333333333"), Some([100.0, 200.0, 120.0, 210.0]));
         assert_eq!(sexpr_item_bounds(&sch, "44444444-4444-4444-4444-444444444444"), Some([100.0, 205.0, 100.0, 205.0]));
+
+        // Schematic at_nm rounds to 100 nm IU; PCB stays exact.
+        assert_eq!(
+            super::normalize_host_marker_nm(EditorMode::Schematic, 149, -151).0,
+            [100, -200]
+        );
+        assert_eq!(
+            super::normalize_host_marker_nm(EditorMode::Pcb, 149, -151).0,
+            [149, -151]
+        );
+
+        // Shared child instances A then B: infer_schematic_sheet_path always picks A in hierarchy order.
+        let copies = vec![
+            (format!("/{root}/inst-a"), &sch),
+            (format!("/{root}/inst-b"), &sch),
+        ];
+        assert_eq!(
+            super::infer_schematic_sheet_path(&["11111111-1111-1111-1111-111111111111".into()], &copies),
+            Some(format!("/{root}/inst-a"))
+        );
+
+        // Overlap tie order: set Z inserted before A at identical coordinates; A's first id wins.
+        let mut tie_sets: BTreeMap<String, Vec<HostMarkerEntry>> = BTreeMap::new();
+        let mk = |set: &str, id: &str| HostMarkerEntry {
+            set: set.into(),
+            id: id.into(),
+            title: id.into(),
+            detail: String::new(),
+            severity: 2,
+            at_nm: [5_000_000, 5_000_000],
+            at_mm: [5.0, 5.0],
+            items: vec![],
+            sheet_path: String::new(),
+            layer: String::new(),
+        };
+        tie_sets.insert("Z".into(), vec![mk("Z", "z1")]);
+        tie_sets.insert("A".into(), vec![mk("A", "a1"), mk("A", "a2")]);
+        let winner = hit_host_marker(&tie_sets, EditorMode::Schematic, "", root, [5.0, 5.0], 1.0).unwrap();
+        assert_eq!((winner.set.as_str(), winner.id.as_str()), ("A", "a1"));
+
+        // Frame-lifetime pruning drops closed boards while keeping open ones.
+        let mut store = std::collections::HashMap::new();
+        let k_a = super::HostMarkerKey::Pcb(std::path::PathBuf::from("/p/a.kicad_pcb"));
+        let k_b = super::HostMarkerKey::Pcb(std::path::PathBuf::from("/p/b.kicad_pcb"));
+        store.insert(k_a.clone(), tie_sets.clone());
+        store.insert(k_b.clone(), tie_sets);
+        let live: std::collections::HashSet<_> = [k_b.clone()].into_iter().collect();
+        super::prune_host_markers(&mut store, &live);
+        assert!(!store.contains_key(&k_a));
+        assert!(store.contains_key(&k_b));
     }
 }
