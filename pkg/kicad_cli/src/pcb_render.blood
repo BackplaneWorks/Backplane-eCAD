@@ -908,7 +908,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
                 if want.is_empty() { continue }
                 let found = false
                 for fp in board.footprints {
-                    if fp.refdes == want { found = true; break }
+                    if fp.refdes != want { continue }
+                    if found {
+                        std.sys.Stdio.eprintln("Ambiguous focus reference '$want'.")
+                        return 1
+                    }
+                    found = true
                 }
                 if !found {
                     std.sys.Stdio.eprintln("Unknown focus reference '$want'.")

@@ -69,3 +69,18 @@ test "pcb_render jobset plans PNG and JPEG natively, under KiCad's names" {
         assert sizeless is .Ready { jobs } && jobs[0].kind == kicad_cli.jobset.WRONG
     }
 }
+
+test "pcb_render rejects ambiguous focus before writing the image" {
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture() } {
+        let src = MINI_PCB.replace("(segment", r#"
+            (footprint "A" (layer "F.Cu") (at 2 2) (property "Reference" "REF**"))
+            (footprint "B" (layer "F.Cu") (at 8 3) (property "Reference" "REF**"))
+            (segment"#)
+        std.sys.Fs.write("/mini.kicad_pcb", std.bytes.of_str(src))?
+        std.sys.Fs.write("/out.png", std.bytes.of_str("previous"))?
+        let rc = run(["--focus", "REF**", "-o", "/out.png", "/mini.kicad_pcb"])
+        assert rc == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Ambiguous focus reference 'REF**'.\n"
+        assert std.sys.Fs.read_text("/out.png")? == "previous"
+    }
+}
