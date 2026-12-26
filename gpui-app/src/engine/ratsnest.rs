@@ -157,11 +157,12 @@ impl Doc {
                 let joined = join_with_ids(groups);
                 let mut lines = Vec::with_capacity(joined.len());
                 let mut meta = Vec::with_capacity(joined.len());
+                let net_hash = crate::canvas::net_key(net);
                 for ([a, b], [ia, ib]) in joined {
                     lines.push([a, b]);
                     let (la, oa, pa) = island_maps[ia].get(&a.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
                     let (lb, ob, pb) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
-                    meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob], pads: [pa, pb] });
+                    meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob], pads: [pa, pb], net: net_hash });
                 }
                 found.lock().unwrap().push((net, lines, meta));
             };

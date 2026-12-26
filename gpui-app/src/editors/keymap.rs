@@ -224,6 +224,12 @@ pub enum Command {
     RatsnestLineMode,
     RatsnestModeCycle,
     LocalRatsnestTool,
+    NetColorModeCycle,
+    ZoneDisplayFilled,
+    ZoneDisplayOutlines,
+    ZoneDisplayFractured,
+    ZoneDisplayTriangulated,
+    ZoneDisplayToggle,
     /// The same document again in a new pane.
     SplitRight,
     SplitDown,

@@ -1000,7 +1000,7 @@ impl Sheet {
                         u.meta
                             .get(i)
                             .copied()
-                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2], pads: [0; 2] }),
+                            .unwrap_or(canvas::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2], pads: [0; 2], net: 0 }),
                     );
                 }
             }
@@ -6079,6 +6079,46 @@ impl KicadBloodPane {
                     }
                 }
             }
+            NetColorModeCycle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Net color mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let next = sheet.scene.net_color_mode.cycle();
+                sheet.scene.net_color_mode = next;
+                let pro = sheet.doc.path().with_extension("kicad_pro");
+                if let Ok(text) = std::fs::read_to_string(&pro) {
+                    let names: Vec<String> = sheet.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
+                    sheet.scene.net_colors = canvas::pcb_net_colors(&text, &names);
+                }
+                self.message = Some(format!("Net colors: {}", next.label()));
+            }
+            ZoneDisplayFilled
+            | ZoneDisplayOutlines
+            | ZoneDisplayFractured
+            | ZoneDisplayTriangulated
+            | ZoneDisplayToggle => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err("Zone display mode is only in the board editor".into());
+                }
+                let sheet = self.sheet()?;
+                let next = match command {
+                    ZoneDisplayFilled => canvas::ZoneDisplayMode::Filled,
+                    ZoneDisplayOutlines => canvas::ZoneDisplayMode::Outlines,
+                    ZoneDisplayFractured => canvas::ZoneDisplayMode::Fractured,
+                    ZoneDisplayTriangulated => canvas::ZoneDisplayMode::Triangulated,
+                    ZoneDisplayToggle => {
+                        if sheet.scene.zone_display == canvas::ZoneDisplayMode::Filled {
+                            canvas::ZoneDisplayMode::Outlines
+                        } else {
+                            canvas::ZoneDisplayMode::Filled
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                sheet.scene.zone_display = next;
+                self.message = Some(format!("Zones: {}", next.label()));
+            }
             ToggleCursor => {
                 let sheet = self.sheet()?;
                 sheet.view.force_cursor = !sheet.view.force_cursor;
@@ -6674,7 +6714,6 @@ impl KicadBloodPane {
                 if *sheet.tools.mode() == Mode::ZoomArea {
                     let raw = sheet.view.pointer(e.position);
                     sheet.tools.start_zoom_out(raw);
-                    self.canvas_down = true;
                     return self.sync();
                 }
             }
@@ -6831,16 +6870,33 @@ impl KicadBloodPane {
             self.mouse_up(e, window, cx);
         }
     }
-    fn pan_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if e.button == MouseButton::Right && self.canvas_down {
-            return self.mouse_up(e, window, cx);
+    fn finish_zoom_out(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+        let Ok((sheet, filter)) = self.picked() else { return };
+        let raw = sheet.view.pointer(e.position);
+        let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.set_zoom_end(raw);
+        let _ = tools.up(at, &mut pick);
+        if let Some((rect, zoom_out)) = tools.take_zoom_rect() {
+            sheet.view.zoom_to_rect(rect, zoom_out);
+        }
+        self.sync();
+        cx.notify();
+    }
+    fn pan_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right
+            && self.sheets.get(&self.mode()).is_some_and(|s| s.tools.zooming_out())
+        {
+            return self.finish_zoom_out(e, cx);
         }
         self.panning = None;
         self.note_canvas_input();
     }
-    fn pan_up_out(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if e.button == MouseButton::Right && self.canvas_down {
-            return self.mouse_up(e, window, cx);
+    fn pan_up_out(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.button == MouseButton::Right
+            && self.sheets.get(&self.mode()).is_some_and(|s| s.tools.zooming_out())
+        {
+            return self.finish_zoom_out(e, cx);
         }
         if self.panning.take().is_some() {
             self.note_canvas_input();
@@ -7826,6 +7882,12 @@ fn palette(id: &str) -> Option<Entry> {
         "view.ratsnest_curved" => Command::RatsnestLineMode,
         "view.ratsnest_mode_cycle" => Command::RatsnestModeCycle,
         "view.local_ratsnest" => Command::LocalRatsnestTool,
+        "view.net_color_mode" => Command::NetColorModeCycle,
+        "view.zone_filled" => Command::ZoneDisplayFilled,
+        "view.zone_outlines" => Command::ZoneDisplayOutlines,
+        "view.zone_fractured" => Command::ZoneDisplayFractured,
+        "view.zone_triangulated" => Command::ZoneDisplayTriangulated,
+        "view.zone_toggle" => Command::ZoneDisplayToggle,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),

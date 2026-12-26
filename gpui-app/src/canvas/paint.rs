@@ -248,6 +248,9 @@ impl Cache {
             && scene.high_contrast == self.scene.high_contrast
             && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
             && scene.sketch == self.scene.sketch
+            && scene.net_color_mode == self.scene.net_color_mode
+            && (scene.net_color_mode != super::NetColorMode::All || scene.net_colors == self.scene.net_colors)
+            && scene.zone_display == self.scene.zone_display
     }
     /// Only reuse geometry when its projection, clipping and style are
     /// unchanged. The active cache retains its revision keys until lookup
@@ -653,6 +656,9 @@ fn ensure_mesh(
             high_contrast: scene.high_contrast,
             active_layer: scene.active_layer,
             sketch: scene.sketch,
+            net_color_mode: scene.net_color_mode,
+            net_colors: scene.net_colors.clone(),
+            zone_display: scene.zone_display,
             ..Scene::default()
         };
         let stream = if dirty > CHUNK {
@@ -677,6 +683,9 @@ fn ensure_mesh(
                 high_contrast: base.high_contrast,
                 active_layer: base.active_layer,
                 sketch: base.sketch,
+                net_color_mode: base.net_color_mode,
+                net_colors: base.net_colors,
+                zone_display: base.zone_display,
                 ..Scene::default()
             },
             mesh,
@@ -899,13 +908,19 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                         layers: [u64::MAX; 2],
                         owners: [0; 2],
                         pads: [0; 2],
+                        net: 0,
                     });
                     let visible_ok = !visible_only
                         || (meta.layers[0] & vis_mask != 0 && meta.layers[1] & vis_mask != 0);
                     let toggled = has_local
                         && meta.pads.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id));
                     if visible_ok && (show_global ^ toggled) {
-                        wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
+                        let color = if scene.net_color_mode != super::NetColorMode::Off && meta.net != 0 {
+                            scene.net_colors.get(&meta.net).map(|&c| (c & 0xffffff00) | 0xd8).unwrap_or(0xe6fbffd8)
+                        } else {
+                            0xe6fbffd8
+                        };
+                        wire(w, color, 1.2, scene.curved_ratsnest);
                     }
                 }
             }
@@ -1215,15 +1230,83 @@ fn cubic_point(p0: XY, p1: XY, p2: XY, p3: XY, u: f64) -> XY {
     ]
 }
 
-fn item_class(scene: &Scene, item: &super::Item) -> Option<u16> {
+fn item_index(scene: &Scene, item: &super::Item) -> Option<usize> {
     let base = scene.items.as_ptr() as usize;
     let ptr = item as *const super::Item as usize;
     let stride = std::mem::size_of::<super::Item>();
     if ptr >= base && ptr < base + scene.items.len() * stride && (ptr - base) % stride == 0 {
-        let idx = (ptr - base) / stride;
-        Some(scene.classes.get(idx).copied().unwrap_or(0))
+        Some((ptr - base) / stride)
     } else {
         None
+    }
+}
+
+fn item_class(scene: &Scene, item: &super::Item) -> Option<u16> {
+    item_index(scene, item).map(|idx| scene.classes.get(idx).copied().unwrap_or(0))
+}
+
+fn item_net(scene: &Scene, item: &super::Item) -> u64 {
+    item_index(scene, item).and_then(|idx| scene.nets.get(idx).copied()).unwrap_or(0)
+}
+
+/// Simple ear-clipping triangulation of a 2D polygon into triangle index triples.
+fn triangulate_polygon(pts: &[XY]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return vec![];
+    }
+    let mut area2 = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+    let cross = |a: XY, b: XY, c: XY| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let in_tri = |p: XY, a: XY, b: XY, c: XY| {
+        cross(a, b, p) * sign >= -1e-9 && cross(b, c, p) * sign >= -1e-9 && cross(c, a, p) * sign >= -1e-9
+    };
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = 0usize;
+    while rem.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = rem[(i + m - 1) % m];
+            let curr = rem[i];
+            let next = rem[(i + 1) % m];
+            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+            if cross(a, b, c) * sign <= 1e-12 {
+                continue;
+            }
+            if rem.iter().all(|&k| k == prev || k == curr || k == next || !in_tri(pts[k], a, b, c)) {
+                tris.push([prev, curr, next]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    } else if rem.len() > 3 {
+        for i in 1..rem.len() - 1 {
+            tris.push([rem[0], rem[i], rem[i + 1]]);
+        }
+    }
+    tris
+}
+
+fn draw_triangulated(batch: &mut Batch, color: u32, pts: &[XY]) {
+    for [i, j, k] in triangulate_polygon(pts) {
+        batch.stroke(color, pts[i], pts[j], 1.0);
+        batch.stroke(color, pts[j], pts[k], 1.0);
+        batch.stroke(color, pts[k], pts[i], 1.0);
     }
 }
 
@@ -1297,6 +1380,14 @@ fn shapes<'a>(
             continue;
         } else {
             let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            if scene.net_color_mode == super::NetColorMode::All && (0..=31).contains(&item.layer) {
+                let net = item_net(scene, item);
+                if net != 0
+                    && let Some(&nc) = scene.net_colors.get(&net)
+                {
+                    base = (nc & 0xffffff00) | (base & 0xff);
+                }
+            }
             if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
                 // KiCad default m_hiContrastFactor = 0.2 (80% dimmed); never brighten above input alpha.
                 let a = base & 0xff;
@@ -1364,6 +1455,21 @@ fn shapes<'a>(
                 if *w > 0. || sketched {
                     let pen = if *w > 0. { width(*w) } else { 1.2 };
                     batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), pen);
+                } else if item_class(scene, item).is_some_and(|c| c & super::class::ZONES != 0) {
+                    match scene.zone_display {
+                        super::ZoneDisplayMode::Filled => {
+                            let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                            batch.area(color, &pts);
+                        }
+                        super::ZoneDisplayMode::Outlines => {}
+                        super::ZoneDisplayMode::Fractured => {
+                            batch.strokes(color, v.last().into_iter().chain(v.iter()).map(|&p| t.project(p)), 1.2);
+                        }
+                        super::ZoneDisplayMode::Triangulated => {
+                            let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
+                            draw_triangulated(batch, color, &pts);
+                        }
+                    }
                 } else {
                     let pts: Vec<_> = v.iter().map(|&p| t.project(p)).collect();
                     batch.area(color, &pts);
@@ -2134,8 +2240,8 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     ]);
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
     scene.airwire_meta = std::sync::Arc::from([
-        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] }, // R1.1 (F.Cu) <-> U2.1 (B.Cu)
-        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001] }, // R1.2 (F.Cu) <-> U4.1 (F.Cu)
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 }, // R1.1 (F.Cu) <-> U2.1 (B.Cu)
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001], net: 0 }, // R1.2 (F.Cu) <-> U4.1 (F.Cu)
     ]);
     let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
     let count_wires = |s: &Scene| {
@@ -2158,15 +2264,15 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     scene.active_layer = Some(0);
     // Remove the F.Cu<->F.Cu wire to check F.Cu<->B.Cu alone drops out under HighContrast::Hidden.
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]]]);
-    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] }]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 }]);
     assert_eq!(count_wires(&scene), 0);
     // Local ratsnest: on global All, toggling pad R1.1 (1001) hides ONLY R1.1's edge while keeping R1.2 (1002).
     scene.high_contrast = HighContrastMode::Normal;
     scene.ratsnest_mode = RatsnestMode::All;
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
     scene.airwire_meta = std::sync::Arc::from([
-        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] },
-        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001] },
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001], net: 0 },
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001], net: 0 },
     ]);
     scene.local_ratsnest_ids.insert(1001);
     assert_eq!(count_wires(&scene), 1); // R1.2 still shown!
@@ -2360,4 +2466,77 @@ fn a_directive_label_stays_in_sight_while_it_is_selected() {
     scene.selected.clear();
     scene.unseen = [Item { id: 0, layer: 0, color: 0x737378ff, shape: Shape::Circle([10., 10.], 1., 0.) }].into();
     assert!(drawn(&scene) > 0);
+}
+
+#[test]
+fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
+    use super::{AirwireMeta, Item, NetColorMode, net_key};
+    assert_eq!(NetColorMode::default(), NetColorMode::Ratsnest);
+    assert_eq!(NetColorMode::All.cycle(), NetColorMode::Ratsnest);
+    assert_eq!(NetColorMode::Ratsnest.cycle(), NetColorMode::Off);
+    assert_eq!(NetColorMode::Off.cycle(), NetColorMode::All);
+
+    let gnd = net_key("GND");
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [10., 0.], 0.5) },
+    ]);
+    scene.nets = [gnd].into();
+    scene.net_colors.insert(gnd, 0x22cc44ff);
+    scene.airwires = std::sync::Arc::from([[[0., 0.], [10., 0.]]]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1, 1], owners: [1, 2], pads: [101, 201], net: gnd }]);
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+
+    let copper_color = |s: &Scene| {
+        let mut b = Batch::default();
+        geometry(&mut b, s, t, [-5., -5., 20., 20.], false, s.items.iter().map(|i| (i, i.bounds())));
+        b.flush();
+        b.paths[0].1
+    };
+    let wire_color = |s: &Scene| {
+        let mut b = Batch::default();
+        overlays(&mut b, s, t, [-5., -5., 20., 20.], false, false);
+        b.flush();
+        b.paths[0].1
+    };
+
+    // Default Ratsnest: copper keeps layer color, airwire uses net color (with 0xd8 alpha).
+    assert_eq!(copper_color(&scene), 0xc83434ff);
+    assert_eq!(wire_color(&scene), 0x22cc44d8);
+    // All: both copper and airwire use net color.
+    scene.net_color_mode = NetColorMode::All;
+    assert_eq!(copper_color(&scene), 0x22cc44ff);
+    assert_eq!(wire_color(&scene), 0x22cc44d8);
+    // Off: both copper and airwire use default colors.
+    scene.net_color_mode = NetColorMode::Off;
+    assert_eq!(copper_color(&scene), 0xc83434ff);
+    assert_eq!(wire_color(&scene), 0xe6fbffd8);
+}
+
+#[test]
+fn zone_display_modes_draw_filled_outline_fractured_and_triangulated() {
+    use super::{Item, ZoneDisplayMode, class};
+    // Concave L-shaped polygon (6 vertices -> 4 triangles).
+    let l_shape: std::sync::Arc<[XY]> = [[0., 0.], [20., 0.], [20., 5.], [5., 5.], [5., 20.], [0., 20.]].into();
+    assert_eq!(triangulate_polygon(&l_shape).len(), 4);
+    let mut scene = Scene::new(vec![
+        Item { id: 1, layer: 0, color: 0xc8343452, shape: Shape::Polygon(l_shape, 0.) },
+    ]);
+    scene.classes = [class::ZONES].into();
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let draw_count = |s: &Scene| {
+        let mut b = Batch::default();
+        geometry(&mut b, s, t, [-5., -5., 30., 30.], false, s.items.iter().map(|i| (i, i.bounds())));
+        b.flush();
+        b.vertices()
+    };
+    scene.zone_display = ZoneDisplayMode::Filled;
+    assert!(draw_count(&scene) > 0);
+    scene.zone_display = ZoneDisplayMode::Outlines;
+    assert_eq!(draw_count(&scene), 0);
+    scene.zone_display = ZoneDisplayMode::Fractured;
+    let frac = draw_count(&scene);
+    assert!(frac > 0);
+    scene.zone_display = ZoneDisplayMode::Triangulated;
+    let tri = draw_count(&scene);
+    assert!(tri > frac, "triangulation wireframe ({tri} verts) should include internal diagonals beyond fracture outline ({frac} verts)");
 }

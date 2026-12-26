@@ -1213,6 +1213,10 @@ impl Tools {
             false
         }
     }
+    /// True while a right-button `ZoomBox` drag is active (used to gate right-release without affecting left drags).
+    pub fn zooming_out(&self) -> bool {
+        matches!(self.phase, Phase::ZoomBox { zoom_out: true, .. })
+    }
     /// Update the active `ZoomBox` corner with the release pointer position before `up()`.
     pub fn set_zoom_end(&mut self, raw: XY) {
         if let Phase::ZoomBox { to, .. } = &mut self.phase {
@@ -4434,9 +4438,12 @@ mod tests {
         assert_eq!(t.take_zoom_rect(), Some(([10., 5., 20., 15.], false)));
         assert_eq!(*t.mode(), Mode::ZoomArea);
         // Right-button drag zooms out and stays in ZoomArea.
+        assert!(!t.zooming_out());
         assert!(t.start_zoom_out([0., 0.]));
+        assert!(t.zooming_out());
         t.moved_to([10., 10.], [10., 10.], 0.1);
         t.up([10., 10.], &mut Fake);
+        assert!(!t.zooming_out());
         assert_eq!(t.take_zoom_rect(), Some(([0., 0., 10., 10.], true)));
         assert_eq!(*t.mode(), Mode::ZoomArea);
         // Esc exits ZoomArea back to Select.

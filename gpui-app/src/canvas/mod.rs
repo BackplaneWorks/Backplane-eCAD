@@ -18,12 +18,62 @@ mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
 
-/// Per-endpoint copper layer bitmask, owning item ID, and pad piece ID (`0` if not a pad) for one ratsnest airwire.
+/// Per-endpoint copper layer bitmask, owning item ID, pad piece ID (`0` if not a pad), and `net_key` for one ratsnest airwire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AirwireMeta {
     pub layers: [u64; 2],
     pub owners: [u64; 2],
     pub pads: [u64; 2],
+    pub net: u64,
+}
+
+/// Net color override mode (`pcbnew.Control.netColorMode`, matching KiCad `NET_COLOR_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetColorMode {
+    /// Apply net/netclass colors to copper items and ratsnest airwires.
+    All,
+    /// Apply net/netclass colors to ratsnest airwires only (KiCad default).
+    #[default]
+    Ratsnest,
+    /// Disable net/netclass color overrides.
+    Off,
+}
+impl NetColorMode {
+    /// KiCad `PCB_CONTROL::NetColorModeCycle`: `All -> Ratsnest -> Off -> All`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Ratsnest,
+            Self::Ratsnest => Self::Off,
+            Self::Off => Self::All,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Ratsnest => "Ratsnest",
+            Self::Off => "Off",
+        }
+    }
+}
+
+/// Zone fill display mode (`pcbnew.Control.zoneDisplay*`, matching KiCad `ZONE_DISPLAY_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZoneDisplayMode {
+    #[default]
+    Filled,
+    Outlines,
+    Fractured,
+    Triangulated,
+}
+impl ZoneDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Filled => "Filled",
+            Self::Outlines => "Outlines",
+            Self::Fractured => "Fracture borders",
+            Self::Triangulated => "Triangulation",
+        }
+    }
 }
 
 /// Ratsnest layer filter (`pcbnew.Control.ratsnestModeCycle`); global on/off is `class::RATSNEST` veil.
@@ -328,6 +378,12 @@ pub struct Scene {
     pub ratsnest_mode: RatsnestMode,
     /// Item IDs whose ratsnest visibility is inverted from global (`pcbnew.Control.localRatsnestTool`).
     pub local_ratsnest_ids: HashSet<u64>,
+    /// Net color override mode (`pcbnew.Control.netColorMode`).
+    pub net_color_mode: NetColorMode,
+    /// Per-net override colors keyed by `net_key(net_name)` (RRGGBBAA).
+    pub net_colors: HashMap<u64, u32>,
+    /// Zone fill display mode (`pcbnew.Control.zoneDisplay*`).
+    pub zone_display: ZoneDisplayMode,
 }
 /// A text of a footprint: the place of its first shape, where it stands and where its footprint does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -981,4 +1037,119 @@ fn an_item_of_another_class_is_drawn_anew() {
     next.classes = classes(3001, 0);
     shown.refresh_from(next);
     assert_eq!(keys(&old), keys(&shown));
+}
+
+/// Parse a KiCad `.kicad_pro` CSS color (`rgb(r, g, b)` or `rgba(r, g, b, a)`) into RRGGBBAA,
+/// returning `None` for unspecified/transparent colors (`a == 0`).
+fn parse_kicad_css_color(text: &str) -> Option<u32> {
+    let inside = text.split_once('(')?.1.split_once(')')?.0;
+    let parts: Vec<f64> = inside.split(',').map(|s| s.trim().parse()).collect::<Result<_, _>>().ok()?;
+    let r = parts.first()?.clamp(0., 255.).round() as u32;
+    let g = parts.get(1)?.clamp(0., 255.).round() as u32;
+    let b = parts.get(2)?.clamp(0., 255.).round() as u32;
+    let a = (parts.get(3).copied().unwrap_or(1.).clamp(0., 1.) * 255.).round() as u32;
+    (a > 0).then_some((r << 24) | (g << 16) | (b << 8) | a)
+}
+
+/// Resolve per-net PCB colors from a `.kicad_pro` JSON document (`pcb_painter.cpp:489-508`):
+/// 1. Explicit net override in `net_settings.net_colors[net]`,
+/// 2. Effective netclass `pcb_color` (by `netclass_assignments`, `netclass_patterns`, then `Default`),
+/// 3. Absent if uncolored (so copper keeps its layer color and ratsnest keeps its default color).
+pub fn pcb_net_colors(project_json: &str, net_names: &[String]) -> HashMap<u64, u32> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(project_json) else {
+        return HashMap::new();
+    };
+    let Some(ns) = val.get("net_settings") else {
+        return HashMap::new();
+    };
+    let mut explicit: HashMap<&str, u32> = HashMap::new();
+    if let Some(obj) = ns.get("net_colors").and_then(|v| v.as_object()) {
+        for (name, c) in obj {
+            if let Some(rgba) = c.as_str().and_then(parse_kicad_css_color) {
+                explicit.insert(name.as_str(), rgba);
+            }
+        }
+    }
+    let mut classes: Vec<(&str, i64, Option<u32>)> = Vec::new();
+    if let Some(arr) = ns.get("classes").and_then(|v| v.as_array()) {
+        for c in arr {
+            let Some(name) = c.get("name").and_then(|v| v.as_str()) else { continue };
+            let prio = c.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+            let color = c.get("pcb_color").and_then(|v| v.as_str()).and_then(parse_kicad_css_color);
+            classes.push((name, prio, color));
+        }
+    }
+    classes.sort_by(|a, b| {
+        let a_def = a.0 == "Default";
+        let b_def = b.0 == "Default";
+        a_def.cmp(&b_def).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(b.0))
+    });
+    let assigned = ns.get("netclass_assignments").and_then(|v| v.as_object());
+    let mut patterns: Vec<(&str, regex::Regex)> = Vec::new();
+    if let Some(arr) = ns.get("netclass_patterns").and_then(|v| v.as_array()) {
+        for p in arr {
+            if let (Some(pat), Some(nc)) = (
+                p.get("pattern").and_then(|v| v.as_str()),
+                p.get("netclass").and_then(|v| v.as_str()),
+            ) && let Some(re) = crate::engine::net_pattern(pat)
+            {
+                patterns.push((nc, re));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for name in net_names {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(&c) = explicit.get(name.as_str()) {
+            out.insert(net_key(name), c);
+            continue;
+        }
+        let mut member_of: HashSet<&str> = HashSet::new();
+        if let Some(list) = assigned.and_then(|m| m.get(name)).and_then(|v| v.as_array()) {
+            for item in list {
+                if let Some(s) = item.as_str() {
+                    member_of.insert(s);
+                }
+            }
+        }
+        for (nc, re) in &patterns {
+            if re.is_match(name) {
+                member_of.insert(nc);
+            }
+        }
+        let color = classes
+            .iter()
+            .find_map(|&(nc, _, col)| (nc == "Default" || member_of.contains(nc)).then_some(col).flatten());
+        if let Some(c) = color {
+            out.insert(net_key(name), c);
+        }
+    }
+    out
+}
+
+#[test]
+fn pcb_net_colors_resolves_explicit_then_class_and_leaves_uncolored_absent() {
+    let pro = r#"{
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "priority": 0, "pcb_color": "rgba(0, 0, 0, 0)" },
+                { "name": "Power", "priority": 10, "pcb_color": "rgb(255, 0, 0)" }
+            ],
+            "net_colors": {
+                "VCC": "rgb(0, 255, 0)"
+            },
+            "netclass_assignments": {
+                "VCC": ["Power"],
+                "GND": ["Power"]
+            },
+            "netclass_patterns": []
+        }
+    }"#;
+    let names = vec!["VCC".into(), "GND".into(), "SIG".into()];
+    let map = pcb_net_colors(pro, &names);
+    assert_eq!(map.get(&net_key("VCC")).copied(), Some(0x00ff00ff)); // explicit override beats class color
+    assert_eq!(map.get(&net_key("GND")).copied(), Some(0xff0000ff)); // class-only PCB color
+    assert_eq!(map.get(&net_key("SIG")).copied(), None); // uncolored stays absent
 }

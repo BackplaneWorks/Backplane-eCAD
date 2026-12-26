@@ -531,9 +531,12 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveDrawing.ddImportGraphics", Run(ImportGraphics)),
         ("InteractiveEdit.filletTracks", Id("shape.fillet")),
         ("EditorControl.openNonKicadBoard", Id("file.import_foreign")),
-        ("Control.zoneDisplayToggle", Object("Zones")),
-        ("Control.zoneDisplayEnable", SetObject("Zones", true)),
-        ("Control.zoneDisplayDisable", SetObject("Zones", false)),
+        ("Control.netColorMode", Run(NetColorModeCycle)),
+        ("Control.zoneDisplayToggle", Run(ZoneDisplayToggle)),
+        ("Control.zoneDisplayEnable", Run(ZoneDisplayFilled)),
+        ("Control.zoneDisplayDisable", Run(ZoneDisplayOutlines)),
+        ("Control.zoneDisplayOutlines", Run(ZoneDisplayFractured)),
+        ("Control.zoneDisplayTesselation", Run(ZoneDisplayTriangulated)),
         ("GraphicEdit.extend", Id("shape.extend")),
         ("InteractiveSelection.unrouteSegment", UnrouteSegment),
         ("Plan.edit", Run(PlanView)),
@@ -937,8 +940,12 @@ mod tests {
         assert_eq!(find("common.Interactive.selectSetRect"), Ok(Does::Id("select.rect")));
         assert_eq!(find("common.Interactive.selectSetLasso"), Ok(Does::Id("select.lasso")));
         assert_eq!(find("common.Interactive.deleteTool"), Ok(Does::Id("tool.delete_tool")));
-        assert_eq!(find("pcbnew.Control.zoneDisplayEnable"), Ok(Does::SetObject("Zones", true)));
-        assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::SetObject("Zones", false)));
+        assert_eq!(find("pcbnew.Control.netColorMode"), Ok(Does::Run(Command::NetColorModeCycle)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayToggle"), Ok(Does::Run(Command::ZoneDisplayToggle)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayEnable"), Ok(Does::Run(Command::ZoneDisplayFilled)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::Run(Command::ZoneDisplayOutlines)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayOutlines"), Ok(Does::Run(Command::ZoneDisplayFractured)));
+        assert_eq!(find("pcbnew.Control.zoneDisplayTesselation"), Ok(Does::Run(Command::ZoneDisplayTriangulated)));
         assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));
         assert_eq!(find("pcbnew.InteractiveSelection.unrouteSegment"), Ok(Does::UnrouteSegment));
         assert_eq!(find("pcbnew.Plan.edit"), Ok(Does::Run(Command::PlanView)));

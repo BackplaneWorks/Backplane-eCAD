@@ -171,6 +171,12 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.ratsnest_curved", "Toggle Curved Ratsnest Lines", "View", ""),
         CommandEntry::new("view.ratsnest_mode_cycle", "Cycle Ratsnest Mode (All / Visible / Off)", "View", ""),
         CommandEntry::new("view.local_ratsnest", "Toggle Local Ratsnest (Selected Items)", "View", ""),
+        CommandEntry::new("view.net_color_mode", "Cycle Net Color Mode (All / Ratsnest / Off)", "View", ""),
+        CommandEntry::new("view.zone_filled", "Draw Zone Fills", "View", ""),
+        CommandEntry::new("view.zone_outlines", "Draw Zone Outlines", "View", ""),
+        CommandEntry::new("view.zone_fractured", "Draw Zone Fill Fracture Borders", "View", ""),
+        CommandEntry::new("view.zone_triangulated", "Draw Zone Fill Triangulation", "View", ""),
+        CommandEntry::new("view.zone_toggle", "Toggle Zone Display", "View", ""),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
         CommandEntry::new("mode.schematic", "Switch to Schematic Editor", "Mode", "Alt+1"),
         CommandEntry::new("mode.pcb", "Switch to PCB Editor", "Mode", "Alt+2"),
@@ -529,7 +535,13 @@ fn command_icon(id: &str) -> Icon {
         | "view.directive_labels"
         | "view.ratsnest_curved"
         | "view.ratsnest_mode_cycle"
-        | "view.local_ratsnest" => Icon::Layers,
+        | "view.local_ratsnest"
+        | "view.net_color_mode"
+        | "view.zone_filled"
+        | "view.zone_outlines"
+        | "view.zone_fractured"
+        | "view.zone_triangulated"
+        | "view.zone_toggle" => Icon::Layers,
         "view.flip_board" => Icon::FlipBoard,
         "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,
         "mode.project" => Icon::Project,
