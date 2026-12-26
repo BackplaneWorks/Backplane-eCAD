@@ -155,6 +155,8 @@ pub(crate) use back_annotate::letter as unit_letter;
 pub mod units;
 #[path = "unseen.rs"]
 mod unseen;
+#[path = "paste_special.rs"]
+pub mod paste_special;
 #[path = "sheet_fields.rs"]
 mod sheet_fields;
 #[path = "sheet_settings.rs"]
@@ -1514,6 +1516,9 @@ impl Session for Doc {
     }
     fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
         Doc::ghost(self, edits)
+    }
+    fn special_clip(&mut self, clip: &str, how: paste_special::References, no_nets: bool) -> R<String> {
+        Doc::special_clip(self, clip, how, no_nets)
     }
     fn unseen(&mut self, pins: bool, fields: bool) -> R<Vec<Item>> {
         Doc::unseen(self, pins, fields)

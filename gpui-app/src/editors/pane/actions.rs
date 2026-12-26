@@ -114,6 +114,7 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.copy", Run(Copy)),
         ("Interactive.copyAsText", Run(CopyText)),
         ("Interactive.paste", Run(Paste)),
+        ("Interactive.pasteSpecial", Run(PasteSpecial)),
         ("Interactive.duplicate", Run(Duplicate)),
         ("Interactive.delete", Run(Delete)),
         ("Interactive.cancel", Run(Cancel)),

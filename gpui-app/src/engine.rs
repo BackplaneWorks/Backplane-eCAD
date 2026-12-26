@@ -549,6 +549,7 @@ trait Session {
     fn uuid(&self, id: u64) -> Result<String, String>;
     fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
+    fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String>;
     fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
@@ -1145,6 +1146,11 @@ impl Document {
     pub fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String> {
         let _turn = agents::person();
         self.engine.ghost(edits)
+    }
+    /// The clipboard's text as Paste Special has it pasted here.
+    pub fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String> {
+        let _turn = self.turn()?;
+        self.engine.special_clip(clip, how, no_nets)
     }
     /// The shapes of the hidden pins and the hidden fields of a sheet.
     pub fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String> {
@@ -2133,6 +2139,7 @@ mod checks;
 pub(crate) mod drawing_import;
 pub use annotate::{Annotation, Numbering};
 use blood::open_session;
+pub use blood::paste_special::References;
 pub use blood::clipboard::{Glimpse, counted_clip, glimpse, glimpse_after, is_symbol_clip};
 pub use blood::arrange::Spot;
 pub use blood::on_pins::{PinSpot, leads};

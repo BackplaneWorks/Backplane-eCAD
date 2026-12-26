@@ -15,6 +15,8 @@ pub(super) struct Clip {
     layers: Option<Sexpr>,
     definitions: Vec<Sexpr>,
     items: Vec<Sexpr>,
+    /// Paste Special: only power symbols are numbered.
+    pub as_written: bool,
 }
 
 /// What a clipboard holds, as it looks.
@@ -35,6 +37,7 @@ impl Clip {
         let (mut nets, mut items) = (HashMap::new(), vec![]);
         let mut take = |n: &Sexpr| match n.key() {
             "version" => clip.version = Some(n.clone()),
+            paste_special::NOTE => clip.as_written = true,
             "layers" => clip.layers = Some(n.clone()),
             "lib_symbols" => clip.definitions.extend(n.all("symbol").cloned()),
             "net" => {
@@ -587,7 +590,7 @@ impl Doc {
             // As it is on the clipboard, with the numbers its parts will have.
             let mut clip = Clip::parse(text)?;
             let sheet = sexpr::parse(&decode_snapshot(self.render()?)?).map_err(|e| e.to_string())?;
-            self.renumber(&mut clip.items, numbers, &sheet)?;
+            self.renumber_clip(&mut clip, numbers, &sheet)?;
             return Doc::drawn_from(clip.document().as_bytes());
         }
         let mut clip = Clip { board, ..Clip::default() };
@@ -875,7 +878,7 @@ impl Doc {
             n.items_mut().push(own);
         }
         if let Some(numbers) = numbers {
-            self.renumber(&mut clip.items, numbers, &sheet)?;
+            self.renumber_clip(clip, numbers, &sheet)?;
         }
         let dest_folder = self.folder.clone();
         fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, original_sheets)?;
@@ -883,6 +886,14 @@ impl Doc {
     }
     /// Number what is new on `sheet`, beside what the project and the sheet have.
     pub(super) fn renumber(&self, items: &mut [Sexpr], numbers: &Numbers, sheet: &Sexpr) -> R<()> {
+        self.renumber_some(items.iter_mut().filter(|n| n.key() == "symbol").collect(), numbers, sheet)
+    }
+    fn renumber_clip(&self, clip: &mut Clip, numbers: &Numbers, sheet: &Sexpr) -> R<()> {
+        let Clip { items, definitions, as_written, .. } = clip;
+        let meant = |n: &Sexpr| n.key() == "symbol" && (!*as_written || paste_special::always(n, definitions));
+        self.renumber_some(items.iter_mut().filter(|n| meant(n)).collect(), numbers, sheet)
+    }
+    fn renumber_some(&self, mut symbols: Vec<&mut Sexpr>, numbers: &Numbers, sheet: &Sexpr) -> R<()> {
         let mut numbers = numbers.clone();
         numbers.taken.extend(references(sheet));
         let (project, here) = self.copy();
@@ -891,7 +902,7 @@ impl Doc {
             let own = paths.all("project").find(|p| p.arg(0) == project).or(paths.all("project").next());
             numbers.copies = own.into_iter().flat_map(|p| p.all("path")).map(|p| (p.arg(0), 0)).collect();
         }
-        number(&mut items.iter_mut().filter(|n| n.key() == "symbol").collect::<Vec<_>>(), project, here, &numbers);
+        number(&mut symbols, project, here, &numbers);
         Ok(())
     }
     /// The copies of this sheet, as its symbols list them.
@@ -937,7 +948,7 @@ impl Doc {
     }
 }
 /// The definition a placed symbol is drawn from.
-fn name_of(n: &Sexpr) -> Option<String> {
+pub(super) fn name_of(n: &Sexpr) -> Option<String> {
     n.get("lib_name").or(n.get("lib_id")).map(|l| l.arg(0))
 }
 fn wrong_kind(board: bool) -> String {
@@ -947,6 +958,7 @@ fn wrong_kind(board: bool) -> String {
 /// Read the text on a clipboard and draw it, for a `board` or a sheet.
 /// Items copied from a sheet as Repeat Last Item puts them down again: with the next number in a label.
 pub fn counted_clip(text: &str) -> R<String> {
+    let text = paste_special::without_note(text);
     let mut clip = Clip::parse(text)?;
     let labels = clip.items.iter_mut().filter(|n| matches!(n.key(), "label" | "global_label" | "hierarchical_label"));
     let mut out = String::new();

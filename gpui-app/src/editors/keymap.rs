@@ -24,6 +24,7 @@ pub enum Command {
     Copy,
     CopyText,
     Paste,
+    PasteSpecial,
     Rotate,
     RotateBack,
     /// To any angle, with the pointer or typed.
@@ -262,6 +263,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, false, false, "c") => Copy,
         (true, true, false, "c") if matches!(kind, Schematic | Pcb) => CopyText,
         (true, false, false, "v") => Paste,
+        // While a track is drawn it is a microvia stack.
+        (true, true, false, "v") if matches!(kind, Schematic | Pcb) => PasteSpecial,
         (false, false, false, "r") => Rotate,
         (false, true, false, "r") => RotateBack,
         (true, false, false, "r") if kind == Pcb && !cfg!(target_os = "macos") => RotateFreely,
@@ -294,7 +297,6 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "v") if kind == Pcb => LayerToggle,
         (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
-        (true, true, false, "v") if kind == Pcb => StackHere,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
         (false, true, true, ",") | (false, _, true, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Blind),
         (true, true, false, "x") if kind == Pcb => Via,
