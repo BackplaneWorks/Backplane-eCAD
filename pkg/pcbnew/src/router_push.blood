@@ -27,7 +27,7 @@ priv struct Rope {
 }
 
 // SHOVE::SPRINGBACK_TAG: a state to fall back to when the cursor returns.
-priv struct Rung { gone: Vec<u64>, added: Vec<u64>, area: Option<Bounds> }
+priv struct Rung { gone: Vec<u64>, added: Vec<u64>, area: Option<Bounds>, via: u64 = pcbnew.board.NONE }
 
 priv struct Push {
     // Items from here on are not the board's own.
@@ -48,6 +48,8 @@ priv struct Push {
     /// The dragged line, where it was pushed itself.
     head: Vec<Rope> = [],
     rungs: Vec<Rung> = [],
+    /// The dragged via where the last step left it.
+    head_via: u64 = pcbnew.board.NONE,
 }
 
 @derive(Copy, Eq)
@@ -573,8 +575,8 @@ priv fn end_moved(line: Vec<Point>,to: Point,t: Trace) -> Vec<Point> {
     initial_trace(line[0],to,heading(line[n-2],line[n-1],t)%2 == 1)
 }
 
-// SHOVE::pushOrShoveVia
-priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: u64,by: Point,rank: i64) -> Pushed {
+// SHOVE::pushOrShoveVia. The dragged via itself keeps all its tracks on the stack.
+priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: u64,by: Point,rank: i64,dragged: bool = false) -> Pushed {
     if by.x == 0 && by.y == 0 { return .Done }
     let it = b.items[via].clone()
     let (net,layers) = (it.net,it.layers & pcbnew.board.ALL_CU)
@@ -605,7 +607,7 @@ priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: 
         next.line = simplify_points(drop_straight(end_moved(r.line,to,r.trace),Set.new()))
         lines.push((move r,move next))
     }
-    unwind(mut p,b,via)
+    if !dragged { unwind(mut p,b,via) }
     let now = put_via(mut p,mut b,via,to)
     let root = p.roots.lookup(via) ?? false
     p.roots.insert(via,root)
@@ -621,7 +623,7 @@ priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: 
     for i in 0..lines.len() {
         let old = lines[i].0.clone()
         let next = lines[i].1.clone()
-        unwind_line(mut p,b,old)
+        if !dragged { unwind_line(mut p,b,old) }
         if next.line.len() < 2 {
             for k in old.links { take_out(mut p,k) }
             reindex(p,mut idx,b)
@@ -629,7 +631,7 @@ priv fn push_via(mut p: Push,mut b: pcbnew.board.Board,mut idx: BoardIndex,via: 
         }
         swap_line(mut p,mut b,mut idx,mut old,mut next,true,true)
         end_at_via(mut next,b,now,true)
-        unwind_line(mut p,b,next)
+        if !dragged { unwind_line(mut p,b,next) }
         set_rank(mut p,mut next,rank)
         if p.roots.lookup(next.links[0]) == .Some(true) { p.head = [next.clone()] }
         if !stack_up(mut p,b,next) { return .Stuck }
@@ -720,11 +722,25 @@ priv fn off_solid(b: pcbnew.board.Board,e: Obstacle,c: Point,r: i64,gap: i64) ->
     if q.len == 2 && !q.fill { return out_of(c,r,points[0],points[1],gap+q.r) }
     if q.len == 4 && q.r == 0 && ((points[0].x == points[1].x && points[1].y == points[2].y && points[2].x == points[3].x && points[3].y == points[0].y) ||
         (points[0].y == points[1].y && points[1].x == points[2].x && points[2].y == points[3].y && points[3].x == points[0].x)) { return off_box(c,r,points,gap) }
-    if b.items[e.item].kind == .Pad {
-        points.clear()
-        for v in pcbnew.teardrops.router_outline(b,e.item,e.layers) { points.push(spot(v.x,v.y)) }
-    }
+    if b.items[e.item].kind == .Pad { points = pad_ring(b,e) }
     if points.len() < 3 { spot(0,0) } else { off_line(c,r,points,gap,true) }
+}
+
+priv fn pad_ring(b: pcbnew.board.Board,e: Obstacle) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for v in pcbnew.teardrops.router_outline(b,e.item,e.layers) { out.push(spot(v.x,v.y)) }
+    out
+}
+
+// Collide of a disc with a closed line in KiMath's shape_collisions.cpp.
+priv fn meets_ring(c: Point,r: i64,ring: Vec<Point>,gap: i64) -> bool {
+    if ring_holds(ring,c) { return true }
+    for i in 0..ring.len() {
+        let v = between(c,nearest_on(c,ring[i],ring[(i+1)%ring.len()]))
+        let d = v.x*v.x+v.y*v.y
+        if d == 0 || d < (gap+r)*(gap+r) { return true }
+    }
+    false
 }
 
 // SHOVE::onCollidingVia
@@ -895,13 +911,13 @@ priv fn bores_near(b: pcbnew.board.Board,idx: BoardIndex,via: u64,e: Obstacle) -
 }
 
 // What a via of the board is too close to.
-priv fn via_hits(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,only: Option<u64>) -> Vec<(u64,i64)> {
+priv fn via_hits(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64,only: Option<u64>,slack: i64 = 501) -> Vec<(u64,i64)> {
     let it = b.items[via]
     let at = center(b,via)
     let s = Segment { a:at,b:at,trace:Trace { net:it.net.to_i64(),width:it.width,layers:it.layers & pcbnew.board.ALL_CU } }
     let source = if idx.compiled.is_empty() { pcbnew.board.NONE } else { via }
     let out: Vec<(u64,i64)> = []
-    for hit in query_blockers_for(mut b,idx,s,false,source,DRC_EPSILON+1,false) ?? [] {
+    for hit in query_blockers_for(mut b,idx,s,false,source,slack,false) ?? [] {
         let e = idx.entries[hit.0]
         if e.item == via || (of_net(b,e,s.trace.net) && (e.kind != .HoleClearance || !bores_near(b,idx,via,e))) { continue }
         if only is .Some(k) { if e.item != k { continue } }

@@ -10,7 +10,8 @@ file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at 
 in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right onto other copper,
 up to 599 onto arcs, up to 699 onto rule areas, from 700 on with
 rounded corners of their own (odd ones right onto other copper), from 800 on onto copper of several nets close together,
-from 900 on onto tracks of several pieces and vias with leads on both layers. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+from 900 on onto tracks of several pieces and vias with leads on both layers, from 1000 on a via of that kind dragged onto
+them (for `shoves` in every MODE). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 For MODE 1 the places the mouse went through are saved as way, as the result depends on them.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
@@ -153,6 +154,12 @@ def uid(case, n): return '%08x-0000-4000-8000-%012x' % (case + 1, n)
 def place(i, p): return (round(i % COLS * CW + p[0], 6), round(i // COLS * CH + p[1], 6))
 
 
+def start_of(c):
+    """where the mouse takes hold"""
+    if 'grab' in c: return c['grab']
+    a, b = c['pts'][c['seg']:c['seg'] + 2]; return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+
+
 def board(cases):
     o = ['(kicad_pcb (version 20250216) (generator "pcbnew") (generator_version "9.99") (general (thickness 1.6)) (paper "A2")',
          '(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup) (net 0 "")']
@@ -206,8 +213,7 @@ def run(kicad, d, cases, router, screen):
         spots = {}
         # The first drags after the start can miss: a few that are given up come before the real ones.
         for go, i, c in [(0, i, c) for i, c in enumerate(cases[:4])] + [(1, i, c) for i, c in enumerate(cases)]:
-            a, b = (place(i, q) for q in (c['pts'][c['seg']], c['pts'][c['seg'] + 1]))
-            m = c.get('grab') and place(i, c['grab']) or ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            m = place(i, start_of(c))
             e = place(i, c['to']) if 'to' in c else (m[0] + c['by'][0], m[1] + c['by'][1])
             for _ in range(3):
                 s.key('esc'); now = bar()
@@ -220,6 +226,9 @@ def run(kicad, d, cases, router, screen):
             for q in way: s.move(*at(q), wait=0.03); settled(p)
             s.click() if go else s.key('esc')
             time.sleep(0.05); settled(p)
+            # KiCad keeps the router's index from one drag to the next, and what an earlier case did to it decides which obstacle
+            # comes first. After an undo and a redo it is built anew, as after opening the board.
+            if go: s.key('ctrl', 'z'); settled(p); s.key('ctrl', 'y'); settled(p)
         s.move(900, 700); s.key('esc'); s.png(d + '/end.png')
         s.key('ctrl', 's', wait=1)
         for _ in range(40):
@@ -356,27 +365,52 @@ def crowded(seed):
     return out
 
 
+def crowd(r, to, copper):
+    """copper of up to three other nets around a place, clear of what is there"""
+    D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]; x, y = to; obs = []; nets = ['OTHER', 'THIRD', 'FOURTH']
+    for t in range(120):
+        if not nets: break
+        h = r.randrange(8); at = (round(x + r.uniform(-1.2, 1.2), 3), round(y + r.uniform(-1.2, 1.2), 3)); layer = 0; new = []; mine = []
+        pad = lambda p: '(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net %s "NAME")))' % (*p, nets[0])
+        if r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
+        for k in range(r.randint(1, 4)):
+            l = r.randint(1, 4) * 0.4; b = (round(at[0] + D[h][0] * l, 3), round(at[1] + D[h][1] * l, 3))
+            new.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "%s") (net %s) (uuid "UUID"))' % (*at, *b, ('F.Cu', 'B.Cu')[layer], nets[0])); mine.append(((layer,), at, b, 0.25)); at = b
+            if r.random() < 0.4: new.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net %s) (uuid "UUID"))' % (*at, nets[0])); mine.append(((0, 1), at, at, 0.6)); layer = 1 - layer
+            h = (h + r.choice([-1, 1])) % 8
+        if not layer and mine[-1][1] != mine[-1][2] and r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
+        if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in mine for v in m[1:3]): continue
+        if any(set(p[0]) & set(q[0]) and gap(*p[1:3], *q[1:3]) < (p[3] + q[3]) / 2 + 0.21 for p in mine for q in copper): continue
+        copper += mine; obs += new; nets.pop(0)
+    return obs if len(nets) < 2 else None
+
+
 def joined(seed):
     """dragged onto joined copper: tracks of two or three pieces, vias with a track on either side, ends on pads"""
-    r = random.Random(seed); out = []; D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    r = random.Random(seed); out = []
     for c in make(seed + 9000, 1500):
         if len(out) == 70: break
-        x, y = c['to']; copper = [((0, 1), a, b, 0.6) for a, b in zip(c['pts'], c['pts'][1:])]; obs = []; nets = ['OTHER', 'THIRD', 'FOURTH']
-        for t in range(120):
-            if not nets: break
-            h = r.randrange(8); at = (round(x + r.uniform(-1.2, 1.2), 3), round(y + r.uniform(-1.2, 1.2), 3)); layer = 0; new = []; mine = []
-            pad = lambda p: '(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net %s "NAME")))' % (*p, nets[0])
-            if r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
-            for k in range(r.randint(1, 4)):
-                l = r.randint(1, 4) * 0.4; b = (round(at[0] + D[h][0] * l, 3), round(at[1] + D[h][1] * l, 3))
-                new.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "%s") (net %s) (uuid "UUID"))' % (*at, *b, ('F.Cu', 'B.Cu')[layer], nets[0])); mine.append(((layer,), at, b, 0.25)); at = b
-                if r.random() < 0.4: new.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net %s) (uuid "UUID"))' % (*at, nets[0])); mine.append(((0, 1), at, at, 0.6)); layer = 1 - layer
+        obs = crowd(r, c['to'], [((0, 1), a, b, 0.6) for a, b in zip(c['pts'], c['pts'][1:])])
+        if obs is not None: c['extra'] += obs; out.append(c)
+    return out
+
+
+def landing(seed):
+    """a via with up to four leads on both layers, dragged onto joined copper; `drag` is the via's place in `extra`"""
+    r = random.Random(seed); out = []; D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    while len(out) < 70:
+        at = (r.randint(8, 16) / 2, r.randint(8, 12) / 2); to = [at[0] + r.randint(-5, 5) / 2, at[1] + r.randint(-5, 5) / 2]
+        if tuple(to) == at or not (1.5 <= to[0] <= 10.5 and 1.5 <= to[1] <= 8.5): continue
+        obs = ['(via (at %%%g,%g%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net NET) (uuid "UUID"))' % at]; copper = [((0, 1), at, at, 0.6)]
+        for h in r.sample(range(8), r.choice([0, 1, 1, 2, 2, 2, 3, 4])):
+            layer = r.randrange(2); p = at
+            for k in range(r.randint(1, 3)):
+                l = r.randint(2, 5) / 2; q = (p[0] + D[h][0] * l, p[1] + D[h][1] * l)
+                obs.append('(segment (start %%%g,%g%%) (end %%%g,%g%%) (width 0.25) (layer "%s") (net NET) (uuid "UUID"))' % (*p, *q, ('F.Cu', 'B.Cu')[layer])); copper.append(((layer,), p, q, 0.25)); p = q
                 h = (h + r.choice([-1, 1])) % 8
-            if not layer and mine[-1][1] != mine[-1][2] and r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
-            if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in mine for v in m[1:3]): continue
-            if any(set(p[0]) & set(q[0]) and gap(*p[1:3], *q[1:3]) < (p[3] + q[3]) / 2 + 0.21 for p in mine for q in copper): continue
-            copper += mine; obs += new; nets.pop(0)
-        if len(nets) < 2: c['extra'] += obs; out.append(c)
+        if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in copper for v in m[1:3]): continue
+        other = crowd(r, to, copper)
+        if other is not None: out.append({'pts': [], 'seg': 0, 'drag': 0, 'grab': list(at), 'to': to, 'extra': obs + other})
     return out
 
 
@@ -549,7 +583,7 @@ def drags(probe, files):
 
 def stepped(c):
     """the case with the places of the mouse, all on the grid: what gives way depends on each of them"""
-    a, b = c['pts'][c['seg']:c['seg'] + 2]; m = c.get('grab') or [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+    m = start_of(c)
     e = c['to'] if 'to' in c else [m[0] + c['by'][0], m[1] + c['by'][1]]
     return dict(c, to=e, way=c.get('way') or [[math.floor(2 * (m[k] + (e[k] - m[k]) * t) + 0.5) / 2 for k in (0, 1)] for t in (0.3, 0.7, 1, 1)])
 
@@ -587,10 +621,10 @@ def shoves(probe, files):
             for down, stops in [(0, None), (1, None)] + [(d, s) for s in ((0.3, 0.7, 1), (0.3, 1), (0.7, 1), (1,)) for d in (0, 1)]:
                 mv = []
                 for i, c in enumerate(cases):
-                    a, b = c['pts'][c['seg']:c['seg'] + 2]; m = c.get('grab') or [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; nm = lambda p: [round(1e6 * v) for v in place(i, p)]
+                    m = start_of(c); nm = lambda p: [round(1e6 * v) for v in place(i, p)]
                     grid = lambda p: nm([(math.ceil(2 * v - 0.5 - 1e-9) if down else math.floor(2 * v + 0.5 + 1e-9)) / 2 for v in p])
                     way = [grid(p) for p in c['way']] if 'way' in c and stops is None else [grid([m[k] + (c['to'][k] - m[k]) * s for k in (0, 1)]) for s in stops or (0.3, 0.7, 1)]
-                    mv.append({'seed': uid(i, c['seg']), 'x': 0, 'y': 0, 'shove': True, 'mouse': [nm(m)] + way})
+                    mv.append({'seed': uid(i, 100 + c['drag'] if 'drag' in c else c['seg']), 'x': 0, 'y': 0, 'shove': d['mode'] == 1, 'mouse': [nm(m)] + way})
                 json.dump(mv, open(t + '/m.json', 'w')); r = subprocess.run([probe, t + '/b.kicad_pcb', t + '/m.json'], capture_output=True, text=True)
                 if r.returncode: print(f, 'exit', r.returncode, r.stderr[-500:]); return
                 rows = {}
@@ -601,6 +635,7 @@ def shoves(probe, files):
                     for w in rows[i]:
                         if w[0] == '-': del ts[w[1]]
                         if w[0] == '+': q = list(map(int, w[1:6])); j += 1; ts[j] = (*sorted([(q[0], q[1]), (q[2], q[3])]), (), q[4], w[6], w[7] if saved else '')
+                        if w[0] == 'v' and w[2] == '(at': w[2:5] = [round(float(q.strip(')')) * 1e6) for q in w[3:5]]
                         if w[0] == 'v': vs[w[1]] = (int(w[2]), int(w[3]), name(w[4]), B(w[1]))
                     out.append((cells(ts.values(), vs.values())[i], rows[i][0][0], cells(ts.values(), vs.values(), True)[i]))
                 runs.append(out)
@@ -666,8 +701,8 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined)(n)
-        if a[4:] and a[4] == '1': cases = [stepped(c) for c in cases]
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined if n < 1000 else landing)(n)
+        if a[4:] and a[4] == '1' or 'drag' in cases[0]: cases = [stepped(c) for c in cases]
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text), 'mode': int(a[4]) if len(a) > 4 else 2, 'tracks': tracks(text, True), 'vias': vias(text), 'layers': layers(text), 'barrels': barrels(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])

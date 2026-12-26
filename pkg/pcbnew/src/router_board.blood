@@ -255,8 +255,8 @@ priv fn query_blockers_for(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,
                   else if idx.compiled.is_empty() { std.num.max(s.trace.clearance,e.gap) }
                   else { candidate_gap_with_bore(b,idx.compiled[0],slot,e,s.trace.clearance,max_radius) }
         if gap < 0 { continue }
-        // Never relax a zero gap or erase an entire clearance.
-        let limit = if slack > 0 && slack < gap { gap-slack } else { gap }
+        // Never relax a zero gap or erase an entire clearance. A negative slack looks farther.
+        let limit = if slack < 0 || (slack > 0 && slack < gap) { gap-slack } else { gap }
         if !via && e.kind == .Clearance && b.items[e.item].kind == .Track {
             let other = b.items[e.item]
             let track = Segment {

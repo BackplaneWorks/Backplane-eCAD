@@ -32,7 +32,7 @@ priv fn shove_configured(mut state: RuleBoard, seed: u64, mouse: [Point]) -> Opt
 /// the first pushed via, the other ones as companions, and all tracks.
 /// None when no via moved; `selection_delta` commits those.
 pub fn pushed_vias(snap: Snapshot, s: ShoveChanges) -> Option<ViaDrag> {
-    if s.vias.is_empty() || s.tracks.changed.is_empty() { return .None }
+    if s.vias.is_empty() { return .None }
     let edits: Vec<pcbnew.coedit.ItemDelta> = []
     for v in s.vias {
         let at: Option<u64> = .None
@@ -50,4 +50,34 @@ pub fn pushed_vias(snap: Snapshot, s: ShoveChanges) -> Option<ViaDrag> {
     let rest: Vec<pcbnew.coedit.ItemDelta> = []
     for i in 1..edits.len() { rest.push(edits[i].clone()) }
     .Some(ViaDrag { via:edits[0].clone(),tracks:s.tracks.clone(),companions:move rest })
+}
+
+/// Whether `preview_via_follow` can drag this via: one with a net and a plain
+/// bore, alone at its place, with straight tracks.
+pub fn via_follows(snap: Snapshot, seed: u64) -> bool {
+    if seed >= snap.board.items.len() { return false }
+    let it = snap.board.items[seed]
+    if it.kind != .Via || it.net == 0 || it.machined_hole != pcbnew.board.NONE { return false }
+    for i in 0..snap.board.items.len() {
+        let o = snap.board.items[i]
+        if i == seed || o.net != it.net { continue }
+        if o.kind == .Via && o.at == it.at { return false }
+        if o.kind == .Arc && (o.at == it.at || o.end == it.at) && (o.layers & it.layers) != 0 { return false }
+    }
+    true
+}
+
+/// Drag a via along the way of the mouse, in the mode "Shove" or "Walk around".
+/// The way starts where the via was taken hold of.
+pub fn preview_via_follow(mut snap: Snapshot, seed: u64, mouse: [Point], project: str, rules: str, shove: bool) -> Option<ShoveChanges> {
+    if seed >= snap.board.items.len() || mouse.is_empty() { return .None }
+    for p in mouse { if !valid_point(p) { return .None } }
+    let q = BoardQuery { project: if project.is_empty() { "{}" } else { project.clone() },
+        rules: rules.clone(), path: [], net: "", copper: 0, edge: 0, hole: 0, cached_pours: .Some(false) }
+    if !prepare_snapshot(mut snap,q) { return .None }
+    follow_configured(mut snap.configured[0],seed,mouse,shove)
+}
+
+priv fn follow_configured(mut state: RuleBoard, seed: u64, mouse: [Point], shove: bool) -> Option<ShoveChanges> {
+    follow_via(mut state.board,mut state.index,seed,mouse,shove)
 }

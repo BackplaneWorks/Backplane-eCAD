@@ -8,7 +8,8 @@ priv struct DragRequest {
     project: str = "", dru: str = "", tx: u64 = 0,
     shove: bool = false, stack: bool = false,
     teardrops: bool = false,
-    // With shove on a track: where the mouse went before (x, y), oldest first.
+    // Where the mouse went before (x, y), oldest first: for a via, and with
+    // shove for a track. Without it a via goes straight from its own place.
     way: Vec<DragPoint> = [],
 }
 @derive(std.Json)
@@ -75,7 +76,23 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     let cursor = pcbnew.router.Point { x:r.x,y:r.y }
     let plan: Vec<pcbnew.router.ViaDrag> = []
     let lines = pcbnew.router.LineChanges {}
-    if via {
+    let mouse: Vec<pcbnew.router.Point> = []
+    if r.way.len() > WAY_LIMIT { return E_INVALID }
+    for p in r.way { mouse.push(pcbnew.router.Point { x:p.x,y:p.y }) }
+    if via && !r.stack && pcbnew.router.via_follows(s.routing[0].snapshot,seed) {
+        if mouse.is_empty() {
+            let b = pcbnew.router.board_view(s.routing[0].snapshot)
+            mouse.push(pcbnew.router.Point { x:b.items[seed].at.x,y:b.items[seed].at.y })
+        }
+        mouse.push(cursor)
+        let .Some(p) = pcbnew.router.preview_via_follow(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru,r.shove) else { return E_INVALID }
+        lines = p.tracks.clone()
+        if !p.vias.is_empty() {
+            let .Some(moved) = pcbnew.router.pushed_vias(s.routing[0].snapshot,p) else { return E_INVALID }
+            plan.push(move moved)
+            vias = true
+        }
+    } else if via {
         let move_plan = if r.stack {
             if r.shove { pcbnew.router.preview_stack_shove(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) }
             else { pcbnew.router.preview_stack_drag(mut s.routing[0].snapshot,seed,cursor,r.project,r.dru) }
@@ -86,9 +103,6 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         plan.push(move p)
         vias = true
     } else if r.shove {
-        if r.way.len() > WAY_LIMIT { return E_INVALID }
-        let mouse: Vec<pcbnew.router.Point> = []
-        for p in r.way { mouse.push(pcbnew.router.Point { x:p.x,y:p.y }) }
         mouse.push(cursor)
         let .Some(p) = pcbnew.router.preview_segment_shove(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru) else { return E_INVALID }
         lines = p.tracks.clone()

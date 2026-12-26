@@ -330,8 +330,11 @@ priv fn outer_box(w: i64, h: i64, radius: i64, cut: i64, corners: [bool; 4], err
                 let q = meet(pcbnew.geom.sub(c, into), c, old, p, true) ?? c
                 out.push(q)
                 out.push(p)
-                let back = (c.x - q.x) * into.x + (c.y - q.y) * into.y
-                last = pcbnew.geom.pt(c.x + from.x * back, c.y + from.y * back)
+                // SEG::ReflectPoint over the diagonal rounds the point on it first.
+                let slope = pcbnew.geom.pt(from.x - into.x, from.y - into.y)
+                let v = pcbnew.geom.sub(q, c)
+                let s = v.x * slope.x + v.y * slope.y
+                last = pcbnew.geom.pt(c.x + 2 * half(slope.x * s) - v.x, c.y + 2 * half(slope.y * s) - v.y)
                 break
             }
             end -= step

@@ -1,0 +1,117 @@
+namespace pcbnew.router;
+
+// The boards, the ways of the mouse and what became of the copper are from the
+// KiCad 17.4 editor (`live_drag.py record`), to the nanometre. The via with
+// the id 64 is dragged.
+priv fn followed_as(copper: str,mouse: [Point],shove: bool,want: str) -> bool {
+    let b = pcbnew.board.parse(board_of(copper)) catch { _ => return false }
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    let k: u64 = 0
+    for i in 0..b.items.len() { if b.items[i].uuid == "64" { k = i } }
+    let sizes = [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()]
+    let lines: Vec<str> = []
+    for l in want.split("; ") { lines.push(l.clone()) }
+    lines.sort()
+    // Twice, as nothing of the first drag may stay.
+    for _ in 0..2u64 {
+        let .Some(s) = follow_via(mut b,mut idx,k,mouse,shove) else { return false }
+        let now = copper_after(b,s)
+        if now != lines { let _ = dbg(now); return false }
+        if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()] != sizes { return false }
+    }
+    true
+}
+
+test "a dragged via pushes a track and a via aside" {
+    assert followed_as(r#"(via (at 6 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6 5) (end 8.5 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (segment (start 8.5 5) (end 10.5 7) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 9.083 4.987) (end 7.483 3.387) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.483 3.387) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 9.343 4.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (segment (start 9.343 4.026) (end 9.343 2.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 7.885 5.043) (end 7.885 6.243) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))
+        (via (at 7.885 6.243) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6c"))
+        (segment (start 7.885 6.243) (end 9.085 7.443) (width 0.25) (layer "B.Cu") (net 4) (uuid "6d"))
+        (segment (start 9.085 7.443) (end 9.085 8.643) (width 0.25) (layer "B.Cu") (net 4) (uuid "6e"))"#,
+        [spot(6000000,5000000),spot(7000000,4500000),spot(8000000,4500000),spot(8500000,4000000),spot(8500000,4000000)],true,"7483000,3387000 7483000,4004848; 7483000,4004848 8465152,4987000; 7885000,5043000 7885000,6243000; 7885000,6243000 9085000,7443000; 8443000,4010253 8443000,4943000; 8443000,4943000 10500000,7000000; 8465152,4987000 9083000,4987000; 9085000,7443000 9085000,8643000; 9343000,2826000 9343000,4026000; via 7483000,3387000; via 7885000,6243000; via 8443000,4010253")
+}
+
+test "a dragged via pushes tracks on two layers" {
+    assert followed_as(r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5 5) (end 4 4) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (segment (start 6.609 5.244) (end 7.809 4.044) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 7.809 4.044) (end 8.209 4.044) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 8.209 4.044) (end 8.609 4.444) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (segment (start 8.483 5.936) (end 7.683 5.936) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (segment (start 7.683 5.936) (end 6.083 7.536) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 6.083 7.536) (end 4.883 7.536) (width 0.25) (layer "F.Cu") (net 3) (uuid "6b"))
+        (via (at 4.883 7.536) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6c"))
+        (segment (start 4.883 7.536) (end 4.083 8.336) (width 0.25) (layer "B.Cu") (net 3) (uuid "6d"))
+        (segment (start 8.089 5.361) (end 9.689 5.361) (width 0.25) (layer "F.Cu") (net 4) (uuid "6e"))"#,
+        [spot(5000000,5000000),spot(6000000,5500000),spot(7000000,5500000),spot(7500000,6000000),spot(7500000,6000000)],true,"4000000,4000000 6000000,6000000; 4083000,8336000 4883000,7536000; 4883000,7536000 6083000,7536000; 6000000,6000000 7500000,6000000; 6083000,7536000 6944000,6675000; 6609000,5244000 7809000,4044000; 6944000,6675000 7744000,6675000; 7744000,6675000 8483000,5936000; 7809000,4044000 8209000,4044000; 8089000,5361000 9689000,5361000; 8209000,4044000 8609000,4444000; via 4883000,7536000; via 7500000,6000000")
+}
+
+test "in walk-around mode the via keeps off what a shove pushes" {
+    assert followed_as(r#"(via (at 6 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 6 5) (end 8.5 5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (segment (start 8.5 5) (end 10.5 7) (width 0.25) (layer "B.Cu") (net 1) (uuid "66"))
+        (segment (start 9.083 4.987) (end 7.483 3.387) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.483 3.387) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 9.343 4.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (segment (start 9.343 4.026) (end 9.343 2.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 7.885 5.043) (end 7.885 6.243) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))
+        (via (at 7.885 6.243) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6c"))
+        (segment (start 7.885 6.243) (end 9.085 7.443) (width 0.25) (layer "B.Cu") (net 4) (uuid "6d"))
+        (segment (start 9.085 7.443) (end 9.085 8.643) (width 0.25) (layer "B.Cu") (net 4) (uuid "6e"))"#,
+        [spot(6000000,5000000),spot(7000000,4500000),spot(8000000,4500000),spot(8500000,4000000),spot(8500000,4000000)],false,"7483000,3387000 9083000,4987000; 7885000,5043000 7885000,6243000; 7885000,6243000 9085000,7443000; 8500000,3642240 8500000,5000000; 8500000,3642240 8561062,3581178; 8500000,5000000 10500000,7000000; 9085000,7443000 9085000,8643000; 9343000,2826000 9343000,4026000; via 7483000,3387000; via 7885000,6243000; via 8561062,3581178")
+}
+
+test "in walk-around mode the leads go around" {
+    assert followed_as(r#"(via (at 7 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 7 5) (end 9.5 2.5) (width 0.25) (layer "B.Cu") (net 1) (uuid "65"))
+        (footprint "p" (layer "F.Cu") (uuid "66") (at 5.782 3.925) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 5.782 3.925) (end 4.982 3.925) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 4.982 3.925) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (segment (start 4.012 4.891) (end 5.612 6.491) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (via (at 5.612 6.491) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6a"))
+        (segment (start 5.612 6.491) (end 5.612 8.091) (width 0.25) (layer "B.Cu") (net 3) (uuid "6b"))
+        (segment (start 6.172 5.461) (end 7.372 6.661) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))"#,
+        [spot(7000000,5000000),spot(6500000,5000000),spot(5500000,4500000),spot(5000000,4500000),spot(5000000,4500000)],false,"4012000,4891000 5612000,6491000; 4982000,3925000 5782000,3925000; 5007031,4724611 7275389,4724611; 5612000,6491000 5612000,8091000; 6172000,5461000 7372000,6661000; 7275389,4724611 9500000,2500000; via 4982000,3925000; via 5007031,4724611; via 5612000,6491000")
+}
+
+test "a via is pushed off a rounded pad to the nanometre" {
+    assert followed_as(r#"(via (at 4.5 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (footprint "p" (layer "F.Cu") (uuid "65") (at 3.519 5.954) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2 "b")))
+        (segment (start 3.519 5.954) (end 2.719 5.954) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (segment (start 2.831 6.826) (end 2.431 6.826) (width 0.25) (layer "F.Cu") (net 3) (uuid "67"))
+        (segment (start 2.431 6.826) (end 1.231 8.026) (width 0.25) (layer "F.Cu") (net 3) (uuid "68"))
+        (footprint "p" (layer "F.Cu") (uuid "69") (at 1.231 8.026) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 3 "b")))
+        (footprint "p" (layer "F.Cu") (uuid "6a") (at 3.761 7.65) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 4 "b")))
+        (segment (start 3.761 7.65) (end 3.361 7.65) (width 0.25) (layer "F.Cu") (net 4) (uuid "6b"))"#,
+        [spot(4500000,6000000),spot(4000000,6500000),spot(4000000,6500000),spot(3500000,7000000),spot(3500000,7000000)],true,"1231000,8026000 2431000,6826000; 2431000,6826000 2831000,6826000; 2719000,5954000 3519000,5954000; 3361000,7650000 3761000,7650000; via 3516617,6850878")
+}
+
+test "a dragged via with two leads pushes three tracks" {
+    assert followed_as(r#"(via (at 5.5 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 5.5 4) (end 5.5 1.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))
+        (segment (start 5.5 4) (end 5.5 5.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "66"))
+        (segment (start 7.069 2.016) (end 7.469 2.416) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (via (at 7.469 2.416) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "68"))
+        (segment (start 7.469 2.416) (end 7.469 3.616) (width 0.25) (layer "B.Cu") (net 2) (uuid "69"))
+        (segment (start 7.469 3.616) (end 6.669 4.416) (width 0.25) (layer "B.Cu") (net 2) (uuid "6a"))
+        (via (at 6.669 4.416) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "6b"))
+        (segment (start 7.395 1.528) (end 6.595 1.528) (width 0.25) (layer "F.Cu") (net 3) (uuid "6c"))"#,
+        [spot(5500000,4000000),spot(6000000,3500000),spot(6000000,2500000),spot(6500000,2000000),spot(6500000,2000000)],true,"5500000,1500000 6000000,1500000; 5500000,3000000 5500000,5500000; 5500000,3000000 6500000,2000000; 6000000,1500000 6500000,2000000; 6595000,1325000 7192000,1325000; 6669000,4416000 7469000,3616000; 7175000,2016000 7175000,2122000; 7175000,2122000 7469000,2416000; 7192000,1325000 7395000,1528000; 7469000,2416000 7469000,3616000; via 6500000,2000000; via 6669000,4416000; via 7469000,2416000")
+}
+
+test "which vias follow the mouse" {
+    let via = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))"#
+    let arc = r#"(arc (start 5 5) (mid 6 5.4) (end 6.4 6.4) (width 0.25) (layer "F.Cu") (net 1) (uuid "65"))"#
+    for (copper,want) in [(via.clone(),true),(via.replace("(net 1)","(net 0)"),false),("$via$arc",false),
+        ("$via${via.replace("64","65")}",false),("$via${arc.replace("(net 1)","(net 2)")}",true)] {
+        let snap = snapshot(pcbnew.board.parse(board_of(copper))?)
+        assert via_follows(snap,0) == want
+        assert !via_follows(snap,9)
+    }
+}

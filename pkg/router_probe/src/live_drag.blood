@@ -77,10 +77,12 @@ pub fn main() -> u8 {
         let k = 0u64
         for m in moves {
             let .Some(seed) = slots.lookup(m.seed) else { return 4 }
-            if m.shove {
+            let via = pcbnew.router.board_view(snap).items[seed].kind == .Via
+            if m.shove || via {
                 let way: Vec<pcbnew.router.Point> = []
                 for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }
-                if pcbnew.router.preview_segment_shove(mut snap,seed,way,"","") is .Some(p) {
+                let plan = if via { pcbnew.router.preview_via_follow(mut snap,seed,way,"","",m.shove) } else { pcbnew.router.preview_segment_shove(mut snap,seed,way,"","") }
+                if plan is .Some(p) {
                     say("$k moved")
                     for id in p.tracks.removed { say("$k - $id") }
                     for s in p.tracks.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width} ${nets[s.trace.net.to_u64()]} ${layer_of(s.trace.layers)}") }

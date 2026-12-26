@@ -388,6 +388,29 @@ set). Also known and not counted: when a locked track of another net ends
 exactly on the dragged line, KiCad refuses the drag and ours goes around
 the track.
 
+Vias with their tracks were dragged onto other copper, 70 drags a set
+(`record ... 1000` and up). Every set was recorded twice. KiCad's router
+keeps its index from one drag to the next, so the recorder undoes and
+redoes between drags to have it built anew. Even so KiCad does not always
+repeat itself: which of two obstacles pushes the via first depends on
+memory addresses.
+
+| Drags of a via | The same as KiCad |
+|---|---|
+| KiCad did the same both times | 176 of 189 |
+| KiCad did it two ways, ours is one of them | 17 of 21 |
+
+Of the 13 that differ, 2 are 1 nm away and 2 leave the board as it was. In
+the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
+not explained yet.
+
+`route.drag.preview` and `route.drag.commit` drag a via this way when it
+has a net, no backdrill or countersink, no other via at its place and no
+arc at it. `shove` picks the mode, `way` holds the places of the mouse
+before the last one; without it the via goes straight from its own place.
+Any other via takes the older search, which was not compared with the
+editor.
+
 For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
 Ours then made room for the paths that KiCad saved:
 
@@ -831,6 +854,12 @@ for each preview in a drag. Discard a refused preview.
   now; the optional `way`, `[{"x":..,"y":..}]`, has the places it was
   before, oldest first and at most 1000. Send the same `way` for the commit
   as for the preview it follows. Without it the drag goes straight there.
+- **Drag a via as the editor does.** `preview_via_follow(mut snap, seed,
+  mouse, project, rules, shove)` drags a via and its tracks along the way
+  of the mouse, in KiCad's mode "Shove" or, without `shove`, "Walk around".
+  `mouse` starts where the via was taken hold of. The result is a
+  `ShoveChanges` as above. Ask `via_follows(snap, seed)` first; for vias it
+  does not take, and for checks of a single place, use the following two.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom
   rule contents to `preview_via_drag(mut snap, seed, cursor, project, rules, allow_tracks)`.
   Set `allow_tracks` to permit rerouting attached straight tracks.

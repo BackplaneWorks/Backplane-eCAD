@@ -65,12 +65,13 @@ priv fn legs_meet(a: Point,b: Point,c: Point,d: Point) -> Option<Point> {
 
 priv fn nearest_on(p: Point,a: Point,b: Point) -> Point {
     let d = between(a,b)
-    let size = d.x.to_f64()*d.x.to_f64()+d.y.to_f64()*d.y.to_f64()
+    let size = d.x*d.x+d.y*d.y
     let q = between(a,p)
-    let k = d.x.to_f64()*q.x.to_f64()+d.y.to_f64()*q.y.to_f64()
-    if size == 0.0 || k < 0.0 { return a }
+    let k = d.x*q.x+d.y*q.y
+    if size == 0 || k < 0 { return a }
     if k > size { return b }
-    shift(a,(k/size*d.x.to_f64()).round().to_i64(),(k/size*d.y.to_f64()).round().to_i64())
+    // Whole numbers: half a nanometre is common on a diagonal, and KiCad rounds it away from zero.
+    shift(a,kicad_geom.clip.rescale(k,d.x,size),kicad_geom.clip.rescale(k,d.y,size))
 }
 
 priv fn apart_squared(p: Point,a: Point,b: Point) -> f64 {
