@@ -129,6 +129,9 @@ const COMMON: &[(&str, Does)] = {
         ("Interactive.removeFromGroup", Run(RemoveFromGroup)),
         ("Interactive.groupEnter", Run(EnterGroup)),
         ("Interactive.groupLeave", Run(LeaveGroup)),
+        ("Interactive.selectSetRect", Id("select.rect")),
+        ("Interactive.selectSetLasso", Id("select.lasso")),
+        ("Interactive.deleteTool", Id("tool.delete_tool")),
         ("Interactive.findAndReplace", Run(Replace)),
         ("Interactive.measureTool", Run(Measure)),
         ("InteractiveSelection.selectionTool", Run(Cancel)),
@@ -801,9 +804,9 @@ mod tests {
         assert_eq!(refused("pcbnew.No.such", 3, BOTH), (3, "RunAction: FT_PCB_EDITOR has no action pcbnew.No.such".into()));
         // Interactive.deleteTool arms a click-to-delete picker in KiCad; it must not alias immediate Interactive.delete.
         assert_eq!(choose("common.Interactive.delete", 3, BOTH), Ok((EditorMode::Pcb, Does::Run(Command::Delete))));
-        assert_eq!(refused("common.Interactive.deleteTool", 3, BOTH).0, 3);
-        assert_eq!(refused("common.Interactive.deleteTool", 0, BOTH).0, 5);
-        assert_eq!(refused("common.Interactive.selectSetRect", 3, BOTH).0, 3);
+        assert_eq!(choose("common.Interactive.deleteTool", 3, BOTH), Ok((EditorMode::Pcb, Does::Id("tool.delete_tool"))));
+        assert_eq!(refused("common.Control.editGrids", 3, BOTH).0, 3);
+        assert_eq!(refused("common.Control.editGrids", 0, BOTH).0, 5);
         // A copy of the board and of a sheet go by names of their own.
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
@@ -865,6 +868,9 @@ mod tests {
         assert_eq!(find("common.Interactive.removeFromGroup"), Ok(Does::Run(Command::RemoveFromGroup)));
         assert_eq!(find("common.Interactive.groupEnter"), Ok(Does::Run(Command::EnterGroup)));
         assert_eq!(find("common.Interactive.groupLeave"), Ok(Does::Run(Command::LeaveGroup)));
+        assert_eq!(find("common.Interactive.selectSetRect"), Ok(Does::Id("select.rect")));
+        assert_eq!(find("common.Interactive.selectSetLasso"), Ok(Does::Id("select.lasso")));
+        assert_eq!(find("common.Interactive.deleteTool"), Ok(Does::Id("tool.delete_tool")));
         assert_eq!(find("pcbnew.Control.zoneDisplayEnable"), Ok(Does::SetObject("Zones", true)));
         assert_eq!(find("pcbnew.Control.zoneDisplayDisable"), Ok(Does::SetObject("Zones", false)));
         assert_eq!(find("pcbnew.GraphicEdit.extend"), Ok(Does::Id("shape.extend")));

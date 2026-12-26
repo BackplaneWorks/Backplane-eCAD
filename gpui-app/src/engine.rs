@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, GroupOp};
+pub(crate) use blood::{BoardSelectOp, GroupOp, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -678,8 +678,11 @@ trait Session {
     fn group_leaves(&self, _ids: &[u64]) -> Vec<u64> {
         vec![]
     }
-    fn promote_in_group(&self, ids: &[u64], _entered: u64) -> Vec<u64> {
+    fn promote_in_group(&self, ids: &[u64], _entered: Option<u64>) -> Vec<u64> {
         ids.to_vec()
+    }
+    fn enter_group_target(&self, _ids: &[u64], _entered: Option<u64>) -> Option<u64> {
+        None
     }
     fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
         Err("Group operations are not supported by this engine".into())
@@ -1963,9 +1966,13 @@ impl Document {
         let _turn = self.turn()?;
         Ok(self.engine.group_leaves(ids))
     }
-    pub fn promote_in_group(&mut self, ids: &[u64], entered: u64) -> Result<Vec<u64>, String> {
+    pub fn promote_in_group(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         Ok(self.engine.promote_in_group(ids, entered))
+    }
+    pub fn enter_group_target(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Option<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.enter_group_target(ids, entered))
     }
     pub fn group_op(&mut self, op: GroupOp) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;

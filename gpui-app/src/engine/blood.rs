@@ -2172,15 +2172,18 @@ impl Session for Doc {
     fn group_leaves(&self, ids: &[u64]) -> Vec<u64> {
         self.groups.leaves(ids)
     }
-    fn promote_in_group(&self, ids: &[u64], entered: u64) -> Vec<u64> {
+    fn promote_in_group(&self, ids: &[u64], entered: Option<u64>) -> Vec<u64> {
         self.groups.promote_in_group(ids, entered, |id| self.owner(id).ok())
+    }
+    fn enter_group_target(&self, ids: &[u64], entered: Option<u64>) -> Option<u64> {
+        self.groups.enter_target(ids, entered)
     }
     fn group_op(&mut self, actor: &str, op: &GroupOp) -> R<Vec<u64>> {
         let (label, batch) = match op {
-            GroupOp::Group(ids) => ("Group items", self.group_items(ids)?),
+            GroupOp::Group(ids, entered) => ("Group items", self.group_items(ids, *entered)?),
             GroupOp::Ungroup(ids, entered) => ("Ungroup items", self.ungroup_items(ids, *entered)?),
             GroupOp::Add(ids, entered) => ("Add items to group", self.add_to_group(ids, *entered)?),
-            GroupOp::Remove(ids) => ("Remove items from group", self.remove_from_group(ids)?),
+            GroupOp::Remove(ids, entered) => ("Remove items from group", self.remove_from_group(ids, *entered)?),
         };
         self.commit_batch(actor, label, batch)
     }

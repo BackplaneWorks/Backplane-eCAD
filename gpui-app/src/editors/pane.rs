@@ -321,6 +321,26 @@ impl Picker for Pick<'_> {
         let pins = self.scene.pieces.iter().find(|p| !is_sheet_field(p.1)).is_some_and(|p| self.doc.kind(p.1).is_ok_and(|k| k.0.ends_with("pin")));
         within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
     }
+    fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
+        let mut boxes: HashMap<u64, Rect> = HashMap::new();
+        for (i, item) in self.scene.items().iter().enumerate() {
+            if !self.scene.shows(i) {
+                continue;
+            }
+            let b = item.bounds();
+            boxes
+                .entry(item.id)
+                .and_modify(|cur| *cur = shared::union(*cur, b))
+                .or_insert(b);
+        }
+        let mut out = Vec::new();
+        for (id, b) in boxes {
+            if crate::engine::select_tools::lasso_hits_box(b, polygon, touching) && self.allowed(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
     fn route_start(&mut self, raw: XY, at: XY, layer: &str) -> Option<Start> {
         match self.doc.route_start_on(raw, Some(at), layer, self.tolerance) {
             Ok(start) => Some(start),
@@ -406,11 +426,9 @@ impl Picker for Pick<'_> {
                 ids
             }
         };
-        if let Some(entered) = self.entered_group {
-            match self.doc.promote_in_group(&all, entered) {
-                Ok(promoted) => all = promoted,
-                Err(e) => keep_first_error(&mut self.error, || e),
-            }
+        match self.doc.promote_in_group(&all, self.entered_group) {
+            Ok(promoted) => all = promoted,
+            Err(e) => keep_first_error(&mut self.error, || e),
         }
         all
     }
@@ -2847,10 +2865,10 @@ impl KicadBloodPane {
         let ids = sheet.tools.ordered();
         let entered = sheet.entered_group;
         let op = match which {
-            0 => crate::engine::GroupOp::Group(ids.clone()),
+            0 => crate::engine::GroupOp::Group(ids.clone(), entered),
             1 => crate::engine::GroupOp::Ungroup(ids.clone(), entered),
             2 => crate::engine::GroupOp::Add(ids.clone(), entered),
-            _ => crate::engine::GroupOp::Remove(ids.clone()),
+            _ => crate::engine::GroupOp::Remove(ids.clone(), entered),
         };
         sheet.doc.group_op(op)?;
         if which == 3 {
@@ -2870,7 +2888,7 @@ impl KicadBloodPane {
     fn enter_group(&mut self) -> Result<(), String> {
         let sheet = self.sheet()?;
         let ids = sheet.tools.ordered();
-        let Some((gid, _)) = sheet.doc.parent_group(&ids, false)? else {
+        let Some(gid) = sheet.doc.enter_group_target(&ids, sheet.entered_group)? else {
             return Err("Enter Group: select a single group".into());
         };
         sheet.entered_group = Some(gid);
@@ -2899,15 +2917,41 @@ impl KicadBloodPane {
     }
 
     fn run_board_select(&mut self, action: SelectAction) -> Result<(), String> {
+        match action {
+            SelectAction::Rect => {
+                let sheet = self.sheet()?;
+                sheet.tools.lasso = false;
+                sheet.tools.set_mode(Mode::Select);
+                self.sync();
+                self.message = Some("Selection mode: Rectangle".into());
+                return Ok(());
+            }
+            SelectAction::Lasso => {
+                let sheet = self.sheet()?;
+                sheet.tools.lasso = true;
+                sheet.tools.set_mode(Mode::Select);
+                self.sync();
+                self.message = Some("Selection mode: Lasso".into());
+                return Ok(());
+            }
+            SelectAction::DeleteTool => {
+                let sheet = self.sheet()?;
+                sheet.tools.set_mode(Mode::Delete);
+                self.sync();
+                self.message = Some("Delete tool: click items to delete, Esc to exit".into());
+                return Ok(());
+            }
+            _ => {}
+        }
         if self.mode() != EditorMode::Pcb {
             return Err("This selection command is available on boards only".into());
         }
-        let sheet = self.sheet()?;
-        if sheet.tools.busy() {
-            return Err("Finish or cancel the active tool first".into());
-        }
         match action {
             SelectAction::SameSheet => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
                 let ids = sheet.tools.ordered();
                 let found = sheet.doc.board_select(crate::engine::BoardSelectOp::SameSheet(ids))?;
                 let n = found.len();
@@ -2916,6 +2960,10 @@ impl KicadBloodPane {
                 self.message = Some(format!("Selected {n} item{} on same sheet", if n == 1 { "" } else { "s" }));
             }
             SelectAction::OnSheet => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
                 let sheets = sheet.doc.board_sheet_paths()?;
                 if sheets.is_empty() {
                     return Err("Select on Sheet: no schematic sheet paths found on board".into());
@@ -2924,6 +2972,9 @@ impl KicadBloodPane {
                     let path = sheets[0].0.clone();
                     let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(path.clone()))?;
                     let n = found.len();
+                    if let Some(area) = sheet.scene.bounds_of(&found) {
+                        sheet.view.fit(area);
+                    }
                     sheet.tools.selection = found.into_iter().collect();
                     self.sync();
                     self.message = Some(format!("Selected {n} item{} on sheet {path}", if n == 1 { "" } else { "s" }));
@@ -2948,14 +2999,40 @@ impl KicadBloodPane {
                 }
             }
             SelectAction::NetChain => {
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                if sheet.tools.selection.is_empty() {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    if let Some(hit) = pick.hit(tools.at()) {
+                        let whole = pick.whole(vec![hit]);
+                        tools.selection.extend(whole);
+                    }
+                }
                 let ids = sheet.tools.ordered();
                 let found = sheet.doc.board_select(crate::engine::BoardSelectOp::NetChain(ids))?;
-                let n = found.len();
-                sheet.tools.selection = found.into_iter().collect();
+                let mut added = 0usize;
+                for id in found {
+                    if let Ok((kind, locked)) = sheet.doc.kind(id)
+                        && filter.allows_kind(&kind, locked)
+                        && sheet.tools.selection.insert(id)
+                    {
+                        added += 1;
+                    }
+                }
+                let total = sheet.tools.selection.len();
                 self.sync();
-                self.message = Some(format!("Selected {n} item{} in net chain", if n == 1 { "" } else { "s" }));
+                self.message = Some(format!(
+                    "Selected net chain (+{added}, {total} item{} selected)",
+                    if total == 1 { "" } else { "s" }
+                ));
             }
             SelectAction::Filter => {
+                let sheet = self.sheet()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
                 if sheet.tools.selection.is_empty() {
                     return Err("Filter Selected Items: select items first".into());
                 }
@@ -2977,6 +3054,7 @@ impl KicadBloodPane {
                     at: Some(0),
                 });
             }
+            SelectAction::Rect | SelectAction::Lasso | SelectAction::DeleteTool => unreachable!(),
         }
         Ok(())
     }
@@ -2998,6 +3076,9 @@ impl KicadBloodPane {
         let sheet = self.sheet()?;
         let found = sheet.doc.board_select(crate::engine::BoardSelectOp::OnSheet(chosen_path.clone()))?;
         let n = found.len();
+        if let Some(area) = sheet.scene.bounds_of(&found) {
+            sheet.view.fit(area);
+        }
         sheet.tools.selection = found.into_iter().collect();
         self.sync();
         self.message = Some(format!("Selected {n} item{} on sheet {chosen_path}", if n == 1 { "" } else { "s" }));
@@ -3326,6 +3407,7 @@ impl KicadBloodPane {
             Mode::PlaceFootprint(_) => ToolKind::PlaceFootprint,
             Mode::Measure => ToolKind::Measure,
             Mode::Dimension(_) => ToolKind::Dimension,
+            Mode::Delete => ToolKind::Select,
         };
         let status = &mut self.ui.status_bar;
         status.active_tool = match sheet.tools.measured() {
@@ -6947,6 +7029,9 @@ enum SelectAction {
     OnSheet,
     NetChain,
     Filter,
+    Rect,
+    Lasso,
+    DeleteTool,
 }
 /// The command palette's ids.
 fn palette(id: &str) -> Option<Entry> {
@@ -7192,6 +7277,9 @@ fn palette(id: &str) -> Option<Entry> {
         "select.on_sheet" => return Some(Entry::Select(SelectAction::OnSheet)),
         "select.net_chain" => return Some(Entry::Select(SelectAction::NetChain)),
         "select.filter" => return Some(Entry::Select(SelectAction::Filter)),
+        "select.rect" => return Some(Entry::Select(SelectAction::Rect)),
+        "select.lasso" => return Some(Entry::Select(SelectAction::Lasso)),
+        "tool.delete_tool" => return Some(Entry::Select(SelectAction::DeleteTool)),
         "route.unroute" => Command::Unroute,
         "route.delete_full" => Command::DeleteFull,
         "edit.toggle_lock" => Command::ToggleLock,
@@ -9688,6 +9776,19 @@ mod run_checks_idle_tests {
 
         let filter = crate::ui::SelectionFilterState::default();
 
+        // 0. Before Enter (entered == None): picking A promotes to Outer ({A, B, D}), and
+        //    enter_group_target selects Outer.
+        {
+            let (_, mut pick) = sheet.picking(&filter);
+            let mut promoted = pick.whole(vec![id_a]);
+            promoted.sort_unstable();
+            let mut want_outer = vec![id_a, id_b, id_d];
+            want_outer.sort_unstable();
+            assert_eq!(promoted, want_outer);
+            assert_eq!(pick.whole(vec![id_c]), vec![id_c]);
+        }
+        assert_eq!(sheet.doc.enter_group_target(&[id_a, id_b, id_d], None).unwrap(), Some(gid_outer));
+
         // 1. Enter Inner = {A, B}: box-select covering A, B, and loose C excludes C.
         sheet.entered_group = Some(gid_inner);
         {
@@ -9714,10 +9815,38 @@ mod run_checks_idle_tests {
             assert_eq!(promoted_a, want_inner);
             assert_eq!(pick.whole(vec![id_d]), vec![id_d]);
         }
+        assert_eq!(sheet.doc.enter_group_target(&[id_a, id_b], Some(gid_outer)).unwrap(), Some(gid_inner));
 
-        // 4. Removing both members of Inner while entered clears entered_group on refresh.
+        // 4. Nested Ungroup / Add / Remove with real-engine undo round-trip.
+        let baseline = sheet.doc.text().unwrap();
+        // 4a. Outside entered mode, Ungroup on Outer's leaves deletes Outer and keeps Inner intact.
+        sheet.doc.group_op(crate::engine::GroupOp::Ungroup(vec![id_a, id_b, id_d], None)).unwrap();
+        assert!(!sheet.doc.is_group(gid_outer).unwrap());
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 4b. Outside entered mode, Add on Outer's leaves + loose C adds only C to Outer.
+        sheet.doc.group_op(crate::engine::GroupOp::Add(vec![id_a, id_b, id_d, id_c], None)).unwrap();
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        let mut outer_after_add = sheet.doc.group_leaves(&[gid_outer]).unwrap();
+        outer_after_add.sort_unstable();
+        let mut want_all = vec![id_a, id_b, id_c, id_d];
+        want_all.sort_unstable();
+        assert_eq!(outer_after_add, want_all);
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 4c. Entered in Outer, Remove on Inner's leaves removes Inner from Outer; Inner survives independently.
+        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_outer))).unwrap();
+        assert!(sheet.doc.is_group(gid_inner).unwrap());
+        assert_eq!(sheet.doc.group_leaves(&[gid_outer]).unwrap(), vec![id_d]);
+        sheet.doc.undo().unwrap();
+        assert_eq!(sheet.doc.text().unwrap(), baseline);
+
+        // 5. Removing both members of Inner while entered in Inner clears entered_group on refresh.
         sheet.entered_group = Some(gid_inner);
-        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b])).unwrap();
+        sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_inner))).unwrap();
         sheet.refresh().unwrap();
         assert_eq!(sheet.entered_group, None, "deleted entered group must be cleared on refresh");
         assert!(!sheet.doc.is_group(gid_inner).unwrap());

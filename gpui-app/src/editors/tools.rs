@@ -608,6 +608,8 @@ pub enum Mode {
     PlaceFootprint(String),
     Measure,
     Dimension(Kind),
+    /// Interactive click-to-delete tool (`common.Interactive.deleteTool`).
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -735,6 +737,18 @@ pub trait Picker {
     fn hit(&mut self, at: XY) -> Option<u64>;
     /// Items wholly inside `area`, or touching it when `touching`.
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64>;
+    /// Items inside or crossing the lasso `polygon`. Defaults to bounding-box `within`.
+    fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
+        let Some(first) = polygon.first() else { return vec![] };
+        let mut area = [first[0], first[1], first[0], first[1]];
+        for p in polygon.iter().skip(1) {
+            area[0] = area[0].min(p[0]);
+            area[1] = area[1].min(p[1]);
+            area[2] = area[2].max(p[0]);
+            area[3] = area[3].max(p[1]);
+        }
+        self.within(area, touching)
+    }
     /// Which way in x leads out of the sheet that has a pin here on its left or right side.
     fn out_of_sheet(&mut self, _at: XY) -> Option<f64> {
         None
@@ -778,6 +792,7 @@ pub(super) enum Phase {
     /// Wires from several pins, one step of the grid long and on from there to the cursor.
     Lead { spots: Vec<PinSpot>, step: f64 },
     Marquee { from: XY, to: XY, mods: Mods },
+    Lasso { points: Vec<XY>, mods: Mods },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
     /// A corner or a side of the selected zone or drawing.
@@ -855,6 +870,8 @@ pub struct Tools {
     pub own_sizes: bool,
     /// Mirrors horizontal marquee selection direction when the board view is flipped.
     pub flipped: bool,
+    /// When true, dragging in Select mode draws a freehand lasso polygon instead of a rectangle.
+    pub lasso: bool,
     pub way: Way,
     /// A dragged track of a differential pair leaves the other half where it is.
     pub alone: bool,
@@ -928,6 +945,7 @@ impl Default for Tools {
             rules: RouteRules::default(),
             own_sizes: false,
             flipped: false,
+            lasso: false,
             way: Way::default(),
             alone: false,
             keep_loops: false,
@@ -1153,7 +1171,7 @@ impl Tools {
     }
     /// Only choosing items: a press or a marquee, or two points being measured.
     pub fn selecting(&self) -> bool {
-        self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. })
+        self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. } | Phase::Lasso { .. })
     }
     /// New lines and texts get the sizes that the board has for their layer, until the person
     /// chooses others.
@@ -2039,10 +2057,21 @@ impl Tools {
                         }
                         Phase::Carry { from, to: at, drag: self.keeps_wires, picked: false, copy: false }
                     }
-                    None => Phase::Marquee { from: grabbed, to: raw, mods },
+                    None => {
+                        if self.lasso {
+                            Phase::Lasso { points: vec![grabbed, raw], mods }
+                        } else {
+                            Phase::Marquee { from: grabbed, to: raw, mods }
+                        }
+                    }
                 };
             }
             Phase::Marquee { to, .. } => *to = raw,
+            Phase::Lasso { points, .. } => {
+                if points.last().is_none_or(|&p| dist(p, raw) > threshold * 0.5) {
+                    points.push(raw);
+                }
+            }
             Phase::Carry { to, .. } => *to = at,
             Phase::Shape { from, to, .. } if to.is_some() || dist(*from, at) > threshold => *to = Some(at),
             _ => {}
@@ -2334,6 +2363,17 @@ impl Tools {
                 };
                 vec![]
             }
+            Mode::Delete => {
+                if let Some(hit) = doc.hit(raw) {
+                    let ids = doc.whole(vec![hit]);
+                    let ids = doc.as_chosen(ids);
+                    if !ids.is_empty() {
+                        self.selection.clear();
+                        return vec![Edit::Delete { ids }];
+                    }
+                }
+                vec![]
+            }
             Mode::Stack(stack) => self.stack_down(*stack, raw, at, mods, doc),
             Mode::Via if !doc.via_fits(self, at, None) && self.way != Way::Free => {
                 doc.refuse("A via does not fit here");
@@ -2421,6 +2461,17 @@ impl Tools {
                 // When the board view is flipped, screen X is inverted relative to world X.
                 let touching = (to[0] < from[0]) ^ self.flipped;
                 let found = doc.within(normal(from, to), touching);
+                let found = doc.whole(found);
+                self.select(found, mods);
+                vec![]
+            }
+            Phase::Lasso { points, mods } => {
+                self.phase = Phase::Idle;
+                let touching = match (points.first(), points.last()) {
+                    (Some(from), Some(to)) => (to[0] < from[0]) ^ self.flipped,
+                    _ => false,
+                };
+                let found = doc.within_lasso(&points, touching);
                 let found = doc.whole(found);
                 self.select(found, mods);
                 vec![]
@@ -2844,6 +2895,20 @@ impl Tools {
             }
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if (to[0] < from[0]) ^ self.flipped { 0x81c995ff } else { HINT })
+            }
+            Phase::Lasso { points, .. } => {
+                if points.len() < 2 {
+                    return vec![];
+                }
+                let touching = match (points.first(), points.last()) {
+                    (Some(from), Some(to)) => (to[0] < from[0]) ^ self.flipped,
+                    _ => false,
+                };
+                let mut closed = points.clone();
+                if let Some(&first) = points.first() {
+                    closed.push(first);
+                }
+                run(&closed, 1.5 * hair, if touching { 0x81c995ff } else { HINT })
             }
             Phase::Carry { .. } if self.has_hold().is_some() => {
                 let Some(lead) = &self.dragged else { return vec![] };

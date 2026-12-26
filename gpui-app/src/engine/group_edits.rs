@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Interactive group edit operation dispatched through `Document::group_op`.
 #[derive(Clone, Debug)]
 pub(crate) enum GroupOp {
-    Group(Vec<u64>),
+    Group(Vec<u64>, Option<u64>),
     Ungroup(Vec<u64>, Option<u64>),
     Add(Vec<u64>, Option<u64>),
-    Remove(Vec<u64>),
+    Remove(Vec<u64>, Option<u64>),
 }
 
 /// Pure group-edit output: S-expressions to create/update (`put`) and group UUIDs to delete (`gone`).
@@ -95,53 +95,109 @@ fn cascade_deleted_groups(existing_groups: &HashMap<String, Sexpr>, plan: &mut G
     plan.gone_uuids.dedup();
 }
 
-/// Find groups selected in `selected_uuids`: either directly by group UUID, or (when not
-/// currently editing inside that group) when ALL of a group's members are selected.
-/// Never infers a group from a partial member selection (matching `group_tool.cpp:155-220`).
-fn selected_groups(
+/// Reduce `selected_uuids` to the effective items in the current `entered_group` scope:
+/// 1. Exclude `entered_group` and its ancestors from promotion.
+/// 2. Bottom-up fixed point: a group is completely covered if explicitly selected or all of its
+///    direct members are selected or already covered.
+/// 3. Keep only topmost covered groups strictly below `entered_group` (whose parent is not also
+///    covered), and replace their descendant leaves with the topmost group UUIDs.
+fn reduce_selection_in_scope(
     existing_groups: &HashMap<String, Sexpr>,
     selected_uuids: &[String],
     entered_group: Option<&str>,
-) -> BTreeSet<String> {
+) -> Vec<String> {
+    let parents = parent_by_uuid(existing_groups);
+    let mut forbidden: HashSet<String> = HashSet::new();
+    if let Some(mut cur) = entered_group.map(str::to_owned) {
+        for _ in 0..=existing_groups.len() {
+            if !forbidden.insert(cur.clone()) {
+                break;
+            }
+            let Some(p) = parents.get(&cur) else { break };
+            cur = p.clone();
+        }
+    }
+
     let sel_set: HashSet<&str> = selected_uuids.iter().map(String::as_str).collect();
-    let mut found = BTreeSet::new();
+    let mut covered: HashSet<String> = HashSet::new();
     for u in selected_uuids {
-        if existing_groups.contains_key(u) && entered_group != Some(u.as_str()) {
-            found.insert(u.clone());
+        if existing_groups.contains_key(u) && !forbidden.contains(u) {
+            covered.insert(u.clone());
         }
     }
-    if !found.is_empty() {
-        return found;
-    }
-    for (g_uuid, g_node) in existing_groups {
-        if entered_group == Some(g_uuid.as_str()) {
-            continue;
+    for _ in 0..=existing_groups.len() {
+        let mut changed = false;
+        for (g_uuid, g_node) in existing_groups {
+            if forbidden.contains(g_uuid) || covered.contains(g_uuid) {
+                continue;
+            }
+            let ms = member_uuids(g_node);
+            if !ms.is_empty()
+                && ms
+                    .iter()
+                    .all(|m| sel_set.contains(m.as_str()) || covered.contains(m))
+            {
+                covered.insert(g_uuid.clone());
+                changed = true;
+            }
         }
-        let ms = member_uuids(g_node);
-        if !ms.is_empty() && ms.iter().all(|m| sel_set.contains(m.as_str())) {
-            found.insert(g_uuid.clone());
+        if !changed {
+            break;
         }
     }
-    found
+
+    let mut top_groups: BTreeSet<String> = BTreeSet::new();
+    for g in &covered {
+        let parent_covered = parents.get(g).is_some_and(|p| covered.contains(p));
+        if !parent_covered {
+            top_groups.insert(g.clone());
+        }
+    }
+
+    let mut descendants: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = top_groups.iter().cloned().collect();
+    while let Some(g) = queue.pop() {
+        if let Some(node) = existing_groups.get(&g) {
+            for m in member_uuids(node) {
+                if descendants.insert(m.clone()) && existing_groups.contains_key(&m) {
+                    queue.push(m);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for g in top_groups {
+        if seen.insert(g.clone()) {
+            out.push(g);
+        }
+    }
+    for u in selected_uuids {
+        if !u.is_empty()
+            && !descendants.contains(u)
+            && !forbidden.contains(u)
+            && seen.insert(u.clone())
+        {
+            out.push(u.clone());
+        }
+    }
+    out
 }
 
-/// Pure planner for `common.Interactive.group`: create a new `(group ...)` from `selected_uuids`.
-/// Removes moved members from any prior parent group (deleting emptied prior groups) and
-/// propagates `(locked yes)` on PCB when any member is locked (matching `pcb_group_tool.cpp:207`).
+/// Pure planner for `common.Interactive.group`: create a new `(group ...)` from the
+/// scope-reduced selection (preserving selected sub-groups as nested members per
+/// `pcb_group_tool.cpp:187-223`). Removes moved members from any prior parent group and
+/// propagates `(locked yes)` on PCB when any member is locked.
 pub(crate) fn plan_group_items(
     existing_groups: &HashMap<String, Sexpr>,
     selected_uuids: &[String],
+    entered_group: Option<&str>,
     any_locked: bool,
     is_board: bool,
     new_group_uuid: String,
 ) -> R<GroupPlan> {
-    let mut members: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for u in selected_uuids {
-        if !u.is_empty() && seen.insert(u.clone()) {
-            members.push(u.clone());
-        }
-    }
+    let mut members = reduce_selection_in_scope(existing_groups, selected_uuids, entered_group);
     if members.len() < 2 {
         return Err("Group Items requires at least 2 selected items".into());
     }
@@ -183,14 +239,18 @@ pub(crate) fn plan_group_items(
     Ok(plan)
 }
 
-/// Pure planner for `common.Interactive.ungroup`: delete selected groups (requires a selected
-/// group or complete group selection outside `entered_group`, matching `group_tool.cpp:155-183`).
+/// Pure planner for `common.Interactive.ungroup`: delete selected topmost groups strictly below
+/// `entered_group` (`group_tool.cpp:155-183`).
 pub(crate) fn plan_ungroup_items(
     existing_groups: &HashMap<String, Sexpr>,
     selected_uuids: &[String],
     entered_group: Option<&str>,
 ) -> R<GroupPlan> {
-    let targets = selected_groups(existing_groups, selected_uuids, entered_group);
+    let reduced = reduce_selection_in_scope(existing_groups, selected_uuids, entered_group);
+    let targets: BTreeSet<String> = reduced
+        .into_iter()
+        .filter(|u| existing_groups.contains_key(u))
+        .collect();
     if targets.is_empty() {
         return Err("Ungroup Items: no group is selected".into());
     }
@@ -203,14 +263,18 @@ pub(crate) fn plan_ungroup_items(
 }
 
 /// Pure planner for `common.Interactive.addToGroup`: add non-member selected items to the
-/// single selected target group (requires explicit group or complete group selection outside
-/// `entered_group`, matching `group_tool.cpp:193-258`).
+/// single selected target group strictly below `entered_group` (`group_tool.cpp:193-258`).
 pub(crate) fn plan_add_to_group(
     existing_groups: &HashMap<String, Sexpr>,
     selected_uuids: &[String],
     entered_group: Option<&str>,
 ) -> R<GroupPlan> {
-    let groups = selected_groups(existing_groups, selected_uuids, entered_group);
+    let reduced = reduce_selection_in_scope(existing_groups, selected_uuids, entered_group);
+    let groups: Vec<String> = reduced
+        .iter()
+        .filter(|u| existing_groups.contains_key(*u))
+        .cloned()
+        .collect();
     if groups.is_empty() {
         return Err("Add Items to Group: select one group and at least one item to add".into());
     }
@@ -224,18 +288,10 @@ pub(crate) fn plan_add_to_group(
     let mut current_members = member_uuids(target_node);
     let current_set: HashSet<String> = current_members.iter().cloned().collect();
 
-    let mut to_add: Vec<String> = Vec::new();
-    let mut seen_add = HashSet::new();
-    for u in selected_uuids {
-        if u.is_empty()
-            || *u == target_group
-            || current_set.contains(u)
-            || !seen_add.insert(u.clone())
-        {
-            continue;
-        }
-        to_add.push(u.clone());
-    }
+    let to_add: Vec<String> = reduced
+        .into_iter()
+        .filter(|u| *u != target_group && !current_set.contains(u))
+        .collect();
     if to_add.is_empty() {
         return Err("Add Items to Group: select at least one item not already in the group".into());
     }
@@ -275,16 +331,18 @@ pub(crate) fn plan_add_to_group(
     Ok(plan)
 }
 
-/// Pure planner for `common.Interactive.removeFromGroup`: remove selected members from their
-/// parent groups, deleting any group left with zero members and cascading updates to outer
-/// parent groups (`group_tool.cpp:262-327`).
+/// Pure planner for `common.Interactive.removeFromGroup`: remove scope-reduced selected items
+/// (including nested sub-groups when entered in their parent) from their parent groups,
+/// deleting any group left with zero members and cascading updates (`group_tool.cpp:262-327`).
 pub(crate) fn plan_remove_from_group(
     existing_groups: &HashMap<String, Sexpr>,
     selected_uuids: &[String],
+    entered_group: Option<&str>,
 ) -> R<GroupPlan> {
+    let effective = reduce_selection_in_scope(existing_groups, selected_uuids, entered_group);
     let parents = parent_by_uuid(existing_groups);
     let mut drop_by_group: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-    for u in selected_uuids {
+    for u in &effective {
         if let Some(parent) = parents.get(u) {
             drop_by_group.entry(parent.clone()).or_default().insert(u.clone());
         }
@@ -362,12 +420,14 @@ impl Doc {
         }
     }
 
-    pub(super) fn group_items(&self, ids: &[u64]) -> R<Batch> {
+    pub(super) fn group_items(&self, ids: &[u64], entered: Option<u64>) -> R<Batch> {
         let (exprs, raws) = self.existing_group_map()?;
         let (uuids, any_locked) = self.top_level_uuids(ids);
+        let entered_uuid = entered.and_then(|id| self.uuid(id).ok());
         let plan = plan_group_items(
             &exprs,
             &uuids,
+            entered_uuid.as_deref(),
             any_locked,
             self.kind == KB_DOC_BOARD,
             uuid().arg(0),
@@ -391,10 +451,11 @@ impl Doc {
         Ok(Self::plan_to_batch(plan, &raws))
     }
 
-    pub(super) fn remove_from_group(&self, ids: &[u64]) -> R<Batch> {
+    pub(super) fn remove_from_group(&self, ids: &[u64], entered: Option<u64>) -> R<Batch> {
         let (exprs, raws) = self.existing_group_map()?;
         let (uuids, _) = self.top_level_uuids(ids);
-        let plan = plan_remove_from_group(&exprs, &uuids)?;
+        let entered_uuid = entered.and_then(|id| self.uuid(id).ok());
+        let plan = plan_remove_from_group(&exprs, &uuids, entered_uuid.as_deref())?;
         Ok(Self::plan_to_batch(plan, &raws))
     }
 }
@@ -416,6 +477,7 @@ mod tests {
         let plan = plan_group_items(
             &existing,
             &["u3".into(), "u2".into()],
+            None,
             true,
             true,
             "g_new".into(),
@@ -429,24 +491,80 @@ mod tests {
         assert_eq!(member_uuids(new), vec!["u2", "u3"]);
         assert_eq!(new.get("locked").map(|l| l.arg(0)), Some("yes".into()));
 
-        // Emptying old group deletes it in the same batch.
+        // Selecting named Inner={a,b} plus loose d outside all groups creates Outer={inner, d},
+        // preserving Inner's UUID and members (pcb_group_tool.cpp:187-223).
+        let inner_only = HashMap::from([mk_group("inner", &["a", "b"])]);
+        let p_wrap = plan_group_items(
+            &inner_only,
+            &["a".into(), "b".into(), "d".into()],
+            None,
+            false,
+            true,
+            "outer".into(),
+        )
+        .unwrap();
+        assert!(p_wrap.gone_uuids.is_empty());
+        assert_eq!(p_wrap.put.len(), 1);
+        assert_eq!(group_uuid(&p_wrap.put[0]).as_deref(), Some("outer"));
+        assert_eq!(member_uuids(&p_wrap.put[0]), vec!["d", "inner"]);
+
+        // Emptying old group while entered deletes it in the same batch.
         let single = HashMap::from([mk_group("g1", &["u1"])]);
-        let plan2 = plan_group_items(&single, &["u1".into(), "u2".into()], false, false, "g2".into()).unwrap();
+        let plan2 = plan_group_items(&single, &["u1".into(), "u2".into()], Some("g1"), false, false, "g2".into()).unwrap();
         assert_eq!(plan2.gone_uuids, vec!["g1"]);
         assert_eq!(plan2.put.len(), 1);
         assert!(plan2.put[0].get("locked").is_none());
 
         // Fewer than 2 items refuses.
-        assert!(plan_group_items(&existing, &["u1".into()], false, true, "g3".into()).is_err());
-        assert!(plan_group_items(&existing, &["u1".into(), "u1".into()], false, true, "g3".into()).is_err());
+        assert!(plan_group_items(&existing, &["u1".into()], None, false, true, "g3".into()).is_err());
+        assert!(plan_group_items(&existing, &["u1".into(), "u1".into()], None, false, true, "g3".into()).is_err());
+    }
 
-        // Grouping a child group together with its parent detaches the child so no item has two parents.
-        let nested = HashMap::from([mk_group("g1", &["u1"]), mk_group("g2", &["g1", "u2"])]);
-        let p_nest = plan_group_items(&nested, &["g1".into(), "g2".into()], false, true, "g3".into()).unwrap();
-        let g2_upd = p_nest.put.iter().find(|n| group_uuid(n).as_deref() == Some("g2")).unwrap();
-        assert_eq!(member_uuids(g2_upd), vec!["u2"]);
-        let g3_new = p_nest.put.iter().find(|n| group_uuid(n).as_deref() == Some("g3")).unwrap();
-        assert_eq!(member_uuids(g3_new), vec!["g1", "g2"]);
+    #[test]
+    fn nested_group_ungroup_add_and_remove_respect_entered_scope() {
+        // Outer = { Inner = { a, b }, d }
+        let nested = HashMap::from([
+            mk_group("inner", &["a", "b"]),
+            mk_group("outer", &["inner", "d"]),
+        ]);
+
+        // 1. Outside entered mode, selecting Outer as leaves [a, b, d]:
+        //    Ungroup deletes Outer (leaving Inner intact).
+        let u_outer = plan_ungroup_items(&nested, &["a".into(), "b".into(), "d".into()], None).unwrap();
+        assert_eq!(u_outer.gone_uuids, vec!["outer"]);
+        assert!(u_outer.put.is_empty());
+
+        //    Add with loose e targets Outer and adds only e (leaving Inner and d untouched).
+        let a_outer = plan_add_to_group(&nested, &["a".into(), "b".into(), "d".into(), "e".into()], None).unwrap();
+        assert!(a_outer.gone_uuids.is_empty());
+        assert_eq!(a_outer.put.len(), 1);
+        assert_eq!(group_uuid(&a_outer.put[0]).as_deref(), Some("outer"));
+        assert_eq!(member_uuids(&a_outer.put[0]), vec!["d", "e", "inner"]);
+
+        // 2. Entered in Outer, selecting Inner as leaves [a, b]:
+        //    Remove removes Inner from Outer; Inner survives independently and Outer retains d.
+        let r_inner = plan_remove_from_group(&nested, &["a".into(), "b".into()], Some("outer")).unwrap();
+        assert!(r_inner.gone_uuids.is_empty());
+        assert_eq!(r_inner.put.len(), 1);
+        assert_eq!(group_uuid(&r_inner.put[0]).as_deref(), Some("outer"));
+        assert_eq!(member_uuids(&r_inner.put[0]), vec!["d"]);
+
+        // 3. Entered in Inner, selecting [a, b]:
+        //    Remove empties & deletes Inner and cascades Inner out of Outer (Outer retains d).
+        let r_leaves = plan_remove_from_group(&nested, &["a".into(), "b".into()], Some("inner")).unwrap();
+        assert_eq!(r_leaves.gone_uuids, vec!["inner"]);
+        assert_eq!(r_leaves.put.len(), 1);
+        assert_eq!(group_uuid(&r_leaves.put[0]).as_deref(), Some("outer"));
+        assert_eq!(member_uuids(&r_leaves.put[0]), vec!["d"]);
+
+        // 4. Removing the sole member of a nested group whose outer has only that nested group deletes both.
+        let solo = HashMap::from([mk_group("g1", &["a"]), mk_group("outer", &["g1"])]);
+        let p2 = plan_remove_from_group(&solo, &["a".into()], Some("g1")).unwrap();
+        assert_eq!(p2.gone_uuids, vec!["g1", "outer"]);
+        assert!(p2.put.is_empty());
+
+        // 5. Removing ungrouped item refuses.
+        assert!(plan_remove_from_group(&nested, &["u9".into()], None).is_err());
     }
 
     #[test]
@@ -477,28 +595,5 @@ mod tests {
         // Two groups or no new items refuses.
         assert!(plan_add_to_group(&existing, &["g1".into(), "g2".into(), "loose".into()], None).is_err());
         assert!(plan_add_to_group(&existing, &["g1".into(), "a".into()], None).is_err());
-    }
-
-    #[test]
-    fn remove_from_group_cascades_deleted_nested_group_out_of_outer_group() {
-        let nested = HashMap::from([
-            mk_group("g1", &["a", "b"]),
-            mk_group("outer", &["g1", "d"]),
-        ]);
-        // Removing both a and b empties g1 -> deletes g1 AND updates outer to ["d"] (no dangling UUID).
-        let p = plan_remove_from_group(&nested, &["a".into(), "b".into()]).unwrap();
-        assert_eq!(p.gone_uuids, vec!["g1"]);
-        assert_eq!(p.put.len(), 1);
-        assert_eq!(group_uuid(&p.put[0]).as_deref(), Some("outer"));
-        assert_eq!(member_uuids(&p.put[0]), vec!["d"]);
-
-        // Removing the sole member of a nested group whose outer has only that nested group deletes both.
-        let solo = HashMap::from([mk_group("g1", &["a"]), mk_group("outer", &["g1"])]);
-        let p2 = plan_remove_from_group(&solo, &["a".into()]).unwrap();
-        assert_eq!(p2.gone_uuids, vec!["g1", "outer"]);
-        assert!(p2.put.is_empty());
-
-        // Removing ungrouped item refuses.
-        assert!(plan_remove_from_group(&nested, &["u9".into()]).is_err());
     }
 }

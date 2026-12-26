@@ -164,16 +164,17 @@ impl Groups {
     }
 
     /// The highest group containing `id` strictly below `entered` (whose direct parent is
-    /// `entered`), or `None` if `id` is a direct member of `entered` or not inside `entered`.
+    /// `entered`, or whose parent is `None` when `entered` is `None`), or `None` if `id` is a
+    /// direct member of `entered` or not inside any group below `entered`.
     /// Matches KiCad's `PCB_GROUP::TopLevelGroup(item, m_enteredGroup)`.
-    pub(super) fn child_group_in(&self, id: u64, entered: u64) -> Option<u64> {
+    pub(super) fn child_group_in(&self, id: u64, entered: Option<u64>) -> Option<u64> {
         let mut cur = id;
         let mut last_group = None;
-        for _ in 0..self.count.len() {
+        for _ in 0..=self.count.len() {
             let Some(&p) = self.parent.get(&cur) else {
-                return None;
+                return if entered.is_none() { last_group } else { None };
             };
-            if p == entered {
+            if entered == Some(p) {
                 return last_group;
             }
             last_group = Some(p);
@@ -182,13 +183,13 @@ impl Groups {
         None
     }
 
-    /// Promote selected items inside `entered` to their highest sub-group strictly below
-    /// `entered`, expanding each promoted sub-group to its leaf items while leaving direct
-    /// members of `entered` as-is.
+    /// Promote selected items to their highest group strictly below `entered` (outermost group
+    /// when `entered` is `None`), expanding each promoted group to its leaf items while leaving
+    /// direct members of `entered` (and ungrouped items) as-is.
     pub(super) fn promote_in_group(
         &self,
         ids: &[u64],
-        entered: u64,
+        entered: Option<u64>,
         owner: impl Fn(u64) -> Option<u64>,
     ) -> Vec<u64> {
         let mut seen = HashSet::new();
@@ -206,6 +207,28 @@ impl Groups {
             }
         }
         out
+    }
+
+    /// Resolve the single group strictly below `entered` to enter for `EnterGroup`.
+    /// Handles `Outer = { Inner = { A, B } }` (coincident leaf sets) by entering `Outer` first
+    /// when `entered == None`, then `Inner` when `entered == Some(Outer)`.
+    pub(super) fn enter_target(&self, ids: &[u64], entered: Option<u64>) -> Option<u64> {
+        let &first = ids.first()?;
+        let target = if self.is_group(first) && entered != Some(first) {
+            self.child_group_in(first, entered).unwrap_or(first)
+        } else {
+            self.child_group_in(first, entered)?
+        };
+        let leaves: HashSet<u64> = self.leaves(&[target]).into_iter().collect();
+        let selected: HashSet<u64> = ids.iter().copied().collect();
+        if !leaves.is_empty()
+            && selected.iter().all(|id| *id == target || leaves.contains(id))
+            && (selected.contains(&target) || leaves.iter().all(|l| selected.contains(l)))
+        {
+            Some(target)
+        } else {
+            None
+        }
     }
 
     fn locked_parent(&self, mut id: u64, locked: impl Fn(u64) -> bool) -> Option<u64> {
@@ -376,24 +399,47 @@ mod tests {
         assert!(!g.is_group(1));
         assert!(!g.is_group(99));
 
+        // Outside any entered group (None): clicking A(1) or D(3) promotes to Outer(20) -> [1, 2, 3].
+        assert_eq!(g.child_group_in(1, None), Some(20));
+        assert_eq!(g.child_group_in(3, None), Some(20));
+        assert_eq!(g.child_group_in(4, None), None);
+        let mut top_a = g.promote_in_group(&[1], None, |_| None);
+        top_a.sort_unstable();
+        assert_eq!(top_a, vec![1, 2, 3]);
+        assert_eq!(g.promote_in_group(&[4], None, |_| None), vec![4]);
+        assert_eq!(g.enter_target(&[1, 2, 3], None), Some(20));
+
         // Inside Outer(20): clicking A(1) promotes to Inner(10) -> [1, 2]; clicking D(3) stays [3].
-        assert_eq!(g.child_group_in(1, 20), Some(10));
-        assert_eq!(g.child_group_in(3, 20), None);
-        assert_eq!(g.child_group_in(4, 20), None);
-        assert_eq!(g.promote_in_group(&[1], 20, |_| None), vec![1, 2]);
-        assert_eq!(g.promote_in_group(&[3], 20, |_| None), vec![3]);
+        assert_eq!(g.child_group_in(1, Some(20)), Some(10));
+        assert_eq!(g.child_group_in(3, Some(20)), None);
+        assert_eq!(g.child_group_in(4, Some(20)), None);
+        assert_eq!(g.promote_in_group(&[1], Some(20), |_| None), vec![1, 2]);
+        assert_eq!(g.promote_in_group(&[3], Some(20), |_| None), vec![3]);
+        assert_eq!(g.enter_target(&[1, 2], Some(20)), Some(10));
         // Pad 101 owned by A(1) inside Outer(20) also promotes to Inner(10) -> [1, 2].
         assert_eq!(
-            g.promote_in_group(&[101], 20, |id| (id == 101).then_some(1)),
+            g.promote_in_group(&[101], Some(20), |id| (id == 101).then_some(1)),
             vec![1, 2]
         );
         // Inside Inner(10): clicking A(1) stays [1].
-        assert_eq!(g.child_group_in(1, 10), None);
-        assert_eq!(g.promote_in_group(&[1], 10, |_| None), vec![1]);
+        assert_eq!(g.child_group_in(1, Some(10)), None);
+        assert_eq!(g.promote_in_group(&[1], Some(10), |_| None), vec![1]);
+        assert_eq!(g.enter_target(&[1, 2], Some(10)), None);
+
+        // Coincident leaf sets: Outer(20) = { Inner(10) = { A(1), B(2) } }.
+        let solo = Groups {
+            parent: HashMap::from([(1, 10), (2, 10), (10, 20)]),
+            count: HashMap::from([(10, 2), (20, 1)]),
+            ..Default::default()
+        };
+        assert_eq!(solo.enter_target(&[1, 2], None), Some(20));
+        assert_eq!(solo.enter_target(&[1, 2], Some(20)), Some(10));
+        assert_eq!(solo.enter_target(&[1, 2], Some(10)), None);
 
         // Cyclic group does not hang.
         g.parent.insert(20, 10);
-        assert_eq!(g.child_group_in(1, 999), None);
+        assert_eq!(g.child_group_in(1, Some(999)), None);
+        assert_eq!(g.child_group_in(1, None), None);
     }
 
     #[test]
