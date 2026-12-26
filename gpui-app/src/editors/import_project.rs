@@ -47,8 +47,8 @@ fn with_companions(file: &Path) -> Vec<PathBuf> {
     all.extend(other);
     all
 }
-/// The files that the sheet symbols of an Altium schematic name, in lower case. The records are
-/// lines, or end in a zero byte; one symbol can name several files, with or without extension.
+/// The files that the sheet symbols of an Altium schematic name, as seen from its folder. The records
+/// are lines, or end in a zero byte; one symbol can name several files, with or without extension.
 fn sheets_in(schematic: &[u8]) -> Vec<String> {
     let mut found = vec![];
     for record in schematic.split(|b| matches!(b, 0 | b'\n' | b'\r')) {
@@ -58,8 +58,8 @@ fn sheets_in(schematic: &[u8]) -> Vec<String> {
             continue;
         }
         let files = field("%UTF8%TEXT").or_else(|| field("TEXT")).unwrap_or_default();
-        for file in files.split(';').map(|f| f.trim().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase()).filter(|f| !f.is_empty()) {
-            found.push(if file.ends_with(".schdoc") { file } else { file + ".schdoc" });
+        for file in files.split(';').map(|f| f.trim().replace('\\', "/")).filter(|f| !f.is_empty()) {
+            found.push(if Path::new(&file).extension().is_some() { file } else { file + ".SchDoc" });
         }
     }
     found
@@ -75,9 +75,16 @@ fn altium_documents(project: &Path) -> Vec<PathBuf> {
     }
     let is = |p: &PathBuf, what: &str| extension(p).ends_with(what);
     let sheets: Vec<_> = found.iter().filter(|p| is(p, "schdoc")).cloned().collect();
-    let named: Vec<_> = sheets.iter().map(|p| sheets_in(&std::fs::read(p).unwrap_or_default())).collect();
+    // KiCad looks for them from the sheet's own folder only. One that it would not find that way stays
+    // in the list, as it would be left out otherwise.
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let named = |sheet: &PathBuf| {
+        let from = sheet.parent().unwrap_or(Path::new(""));
+        sheets_in(&std::fs::read(sheet).unwrap_or_default()).iter().filter_map(|f| as_written(&from.join(f))).map(real).collect::<Vec<_>>()
+    };
+    let named: Vec<_> = sheets.iter().map(named).collect();
     let inside = |sheet: &PathBuf| {
-        let own = name(sheet).to_lowercase();
+        let own = real(sheet.clone());
         sheets.iter().zip(&named).any(|(other, named)| other != sheet && named.contains(&own))
     };
     let tops: Vec<_> = sheets.iter().filter(|s| !inside(s)).cloned().collect();
@@ -746,12 +753,26 @@ mod tests {
         let project = write("p.PrjPcb", "[Document1]\r\nDocumentPath=power.SchDoc\r\n[Document2]\r\nDocumentPath=.\\top.SchDoc\r\nDocumentPath=gone.SchDoc\r\nDocumentPath=b.PCBDOC\r\nDocumentPath=notes.txt\r\n");
         assert_eq!(names(&with_companions(&project)), ["B.PcbDoc", "top.SchDoc"]);
         // Only a sheet symbol makes a sheet part of another, and only by its whole name.
-        write("top.SchDoc", "|RECORD=4|TEXT=Power.SchDoc\r\n|RECORD=33|TEXT=sub\\AuxPower.SchDoc;bus|UNIQUEID=X\0|RECORD=28|TEXT=see Power.SchDoc");
+        write("top.SchDoc", "|RECORD=4|TEXT=Power.SchDoc\r\n|RECORD=33|TEXT=.\\AuxPower.SchDoc;bus|UNIQUEID=X\0|RECORD=28|TEXT=see Power.SchDoc");
         write("AuxPower.SchDoc", "");
         write("Bus.SchDoc", "");
         let listed = ["top", "AuxPower", "power", "Bus"].map(|n| format!("DocumentPath={n}.SchDoc\r\n")).concat();
         assert_eq!(names(&with_companions(&write("q.PrjPcb", &listed))), ["top.SchDoc", "power.SchDoc"]);
-        assert_eq!(sheets_in("\0|RECORD=33|Text=?|%UTF8%Text=Küche.SchDoc\0".as_bytes()), ["küche.schdoc"]);
+        assert_eq!(sheets_in("\0|RECORD=33|Text=?|%UTF8%Text=Küche.SchDoc\0".as_bytes()), ["Küche.SchDoc"]);
+        // Sheets of one name in several folders: the one that is meant from the folder of the sheet.
+        for folder in ["Power", "Control"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+            write(&format!("{folder}/Shared.SchDoc"), "");
+        }
+        let project = write("r.PrjPcb", "DocumentPath=top.SchDoc\nDocumentPath=Power\\Shared.SchDoc\nDocumentPath=Control\\Shared.SchDoc\n");
+        let tops = || with_companions(&project).iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        write("top.SchDoc", "|RECORD=33|TEXT=Power\\shared");
+        assert_eq!(tops(), ["top.SchDoc", "Control/Shared.SchDoc"]);
+        write("top.SchDoc", "|RECORD=33|TEXT=Shared.SchDoc");
+        assert_eq!(tops(), ["top.SchDoc", "Power/Shared.SchDoc", "Control/Shared.SchDoc"]);
+        write("top.SchDoc", "");
+        write("Power/Shared.SchDoc", "|RECORD=33|TEXT=..\\Control\\Shared.SchDoc");
+        assert_eq!(tops(), ["top.SchDoc", "Power/Shared.SchDoc"]);
         assert_eq!(names(&with_companions(&write("b.PrjPcb", "[Design]\r\n"))), ["B.PcbDoc"]);
         assert_eq!(names(&with_companions(&write("none.PrjPcb", ""))), ["none.PrjPcb"]);
     }
