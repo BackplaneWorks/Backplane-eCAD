@@ -330,12 +330,12 @@ fn leg_arc(c: kicad_plot.P, a: kicad_plot.P, b: kicad_plot.P, width: i64, layer:
 
 fn Leg.draw(mut g: Leg) fails { Broken } {
     let (placed, layered, ended) = (false, false, false)
-    let (shape, a, b, c, width, layer, stamp) = (0i64, pt(0, 0), pt(0, 0), pt(0, 0), 0i64, CMTS, 0u64)
+    let (shape, a, b, c, c1, c2, bx, width, layer, stamp) = (0i64, pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), pt(0, 0), 0i64, 0i64, CMTS, 0u64)
     while g.t.next()? {
         if g.t.is("Po") {
             let (kind, end) = g.t.int(2)?
             let (v, _) = g.t.sizes(end, 5)?
-            if kind < 0 || kind > 3 { fail broken("") }
+            if kind < 0 || (kind > 3 && kind != 5) { fail broken("") }
             shape = kind
             width = std.num.max(0, v[4])
             if shape == 2 { c = pt(v[0], v[1]); a = pt(v[2], v[3]) } else { a = pt(v[0], v[1]); b = pt(v[2], v[3]) }
@@ -349,7 +349,10 @@ fn Leg.draw(mut g: Leg) fails { Broken } {
                     0 => { layer = g.layer(held(16, g.t.int(at)?.0, 28)); layered = true }
                     2 => { let (angle, _) = g.t.angle(at)?; if shape == 2 { b = leg_arc_end(a, c, angle); ended = true } }
                     3 => stamp = g.t.stamp(word)?
-                    5 | 6 | 7 | 8 => { let _ = g.t.size(at)? }
+                    5 => bx = g.t.size(at)?.0
+                    6 => c1 = pt(bx, g.t.size(at)?.0)
+                    7 => bx = g.t.size(at)?.0
+                    8 => c2 = pt(bx, g.t.size(at)?.0)
                     _ => {}
                 }
                 word = g.t.token(save, mut save)?
@@ -360,6 +363,7 @@ fn Leg.draw(mut g: Leg) fails { Broken } {
             let d = if shape == 2 { leg_arc(c, a, b, width, layer) } else { line(a, b, width, layer) }
             if shape == 1 { d.form = Form.Box }
             if shape == 3 { d.form = Form.Circle }
+            if shape == 5 { d.form = Form.Curve; d.m = c1; d.c = .Some(c2) }
             d.stamp = stamp
             g.b.drawn.push(d)
             return
