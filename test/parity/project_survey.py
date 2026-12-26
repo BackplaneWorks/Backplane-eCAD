@@ -6,7 +6,7 @@
 Prints each file whose `.kicad_pro` differs, with the settings that do, then how many of each. `KICAD_CLI` names another KiCad.
 `SURVEY_CACHE`, a folder, keeps what KiCad wrote for the next time; `SURVEY_JOBS` is how many run at once (4).
 A sheet file that KiCad names by a way back to the folder of the source counts by its last part: it writes that file elsewhere."""
-import collections, concurrent.futures as cf, hashlib, json, os, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -36,17 +36,28 @@ def clean(pro):
     return pro
 
 
+def loose(pro, folder):
+    """The ids of sheets in our project that neither a sheet symbol nor a top sheet has: comparing with KiCad's leaves ids out."""
+    have = {t["uuid"] for t in pro.get("schematic", {}).get("top_level_sheets", [])}
+    for f in folder.rglob("*.kicad_sch"):
+        for body in re.findall(r"\n\t\(sheet\n(.*?)\n\t\)", f.read_text(), re.S):
+            have.update(re.findall(r'\n\t\t\(uuid "([^"]+)"', body))
+    return [i for i, _ in pro.get("sheets", []) if i not in have]
+
+
 def one(job):
     ours, file = job
     env = dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1", KICAD_RUNTIME=str(Path(KICAD).resolve().parent.parent))
-    got = []
+    got, bad = [], []
     with tempfile.TemporaryDirectory(prefix="survey-") as t:
         for i, cli in enumerate((KICAD, ours)):
             to = Path(t, str(i), "p.kicad_pro")
             to.parent.mkdir()
             kept = None
             if i == 0 and os.environ.get("SURVEY_CACHE"):
-                kept = Path(os.environ["SURVEY_CACHE"], hashlib.sha256(f"{KICAD}\n{file.name}\n".encode() + file.read_bytes()).hexdigest() + ".json")
+                # What stands beside the file counts too: it can have sheets of its own there.
+                beside = sorted((q.name, q.stat().st_size, q.stat().st_mtime_ns) for q in file.resolve().parent.iterdir() if q.is_file())
+                kept = Path(os.environ["SURVEY_CACHE"], hashlib.sha256(f"{KICAD}\n{file.resolve()}\n{beside}".encode()).hexdigest() + ".json")
                 if kept.exists():
                     code, pro = json.loads(kept.read_text())
                     got.append((code, clean(pro) if pro else None))
@@ -60,9 +71,13 @@ def one(job):
                 kept.parent.mkdir(parents=True, exist_ok=True)
                 kept.write_text(json.dumps([code, pro]))
             got.append((code, clean(pro) if pro else None))
+            if i == 1 and pro:
+                bad = loose(pro, to.parent)
     (a, x), (b, y) = got
     if a != b:
         return file, "left to KiCad" if b in (254, 2) else "exit", [f"exit {a} / {b}"]
+    if bad:
+        return file, "loose ids", [f"no sheet in the files has the id {i}" for i in bad]
     if x == y:
         return file, "same" if x else "refused", []
     x, y = flat(x or {}), flat(y or {})
@@ -72,7 +87,7 @@ def one(job):
 def main():
     args = sys.argv[1:]
     only = args.pop(args.index("--only") + 1) if "--only" in args else ""
-    kinds = SCH if "--sch" in args else PCB if "--pcb" in args else SCH | PCB | BOTH
+    kinds = BOTH | (SCH if "--sch" in args else PCB if "--pcb" in args else SCH | PCB)
     full = "--full" in args
     args = [a for a in args if not a.startswith("--")]
     files = []

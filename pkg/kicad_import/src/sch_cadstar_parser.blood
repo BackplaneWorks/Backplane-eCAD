@@ -656,6 +656,7 @@ fn parse_sch_net(c: Cadstar, k: u64) -> CadSchNet fails { Broken } {
             n.conns.push(move conn)
         }
     }
+    n.jpt_order.sort(); n.term_order.sort(); n.bus_term_order.sort(); n.block_term_order.sort(); n.dangler_order.sort()
     n
 }
 
@@ -753,7 +754,7 @@ fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
                             let own: u64 = if c.nodes[vk].name == "VMASTER" { 1 } else { 2 }
                             let first = if a.first_variant is .Some(f) { c.s(vk, 0) <= f.0 } else { true }
                             if first { a.first_variant = .Some((c.s(vk, 0), c.s(vk, own), c.s(vk, own + 1))) }
-                            if c.s(vk, 0) == "V0" || a.master_variant_name.is_empty() { a.master_variant_name = c.s(vk, 1) }
+                            if c.s(vk, 0) == "V0" || a.master_variant_name.is_empty() { a.master_variant_name = c.s(vk, own) }
                         }
                     }
                 } else if snm == "FIGURE" { a.figures.push(parse_sch_figure(c, sk)?) }
@@ -809,5 +810,7 @@ fn parse_cadstar_scm(d: [u8]) -> CadSchArchive fails { Broken } {
             }
         }
     }
+    // KiCad goes through these by id.
+    a.symbol_order.sort(); a.bus_order.sort(); a.block_order.sort(); a.net_order.sort()
     a
 }

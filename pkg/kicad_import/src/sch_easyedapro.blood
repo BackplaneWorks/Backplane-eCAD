@@ -1255,6 +1255,7 @@ fn epro_adjust_page(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tr
     out
 }
 
+/// Junctions where a sheet needs them, with its wires and buses cut there and joined elsewhere, as SCHEMATIC::FixupJunctionsAfterImport and the clean-up after it do.
 fn epro_fixup_junctions(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
     let lib_list: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
     for k in looks.keys() {
@@ -1270,7 +1271,7 @@ fn epro_fixup_junctions(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexp
     ]
     let wire_idx: u64 = 0
     for it in items {
-        if it.is("wire") {
+        if it.is("wire") || it.is("bus") {
             wire_idx += 1
             let p = it.items()
             p.push(kicad_sexpr.strings("uuid", ["w$wire_idx"]))
@@ -1284,18 +1285,18 @@ fn epro_fixup_junctions(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexp
     s.repair(true)
     let out: Vec<kicad_sexpr.Tree> = []
     for it in items {
-        if !it.is("wire") && !it.is("junction") { out.push(it.clone()) }
+        if !it.is("wire") && !it.is("bus") && !it.is("junction") { out.push(it.clone()) }
     }
     for l in s.lines {
-        if l.bus { continue }
+        let pen = (if l.stroke.is_empty() { "0 default" } else { l.stroke.clone() }).split(" ")
         out.push(.List([
-            kicad_sexpr.atom("wire"),
+            kicad_sexpr.atom(if l.bus { "bus" } else { "wire" }),
             .List([
                 kicad_sexpr.atom("pts"),
                 kicad_sexpr.atoms("xy", [epro_mm(l.a.x), epro_mm(l.a.y)]),
                 kicad_sexpr.atoms("xy", [epro_mm(l.b.x), epro_mm(l.b.y)]),
             ]),
-            .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", ["0"]), kicad_sexpr.atoms("type", ["default"])]),
+            .List([kicad_sexpr.atom("stroke"), kicad_sexpr.atoms("width", [pen[0].clone()]), kicad_sexpr.atoms("type", [pen[1].clone()])]),
         ]))
     }
     for m in s.marks {

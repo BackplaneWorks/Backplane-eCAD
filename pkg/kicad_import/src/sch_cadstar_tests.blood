@@ -135,3 +135,30 @@ test "CADSTAR multi-sheet global labels, power symbols, and pin renumbering" {
     }
     assert has_pwr && has_global
 }
+
+test "a CADSTAR block becomes a sheet whose pin and label carry the net's name" {
+    let csa = r#"(CADSTARSCM
+ (HEADER (FORMAT DESIGN 2 19) (RESOLUTION (METRIC HUNDREDTH MICRON)))
+ (ASSIGNMENTS (CODEDEFS (LINECODE LC0 "Line" 20000 (STYLE SOLID)) (TEXTCODE TC1 "Text" 12700 144780 144780))
+  (GRIDS (SCREENGRID (STEPGRID "(Screen Grid)" 254000 254000))) (SETTINGS (DESIGNLIMIT (PT 29700000 21000000))))
+ (SHEETS (SHEET SH0 "Top") (SHEET SH1 "Below"))
+ (SCHEMATIC
+  (BLOCK BLK0 TC1 SH0 (CHILD SH1) (BLOCKNAME "B") (TERMINAL 0 TC1 (PT 2540000 3048000)) (FIGURE FIG0 LC0 SH0 (OUTLINE (PT 2540000 2540000) (PT 5080000 2540000) (PT 5080000 5080000) (PT 2540000 5080000) (PT 2540000 2540000))))
+  (BLOCK BLK1 TC1 SH1 (PARENT SH0) (BLOCKNAME "B") (TERMINAL 0 TC1 (PT 1016000 1016000)))
+  (BUS B0 LC0 SH0 (OPENSHAPE (PT 0 0) (PT 1016000 0)) (BUSNAME "DATA" (SIGLOC TC1 (PT 508000 254000))))
+  (NET N0 (SIGNAME "CLK") (BLOCKTERM BLKT0 BLK0 0) (BLOCKTERM BLKT1 BLK1 0) (DANGLER D0 TC1 SH0 (PT 1270000 3048000)) (CONN D0 BLKT0 W0 SH0))
+  (NET N1 (SIGNUM 7) (DANGLER D1 TC1 SH1 (PT 2032000 2032000)))
+ )
+)"#
+    let d = read_cadstar_sch(bytes_of(csa), "h.csa", "h")?
+    assert d.sheets.len() == 2 && d.sheets[1].file == "h_02.kicad_sch"
+    let (pins, buses): (u64, u64) = (0, 0)
+    for it in d.sheets[0].items {
+        if it.is("sheet") { for p in it.parts() { if p.is("pin") && p.arg(0) == "CLK" && p.value("at", 2) == "180" { pins += 1 } } }
+        if it.is("label") && it.arg(0) == "{DATA}" { buses += 1 }
+    }
+    assert pins == 1 && buses == 1
+    assert d.sheets[1].items.any({ it => it.is("hierarchical_label") && it.arg(0) == "CLK" })
+    assert d.sheets[1].items.any({ it => it.is("label") && it.arg(0) == "${CAD_DOLLAR}7" })
+    assert d.project.aliases.len() == 1 && d.project.aliases[0].0 == "DATA"
+}
