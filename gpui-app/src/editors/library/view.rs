@@ -250,7 +250,7 @@ impl LibraryEditor {
     pub(crate) fn work(&self) -> impl PartialEq + use<> {
         let form = |f: &Option<Vec<Field>>| f.as_ref().map(|f| f.iter().map(|f| f.value.clone()).collect::<Vec<_>>());
         (
-            self.doc.state(),
+            self.doc.mark(),
             self.editing.as_ref().map(|e| e.text.clone()),
             self.points.clone(),
             (self.pad.is_some(), self.drag.is_some(), self.import.is_some()),
@@ -2413,6 +2413,32 @@ mod peer_sync_tests {
         let mut conflict_b = None;
         assert!(pane_b.save(&mut conflict_b).is_err());
         assert!(conflict_b.is_some());
+    }
+
+    #[test]
+    fn an_edit_after_a_reload_is_not_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.kicad_sym");
+        std::fs::write(&path, r#"(kicad_symbol_lib (version 20250114) (symbol "D" (property "Value" "D")))"#).unwrap();
+        let change = |doc: &mut LibDoc, to: &str| {
+            let at = doc.parts()[0].0;
+            doc.edit(&SymbolKind, at, |cell| {
+                cell.items_mut().iter_mut().find(|n| n.key() == "property").unwrap().items_mut()[2] = quote(to);
+                Ok(())
+            }).unwrap();
+        };
+        let mut doc = LibDoc::open(&path).unwrap();
+        change(&mut doc, "lost");
+        let agreed = doc.mark();
+        // Undone and done again is the same work.
+        assert!(doc.undo() && doc.mark() != agreed && doc.redo());
+        assert_eq!(doc.mark(), agreed);
+        // Read again meanwhile, and changed as many times.
+        let state = doc.state();
+        doc = LibDoc::reread(&path, None).unwrap().unwrap();
+        change(&mut doc, "kept");
+        assert_eq!(doc.state(), state);
+        assert_ne!(doc.mark(), agreed);
     }
 
     #[test]

@@ -407,6 +407,13 @@ pub struct LibDoc {
     on_disk: u64,
     /// The file when it held that. `None` when it has not been looked at.
     stamp: Option<Stamp>,
+    /// Which reading of a file this is, as each begins at `state` 0.
+    reading: u64,
+}
+
+fn next_reading() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Never a `state`: what is here was never saved.
@@ -483,6 +490,7 @@ impl LibDoc {
             next: 0,
             on_disk: digest(text.as_bytes()),
             stamp: None,
+            reading: next_reading(),
         })
     }
 
@@ -506,6 +514,11 @@ impl LibDoc {
     /// Differs after every change, and is as before once that is undone.
     pub(crate) fn state(&self) -> u64 {
         self.state
+    }
+
+    /// `state`, and never that of the same file read at another time.
+    pub(crate) fn mark(&self) -> (u64, u64) {
+        (self.reading, self.state)
     }
 
     pub fn dirty(&self) -> bool {
@@ -1381,6 +1394,7 @@ fn embedded_fonts_collects_font_files_from_cell_base_and_library_root() {
         next: 1,
         on_disk: 0,
         stamp: None,
+        reading: next_reading(),
     };
     let derived = doc.cells.iter().find(|c| c.key() == "symbol" && c.arg(0) == "Derived").unwrap();
     let out = embedded_fonts(&doc, derived);
