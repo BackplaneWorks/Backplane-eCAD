@@ -646,12 +646,16 @@ impl Report {
                         .as_str()
                         .or_else(|| i["text"].as_str())
                         .unwrap_or("");
+                    let item_sheet = i["sheet_path"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sheet_path);
                     json!({
                         "uuid": i["uuid"].as_str().unwrap_or(""),
                         "description": desc,
                         "x_nm": ix,
                         "y_nm": iy,
-                        "sheet_path": i["sheet_path"].as_str().unwrap_or(""),
+                        "sheet_path": item_sheet,
                     })
                 })
                 .collect();
@@ -914,6 +918,7 @@ fn blood_erc_to_report_json(reply: &Value) -> Option<Value> {
                 "description": i["text"],
                 "at_nm": i["at_nm"],
                 "pos": { "x": mm(0)?, "y": mm(1)? },
+                "sheet_path": i["sheet_path"],
             }));
         }
         let found = json!({
@@ -921,6 +926,8 @@ fn blood_erc_to_report_json(reply: &Value) -> Option<Value> {
             "severity": v["severity"],
             "description": v["message"],
             "excluded": v["excluded"],
+            "comment": v["comment"],
+            "unresolved_sheet_path": v["unresolved_sheet_path"],
             "at_nm": v["at_nm"],
             "items": items
         });
@@ -1602,8 +1609,11 @@ fn blood_erc_keeps_violation_position_and_item_details() {
                 "sheet_path": "/Sub/",
                 "sheet_uuid_path": "/u-sub/",
                 "at_nm": [100, 200],
+                "comment": "waived in sub",
+                "unresolved_sheet_path": "/lost/",
                 "items": [
-                    { "uuid": "i-1", "text": "Pin 1 of U1", "at_nm": [300, 400] }
+                    { "uuid": "i-1", "text": "Pin 1 of U1", "at_nm": [300, 400] },
+                    { "uuid": "i-2", "text": "Pin 2 of U2", "at_nm": [500, 600], "sheet_path": "/u-aux/" }
                 ]
             },
             {
@@ -1637,10 +1647,16 @@ fn blood_erc_keeps_violation_position_and_item_details() {
     assert_eq!(with_item["x_nm"], 100);
     assert_eq!(with_item["y_nm"], 200);
     assert_eq!(with_item["sheet_path"], "/u-sub/");
+    assert_eq!(with_item["comment"], "waived in sub");
+    assert_eq!(with_item["unresolved_sheet_path"], "/lost/");
     assert_eq!(with_item["items_detail"][0]["uuid"], "i-1");
     assert_eq!(with_item["items_detail"][0]["description"], "Pin 1 of U1");
     assert_eq!(with_item["items_detail"][0]["x_nm"], 300);
     assert_eq!(with_item["items_detail"][0]["y_nm"], 400);
+    // Single-sheet item defaults to the marker's sheet_path; distinct item sheet_path is preserved.
+    assert_eq!(with_item["items_detail"][0]["sheet_path"], "/u-sub/");
+    assert_eq!(with_item["items_detail"][1]["uuid"], "i-2");
+    assert_eq!(with_item["items_detail"][1]["sheet_path"], "/u-aux/");
     // Violation at (100, 200) with no items also keeps (100, 200).
     let no_items = markers.iter().find(|m| m["type"] == "sheet_file_missing").unwrap();
     assert_eq!(no_items["x_nm"], 100);
