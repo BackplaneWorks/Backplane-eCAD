@@ -832,7 +832,7 @@ priv fn has_id(t: kicad_sexpr.Tree) -> bool {
     let head = t.head()
     match head {
         "" => false,
-        "footprint" | "property" | "pad" | "segment" | "arc" | "via" | "zone" | "group" | "image" | "dimension" | "target" => true,
+        "footprint" | "property" | "pad" | "segment" | "arc" | "via" | "zone" | "group" | "image" | "dimension" | "target" | "barcode" => true,
         "model" => t.value("type", 0) == "extruded",
         _ => head.starts_with("gr_") || head.starts_with("fp_"),
     }
@@ -859,6 +859,7 @@ priv fn with_ids(move t: kicad_sexpr.Tree, path: str) -> kicad_sexpr.Tree {
         "zone" => ["net", "layer", "layers"],
         "property" | "gr_text" | "fp_text" => ["at", "unlocked", "layer", "hide"],
         "image" => ["at", "layer", "scale", "data"],
+        "barcode" => ["locked", "at", "layer", "size", "text", "text_height", "type", "ecc_level", "hide", "knockout", "margins"],
         _ => BEFORE_ID,
     }
     let at: u64 = 0
@@ -1991,6 +1992,12 @@ test "tracks name their net, also when they have none" {
     assert s[1].value("net", 0) == "GND"
     assert t.value("version", 0) == BOARD_FORMAT
     assert all(t, "net").is_empty()
+}
+
+test "a barcode without an id gets one" {
+    let t = kicad_sexpr.tree(upgrade_board("(kicad_pcb (version 20260101) (barcode (at 1 1 0) (layer \"F.SilkS\") (size 5 5) (text \"A\") (text_height 1) (type code39) (hide no) (knockout no) (margins 1 1)))")?)?
+    let .Some(c) = t.find("barcode") else { assert false; return }
+    assert c.value("uuid", 0).len() == 36 && c.parts()[c.parts().len() - 1].is("uuid")
 }
 
 test "a net the board does not list is refused" {
