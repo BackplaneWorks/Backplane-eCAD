@@ -562,7 +562,7 @@ fn Sheet.stack(mut s: Sheet, b: Board) {
         let t = b.tiers[b.stack[i] - 1].clone()
         s.put("(layer ${quoted(layer_text(copper[i]))} (type \"copper\") (thickness ${mm(t.copper)}))")
         if i + 1 == b.stack.len() { continue }
-        s.put("(layer \"dielectric ${i + 1}\" (type ${if i % 2 == 0 { "\"core\"" } else { "\"prepreg\"" }}) (thickness ${mm(t.thick)})")
+        s.put("(layer \"dielectric ${i + 1}\" (type ${if i % 2 == 0 { "\"core\"" } else { "\"prepreg\"" }}) (thickness ${mm(t.thick)}${if t.locked { " locked" } else { "" }})")
         if !t.material.is_empty() {
             s.put("(material ${quoted(t.material)}) (epsilon_r ${real_text(t.constant)}) (loss_tangent ${real_text(if t.tangent > 0.0 { t.tangent } else { 0.02 })}) (spec_frequency 1000000000) (dielectric_model constant)")
         }

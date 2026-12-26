@@ -148,20 +148,33 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
         b.stack.push(id)
         id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
     }
-    // KiCad adds an unused layer to an odd number of them.
-    if b.stack.len() % 2 != 0 || b.stack.len() < 2 { fail broken("") }
-    b.copper = b.stack.len().to_i64()
-    let kicad = copper_of(b.copper)
-    for k in kicad { b.enabled.put(k) }
+    // KiCad adds an unused copper layer (and locked 0-thickness dielectric) before B.Cu when the count is odd.
+    if b.stack.is_empty() || b.stack.len() > 32 { fail broken("") }
     let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
     if last != 0 { fail broken("") }
+    let odd = b.stack.len() % 2 != 0
+    b.copper = if odd { b.stack.len().to_i64() + 1 } else { b.stack.len().to_i64() }
+    if b.copper > 32 { fail broken("") }
+    let kicad = copper_of(b.copper)
+    for k in kicad { b.enabled.put(k) }
+    b.tiers = r.tiers.clone()
+    if odd {
+        b.tiers.push(Tier { id: 0, name: "[unused]", next: 0, prev: 0, copper: 0, constant: 4.5, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0, locked: true })
+        let unused_idx = b.tiers.len()
+        let end = b.stack.len() - 1
+        let tail = b.stack[end]
+        b.stack[end] = unused_idx
+        b.stack.push(tail)
+    }
     let total: i64 = 20000
     for i in 0..b.stack.len() {
-        let t = r.tiers[b.stack[i] - 1]
-        b.layers.insert(b.stack[i], kicad[i])
+        let aid = b.stack[i]
+        let t = b.tiers[aid - 1]
         b.names.insert(kicad[i], t.name.clone())
-        if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(b.stack[i]) { b.kinds.insert(kicad[i], "power") }
-        if b.stack[i] >= A_TOP && b.stack[i] <= A_BOTTOM { b.spots.insert(kicad[i], b.stack[i] - A_TOP) }
+        if t.id == 0 { continue }
+        b.layers.insert(aid, kicad[i])
+        if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(aid) { b.kinds.insert(kicad[i], "power") }
+        if aid >= A_TOP && aid <= A_BOTTOM { b.spots.insert(kicad[i], aid - A_TOP) }
         total += t.copper
         if i + 1 < b.stack.len() { total += t.thick }
     }
@@ -180,7 +193,6 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
         if k >= 0 { b.names.insert(k, t.name.clone()) }
     }
     if r.lost > 0 { b.tell(2, "Board outline has ${r.lost} vertices outside the coordinate range; they were dropped.") }
-    b.tiers = r.tiers.clone()
 }
 
 /// KiCad's layer of a name, its own or the usual one; -1 for none.
@@ -442,4 +454,22 @@ fn Board.leader(mut b: Board, d: DimensionRecord) {
     words.across = -1
     words.down = 1
     b.words.push(words)
+}
+
+test "Altium odd copper layer stacks add an unused copper layer and locked dielectric" {
+    let t1 = Tier { id: 1, name: "L1", next: 0, prev: 0, copper: 43000, constant: 3.95, thick: 74000, material: "VT47", tangent: 0.02, used: true, kind: 0 }
+    let t2 = Tier { id: 2, name: "L2", next: 3, prev: 1, copper: 18000, constant: 4.12, thick: 102000, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let t3 = Tier { id: 3, name: "L3", next: 0, prev: 2, copper: 18000, constant: 4.0, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0 }
+    let t4 = Tier { id: 4, name: "L4", next: 0, prev: 0, copper: 0, constant: 0.0, thick: 0, material: "", tangent: 0.0, used: false, kind: 0 }
+    let b1 = Board.new()
+    b1.set_layers(BoardRecord { origin: pt(0, 0), layers: 1, tiers: [t1.clone(), t2.clone(), t3.clone(), t4.clone()], corners: [], lost: 0 })?
+    assert b1.copper == 2 && b1.thick == 63000 && b1.layer(1) == B_CU
+    assert b1.names.lookup(F_CU) == .Some("[unused]") && b1.names.lookup(B_CU) == .Some("L1")
+    let out1 = b1.text("", [])
+    assert out1.contains("(0 \"F.Cu\" signal \"[unused]\")") && out1.contains("(thickness 0 locked)")
+    let t1b = t1.clone(); t1b.next = 2
+    let b3 = Board.new()
+    b3.set_layers(BoardRecord { origin: pt(0, 0), layers: 3, tiers: [t1b, t2, t3, t4], corners: [], lost: 0 })?
+    assert b3.copper == 4 && b3.layer(1) == F_CU && b3.layer(2) == 4 && b3.layer(3) == B_CU
+    assert b3.names.lookup(6) == .Some("[unused]") && b3.names.lookup(B_CU) == .Some("L3")
 }
