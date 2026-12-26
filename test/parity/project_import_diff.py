@@ -172,6 +172,18 @@ def check_altium_roots(cli, qa):
     for inputs in ([overview, cover], [board, *children, overview, cover], [overview, cover, *children, board]):
         with tempfile.TemporaryDirectory(prefix="altium_roots_") as td:
             out = Path(td)
+            # Split the foreign source files as a PrjPcb can. The overview
+            # names both children without directories, even when listed last.
+            if board in inputs:
+                split = []
+                for src in inputs:
+                    if src not in [overview, *children]:
+                        split.append(src)
+                        continue
+                    folder = out / "source" / src.stem
+                    folder.mkdir(parents=True)
+                    split.append(shutil.copyfile(src, folder / src.name))
+                inputs = split
             result = run_one(cli, dict(os.environ, BLOOD_KICAD_NO_BRIDGE="1"), td,
                              ["-o", "demo", *map(str, inputs)])
             assert result.returncode == 0, (inputs, result.stdout, result.stderr)

@@ -24,6 +24,7 @@ struct AltState {
     open: Vec<str> = [], taken: Set<str>, loaded: Map<str, u64>, missing: Map<str, u64>, ruler: SchMeasure
     /// The file asked for.
     source: str = ""
+    documents: Vec<str> = []
     /// Parameters of the sheets read so far, and whether the first has its title.
     told: Map<str, str>, titled: bool = false
 }
@@ -43,7 +44,19 @@ pub fn read_altium_sch(d: Vec<u8>, path: str, stem: str) -> SchDesign needs { st
 /// Project import can receive all documents in a PrjPcb, including children
 /// before their parent. Load into one symbol cache and one filename namespace.
 pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let docs: Vec<str> = []
+    if !others.is_empty() {
+        docs.push(alt_path("/", path))
+        for f in others { docs.push(f.clone()) }
+    }
+    alt_roots(d, path, stem, others, docs.view_of())?
+}
+
+// Keep the complete document list even when re-reading just the roots.
+// A child can be named without its folder by any other project sheet.
+fn alt_roots(d: Vec<u8>, path: str, stem: str, others: [str], docs: [str]) -> SchDesign needs { std.sys.Fs } fails { Broken } {
     let a = AltState {
+        documents: docs.to_vec(),
         stem: stem.clone(), folder: "", offset: pt(0, 0), notes: Map.new(), powers: Map.new(), known: Set.new(), comps: Map.new(), models: Map.new(), templates: Set.new(),
         boxes: Map.new(), taken: Set.new(), loaded: Map.new(), missing: Map.new(), ruler: SchMeasure.new(), told: Map.new(),
     }
@@ -77,7 +90,7 @@ pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> Sch
         if tops.is_empty() { fail broken("No top-level Altium schematic") }
         if tops.len() < sources.len() {
             let first = std.sys.Fs.read(tops[0]) catch { _ => fail broken("Cannot read ${tops[0]}") }
-            return read_altium_roots(first, tops[0], stem, tops[1..tops.len()])?
+            return alt_roots(first, tops[0], stem, tops[1..tops.len()], docs)?
         }
         a.now = 0
         a.page = numbers[0].clone()
@@ -835,18 +848,25 @@ fn AltState.claim(mut a: AltState, stem: str) -> str {
 fn alt_is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() is .Some(st) && st.kind != std.sys.FileKind.Dir }
 
 /// The file a sheet symbol names, however its letters are written.
-fn alt_find(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+fn alt_find(folder: str, name: str, docs: [str]) -> Option<str> needs { std.sys.Fs } {
     let path = alt_path(folder, name.replace("\\", "/"))
     if alt_is_file(path) { return .Some(path) }
     let leaf = alt_leaf(path)
     let bare = alt_name_parts(leaf).1.is_empty()
     if bare && alt_is_file("$path.SchDoc") { return .Some("$path.SchDoc") }
     let dir = alt_folder(path)
-    let entries = std.sys.Fs.list(dir) catch { _ => return .None }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
     for e in entries {
         let (stem, ending) = alt_name_parts(e.name)
         if !same_word(e.name, leaf) && !(bare && same_word(stem, leaf) && same_word(ending, "SchDoc")) { continue }
         if alt_is_file("$dir${e.name}") { return .Some("$dir${e.name}") }
+    }
+    // Match KiCad's project document fallback only after local lookup.
+    for f in docs {
+        let candidate = alt_leaf(f)
+        if same_word(candidate, leaf) || (bare && same_word(alt_name_parts(candidate).0, leaf)) {
+            if alt_is_file(f) { return .Some(f.clone()) }
+        }
     }
     .None
 }
@@ -864,7 +884,7 @@ fn AltState.read_below(mut a: AltState, folder: str) needs { std.sys.Fs } fails 
             let word = trimmed(word)
             if word.is_empty() { continue }
             if first.is_empty() { first = word.clone() }
-            let .Some(path) = alt_find(folder, word) else { continue }
+            let .Some(path) = alt_find(folder, word, a.documents.view_of()) else { continue }
             if a.open.contains(path) { round = true; continue }
             if !files.contains(path) { files.push(path) }
         }

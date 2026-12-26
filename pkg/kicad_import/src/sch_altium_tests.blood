@@ -140,3 +140,15 @@ test "Altium project lists a child before its parent and a second root" {
         assert d.sheets[2].top && d.sheets[2].name == "other"
     }
 }
+
+test "Altium looks in the project after the local folder even for a missing relative path" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/elsewhere") ?? ()
+        std.sys.Fs.write("/elsewhere/Power.SchDoc", alt_test_page("Title")) ?? ()
+        let docs: [str] = ["/elsewhere/Power.SchDoc"]
+        assert alt_find("/", "missing\\power", docs) == .Some("/elsewhere/Power.SchDoc")
+        assert alt_find("/", "power.schdoc", []) == .None
+        std.sys.Fs.write("/power.SchDoc", alt_test_page("Revision")) ?? ()
+        assert alt_find("/", "power", docs) == .Some("/power.SchDoc")
+    }
+}
