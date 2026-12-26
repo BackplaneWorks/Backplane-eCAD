@@ -1005,7 +1005,7 @@ priv fn save_rf_structure(bpath: str, mut comp: CompanionDoc, st: RfState, touch
                 rf_merge_extra(mut ro, orig, ["id", "name", "stack_id", "shape"])
                 regs.push(ro.finish())
                 if emitted_stacks.insert(sid.clone()) {
-                    if !z.stack_id.is_empty() && existing_stacks.lookup(sid) is .Some(es) {
+                    if !z.stack_id.is_empty() && z.stack_id != "zone:${z.id}" && existing_stacks.lookup(sid) is .Some(es) {
                         stacks.push(es)
                     } else {
                         stacks.push(rf_stack_to_json(sid, z))
@@ -1181,9 +1181,9 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
         "kiapi.backplane.rigid_flex.CreateStackupZone" => {
             if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let z = decode_rf_zone(part(body, 2))
-            if z.id.is_empty() { z.id = "zone-${st.zones.len() + 1}" }
+            if z.id.is_empty() { return refuse(BAD, "An id is required") }
+            for x in st.zones { if x.id == z.id { return refuse(BAD, "Duplicate zone") } }
             let zid = z.id.clone()
-            st.zones.retain { x => x.id != z.id }
             st.zones.push(z)
             st.enabled = true
             if save_rf_structure(bpath, mut root, st, zid) is .Err(why) { return refuse(INTERNAL, why) }
@@ -1194,9 +1194,17 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             let raw_z = part(body, 2)
             let zid = text(raw_z, 1)
             if zid.is_empty() { return refuse(BAD, "zone.id is required") }
+            let defines_stack = has(raw_z, 6) || !every(raw_z, 10).is_empty() || !uints(raw_z, 5).is_empty()
             let found = false
             for i in 0..st.zones.len() {
-                if st.zones[i].id == zid { st.zones[i] = merge_rf_zone(st.zones[i].clone(), raw_z); found = true }
+                if st.zones[i].id == zid {
+                    let merged = merge_rf_zone(st.zones[i].clone(), raw_z)
+                    if defines_stack && merged.kind != "stiffener" && merged.kind != "coverlay" {
+                        merged.stack_id = "zone:$zid"
+                    }
+                    st.zones[i] = merged
+                    found = true
+                }
             }
             if !found { return refuse(BAD, "stackup zone '$zid' not found") }
             if save_rf_structure(bpath, mut root, st, zid) is .Err(why) { return refuse(INTERNAL, why) }
@@ -1216,9 +1224,9 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                 return refuse(BAD, "Missing bend endpoints or angle")
             }
             let b = decode_rf_bend(bend_raw)
-            if b.id.is_empty() { b.id = "bend-${st.bends.len() + 1}" }
+            if b.id.is_empty() { return refuse(BAD, "An id is required") }
+            for x in st.bends { if x.id == b.id { return refuse(BAD, "Duplicate id: ${b.id}") } }
             let bid = b.id.clone()
-            st.bends.retain { x => x.id != b.id }
             st.bends.push(b)
             st.enabled = true
             if save_rf_bends_only(bpath, mut root, st.bends.view_of(), bid) is .Err(why) { return refuse(INTERNAL, why) }
@@ -2503,6 +2511,38 @@ test "rigid_flex derives from board_structure and writes mutations back to board
         let z0_raw = r_uz.body.view_of()[z0_item.from..z0_item.to]
         assert text(z0_raw, 2) == "Flex renamed" && every(z0_raw, 4).len() == 4 && text(z0_raw, 11) == "flex"
         assert (std.sys.Fs.read_text("${bpath}.backplane.json")?).contains("5000000")
+
+        // 4c. Duplicate CreateBendLine / CreateStackupZone refused leaving file untouched
+        let before_dup = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        let r_dup_b = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_dup_b.code == BAD && r_dup_b.words.contains("Duplicate")
+        let dup_z = std.bytes.Bytes.new()
+        put_text(mut dup_z, 1, "flex")
+        put_text(mut dup_z, 3, "flex")
+        let req_dup_z = std.bytes.Bytes.new()
+        put_message(mut req_dup_z, 1, spec.clone())
+        put_message(mut req_dup_z, 2, dup_z)
+        let r_dup_z = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_dup_z.view_of())
+        assert r_dup_z.code == BAD && r_dup_z.words.contains("Duplicate")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == before_dup
+
+        // 4d. UpdateStackupZone with explicit physical layers creates owned zone:<id> stack and persists across reload
+        let uz_ly = std.bytes.Bytes.new()
+        put_text(mut uz_ly, 1, "flex")
+        let ly_msg = std.bytes.Bytes.new()
+        put_text(mut ly_msg, 2, "Kapton")
+        put_double(mut ly_msg, 3, 0.3)
+        put_message(mut uz_ly, 10, ly_msg)
+        let req_uz_ly = std.bytes.Bytes.new()
+        put_message(mut req_uz_ly, 1, spec.clone())
+        put_message(mut req_uz_ly, 2, uz_ly)
+        let r_uz_ly = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_ly.view_of())
+        assert r_uz_ly.code == OK
+        let r_re = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.GetRigidFlexState", client: "c", actor: "a", arrived: 0, now: 0 }, req_get.view_of())
+        assert r_re.code == OK
+        let z0_re = every(r_re.body.view_of(), 2)[0]
+        let z0_re_raw = r_re.body.view_of()[z0_re.from..z0_re.to]
+        assert text(z0_re_raw, 11) == "zone:flex" && std.f64.abs(double(z0_re_raw, 6) - 0.3) < 1e-6
 
         // 5. SetRigidFlexEnabled(true) refuses when new construction or non-default rules coexist with disabled_structure
         let conflict = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"new_s","name":"new_s","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[],"disabled_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}}"#
