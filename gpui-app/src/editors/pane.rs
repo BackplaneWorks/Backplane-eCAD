@@ -242,6 +242,8 @@ struct Sheet {
     net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
     /// True when `MarkersSet` installed custom canvas markers that ERC visibility toggles must not overwrite.
     custom_markers: bool,
+    /// Last `(markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis)` reflected in `scene.markers`.
+    erc_stamp: Option<ErcCanvasStamp>,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -716,7 +718,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, custom_markers: false, erc_stamp: None };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1586,6 +1588,42 @@ fn hit_host_marker<'a>(
     best.map(|(m, _)| m)
 }
 
+/// Cache stamp for schematic ERC canvas markers so `alone()` skips `canonicalize()` and vector
+/// rebuilds on unchanged frames (e.g. panning/zooming), while invalidating on report changes,
+/// root switches (including copied roots with identical UUIDs), instance switches, or visibility toggles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErcCanvasStamp {
+    markers_gen: u64,
+    doc_handle: u64,
+    root_path: Option<PathBuf>,
+    active_kicad: String,
+    root_uuid: String,
+    vis: ErcVisibility,
+}
+
+/// Update schematic canvas ERC markers only when `stamp` differs from `cached_stamp`.
+/// Clears non-custom markers on cache miss (`lookup() == None`) and preserves custom markers.
+fn sync_erc_canvas_markers(
+    scene_markers: &mut Vec<canvas::Marker>,
+    custom_markers: bool,
+    cached_stamp: &mut Option<ErcCanvasStamp>,
+    stamp: ErcCanvasStamp,
+    lookup: impl FnOnce() -> Option<Vec<canvas::Marker>>,
+) -> bool {
+    if custom_markers {
+        return false;
+    }
+    if cached_stamp.as_ref() == Some(&stamp) {
+        return false;
+    }
+    match lookup() {
+        Some(rebuilt) => *scene_markers = rebuilt,
+        None => scene_markers.clear(),
+    }
+    *cached_stamp = Some(stamp);
+    true
+}
+
 /// Schematic ERC marker visibility flags (`eeschema_settings.cpp:213-220`, `sch_editor_control.cpp:3552-3581`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ErcVisibility {
@@ -1966,6 +2004,8 @@ pub struct KicadBloodPane {
     checking: bool,
     /// Last DRC/ERC markers stored on `self.group.main`, keyed by board handle or canonical schematic root.
     last_markers: HashMap<MarkerKey, Vec<Value>>,
+    /// Monotonic generation bumped on `self.group.main` whenever `last_markers` is inserted or removed.
+    markers_gen: u64,
     /// Schematic ERC canvas/hit-test visibility flags (`eeschema.EditorControl.showERC*`).
     erc_vis: ErcVisibility,
     /// Host review markers (`SetHostMarkers`) stored on `self.group.main`, keyed by canonical board/root path
@@ -2303,6 +2343,7 @@ impl KicadBloodPane {
             fill_job: None,
             checking: false,
             last_markers: HashMap::new(),
+            markers_gen: 0,
             erc_vis: ErcVisibility::default(),
             host_markers: HashMap::new(),
             expiring: false,
@@ -4466,13 +4507,16 @@ impl KicadBloodPane {
             for key in keys {
                 self.last_markers.remove(&key);
             }
+            self.markers_gen = self.markers_gen.wrapping_add(1);
         } else {
             let main = self.group.main.clone();
             cx.defer(move |cx| {
-                let _ = main.update(cx, |m, _| {
+                let _ = main.update(cx, |m, cx| {
                     for key in keys {
                         m.last_markers.remove(&key);
                     }
+                    m.markers_gen = m.markers_gen.wrapping_add(1);
+                    cx.notify();
                 });
             });
         }
@@ -4485,19 +4529,25 @@ impl KicadBloodPane {
         sheet.custom_markers = false;
         let mut stored = report.embed_markers();
         stamp_marker_ids(&mut stored);
-        if mode == EditorMode::Schematic {
+        let sch_context = if mode == EditorMode::Schematic {
             let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+            let root_path = self.schematic_root_path();
             if let Some(sheet) = self.sheets.get_mut(&mode) {
                 sheet.scene.markers = erc_canvas_markers(&stored, &active_kicad, &root_uuid, self.erc_vis);
             }
-        } else if let Some(sheet) = self.sheets.get_mut(&mode) {
-            sheet.scene.markers = found
-                .iter()
-                .filter(|m| m.sheet.is_none())
-                .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
-                .collect();
-        }
+            Some((root_path, active_kicad, root_uuid))
+        } else {
+            if let Some(sheet) = self.sheets.get_mut(&mode) {
+                sheet.scene.markers = found
+                    .iter()
+                    .filter(|m| m.sheet.is_none())
+                    .map(|m| canvas::Marker { at: m.at, color: if m.severity == "error" { 0xff5c5cff } else { 0xf2b84bff } })
+                    .collect();
+            }
+            None
+        };
         let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
+        let doc_handle = sheet.doc.handle();
         let count = found.len();
         let outdated = sheet.doc.outdates(report);
         self.ui.show_check(kind);
@@ -4527,38 +4577,73 @@ impl KicadBloodPane {
             })
             .collect();
         self.ui.show_erc_drc = true;
-        if let Some(key) = self.marker_key(mode) {
+        let stamped_gen = if let Some(key) = self.marker_key(mode) {
             if self.group.main.entity_id() == self.id() {
                 self.last_markers.insert(key, stored);
+                self.markers_gen = self.markers_gen.wrapping_add(1);
+                self.markers_gen
             } else {
+                let cur_gen = self.group.main.upgrade().map_or(self.markers_gen, |m| m.read(cx).markers_gen);
                 let main = self.group.main.clone();
                 cx.defer(move |cx| {
-                    let _ = main.update(cx, |m, _| {
+                    let _ = main.update(cx, |m, cx| {
                         m.last_markers.insert(key, stored);
+                        m.markers_gen = m.markers_gen.wrapping_add(1);
+                        cx.notify();
                     });
                 });
+                cur_gen
             }
+        } else {
+            self.group.main.upgrade().map_or(self.markers_gen, |m| m.read(cx).markers_gen)
+        };
+        if let Some((root_path, active_kicad, root_uuid)) = sch_context
+            && let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic)
+        {
+            sheet.erc_stamp = Some(ErcCanvasStamp {
+                markers_gen: stamped_gen,
+                doc_handle,
+                root_path,
+                active_kicad,
+                root_uuid,
+                vis: self.erc_vis,
+            });
         }
         Ok(count)
     }
 
-    /// Rebuild schematic canvas ERC markers from `last_markers` using the active sheet path and `self.erc_vis`,
-    /// preserving custom markers installed via `MarkersSet`.
+    /// Rebuild schematic canvas ERC markers from `last_markers` only when `ErcCanvasStamp` changes,
+    /// clearing non-custom overlays on cache miss and preserving custom markers installed via `MarkersSet`.
     fn refresh_erc_canvas_markers(&mut self, cx: &Context<Self>) {
         if self.mode() != EditorMode::Schematic {
             return;
         }
-        if self.sheets.get(&EditorMode::Schematic).is_none_or(|s| s.custom_markers) {
+        let Some((custom_markers, doc_handle, cached_stamp)) = self
+            .sheets
+            .get(&EditorMode::Schematic)
+            .map(|s| (s.custom_markers, s.doc.handle(), s.erc_stamp.clone()))
+        else {
+            return;
+        };
+        if custom_markers {
             return;
         }
-        let Some(key) = self.marker_key(EditorMode::Schematic) else { return };
-        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
         let main = (self.group.main.entity_id() != self.id()).then(|| self.group.main.upgrade()).flatten();
-        let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
-        let Some(ms) = drc_map.get(&key) else { return };
-        let rebuilt = erc_canvas_markers(ms, &active_kicad, &root_uuid, self.erc_vis);
+        let markers_gen = main.as_ref().map_or(self.markers_gen, |m| m.read(cx).markers_gen);
+        let root_path = self.schematic_root_path();
+        let (active_kicad, root_uuid) = self.active_kicad_sheet_path();
+        let stamp = ErcCanvasStamp { markers_gen, doc_handle, root_path, active_kicad, root_uuid, vis: self.erc_vis };
+        if cached_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        let rebuilt = self.marker_key(EditorMode::Schematic).and_then(|key| {
+            let drc_map = main.as_ref().map_or(&self.last_markers, |m| &m.read(cx).last_markers);
+            drc_map.get(&key).map(|ms| erc_canvas_markers(ms, &stamp.active_kicad, &stamp.root_uuid, stamp.vis))
+        });
         if let Some(sheet) = self.sheets.get_mut(&EditorMode::Schematic) {
-            sheet.scene.markers = rebuilt;
+            sync_erc_canvas_markers(&mut sheet.scene.markers, sheet.custom_markers, &mut sheet.erc_stamp, stamp, || {
+                rebuilt
+            });
         }
     }
 
@@ -7885,6 +7970,7 @@ impl KicadBloodPane {
             MarkersSet { markers } => {
                 let s = sheet!();
                 s.custom_markers = true;
+                s.erc_stamp = None;
                 s.scene.markers =
                     markers.iter().map(|m| canvas::Marker { at: m.at, color: m.color }).collect();
                 done()
@@ -11308,6 +11394,71 @@ mod run_checks_idle_tests {
         assert_eq!(ex_drawn[0].color, 0x8e98a8cc);
         let ex_hit = hit_drc_marker_filtered(&markers, EditorMode::Schematic, "/root/a/", "root", only_ex, [10.0, 20.0], 1.0).unwrap();
         assert_eq!(ex_hit["id"], "x1");
+    }
+
+    #[test]
+    fn erc_canvas_stamp_skips_unchanged_clears_cache_miss_and_splits_dual_roots() {
+        use super::{ErcCanvasStamp, ErcVisibility, sync_erc_canvas_markers};
+        use crate::canvas;
+        use std::path::PathBuf;
+
+        let warn = canvas::Marker { at: [1.0, 2.0], color: 0xf2b84bff };
+        let err = canvas::Marker { at: [3.0, 4.0], color: 0xff5c5cff };
+        let custom = canvas::Marker { at: [9.0, 9.0], color: 0x00ff00ff };
+        let mut scene_markers = vec![];
+        let mut cached = None;
+        let vis = ErcVisibility::default();
+        let stamp_a = ErcCanvasStamp {
+            markers_gen: 1,
+            doc_handle: 42,
+            root_path: Some(PathBuf::from("/proj_a/root.kicad_sch")),
+            active_kicad: "/root/child/".into(),
+            root_uuid: "root".into(),
+            vis,
+        };
+        // Initial populate for Root A.
+        let mut lookups = 0usize;
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_a.clone(), || {
+            lookups += 1;
+            Some(vec![warn])
+        }));
+        assert_eq!(lookups, 1);
+        assert_eq!(scene_markers.len(), 1);
+        // Same stamp (pan/zoom paint): must skip lookup completely.
+        assert!(!sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_a.clone(), || {
+            lookups += 1;
+            Some(vec![err])
+        }));
+        assert_eq!(lookups, 1);
+        // Copied Root B with identical UUIDs, sheet path, handle and gen: lexical root_path differs -> rebuilds!
+        let stamp_b = ErcCanvasStamp {
+            root_path: Some(PathBuf::from("/proj_b/root.kicad_sch")),
+            ..stamp_a.clone()
+        };
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_b.clone(), || {
+            lookups += 1;
+            Some(vec![err])
+        }));
+        assert_eq!(lookups, 2);
+        assert_eq!(scene_markers[0].color, err.color);
+        // Cache miss after Child reload forgets last_markers (gen bumped, lookup returns None): clears stale markers!
+        let stamp_miss = ErcCanvasStamp { markers_gen: 2, ..stamp_b };
+        assert!(sync_erc_canvas_markers(&mut scene_markers, false, &mut cached, stamp_miss.clone(), || {
+            lookups += 1;
+            None
+        }));
+        assert_eq!(lookups, 3);
+        assert!(scene_markers.is_empty());
+        // Custom markers survive stamp changes and cache misses untouched.
+        scene_markers.push(custom);
+        let stamp_custom = ErcCanvasStamp { markers_gen: 3, ..stamp_miss };
+        assert!(!sync_erc_canvas_markers(&mut scene_markers, true, &mut cached, stamp_custom, || {
+            lookups += 1;
+            None
+        }));
+        assert_eq!(lookups, 3);
+        assert_eq!(scene_markers.len(), 1);
+        assert_eq!(scene_markers[0].color, custom.color);
     }
 
     #[test]
