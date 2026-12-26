@@ -3047,7 +3047,8 @@ impl Tools {
             };
             item((color(&p.layer) & !0xff) | 0xb0, shape)
         };
-        let boxed = |[x, y, r, b]: Rect, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], hair, color);
+        let framed = |[x, y, r, b]: Rect, width, color| run(&[[x, y], [r, y], [r, b], [x, b], [x, y]], width, color);
+        let boxed = |r: Rect, color| framed(r, hair, color);
         match &self.phase {
             Phase::Idle if self.mode == Mode::Tune => self.tuned.iter().flat_map(|t| {
                 // Yellow while something is still missing.
@@ -3277,6 +3278,7 @@ impl Tools {
                         out.extend((0..=down).flat_map(|i| run(&[[a[0], at(i, down, 1)], [b[0], at(i, down, 1)]], hair, color(&self.layer))));
                         out
                     }
+                    Mode::Plate(Plate::TextBox, _) => framed(normal(last, self.cursor), self.graphic_width.max(hair), color(&self.layer)),
                     Mode::Plate(..) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Poly) if self.fill_polygon && self.layer == NOTES => {
                         if !same(last, self.cursor) && !same(path[0], self.cursor) {
@@ -3293,7 +3295,7 @@ impl Tools {
                             out
                         }
                     }
-                    Mode::Graphic(GraphicKind::Rect) => boxed(normal(last, self.cursor), color(&self.layer)),
+                    Mode::Graphic(GraphicKind::Rect) => framed(normal(last, self.cursor), self.graphic_width.max(hair), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Circle) => {
                         let shape = Shape::Circle(last, dist(last, self.cursor), self.graphic_width.max(hair));
                         vec![item(color(&self.layer), shape)]
@@ -4497,6 +4499,24 @@ mod tests {
         assert_eq!(t.graphic_width, 0.4);
         t.mode = Mode::Select;
         assert!(!t.draws_lines() && t.line_width().is_none());
+    }
+
+    #[test]
+    fn a_box_is_shown_as_thick_as_it_will_be() {
+        for mode in [Mode::Plate(Plate::TextBox, "Hi".into()), Mode::Graphic(GraphicKind::Rect)] {
+            let mut t = Tools { mode, graphic_width: 0.2, ..Tools::default() };
+            click(&mut t, [10., 10.], 1, Mods::default());
+            t.moved([20., 15.], 0.1);
+            let widths = |t: &Tools| -> Vec<f64> {
+                let drawn = t.sketch(&Scene::default(), 100., &|_| 0xffffffff);
+                drawn.iter().filter_map(|i| if let Shape::Line(_, _, w) = i.shape { Some(w) } else { None }).collect()
+            };
+            assert_eq!(widths(&t), [0.2; 4]);
+            let (height, pen) = (t.text_height, t.pen());
+            *t.line_width().unwrap() = 0.3;
+            assert_eq!(widths(&t), [0.3; 4]);
+            assert_eq!((t.text_height, t.pen()), (height, pen));
+        }
     }
 
     /// `R` and `F` on the way belong to putting it down.
