@@ -4,10 +4,15 @@ namespace kicad_ipc
 
 priv const BOARD_3D: str = "kiapi.board.jobs.RunBoardJobExport3D"
 
-pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool }
+pub struct MeshTask { board: str, output: str, body: Vec<u8>, folded: bool, render_job: bool }
 
 /// The task in a request for a mesh with parts. None for everything else, and for what the usual way refuses.
 priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { std.sys.Fs } {
+    // Render field 3 is quality, not the 3D file format. The standalone
+    // server must be able to start the STEP mesher for this job as well.
+    if kind == BOARD_RENDER {
+        return .Some(MeshTask { board: "", output: "", body: body.to_vec(), folded: false, render_job: true })
+    }
     let build = kind == "kiapi.backplane.RunBoardStructureExport3D"
     if !build && kind != BOARD_3D { return .None }
     let job = if build { part(body, 1) } else { body }
@@ -15,10 +20,11 @@ priv fn mesh_task(s: Server, kind: str, body: [u8]) -> Option<MeshTask> needs { 
     if form != 5 && form != 7 && form != 8 { return .None }
     let settings = part(job, 1)
     let board = job_doc_path(s, settings, DOC_PCB) ?? return .None
-    .Some(MeshTask { board, output: text(settings, 2), body: job.to_vec(), folded: build && uint(body, 2) != 0 })
+    .Some(MeshTask { render_job: false, board, output: text(settings, 2), body: job.to_vec(), folded: build && uint(body, 2) != 0 })
 }
 
 pub fn mesh_result(s: Server, task: MeshTask) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if task.render_job { return Answer { bytes: envelope(s, render_request(s, task.body)) } }
     Answer { bytes: envelope(s, export_3d(task.board, task.output, task.body, task.folded)) }
 }
 

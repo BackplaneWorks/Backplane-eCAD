@@ -251,19 +251,36 @@ priv fn push_render_vec3(mut argv: Vec<str>, body: [u8], field: u64, flag: str, 
     argv.push("$x,$y,$z")
 }
 
+priv const BOARD_RENDER: str = "kiapi.board.jobs.RunBoardJobExportRender"
+
+priv fn render_request(s: Server, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let settings = part(body, 1)
+    let spec = part(settings, 1)
+    if uint(spec, 1) != 0 && uint(spec, 1) != DOC_PCB { return unhandled(BOARD_RENDER) }
+    let .Some(idx) = job_doc_index(s, spec, DOC_PCB) else {
+        let file = text(spec, 4)
+        return refuse(BAD, "the requested document $file is not open")
+    }
+    let bp = s.docs[idx].path.clone()
+    let now = kicad_doc.render(s.docs[idx].src) catch { kicad_sexpr.Bad { at } => return job_err("an edit left the document malformed at byte $at") }
+    let resolved = kicad_cli.board_vars.output_path(text(settings, 2), now, bp)
+    let at = bp.clone()
+    provide { Lent(move at, move now) } { return export_render(bp, resolved, body) }
+}
+
 priv fn export_render(board_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = uint(body, 5).to_i64()
     let h = uint(body, 6).to_i64()
-    if w <= 0 || h <= 0 { return job_err("Invalid image dimensions") }
+    if w <= 0 || h <= 0 { return job_err("Board export job 'render' failed with exit code 1: Invalid image dimensions\n") }
     if out_path.ends_with("/") || out_path.ends_with("\\") { return job_err("no file name in $out_path") }
     let fmt_id = uint(body, 2)
-    let as_kind = if fmt_id == 2 { "jpeg" } else if fmt_id == 1 { "png" } else if out_path.lower().ends_with(".jpg") || out_path.lower().ends_with(".jpeg") { "jpeg" } else { "png" }
+    let as_kind = if fmt_id == 2 { "jpeg" } else { "png" }
     let target = if out_path.is_empty() {
         let leaf = kicad_cli.paths.leaf(board_path)
         let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf }
         let ext = if as_kind == "jpeg" { "jpg" } else { "png" }
-        let dir = kicad_cli.paths.parent(board_path)
-        if dir.is_empty() { "$stem.$ext" } else { kicad_cli.paths.join(dir, "$stem.$ext") }
+        let view: u64 = match uint(body, 9) { 2 => 1, 3 => 2, 4 => 3, 5 => 4, 6 => 5, _ => 0 }
+        "$stem-$view.$ext"
     } else { out_path.clone() }
     let argv: Vec<str> = ["--as", as_kind, "-o", target.clone(), "--width", "$w", "--height", "$h"]
     let side = match uint(body, 9) {
@@ -304,16 +321,13 @@ priv fn export_render(board_path: str, out_path: str, body: [u8]) -> Reply needs
     provide { std.sys.Stdio.Capture() } {
         let rc = kicad_cli.pcb_render.run(argv.view_of())
         let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-        job_from_rc(rc, target, err.trim())
+        if rc == 0 { job_ok("") } else { job_err("Board export job 'render' failed with exit code $rc: $err") }
     }
 }
 
 priv fn run_board_fab_job(kind: str, board_path: str, out_path: str, body: [u8], folded: bool = false) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     if kind == "kiapi.board.jobs.RunBoardJobExportODB" {
         return job_err("ODB++ export is unverified")
-    }
-    if kind == "kiapi.board.jobs.RunBoardJobExportRender" {
-        provide { std.sys.Process.Test } { return export_render(board_path, out_path, body) }
     }
     if kind == BOARD_3D {
         provide { std.sys.Process.Test } { return export_3d(board_path, out_path, body, folded) }
@@ -330,18 +344,15 @@ priv fn dispatch_jobs_rpc(s: Server, c: Call, body: [u8]) -> Option<Reply> needs
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
         return .Some(run_board_fab_job(BOARD_3D, bp, out_path, inner, uint(body, 2) != 0))
     }
+    if c.kind == BOARD_RENDER {
+        provide { std.sys.Process.Test } { return .Some(render_request(s, body)) }
+    }
     if c.kind.starts_with("kiapi.board.jobs.RunBoardJobExport") {
         let settings = part(body, 1)
         let out_path = text(settings, 2)
         let .Some(bp) = job_doc_path(s, settings, DOC_PCB) else { return .Some(job_err("no open board document")) }
         if job_doc_index(s, part(settings, 1), DOC_PCB) is .Some(idx) {
             if run_board_job(s.docs[idx], c.kind["kiapi.board.jobs.RunBoardJobExport".len()..c.kind.len()], body) is .Some(reply) { return .Some(reply) }
-            if c.kind == "kiapi.board.jobs.RunBoardJobExportRender" {
-                let now = kicad_doc.render(s.docs[idx].src) catch { kicad_sexpr.Bad { at } => return .Some(job_err("an edit left the document malformed at byte $at")) }
-                let resolved = kicad_cli.board_vars.output_path(out_path, now, bp)
-                let at = bp.clone()
-                provide { Lent(move at, move now), std.sys.Process.Test } { return .Some(export_render(bp, resolved, body)) }
-            }
         }
         return .Some(run_board_fab_job(c.kind, bp, out_path, body))
     }
@@ -764,7 +775,7 @@ test "RunBoardJobExportRender writes PNG and JPEG and refuses invalid dimensions
         let .Some(rep1) = r1 else { assert false; return }
         assert rep1.code == OK
         assert uint(rep1.body.view_of(), 1) == JS_SUCCESS
-        assert text(rep1.body.view_of(), 2) == "/top.png"
+        assert text(rep1.body.view_of(), 2) == ""
         let png: std.Vec<u8> = std.sys.Fs.read("/top.png") catch { _ => { assert false; [] } }
         assert png.len() > 24 && png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
 
@@ -782,7 +793,7 @@ test "RunBoardJobExportRender writes PNG and JPEG and refuses invalid dimensions
         let .Some(rep2) = r2 else { assert false; return }
         assert rep2.code == OK
         assert uint(rep2.body.view_of(), 1) == JS_SUCCESS
-        assert text(rep2.body.view_of(), 2) == "/bot.jpg"
+        assert text(rep2.body.view_of(), 2) == ""
         let jpg: std.Vec<u8> = std.sys.Fs.read("/bot.jpg") catch { _ => { assert false; [] } }
         assert jpg.len() > 16 && jpg[0] == 255 && jpg[1] == 216
 
@@ -799,5 +810,8 @@ test "RunBoardJobExportRender writes PNG and JPEG and refuses invalid dimensions
         let .Some(rep3) = r3 else { assert false; return }
         assert rep3.code == OK
         assert uint(rep3.body.view_of(), 1) == JS_ERROR
+        assert text(rep3.body.view_of(), 3) == "Board export job 'render' failed with exit code 1: Invalid image dimensions\n"
+        let .Some(task) = mesh_task(s, BOARD_RENDER, req1.view_of()) else { assert false; return }
+        assert task.render_job
     }
 }
