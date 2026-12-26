@@ -70,10 +70,10 @@ def check(args):
     bad = [n for n, a, b in zip(("status", "stdout", "stderr", "file"), want, linked) if a != b]
     untouched = alone[4] == src.read_bytes()
     if not untouched and alone[0]: bad.append("failed upgrade changed the input")
-    native = alone[0] == 0
+    # Exit 2 is what we leave to KiCad. Anything else, a refusal too, is our own answer and must be the same.
+    native = alone[0] != 2
     if native and want[:3] != alone[:3] or native and want[3] != alone[3]: bad.append("native result differs")
     if not native and src in TARGETS: bad.append("requires bridge")
-    if not native and alone[0] != 2: bad.append(f"status {alone[0]} without KiCad")
     return src, native, bad, native and not untouched
 
 
