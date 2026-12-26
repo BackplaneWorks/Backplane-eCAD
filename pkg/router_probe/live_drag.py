@@ -11,7 +11,7 @@ in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right o
 up to 599 onto arcs, up to 699 onto rule areas, from 700 on with
 rounded corners of their own (odd ones right onto other copper), from 800 on onto copper of several nets close together,
 from 900 on onto tracks of several pieces and vias with leads on both layers, from 1000 on a via of that kind dragged onto
-them (for `shoves` in every MODE). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+them, from 1100 on with rounded corners in its own tracks (for `shoves` in every MODE). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 For MODE 1 the places the mouse went through are saved as way, as the result depends on them.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
@@ -396,7 +396,10 @@ def joined(seed):
 
 
 def landing(seed):
-    """a via with up to four leads on both layers, dragged onto joined copper; `drag` is the via's place in `extra`"""
+    """a via with up to four leads on both layers, dragged onto joined copper; `drag` is the via's place in `extra`; from
+    1100 on its tracks have rounded corners"""
+    piece = lambda p, q, m, layer: '(%s (start %%%g,%g%%)%s (end %%%g,%g%%) (width 0.25) (layer "%s") (net NET) (uuid "UUID"))' % (
+        'arc' if m else 'segment', *p, ' (mid %%%g,%g%%)' % tuple(m) if m else '', *q, ('F.Cu', 'B.Cu')[layer])
     r = random.Random(seed); out = []; D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
     while len(out) < 70:
         at = (r.randint(8, 16) / 2, r.randint(8, 12) / 2); to = [at[0] + r.randint(-5, 5) / 2, at[1] + r.randint(-5, 5) / 2]
@@ -406,7 +409,15 @@ def landing(seed):
             layer = r.randrange(2); p = at
             for k in range(r.randint(1, 3)):
                 l = r.randint(2, 5) / 2; q = (p[0] + D[h][0] * l, p[1] + D[h][1] * l)
-                obs.append('(segment (start %%%g,%g%%) (end %%%g,%g%%) (width 0.25) (layer "%s") (net NET) (uuid "UUID"))' % (*p, *q, ('F.Cu', 'B.Cu')[layer])); copper.append(((layer,), p, q, 0.25)); p = q
+                if seed >= 1100 and k:
+                    # The corner of 45 degrees between the last piece and this one.
+                    s = r.choice([0.2, 0.3, 0.4]); (_, o, c, _), obs[-1:] = copper[-1], []
+                    u = [(o[j] - c[j]) / math.dist(o, c) for j in (0, 1)]; v = [(q[j] - c[j]) / math.dist(q, c) for j in (0, 1)]
+                    e, g = ([round(c[j] + s * w[j], 6) for j in (0, 1)] for w in (u, v)); half = math.radians(67.5); far = s / math.cos(half) - s * math.tan(half)
+                    m = [round(c[j] + far * (u[j] + v[j]) / math.hypot(u[0] + v[0], u[1] + v[1]), 6) for j in (0, 1)]
+                    obs += [piece(first, e, None, layer), piece(e, g, m, layer)]; first = g
+                else: first = p
+                obs.append(piece(first, q, None, layer)); copper.append(((layer,), p, q, 0.25)); p = q
                 h = (h + r.choice([-1, 1])) % 8
         if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in copper for v in m[1:3]): continue
         other = crowd(r, to, copper)

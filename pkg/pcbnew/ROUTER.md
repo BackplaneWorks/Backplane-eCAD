@@ -399,16 +399,23 @@ memory addresses.
 |---|---|
 | KiCad did the same both times | 176 of 189 |
 | KiCad did it two ways, ours is one of them | 17 of 21 |
+| Another seed (1100), KiCad did the same both times | 51 of 52 |
+| Another seed, KiCad did it two ways | 7 of 10 |
+| Rounded corners in the via's own tracks, KiCad did the same both times | 24 of 73 |
+| Rounded corners, KiCad did it two ways | 1 of 5 |
 
-Of the 13 that differ, 2 are 1 nm away and 2 leave the board as it was. In
+A rounded corner in the via's own track is not done as in KiCad: there the
+drag may cut the arc and leave a shorter one, or straighten it. Ours keeps
+the corner whole and lays the track up to it. KiCad's DRC found nothing new
+in 28 such drags on StickHub.
+
+Of the 13 in the first row that differ, 2 are 1 nm away and 2 leave the board as it was. In
 the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
 not explained yet.
 
 `route.drag.preview` and `route.drag.commit` drag a via this way when it
 has a net, no backdrill or countersink, no other via at its place and no
-arc at it. A rounded corner further along its track stays, and the track is
-laid anew up to there; this was not compared with the editor.
-`shove` picks the mode, `way` holds the places of the mouse
+arc at it. `shove` picks the mode, `way` holds the places of the mouse
 before the last one; without it the via goes straight from its own place.
 Any other via takes the older search, which was not compared with the
 editor.
