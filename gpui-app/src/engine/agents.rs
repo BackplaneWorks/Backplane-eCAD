@@ -415,18 +415,18 @@ pub(crate) fn engine_text(path: &Path) -> Result<String, String> {
     texts(&reply, 2).pop().ok_or_else(|| format!("The engine gave no text for {}", path.display()))
 }
 
-/// Active board variant name from the engine (`kiapi.common.commands.GetCurrentVariant`) under the
-/// caller's turn. Uses the exact attached full path in `DocumentSpecifier` field 4 so two boards
-/// sharing a basename (`/A/main.kicad_pcb` vs `/B/main.kicad_pcb`) never collide. Propagates busy
-/// or error replies rather than silently falling back to the base board.
-pub(crate) fn current_variant(doc: u64) -> Result<Option<String>, String> {
+/// Active variant name from the engine (`kiapi.common.commands.GetCurrentVariant`) under the
+/// caller's turn (`doc_type`: `1` = schematic, `3` = board). Uses the exact attached full path in
+/// `DocumentSpecifier` field 4 so two files sharing a basename never collide. Propagates busy or
+/// error replies rather than silently falling back to the base document.
+pub(crate) fn current_variant(doc: u64, doc_type: u8) -> Result<Option<String>, String> {
     if lock(&DESK).server == 0 {
         return Ok(None);
     }
     let Some(key) = attached_only_doc_key(doc) else {
         return Ok(None);
     };
-    let spec = [vec![8, 3], field(4, key.as_bytes())].concat();
+    let spec = [vec![8, doc_type], field(4, key.as_bytes())].concat();
     let reply = asked("kiapi.common.commands.GetCurrentVariant", &field(1, &spec))?;
     Ok(texts(&reply, 1).into_iter().find(|s| !s.is_empty()))
 }

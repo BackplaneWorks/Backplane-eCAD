@@ -2084,7 +2084,7 @@ impl Document {
     ) -> Result<bool, String> {
         let _turn = self.turn()?;
         let engine_variant = if active_variant.is_none() {
-            agents::current_variant(self.engine.handle())?
+            agents::current_variant(self.engine.handle(), 3)?
         } else {
             None
         };
@@ -2111,8 +2111,14 @@ impl Document {
         active_variant: Option<&str>,
     ) -> Result<bool, String> {
         let _turn = self.turn()?;
+        let engine_variant = if active_variant.is_none() {
+            agents::current_variant(self.engine.handle(), 1)?
+        } else {
+            None
+        };
+        let eff_variant = active_variant.or(engine_variant.as_deref());
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
-            engine.toggle_symbol_attr(actor, ids, attr, sheet_path, active_variant)
+            engine.toggle_symbol_attr(actor, ids, attr, sheet_path, eff_variant)
         })
     }
     pub(crate) fn copy_pad_settings(&mut self, pad_id: u64) -> Result<PadSettings, String> {

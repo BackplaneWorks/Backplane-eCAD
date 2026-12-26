@@ -548,7 +548,15 @@ fn set_symbol_variant_attr(
     true
 }
 
-fn symbol_ref(sym: &Sexpr) -> String {
+fn symbol_ref_for_path(sym: &Sexpr, sheet_path: Option<&str>) -> String {
+    if let Some(p) = sheet_path.and_then(|sp| find_instance_path(sym, Some(sp)))
+        && let Some(r) = p.get("reference")
+    {
+        let s = r.arg(0);
+        if !s.is_empty() {
+            return s;
+        }
+    }
     for p in sym.all("property") {
         if p.arg(0) == "Reference" {
             return p.arg(1);
@@ -557,7 +565,12 @@ fn symbol_ref(sym: &Sexpr) -> String {
     String::new()
 }
 
-fn symbol_unit(sym: &Sexpr) -> u32 {
+fn symbol_unit_for_path(sym: &Sexpr, sheet_path: Option<&str>) -> u32 {
+    if let Some(p) = sheet_path.and_then(|sp| find_instance_path(sym, Some(sp)))
+        && let Some(u) = p.get("unit").and_then(|u| u.arg(0).parse::<u32>().ok())
+    {
+        return u;
+    }
     sym.get("unit")
         .and_then(|u| u.arg(0).parse::<u32>().ok())
         .unwrap_or(1)
@@ -593,15 +606,15 @@ pub(crate) fn plan_toggle_symbol_attr(
         }
         if item.key() == "symbol" {
             let is_pwr = sheet_root.is_some_and(|root| is_power_symbol(root, item));
-            let r = symbol_ref(item);
-            let u = symbol_unit(item);
+            let r = symbol_ref_for_path(item, sheet_path);
+            let u = symbol_unit_for_path(item, sheet_path);
             let lib_id = item.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
             if !is_pwr && is_annotated_ref(&r) && !lib_id.is_empty() {
                 for (j, other) in sheet_items.iter().enumerate() {
                     if j != idx
                         && other.key() == "symbol"
-                        && symbol_ref(other) == r
-                        && symbol_unit(other) != u
+                        && symbol_ref_for_path(other, sheet_path) == r
+                        && symbol_unit_for_path(other, sheet_path) != u
                         && other.get("lib_id").map(|n| n.arg(0)).unwrap_or_default() == lib_id
                         && !sheet_root.is_some_and(|root| is_power_symbol(root, other))
                         && !collected.contains(&j)
@@ -994,6 +1007,19 @@ mod tests {
         // Sheet & rule_area changed base `on_board` to `no`.
         assert_eq!(vb_put[2].get("on_board").unwrap().arg(0), "no");
         assert_eq!(vb_put[3].get("on_board").unwrap().arg(0), "no");
+
+        // Shared child sheet instance refs override base refs in both directions:
+        // (1) Same base U1A/U1B, different instance refs U2A/U3B -> toggling U2A leaves U3B alone.
+        let sh_a = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (dnp no) (property "Reference" "U1") (instances (project "p" (path "/r/c" (reference "U2") (unit 1)))))"#).unwrap();
+        let sh_b = parse(r#"(symbol (lib_id "Amp:LM358") (unit 2) (dnp no) (property "Reference" "U1") (instances (project "p" (path "/r/c" (reference "U3") (unit 2)))))"#).unwrap();
+        let (_, put_diff) = plan_toggle_symbol_attr(None, &[sh_a, sh_b], &[0], SymbolAttr::Dnp, Some("/r/c"), None).unwrap();
+        assert_eq!(put_diff.len(), 1);
+
+        // (2) Different base refs U1A/U9B, same instance ref U2A/U2B -> toggling U2A syncs U2B.
+        let sh_c = parse(r#"(symbol (lib_id "Amp:LM358") (unit 1) (dnp no) (property "Reference" "U1") (instances (project "p" (path "/r/c" (reference "U2") (unit 1)))))"#).unwrap();
+        let sh_d = parse(r#"(symbol (lib_id "Amp:LM358") (unit 2) (dnp no) (property "Reference" "U9") (instances (project "p" (path "/r/c" (reference "U2") (unit 2)))))"#).unwrap();
+        let (_, put_same) = plan_toggle_symbol_attr(None, &[sh_c, sh_d], &[0], SymbolAttr::Dnp, Some("/r/c"), None).unwrap();
+        assert_eq!(put_same.len(), 2);
     }
 
     #[test]
