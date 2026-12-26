@@ -264,7 +264,13 @@ fn aligned(from: pcbnew.assembly.Vec3, to: pcbnew.assembly.Vec3) -> pcbnew.assem
 fn load(path: str) -> Manifest needs { std.sys.Fs } fails { Thrown, Unknown } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Thrown { why: "cannot open assembly manifest: $path" } }
     let raw = std.sys.Fs.read_text(path) catch { _ => fail Unknown {} }
-    let m = read(std.json.Value.parse(raw) catch { _ => fail Unknown {} })?
+    let parsed = std.json.Value.parse(raw) catch {
+        _ => {
+            if pcbnew.ems.json_error(std.bytes.of_str(raw)) is .Some(why) { fail Thrown { why } }
+            fail Unknown {}
+        }
+    }
+    let m = read(parsed)?
     m.base = kicad_cli.paths.parent(path)
     m
 }

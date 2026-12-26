@@ -243,6 +243,12 @@ fn json_end(b: [u8]) -> u64 fails { Bad } {
     }
 }
 
+/// Returns nlohmann::json 3.x's exact parse error message if `b` fails JSON parsing, or None.
+pub fn json_error(b: [u8]) -> Option<str> {
+    let _ = json_end(b) catch { Bad { why } => return .Some(why) }
+    .None
+}
+
 priv fn key(mut r: Reading, b: [u8], s: Sign) fails { Bad } {
     if !(s is .Text) { fail r.unexpected(b, s, "object key", "string literal") }
     let colon = r.sign(b)
