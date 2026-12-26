@@ -95,6 +95,16 @@ const CANNOT_SAY: &str = "other sheets (the engine is busy and cannot say)";
 fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
     is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
 }
+/// Whether the hierarchy names this sheet as the engine does: from the root's real folder, with links below it
+/// left as they are. A sheet reached through a link is another document there than the file it leads to, and
+/// may be another project's.
+fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
+    use crate::engine::agents::{canonical_path, exact_doc_key};
+    let root = canonical_path(&tree.root_file).unwrap_or_else(|_| tree.root_file.clone());
+    let (Some(shown), Some(real)) = (tree.root_file.parent(), root.parent()) else { return false };
+    let sheet = exact_doc_key(sheet);
+    exact_doc_key(&root) == sheet || tree.nodes.iter().any(|n| exact_doc_key(&n.file.strip_prefix(shown).map_or_else(|_| n.file.clone(), |f| real.join(f))) == sheet)
+}
 fn all_saved(left: &[PathBuf]) -> Result<(), String> {
     if left.is_empty() { Ok(()) } else { Err(format!("Not closed, there are still unsaved changes: {}", left.iter().map(|p| file_name(p)).collect::<Vec<_>>().join(", "))) }
 }
@@ -500,7 +510,7 @@ impl KicadBloodPane {
         let tabs = self.tabs.schematic_tabs();
         let ours: Vec<_> = self.hierarchy.trees()
             .filter(|t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
-            .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && in_tree(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
+            .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && names(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
             .collect();
         let refused = ours.iter().find_map(|(root, sheet)| crate::engine::agents::discard_lazy_sheet(root, sheet).err());
         // The engine also says yes to a sheet it did not find.
@@ -1145,6 +1155,32 @@ mod tests {
                 cx.new(|_| EmptyView)
             }).unwrap();
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hierarchy_names_a_sheet_only_by_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let sheet = |file: &str| format!("(sheet (at 0 0) (size 10 10) (uuid \"{file}\") (property \"Sheetname\" \"S\") (property \"Sheetfile\" \"{file}\"))");
+        let write = |name: &str, body: &str| std::fs::write(real.join(name), format!("(kicad_sch (version 20250114) (generator \"eeschema\") (uuid \"{name}\") (paper \"A4\") (lib_symbols) {body})")).unwrap();
+        write("child.kicad_sch", "");
+        write("sub/deep.kicad_sch", &sheet("../child.kicad_sch"));
+        std::os::unix::fs::symlink("child.kicad_sch", real.join("alias.kicad_sch")).unwrap();
+        write("a.kicad_sch", &sheet("alias.kicad_sch"));
+        write("b.kicad_sch", &sheet("sub/deep.kicad_sch"));
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let (child, alias) = (real.join("child.kicad_sch"), real.join("alias.kicad_sch"));
+        // The folder of the root may itself be reached through a link: the engine has its real one.
+        for folder in [&real, &base.join("link")] {
+            let [a, b] = ["a.kicad_sch", "b.kicad_sch"].map(|f| HierarchyTree::from_root(&folder.join(f)).unwrap());
+            assert!(in_tree(&b, &alias) && in_tree(&a, &child), "the same file on disk");
+            assert!(names(&a, &alias) && !names(&a, &child));
+            assert!(names(&b, &child) && !names(&b, &alias));
+            assert!(names(&b, &real.join("sub/deep.kicad_sch")) && names(&b, &real.join("b.kicad_sch")));
+        }
     }
 
     #[test]
