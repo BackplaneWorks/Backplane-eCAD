@@ -474,9 +474,9 @@ fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) 
     let b = plain_board(move data, a.file, of, mut told) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
-        if of == Plain.Fab { std.sys.Stdio.eprintln("Failed to load board: $what") }
+        if of == Plain.Fab || of == Plain.Legacy { std.sys.Stdio.eprintln("Failed to load board: $what") }
         for n in told { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else if n.weight == 1 { say("${n.text}\n") } }
-        if of != Plain.Fab { std.sys.Stdio.eprintln("Failed to load board: $what") }
+        if of != Plain.Fab && of != Plain.Legacy { std.sys.Stdio.eprintln("Failed to load board: $what") }
         return 3
     } }
     if of == Plain.Dip && !b.dru.is_empty() {
@@ -491,7 +491,7 @@ fn run_plain(mut a: Asked, move data: Vec<u8>, map: Vec<(str, str)>, of: Plain) 
 }
 
 fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_import.Note>) -> kicad_import.Board needs { std.sys.Fs, std.sys.Env } fails { kicad_import.Broken } {
-    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy(move data, name)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
+    match of { .Geda => kicad_import.read_geda(move data, name)?, .Trax => kicad_import.read_autotrax(data)?, .Sprint => kicad_import.read_sprint(move data)?, .Pcad => kicad_import.read_pcad(data, name, mut told)?, .Fab => kicad_import.read_fabmaster(data, name, mut told)?, .Dip => kicad_import.read_diptrace(move data)?, .Legacy => kicad_import.read_legacy_told(move data, name, mut told)?, .Target => kicad_import.read_target3001_pcb(move data, name, kicad_cli.plot.places_here())? }
 }
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"

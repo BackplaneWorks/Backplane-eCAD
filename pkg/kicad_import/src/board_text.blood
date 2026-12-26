@@ -389,7 +389,7 @@ fn Sheet.foot(mut s: Sheet, f: Foot, b: Board, sums: [Kept], alone: bool = false
     s.put("(footprint ${quoted(name)}")
     if f.locked { s.put("(locked yes)") }
     if f.placed { s.put("(placed yes)") }
-    s.put("(layer ${quoted(layer_text(if f.back { B_CU } else { F_CU }))})")
+    s.put("(layer ${quoted(layer_text(f.layer ?? (if f.back { B_CU } else { F_CU })))})")
     s.put_id(id, f.stamp)
     s.put("(transform (translate ${mm2(f.at)}) (rotate ${angle_text(f.angle)}) (scale 1 1))")
     if !f.about.is_empty() { s.put("(descr ${quoted(f.about)})") }

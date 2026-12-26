@@ -670,13 +670,17 @@ fn Leg.zone(mut g: Leg) fails { Broken } {
 /// The board in one of KiCad's own files from before version 4. An empty reason leaves the file to KiCad.
 /// `told` gets what was worth saying before a failure.
 pub fn read_legacy(move d: Vec<u8>, name: str) -> Board fails { Broken } {
+    let told: Vec<Note> = []
+    read_legacy_told(move d, name, mut told)?
+}
+
+pub fn read_legacy_told(move d: Vec<u8>, name: str, mut told: Vec<Note>) -> Board fails { Broken } {
     let version = leg_version(d) ?? fail broken("")
     let g = Leg { t: LegText.new(move d, name), b: Board.new(), old: version == 1, net_of: Map.new() }
     g.b.thick = 1600000
     g.net_of.insert("", 0)
     g.read() catch { Broken { what } => {
-        // KiCad has said things by then, and in an order of its own.
-        if !g.b.notes.is_empty() { fail broken("") }
+        if !what.is_empty() { for n in g.b.notes { told.push(n.clone()) } }
         fail broken(what)
     } }
     // Holes of vias that leave them to the board's settings, which do not reach what has no net.
@@ -786,4 +790,12 @@ test "legacy clamped footprint text size and LayerCount 17 normalization" {
     assert f.foots.len() == 1 && f.foots[0].texts.len() == 1 && f.foots[0].texts[0].high == 250000000 && f.foots[0].texts[0].wide == 2540
     let c17 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 17\n$$EndGENERAL\n$$TRACK\nPo 0 0 0 100 0 80 -1\nDe 1 0 1 1 0\nPo 0 0 0 100 0 80 -1\nDe 16 0 1 2 0\n$$EndTRACK\n$$EndBOARD\n"), "c17.brd")?
     assert c17.copper == 18 && c17.tracks.len() == 1 && c17.tracks[0].layer == 32
+}
+
+test "legacy non-copper footprint layer and failure-path notes" {
+    let p0 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 2\n$$EndGENERAL\n$$MODULE R\nPo 1 1 0 21 0 0 ~~\nLi R\n$$EndMODULE R\n$$EndBOARD\n"), "p0.brd")?
+    assert p0.foots.len() == 1 && !p0.foots[0].back && p0.foots[0].layer == .Some(F_SILK)
+    let told: Vec<Note> = []
+    let tb = try read_legacy_told(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 2\n$$EndGENERAL\n$$CZONE_OUTLINE\nZInfo 4B000001 0 \"\"\nZLayer 0\nZOptions 1 16 F 1 2\n$$POLYSCORNERS\nZCorner 0 0 0\nZCorner 100 0 0\nZCorner 100 100 1\n$$endPOLYSCORNERS\n$$endCZONE_OUTLINE\n$$DRAWSEGMENT\nPo 0 x\nDe 24 0 900 0 0\n$$EndDRAWSEGMENT\n$$EndBOARD\n"), "tb.brd", mut told)
+    assert tb is .Err(Broken { what }) && !what.is_empty() && told.len() == 1 && told[0].weight == 1
 }

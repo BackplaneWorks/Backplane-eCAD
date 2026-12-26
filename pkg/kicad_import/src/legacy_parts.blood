@@ -56,8 +56,8 @@ fn Leg.part(mut g: Leg) fails { Broken } {
                 f.placed = g.t.byte(k)? != 0 && g.t.byte(k + 1)? == 'P'
             }
             let layer = g.layer(n)
-            if layer != F_CU && layer != B_CU { fail broken("") }
             f.back = layer == B_CU
+            f.layer = if layer != F_CU && layer != B_CU { .Some(layer) } else { .None }
             if turn > 1000000 || turn < -1000000 { fail broken("") }
             f.at = at
             f.angle = leg_turn(turn.to_f64() / 10.0)

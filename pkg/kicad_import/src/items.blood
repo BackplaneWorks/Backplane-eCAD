@@ -181,7 +181,7 @@ pub struct Bundle { name: str, foots: Vec<u64> = [], tracks: Vec<u64> = [], vias
 pub struct RefImage { at: kicad_plot.P, layer: i64, angle: f64 = 0.0, scale: f64 = 1.0, opacity: f64 = 1.0, locked: bool = false, data: str }
 
 pub struct Foot {
-    lib: str, name: str, back: bool, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
+    lib: str, name: str, back: bool, layer: Option<i64> = .None, at: kicad_plot.P, angle: f64, locked: bool = false, height: i64 = 0, reference: Words, value: Words
     path: str = "", sheet: str = "", sheet_file: str = "", smd: bool = false, through: bool = false, board_only: bool = false, listed: bool = false
     drawn: Vec<Drawn> = [], texts: Vec<Words> = [], images: Vec<RefImage> = [], pads: Vec<Pad> = [], zones: Vec<Zone> = []
     shapes: Vec<Shape3> = [], files: Vec<(str, u64)> = [], stack: Vec<i64> = [], turned_over: bool = false
