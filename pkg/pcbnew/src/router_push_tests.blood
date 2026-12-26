@@ -12,24 +12,26 @@ priv fn ends(a: Point,z: Point) -> str {
     "${p.x},${p.y} ${q.x},${q.y}"
 }
 
-// All tracks and vias after a drag, in order.
-priv fn copper_after(b: pcbnew.board.Board,s: ShoveChanges) -> Vec<str> {
+// All tracks and vias after a drag, in order. With `middles` arcs show theirs.
+priv fn copper_after(b: pcbnew.board.Board,s: ShoveChanges,middles: bool = false) -> Vec<str> {
     let out: Vec<str> = []
     for it in b.items {
         let at = spot(it.at.x,it.at.y)
-        if (it.kind == .Track || it.kind == .Arc) && !s.tracks.removed.contains(it.uuid) { out.push(ends(at,spot(it.end.x,it.end.y))) }
+        if (it.kind == .Track || it.kind == .Arc) && !s.tracks.removed.contains(it.uuid) {
+            out.push("${ends(at,spot(it.end.x,it.end.y))}${if middles && it.kind == .Arc { " arc ${it.mid.x},${it.mid.y}" } else { "" }}")
+        }
         if it.kind == .Via {
             for v in s.vias { if v.id == it.uuid { at = v.to } }
             out.push("via ${at.x},${at.y}")
         }
     }
     for x in s.tracks.changed { out.push(ends(x.a,x.b)) }
-    for x in s.tracks.arcs { out.push(ends(x.a,x.b)) }
+    for x in s.tracks.arcs { out.push("${ends(x.a,x.b)}${if middles { " arc ${x.mid.x},${x.mid.y}" } else { "" }}") }
     out.sort()
     move out
 }
 
-priv fn pushed_as(copper: str,seed: str,mouse: [Point],want: str) -> bool {
+priv fn pushed_as(copper: str,seed: str,mouse: [Point],want: str,bend: bool = false) -> bool {
     let b = pcbnew.board.parse(board_of(copper)) catch { _ => return false }
     let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
     let k: u64 = 0
@@ -40,8 +42,8 @@ priv fn pushed_as(copper: str,seed: str,mouse: [Point],want: str) -> bool {
     lines.sort()
     // Twice, as nothing of the first drag may stay.
     for _ in 0..2u64 {
-        let .Some(s) = shove_segment(mut b,mut idx,k,mouse) else { return false }
-        let now = copper_after(b,s)
+        let .Some(s) = shove_segment(mut b,mut idx,k,mouse,bend) else { return false }
+        let now = copper_after(b,s,bend)
         if now != lines { let _ = dbg(now); return false }
         if [b.items.len(),b.vias.len(),b.geo.prims.len(),b.geo.pts.len(),idx.entries.len()] != sizes { return false }
     }
@@ -125,4 +127,134 @@ test "shove pushes a plain track, goes around a locked one and refuses arcs" {
     let bent = pcbnew.board.parse(board_of("$own$round"))?
     let arcs = board_index(bent,BoardLimits { copper:200000,edge:500000,hole:250000 })
     assert shove_segment(mut bent,mut arcs,0,way).is_none()
+}
+
+test "a pushed track is cut in the middle of a rounded corner" {
+    let copper = r#"(segment (start 7.5 7.5) (end 4.5 7.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (segment (start 4.5 7.5) (end 3 6) (width 0.25) (layer "F.Cu") (net 1) (uuid "1"))
+        (segment (start 3 6) (end 4.5 4.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "2"))
+        (segment (start 6.711 5.876) (end 6.711 5.476) (width 0.25) (layer "F.Cu") (net 2) (uuid "64"))
+        (via (at 6.711 5.476) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "65"))
+        (segment (start 6.711 5.476) (end 5.511 4.276) (width 0.25) (layer "B.Cu") (net 2) (uuid "66"))
+        (segment (start 5.537 6.493) (end 5.537 6.283) (width 0.25) (layer "F.Cu") (net 3) (uuid "67"))
+        (arc (start 5.537 6.283) (mid 5.571917 6.107463) (end 5.67135 5.95865) (width 0.25) (layer "F.Cu") (net 3) (uuid "68"))
+        (segment (start 5.67135 5.95865) (end 5.80265 5.82735) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (arc (start 5.80265 5.82735) (mid 5.902083 5.678537) (end 5.937 5.503) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 5.937 5.503) (end 5.937 4.093) (width 0.25) (layer "F.Cu") (net 3) (uuid "6b"))
+        (segment (start 7.197 6.047) (end 8.797 7.647) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))"#
+    let way = [spot(3750000,6750000),spot(4500000,7000000),spot(5500000,7000000),spot(6000000,7000000),spot(6000000,7000000)]
+    assert pushed_as(copper,"1",way,
+        "4000000,5000000 4500000,4500000; 4000000,5000000 6500000,7500000; 5511000,4276000 6711000,5476000; 5637000,5997776 5671350,5958650 arc 5653773,5977870; 5637000,5997776 5834612,6195388; 5671350,5958650 5802650,5827350; 5802650,5827350 5937000,5503000 arc 5902083,5678537; 5937000,4093000 5937000,5503000; 6500000,7500000 7500000,7500000; 6711000,5476000 6711000,5876000; 7197000,6047000 8797000,7647000; via 6711000,5476000",true)
+    // For callers that take no arcs such a track stays where it is.
+    let b = pcbnew.board.parse(board_of(copper))?
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    if shove_segment(mut b,mut idx,1,way) is .Some(s) {
+        assert s.tracks.arcs.is_empty()
+        for id in ["67","68","69","6a","6b"] { assert !s.tracks.removed.contains(id) }
+    }
+}
+
+test "a pushed track keeps the rounded corners that the way around does not touch" {
+    let copper = r#"(segment (start 4 3.5) (end 7 3.5) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (via (at 4 3.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (footprint "p" (layer "F.Cu") (uuid "65") (at 3.118 5.21) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2)))
+        (segment (start 3.118 5.21) (end 3.118 5.51) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (arc (start 3.118 5.51) (mid 3.136377 5.602388) (end 3.188711 5.680711) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 3.188711 5.680711) (end 3.918 6.41) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (via (at 3.918 6.41) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "69"))
+        (segment (start 3.798 5.422) (end 5.198 5.422) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (arc (start 5.198 5.422) (mid 5.382776 5.385246) (end 5.539421 5.280579) (width 0.25) (layer "F.Cu") (net 3) (uuid "6b"))
+        (segment (start 5.539421 5.280579) (end 6.056579 4.763421) (width 0.25) (layer "F.Cu") (net 3) (uuid "6c"))
+        (arc (start 6.056579 4.763421) (mid 6.213224 4.658754) (end 6.398 4.622) (width 0.25) (layer "F.Cu") (net 3) (uuid "6d"))
+        (segment (start 6.398 4.622) (end 7.498 4.622) (width 0.25) (layer "F.Cu") (net 3) (uuid "6e"))
+        (arc (start 7.498 4.622) (mid 7.775164 4.677131) (end 8.010132 4.834132) (width 0.25) (layer "F.Cu") (net 3) (uuid "6f"))
+        (segment (start 8.010132 4.834132) (end 9.398 6.222) (width 0.25) (layer "F.Cu") (net 3) (uuid "70"))
+        (via (at 9.398 6.222) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "71"))
+        (segment (start 3.168 4.353) (end 2.368 3.553) (width 0.25) (layer "F.Cu") (net 4) (uuid "72"))"#
+    let way = [spot(5500000,3500000),spot(5000000,4000000),spot(4000000,4500000),spot(3500000,5000000),spot(3500000,5000000)]
+    assert pushed_as(copper,"0",way,
+        "2368000,3553000 3168000,4353000; 3118000,5210000 3118000,5510000; 3118000,5510000 3188711,5680711 arc 3136377,5602388; 3188711,5680711 3918000,6410000; 3798000,5422000 5198000,5422000; 4000000,3500000 5500000,5000000; 5198000,5422000 5279214,5415610 arc 5238711,5420281; 5279214,5415610 5313604,5450000; 5313604,5450000 5686396,5450000; 5500000,5000000 7000000,3500000; 5686396,5450000 6514396,4622000; 6514396,4622000 7498000,4622000; 7498000,4622000 8010132,4834132 arc 7775164,4677131; 8010132,4834132 9398000,6222000; via 3918000,6410000; via 4000000,3500000; via 9398000,6222000",true)
+}
+
+test "a rounded corner is cut and the track after it goes around a via" {
+    let copper = r#"(segment (start 4 6) (end 8 2) (width 0.25) (layer "F.Cu") (net 1) (uuid "0"))
+        (segment (start 6.024 5.007) (end 6.024 5.507) (width 0.25) (layer "F.Cu") (net 2) (uuid "64"))
+        (arc (start 6.024 5.507) (mid 5.968869 5.784164) (end 5.811868 6.019132) (width 0.25) (layer "F.Cu") (net 2) (uuid "65"))
+        (segment (start 5.811868 6.019132) (end 5.036132 6.794868) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (arc (start 5.036132 6.794868) (mid 4.801164 6.951869) (end 4.524 7.007) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 4.524 7.007) (end 4.024 7.007) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (via (at 4.024 7.007) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "69"))
+        (segment (start 7.194 5.71) (end 7.594 6.11) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (via (at 7.594 6.11) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6b"))
+        (segment (start 6.605 5.598) (end 7.405 4.798) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))
+        (via (at 7.405 4.798) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "6d"))"#
+    let way = [spot(6000000,4000000),spot(6000000,4500000),spot(6000000,4500000),spot(6000000,5000000),spot(6000000,5000000)]
+    assert pushed_as(copper,"0",way,
+        "4000000,6000000 5000000,6000000; 4024000,7007000 4524000,7007000; 4524000,7007000 5036132,6794868 arc 4801164,6951869; 5000000,6000000 8000000,3000000; 5036132,6794868 5811868,6019132; 5811868,6019132 6014800,5624424 arc 5944459,5837813; 6014800,5624424 6328112,5311112; 6642724,5635724 6780112,5498336; 6780112,5422888 6780112,5498336; 6780112,5422888 7405000,4798000; 7194000,5710000 7594000,6110000; 8000000,2000000 8000000,3000000; via 4024000,7007000; via 7405000,4798000; via 7594000,6110000",true)
+}
+
+// Where the via of a drag in the mode "Walk around" ends up, with all other copper as it was.
+priv fn settles_at(copper: str,mouse: [Point],want: str) -> bool {
+    let b = pcbnew.board.parse(board_of(copper)) catch { _ => return false }
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    let k: u64 = 0
+    for i in 0..b.items.len() { if b.items[i].uuid == "64" { k = i } }
+    let .Some(s) = follow_via(mut b,mut idx,k,mouse,false,true) else { return false }
+    let lines: Vec<str> = []
+    for l in want.split("; ") { lines.push(l.clone()) }
+    lines.sort()
+    let now = copper_after(b,s,true)
+    if now != lines { let _ = dbg(now); return false }
+    true
+}
+
+test "a dragged via is pushed off a rounded corner, 17" {
+    assert settles_at(r#"(via (at 5.5 4.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (footprint "p" (layer "F.Cu") (uuid "65") (at 3.88 6.451) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net 2)))
+        (segment (start 3.88 6.451) (end 4.938579 5.392421) (width 0.25) (layer "F.Cu") (net 2) (uuid "66"))
+        (arc (start 4.938579 5.392421) (mid 5.095224 5.287754) (end 5.28 5.251) (width 0.25) (layer "F.Cu") (net 2) (uuid "67"))
+        (segment (start 5.28 5.251) (end 6.68 5.251) (width 0.25) (layer "F.Cu") (net 2) (uuid "68"))
+        (segment (start 1.904 5.111) (end 1.904 4.511) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (arc (start 1.904 4.511) (mid 1.867246 4.326224) (end 1.762579 4.169579) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (segment (start 1.762579 4.169579) (end 1.23835 3.64535) (width 0.25) (layer "F.Cu") (net 3) (uuid "6b"))
+        (arc (start 1.23835 3.64535) (mid 1.138917 3.496537) (end 1.104 3.321) (width 0.25) (layer "F.Cu") (net 3) (uuid "6c"))
+        (segment (start 1.104 3.321) (end 1.104 3.111) (width 0.25) (layer "F.Cu") (net 3) (uuid "6d"))
+        (via (at 1.104 3.111) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6e"))
+        (segment (start 2.583 5.136) (end 2.583 5.436) (width 0.25) (layer "F.Cu") (net 4) (uuid "6f"))
+        (arc (start 2.583 5.436) (mid 2.564623 5.528388) (end 2.512289 5.606711) (width 0.25) (layer "F.Cu") (net 4) (uuid "70"))
+        (segment (start 2.512289 5.606711) (end 2.183 5.936) (width 0.25) (layer "F.Cu") (net 4) (uuid "71"))"#,
+        [spot(5500000,4500000),spot(5000000,5000000),spot(4000000,5000000),spot(3000000,5500000),spot(3000000,5500000)],
+        "1104000,3111000 1104000,3321000; 1104000,3321000 1238350,3645350 arc 1138917,3496537; 1238350,3645350 1762579,4169579; 1762579,4169579 1904000,4511000 arc 1867246,4326224; 1904000,4511000 1904000,5111000; 2183000,5936000 2512289,5606711; 2512289,5606711 2583000,5436000 arc 2564623,5528388; 2583000,5136000 2583000,5436000; 3880000,6451000 4938579,5392421; 4938579,5392421 5280000,5251000 arc 5095224,5287754; 5280000,5251000 6680000,5251000; via 1104000,3111000; via 3207026,5477120")
+}
+
+test "a dragged via is pushed off a rounded corner, 45" {
+    assert settles_at(r#"(via (at 7 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 4.932 6.834) (end 4.932 7.634) (width 0.25) (layer "F.Cu") (net 2) (uuid "65"))
+        (via (at 4.932 7.634) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "66"))
+        (segment (start 4.494 6.289) (end 5.294 5.489) (width 0.25) (layer "F.Cu") (net 3) (uuid "67"))
+        (via (at 5.294 5.489) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "68"))
+        (segment (start 5.294 5.489) (end 6.194 5.489) (width 0.25) (layer "B.Cu") (net 3) (uuid "69"))
+        (arc (start 6.194 5.489) (mid 6.471164 5.544131) (end 6.706132 5.701132) (width 0.25) (layer "B.Cu") (net 3) (uuid "6a"))
+        (segment (start 6.706132 5.701132) (end 7.294 6.289) (width 0.25) (layer "B.Cu") (net 3) (uuid "6b"))
+        (segment (start 6.081 6.135) (end 6.081 6.935) (width 0.25) (layer "F.Cu") (net 4) (uuid "6c"))"#,
+        [spot(7000000,5000000),spot(6500000,5500000),spot(6000000,6500000),spot(5500000,7000000),spot(5500000,7000000)],
+        "4494000,6289000 5294000,5489000; 4932000,6834000 4932000,7634000; 5294000,5489000 6194000,5489000; 6081000,6135000 6081000,6935000; 6194000,5489000 6706132,5701132 arc 6471164,5544131; 6706132,5701132 7294000,6289000; via 4932000,7634000; via 5294000,5489000; via 5456000,6493342")
+}
+
+test "a dragged via is pushed off a rounded corner, 65" {
+    assert settles_at(r#"(via (at 4.5 6) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "64"))
+        (segment (start 2.909 4.717) (end 2.909 5.917) (width 0.25) (layer "F.Cu") (net 2) (uuid "65"))
+        (via (at 2.909 5.917) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "66"))
+        (segment (start 2.909 5.917) (end 4.509 7.517) (width 0.25) (layer "B.Cu") (net 2) (uuid "67"))
+        (segment (start 4.405 3.415) (end 4.405 3.915) (width 0.25) (layer "F.Cu") (net 3) (uuid "68"))
+        (arc (start 4.405 3.915) (mid 4.460131 4.192164) (end 4.617132 4.427132) (width 0.25) (layer "F.Cu") (net 3) (uuid "69"))
+        (segment (start 4.617132 4.427132) (end 6.005 5.815) (width 0.25) (layer "F.Cu") (net 3) (uuid "6a"))
+        (via (at 6.005 5.815) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 3) (uuid "6b"))
+        (segment (start 6.005 5.815) (end 7.205 5.815) (width 0.25) (layer "B.Cu") (net 3) (uuid "6c"))
+        (segment (start 4.855 3.313) (end 6.255 3.313) (width 0.25) (layer "F.Cu") (net 4) (uuid "6d"))
+        (arc (start 6.255 3.313) (mid 6.439776 3.349754) (end 6.596421 3.454421) (width 0.25) (layer "F.Cu") (net 4) (uuid "6e"))
+        (segment (start 6.596421 3.454421) (end 8.055 4.913) (width 0.25) (layer "F.Cu") (net 4) (uuid "6f"))
+        (via (at 8.055 4.913) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 4) (uuid "70"))"#,
+        [spot(4500000,6000000),spot(4500000,5500000),spot(4000000,5000000),spot(4000000,4500000),spot(4000000,4500000)],
+        "2909000,4717000 2909000,5917000; 2909000,5917000 4509000,7517000; 4405000,3415000 4405000,3915000; 4405000,3915000 4617132,4427132 arc 4460131,4192164; 4617132,4427132 6005000,5815000; 4855000,3313000 6255000,3313000; 6005000,5815000 7205000,5815000; 6255000,3313000 6596421,3454421 arc 6439776,3349754; 6596421,3454421 8055000,4913000; via 2909000,5917000; via 3931209,4535636; via 6005000,5815000; via 8055000,4913000")
 }

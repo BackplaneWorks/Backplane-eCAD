@@ -400,6 +400,12 @@ priv fn beside_in_path(x: i64,y: i64,n: i64) -> bool { (x > 0 && x-1 == y) || (x
 // LINE::Walkaround: one obstacle, all the way round on one side.
 // `own` is where the path meets itself.
 priv fn past_hull(line: Vec<Point>,shape: Vec<Point>,own: Option<Point>,clockwise: bool) -> Option<Vec<Point>> {
+    let .Some(round) = round_hull(line,shape,own,clockwise) else { return .None }
+    .Some(round.0.clone())
+}
+
+// The same, and the line with a point at each place where it met the hull.
+priv fn round_hull(line: Vec<Point>,shape: Vec<Point>,own: Option<Point>,clockwise: bool) -> Option<(Vec<Point>,Vec<Point>)> {
     if line.len() < 2 || (ring_holds(shape,line[0]) && !on_ring(shape,line[0])) { return .None }
     let path = line.clone()
     let hull = shape.clone()
@@ -476,7 +482,7 @@ priv fn past_hull(line: Vec<Point>,shape: Vec<Point>,own: Option<Point>,clockwis
                         if far < closest { closest = far }
                         else {
                             out.push(nearest_on(end,all[v].at,all[k].at))
-                            return .Some(without_repeats(out))
+                            return .Some((without_repeats(out),move path))
                         }
                     }
                 }
@@ -488,7 +494,7 @@ priv fn past_hull(line: Vec<Point>,shape: Vec<Point>,own: Option<Point>,clockwis
         v = k
     }
     out.push(all[v].at)
-    .Some(without_repeats(out))
+    .Some((without_repeats(out),move path))
 }
 
 priv fn without_repeats(line: Vec<Point>) -> Vec<Point> {

@@ -11,7 +11,8 @@ in the way, up to 399 next to a rounded corner (for `curves`), up to 499 right o
 up to 599 onto arcs, up to 699 onto rule areas, from 700 on with
 rounded corners of their own (odd ones right onto other copper), from 800 on onto copper of several nets close together,
 from 900 on onto tracks of several pieces and vias with leads on both layers, from 1000 on a via of that kind dragged onto
-them, from 1100 on with rounded corners in its own tracks (for `shoves` in every MODE). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+them, from 1100 on with rounded corners in its own tracks, from 1200 on
+in those of the other nets instead, from 1300 on a track dragged onto such (for `shoves` in every MODE). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 For MODE 1 the places the mouse went through are saved as way, as the result depends on them.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
@@ -365,18 +366,30 @@ def crowded(seed):
     return out
 
 
-def crowd(r, to, copper):
-    """copper of up to three other nets around a place, clear of what is there"""
+def corner(r, c, p, q):
+    """the rounded corner of 45 degrees at `c` between tracks from `p` and to `q`: where it starts, its middle and its end"""
+    s = r.choice([0.1, 0.15, 0.19] if min(math.dist(p, c), math.dist(q, c)) < 0.45 else [0.2, 0.3]); u, v = ([(w[j] - c[j]) / math.dist(w, c) for j in (0, 1)] for w in (p, q))
+    e, g = ([round(c[j] + s * w[j], 6) for j in (0, 1)] for w in (u, v)); half = math.radians(67.5); far = s / math.cos(half) - s * math.tan(half)
+    return e, [round(c[j] + far * (u[j] + v[j]) / math.hypot(u[0] + v[0], u[1] + v[1]), 6) for j in (0, 1)], g
+
+
+def crowd(r, to, copper, soft=False):
+    """copper of up to three other nets around a place, clear of what is there; with `soft` their tracks have rounded corners"""
     D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]; x, y = to; obs = []; nets = ['OTHER', 'THIRD', 'FOURTH']
     for t in range(120):
         if not nets: break
-        h = r.randrange(8); at = (round(x + r.uniform(-1.2, 1.2), 3), round(y + r.uniform(-1.2, 1.2), 3)); layer = 0; new = []; mine = []
+        h = r.randrange(8); at = (round(x + r.uniform(-1.2, 1.2), 3), round(y + r.uniform(-1.2, 1.2), 3)); layer = 0; new = []; mine = []; last = None
         pad = lambda p: '(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd roundrect (at 0 0) (size 0.7 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (net %s "NAME")))' % (*p, nets[0])
         if r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
         for k in range(r.randint(1, 4)):
             l = r.randint(1, 4) * 0.4; b = (round(at[0] + D[h][0] * l, 3), round(at[1] + D[h][1] * l, 3))
-            new.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "%s") (net %s) (uuid "UUID"))' % (*at, *b, ('F.Cu', 'B.Cu')[layer], nets[0])); mine.append(((layer,), at, b, 0.25)); at = b
-            if r.random() < 0.4: new.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net %s) (uuid "UUID"))' % (*at, nets[0])); mine.append(((0, 1), at, at, 0.6)); layer = 1 - layer
+            piece = lambda p, m, q: '(%s (start %%%.6f,%.6f%%)%s (end %%%.6f,%.6f%%) (width 0.25) (layer "%s") (net %s) (uuid "UUID"))' % ('arc' if m else 'segment', *p, ' (mid %%%.6f,%.6f%%)' % tuple(m) if m else '', *q, ('F.Cu', 'B.Cu')[layer], nets[0])
+            if soft and last:
+                e, m, g = corner(r, at, last, b); new[-1:] = [piece(last, None, e), piece(e, m, g), piece(g, None, b)]; last = g
+            elif soft: new.append(piece(at, None, b)); last = at
+            else: new.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "%s") (net %s) (uuid "UUID"))' % (*at, *b, ('F.Cu', 'B.Cu')[layer], nets[0]))
+            mine.append(((layer,), at, b, 0.25)); at = b
+            if r.random() < 0.4: new.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net %s) (uuid "UUID"))' % (*at, nets[0])); mine.append(((0, 1), at, at, 0.6)); layer = 1 - layer; last = None
             h = (h + r.choice([-1, 1])) % 8
         if not layer and mine[-1][1] != mine[-1][2] and r.random() < 0.3: new.append(pad(at)); mine.append(((0,), at, at, 0.7))
         if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in mine for v in m[1:3]): continue
@@ -390,7 +403,7 @@ def joined(seed):
     r = random.Random(seed); out = []
     for c in make(seed + 9000, 1500):
         if len(out) == 70: break
-        obs = crowd(r, c['to'], [((0, 1), a, b, 0.6) for a, b in zip(c['pts'], c['pts'][1:])])
+        obs = crowd(r, c['to'], [((0, 1), a, b, 0.6) for a, b in zip(c['pts'], c['pts'][1:])], seed >= 1300)
         if obs is not None: c['extra'] += obs; out.append(c)
     return out
 
@@ -409,7 +422,7 @@ def landing(seed):
             layer = r.randrange(2); p = at
             for k in range(r.randint(1, 3)):
                 l = r.randint(2, 5) / 2; q = (p[0] + D[h][0] * l, p[1] + D[h][1] * l)
-                if seed >= 1100 and k:
+                if 1100 <= seed < 1200 and k:
                     # The corner of 45 degrees between the last piece and this one.
                     s = r.choice([0.2, 0.3, 0.4]); (_, o, c, _), obs[-1:] = copper[-1], []
                     u = [(o[j] - c[j]) / math.dist(o, c) for j in (0, 1)]; v = [(q[j] - c[j]) / math.dist(q, c) for j in (0, 1)]
@@ -420,7 +433,7 @@ def landing(seed):
                 obs.append(piece(first, q, None, layer)); copper.append(((layer,), p, q, 0.25)); p = q
                 h = (h + r.choice([-1, 1])) % 8
         if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for m in copper for v in m[1:3]): continue
-        other = crowd(r, to, copper)
+        other = crowd(r, to, copper, seed >= 1200)
         if other is not None: out.append({'pts': [], 'seg': 0, 'drag': 0, 'grab': list(at), 'to': to, 'extra': obs + other})
     return out
 
@@ -713,7 +726,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined if n < 1000 else landing)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled if n < 500 else bent if n < 700 else rounded if n < 800 else crowded if n < 900 else joined if n < 1000 or n >= 1300 else landing)(n)
         if a[4:] and a[4] == '1' or 'drag' in cases[0]: cases = [stepped(c) for c in cases]
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text), 'mode': int(a[4]) if len(a) > 4 else 2, 'tracks': tracks(text, True), 'vias': vias(text), 'layers': layers(text), 'barrels': barrels(text)}, open(a[3], 'w'))

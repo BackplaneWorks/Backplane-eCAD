@@ -81,7 +81,7 @@ pub fn main() -> u8 {
             if m.shove || via {
                 let way: Vec<pcbnew.router.Point> = []
                 for p in m.mouse { way.push(pcbnew.router.Point { x:p[0],y:p[1] }) }
-                let plan = if via { pcbnew.router.preview_via_follow(mut snap,seed,way,"","",m.shove,true) } else { pcbnew.router.preview_segment_shove(mut snap,seed,way,"","") }
+                let plan = if via { pcbnew.router.preview_via_follow(mut snap,seed,way,"","",m.shove,true) } else { pcbnew.router.preview_segment_shove(mut snap,seed,way,"","",true) }
                 if plan is .Some(p) {
                     say("$k moved")
                     for id in p.tracks.removed { say("$k - $id") }

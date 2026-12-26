@@ -117,15 +117,24 @@ priv fn force_off(b: pcbnew.board.Board,idx: BoardIndex,via: u64,k: u64) -> Poin
 // shape as the polygon around it, for this and for the push alike.
 priv fn pressing(mut b: pcbnew.board.Board,idx: BoardIndex,via: u64) -> Vec<(u64,i64)> {
     let out: Vec<(u64,i64)> = []
-    for hit in via_hits(mut b,idx,via,.None,1) { if !ringed(b,idx.entries[hit.0]) { out.push(hit) } }
+    for hit in via_hits(mut b,idx,via,.None,1) { if !ringed(b,idx.entries[hit.0]) && !curved(b,idx.entries[hit.0]) { out.push(hit) } }
     for hit in via_hits(mut b,idx,via,.None,-b.setup.max_error-1) {
         let e = idx.entries[hit.0]
+        if curved(b,e) {
+            let (gap,it,c) = (rooms(b,idx,via,hit.0),b.items[via].clone(),center(b,via))
+            let near = arc_to_disc(b.items[e.item],c,via_size(b,via,e.layers & it.layers)/2).1
+            let bore = if it.hr > 0 { arc_to_disc(b.items[e.item],c,it.hr).1 } else { std.i64.MAX }
+            if near == 0 || near < gap.0*gap.0 || bore == 0 || bore < gap.1*gap.1 { out.push(hit) }
+            continue
+        }
         if !ringed(b,e) { continue }
         let (ring,gap,it,c) = (pad_ring(b,e),rooms(b,idx,via,hit.0),b.items[via].clone(),center(b,via))
         if meets_ring(c,via_size(b,via,e.layers & it.layers)/2,ring,gap.0-1) || (it.hr > 0 && meets_ring(c,it.hr,ring,gap.1-1)) { out.push(hit) }
     }
     out
 }
+
+priv fn curved(b: pcbnew.board.Board,e: Obstacle) -> bool { b.items[e.item].kind == .Arc && !arc_is_flat(b.items[e.item]) }
 
 priv fn ringed(b: pcbnew.board.Board,e: Obstacle) -> bool {
     let q = b.geo.prims[e.prim]

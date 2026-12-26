@@ -403,12 +403,20 @@ memory addresses.
 | Another seed, KiCad did it two ways | 7 of 10 |
 | Rounded corners in the via's own tracks, KiCad did the same both times | 67 of 73 |
 | Rounded corners, KiCad did it two ways | 3 of 5 |
+| Rounded corners in the tracks of the other nets (1210), mode "Shove", one recording | 61 of 70 |
+| The same in mode "Walk around" | 62 of 70 |
 | Three vias of StickHub and issue11814 with their own tracks, other copper left out | 60 of 60 |
 
 The drag may cut a rounded corner in the via's own track and leave a
 shorter arc, or straighten it. That is done only for a caller that asks for
 it (`bend`, or `"arcs":true` through the C ABI), as the result then has
 arcs. For others the corner stays whole and the track is laid up to it.
+
+A track dragged in mode "Shove" pushes tracks of other nets that have
+rounded corners, for a caller that asks for it in the same way. Dragged
+onto such tracks (`record ... 1300` and `1301`), 140 of 140 drags leave all
+copper the same as in KiCad, the middle of each arc included; in 2 of them
+only for another way of the mouse than the recorded one.
 
 Of the 13 in the first row that differ, 2 are 1 nm away and 2 leave the board as it was. In
 the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
@@ -870,13 +878,17 @@ for each preview in a drag. Discard a refused preview.
   result, `ShoveChanges`, has the replaced tracks of all nets in `tracks`
   and the moved vias in `vias`; the vias keep their UUIDs. The board and the
   index are as before afterwards. KiCad gives up on time (350 ms), ours
-  after a fixed number of steps. Arcs are never pushed: KiCad lays tracks
-  across an arc of another net and leaves a short, ours refuses. An arc in
-  the dragged line stays whole; a drag that would cut one is refused.
+  after a fixed number of steps. With one more argument, `bend`, a pushed
+  track may have rounded corners: those the way around does not touch stay,
+  one that it crosses is cut or straightened as in KiCad, and the new arcs
+  are in `tracks.arcs`. Without `bend` such a track is not pushed. An arc
+  that is itself in the way is not pushed: KiCad lays tracks across it and
+  leaves a short, ours refuses. An arc in the dragged line stays whole; a
+  drag that would cut one is refused.
   `pushed_vias(snap, result)` turns a result with moved vias into a
   `ViaDrag` for `via_drag_delta`; without moved vias use `selection_delta`.
   Through the C ABI, send `route.drag.preview` or `route.drag.commit` with
-  `"shove":true` and a track as `seed`. `x` and `y` are where the mouse is
+  `"shove":true` and a track as `seed`, and `"arcs":true` for `bend`. `x` and `y` are where the mouse is
   now; the optional `way`, `[{"x":..,"y":..}]`, has the places it was
   before, oldest first and at most 1000. Send the same `way` for the commit
   as for the preview it follows. Without it the drag goes straight there.

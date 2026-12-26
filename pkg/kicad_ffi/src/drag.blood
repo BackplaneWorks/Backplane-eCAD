@@ -109,7 +109,7 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
         vias = true
     } else if r.shove {
         mouse.push(cursor)
-        let .Some(p) = pcbnew.router.preview_segment_shove(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru) else { return E_INVALID }
+        let .Some(p) = pcbnew.router.preview_segment_shove(mut s.routing[0].snapshot,seed,mouse,r.project,r.dru,r.arcs) else { return E_INVALID }
         lines = p.tracks.clone()
         if !p.vias.is_empty() {
             let .Some(moved) = pcbnew.router.pushed_vias(s.routing[0].snapshot,p) else { return E_INVALID }
