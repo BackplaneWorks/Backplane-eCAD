@@ -225,10 +225,24 @@ priv fn flatten_stack_tables(t: kicad_sexpr.Tree, mut gone: Map<str, Vec<str>>) 
     .List(move out)
 }
 
+/// The box `x` with round corners of a footprint that is turned by right angles only.
+priv fn Frame.box_shape(f: Frame, x: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let a = f.out(nm(x.value("start", 0)), nm(x.value("start", 1)))
+    let z = f.out(nm(x.value("end", 0)), nm(x.value("end", 1)))
+    let there = x.with("start", spot("start", kicad_plot.P { x: std.num.min(a.0, z.0), y: std.num.min(a.1, z.1) })).with("end", spot("end", kicad_plot.P { x: std.num.max(a.0, z.0), y: std.num.max(a.1, z.1) }))
+    let done = polygon_shape(there, error)?
+    if done.find("pts") is .Some(p) { done.with("pts", f.moved(p, .Home)) } else { done }
+}
+
 priv fn lower_shapes(t: kicad_sexpr.Tree, v9: bool, omit: bool, error: i64) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
+    // KiCad has a box of a footprint by its corner at the top left of the board, whatever the file says.
+    let frame: Option<Frame> = if t.is("footprint") { .Some(Frame.of(t)) } else { .None }
     for x in t.parts() {
         let name = x.head()
+        if v9 && !omit && name == "fp_rect" && x.find("radius").is_some() {
+            if frame is .Some(f) { if f.square { out.push(f.box_shape(x, error)?); continue } }
+        }
         if has(["gr_ellipse", "gr_ellipse_arc", "fp_ellipse", "fp_ellipse_arc"], name) || (v9 && (name == "gr_rect" || name == "fp_rect") && x.find("radius").is_some()) {
             if !omit { out.push(polygon_shape(x, error)?) }
         } else if has(["footprint","pad","padstack","layer","primitives"], name) { out.push(lower_shapes(x, v9, omit, error)?) }

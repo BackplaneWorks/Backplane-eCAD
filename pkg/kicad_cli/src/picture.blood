@@ -82,11 +82,14 @@ priv fn data_rows(raw: [u8]) -> kicad_sexpr.Tree {
     .List(move out)
 }
 
-/// The picture `t` of a sheet as KiCad writes it: its turn from 0 up to 360 degrees, how much one sees of it when that is
-/// not all, and all in one order.
-priv fn placed_picture(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+/// The picture `t` of a sheet as KiCad writes it.
+priv fn placed_picture(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree { picture_in_order(t, ["at", "rotate", "scale", "opacity", "uuid", "locked", "data"]) }
+
+/// The picture `t` with its parts by `names`: its turn from 0 up to 360 degrees, and how much one sees of it when that is
+/// not all.
+priv fn picture_in_order(t: kicad_sexpr.Tree, names: [str]) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("image")]
-    for name in ["at", "rotate", "scale", "opacity", "uuid", "locked", "data"] {
+    for name in names {
         let x = t.find(name) ?? continue
         if name == "rotate" {
             let turn = number(x.arg(0))
@@ -103,7 +106,7 @@ priv fn placed_picture(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 /// `t` with every picture on the board and in its footprints as `picture` has it.
 priv fn pictures(t: kicad_sexpr.Tree, version: str, lower: bool) -> kicad_sexpr.Tree {
     let out: Vec<kicad_sexpr.Tree> = []
-    for x in t.parts() { out.push(if is_list(x, "image") { picture(x, version, true, lower) } else if is_list(x, "footprint") { pictures(x, version, lower) } else { x.clone() }) }
+    for x in t.parts() { out.push(if is_list(x, "image") { picture_in_order(picture(x, version, true, lower), ["at", "layer", "rotate", "scale", "opacity", "locked", "data", "uuid", "custom_property"]) } else if is_list(x, "footprint") { pictures(x, version, lower) } else { x.clone() }) }
     .List(move out)
 }
 

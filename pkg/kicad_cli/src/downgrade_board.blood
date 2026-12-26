@@ -9,8 +9,8 @@ pub enum Fate { Lower, Drop, Block, Keep, Skip }
 /// One line of the report.
 pub struct Loss { pub fate: Fate, pub what: str, pub note: str, pub count: u64 }
 
-/// With `lost`, KiCad sees only on writing that the copy cannot be made.
-pub struct Lowered { pub text: str, pub losses: Vec<Loss>, pub lost: bool = false }
+/// With `lost`, KiCad sees only on writing that the copy cannot be made, and may say `why`.
+pub struct Lowered { pub text: str, pub losses: Vec<Loss>, pub lost: bool = false, pub why: str = "" }
 
 /// The older KiCad to write for.
 pub struct Target { pub name: str, pub id: str, pub board: str, pub sheet: str }
@@ -257,6 +257,53 @@ pub fn Frame.back(f: Frame, x: i64, y: i64) -> (i64, i64) {
 /// What becomes of a point: footprint to board, there and back again, or board to footprint.
 pub enum Way { There, Back, Home }
 
+/// A barcode of a footprint, which the file has by its place on the board, as KiCad keeps it in the footprint and
+/// writes it again.
+pub fn Frame.code_settled(f: Frame, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if f.square { return t.clone() }
+    let at = t.find("at") ?? return t.clone()
+    let (a, b) = (f.back(nm(at.arg(0)) - f.x, nm(at.arg(1)) - f.y), f.back(0, 0))
+    let there = f.out(a.0 - b.0, a.1 - b.1)
+    let items = at.items()
+    items[1] = kicad_sexpr.atom(kicad_scene.millimetres(there.0))
+    items[2] = kicad_sexpr.atom(kicad_scene.millimetres(there.1))
+    t.with("at", .List(move items))
+}
+
+/// The rectangle `t` of a footprint as the polygon KiCad makes of it where the footprint is not turned by a right angle.
+pub fn turned_box(t: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree {
+    let (x0, y0, x1, y1) = (nm(t.value("start", 0)), nm(t.value("start", 1)), nm(t.value("end", 0)), nm(t.value("end", 1)))
+    let radius = nm(t.value("radius", 0))
+    let corners: Vec<kicad_plot.P> = if radius > 0 {
+        let size = (std.num.max(x1 - x0, x0 - x1), std.num.max(y1 - y0, y0 - y1))
+        kicad_plot.soft_box(kicad_plot.P { x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, size.0, size.1, 0.0, radius, [false, false, false, false], 0, error)
+    } else { [kicad_plot.P { x: x0, y: y0 }, kicad_plot.P { x: x1, y: y0 }, kicad_plot.P { x: x1, y: y1 }, kicad_plot.P { x: x0, y: y1 }] }
+    let pts: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for p in corners { pts.push(kicad_sexpr.atoms("xy", [kicad_scene.millimetres(p.x), kicad_scene.millimetres(p.y)])) }
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fp_poly"), .List(move pts)]
+    for x in t.parts() { if x is .List(_) && !has(["start", "end", "radius"], x.head()) { out.push(x.clone()) } }
+    .List(move out)
+}
+
+/// The board with the rectangles of such footprints as polygons.
+priv fn boxes_turned(t: kicad_sexpr.Tree, error: i64) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !x.is("footprint") || x.find("fp_rect").is_none() || Frame.of(x).square { out.push(x.clone()); continue }
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for y in x.parts() { rows.push(if y.is("fp_rect") { turned_box(y, error) } else { y.clone() }) }
+        out.push(.List(move rows))
+    }
+    .List(move out)
+}
+
+/// How far a polygon of the board may be from the curve it stands for.
+priv fn board_error(project: str) -> i64 {
+    let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }
+    if (try std.json.Value.parse(project)).ok() is .Some(settings) { pcbnew.board.apply_project_setup(mut setup, settings) }
+    setup.max_error
+}
+
 /// A point turned as the footprint is, about the board's origin.
 priv fn Frame.about_origin(f: Frame, x: i64, y: i64) -> (i64, i64) {
     let here = f.clone()
@@ -324,7 +371,7 @@ priv fn Frame.place(f: Frame, t: kicad_sexpr.Tree, v9: bool) -> str {
         let font = e.find("font") ?? .List([])
         let mirrored = false
         if e.find("justify") is .Some(j) { for w in j.parts() { if w.raw() == "mirror" { mirrored = true } } }
-        let looks = "${wide(nm(font.value("size", 1)))}${wide(nm(font.value("size", 0)))}${wide(nm(font.value("thickness", 0)))}${font.value("bold", 0) == "yes"}${font.value("italic", 0) == "yes"}$mirrored"
+        let looks = "${wide(nm(font.value("size", 1)))}${wide(nm(font.value("size", 0)))}${wide(nm(font.value("thickness", 0)))}${font.value("bold", 0) == "yes"}${font.value("italic", 0) == "yes"}$mirrored${wide(if font.find("line_spacing").is_some() { nm(font.value("line_spacing", 0)) } else { 1000000 })}"
         return "$kind_place$layer${f.key(t, "at")}${wide(nm(t.value("at", 2)))}$looks${t.arg(1)} $uuid"
     }
     let pen = t.find("stroke") ?? .List([])
@@ -765,10 +812,19 @@ priv fn Frame.placed_arc(f: Frame, t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 priv fn Work.shape(w: Work, t: kicad_sexpr.Tree, f: Frame) -> kicad_sexpr.Tree {
     if t.find("settled").is_some() { return w.plain(t.without(["settled"])) }
     let head = t.head()
+    if head == "barcode" { return f.code_settled(w.plain(t)) }
     if f.square || !head.starts_with("fp_") || head == "fp_rect" || (head == "fp_text_box" && t.find("start") is .Some(_)) { return w.plain(t) }
     let out: Vec<kicad_sexpr.Tree> = []
     for x in w.plain(t).items() { out.push(if x is .List(_) && has(POINTS_IN, x.head()) { f.moved(x, .Back) } else { x.clone() }) }
     .List(move out)
+}
+
+test "a barcode in a turned footprint goes by its place on the board" {
+    // Measured with KiCad 17.4: footprint at 90, 40, turned by 30 degrees.
+    let f = frame_at("90", "40", "30")
+    let code = kicad_sexpr.tree("(barcode (at 21.999999 21 0) (layer \"F.SilkS\"))") catch { _ => .List([]) }
+    let moved = f.code_settled(code)
+    assert moved.value("at", 0) == "21.999998" && moved.value("at", 1) == "21" && moved.value("at", 2) == "0"
 }
 
 /// The nets something on the board uses, in KiCad's order, as numbers from 0.
@@ -844,14 +900,18 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     // Filled before the upgrade, which drops numbers of the stackup that KiCad still shows.
     let filled: Option<str> = if src.contains("(stackup_table") { kicad_plot.refreshed_charts(src, "", project) catch { kicad_plot.Unsupported { what } => fail refuse(what) } } else { .None }
     let now = kicad_cli.upgrade.upgraded_board(kicad_cli.upgrade.upgrade_empty_board(src) ?? filled ?? src, true, v9)?
+    if kicad_cli.upgrade.wants_letters(src) { if at.places is .Some(places) { if kicad_cli.upgrade.letters_anew(now.tree, project, at.path, places) is .Some(t) { now.tree = move t } } }
+    let hollow = false
     if v9 && src.contains("(embedded_files") {
         // KiCad 9 cannot read a file without contents, so KiCad stops there.
         let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
         let held: Map<str, bool> = Map.new()
         note_held(whole, mut held)
         for x in whole.parts() { if x.is("footprint") { note_held(x, mut held) } }
-        for sum in held.keys() { if !(held.lookup(sum) ?? false) { fail refuse("an embedded file without contents") } }
+        for sum in held.keys() { if !(held.lookup(sum) ?? false) { hollow = true } }
+        if hollow && at.library { fail refuse("an embedded file without contents") }
     }
+    if src.contains("(fp_rect") { now.tree = boxes_turned(now.tree, board_error(project)) }
     let n: Map<str, u64> = Map.new()
     tally(now.tree, "", mut n)
     let losses: Vec<Loss> = []
@@ -883,6 +943,7 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
         losses.push(Loss { fate: fate, what: r.what.clone(), note: move note, count: count })
     }
     if blocked || dry { return Lowered { text: "", losses: move losses } }
+    if hollow { return Lowered { text: "", losses: move losses, lost: true, why: "Empty embedded file data cannot be written for KiCad 9." } }
     if newer {
         let done = lower_texts(now.tree, .Some(project.clone()), v9, at)?
         if done.stuck > 0 && !at.library { return Lowered { text: "", losses: move losses, lost: true } }
@@ -897,9 +958,7 @@ pub fn downgrade_board(src: str, project: str, target: Target, omit: bool, dry: 
     if v9 && !omit && n.contains("Barcodes") { now.tree = flatten_codes(now.tree, project, at, mut gone)? }
     note_gone(now.tree, w, mut gone)
     if n.contains("Ellipse graphics") || (v9 && n.contains("Rounded rectangles")) {
-        let setup = pcbnew.board.Setup { severities: Map.new(), exclusions: [] }
-        if (try std.json.Value.parse(project)).ok() is .Some(settings) { pcbnew.board.apply_project_setup(mut setup, settings) }
-        now.tree = lower_shapes(now.tree, v9, omit, setup.max_error)?
+        now.tree = lower_shapes(now.tree, v9, omit, board_error(project))?
     }
     w.gone = move gone
     let nets: Vec<str> = if v9 { used_nets(now.tree, now.nets) } else { [] }

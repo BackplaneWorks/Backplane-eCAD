@@ -303,7 +303,8 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
         if !message.is_empty() && message != BASE_BOARD { out.said = "Could not read the board to check compatibility.\n\n$message"; return out }
         out.fills = kicad_cli.upgrade.read_warning(board, "$dir/$pcb")
         let done = downgrade_board(board, project, target, a.omit, a.dry, here)?
-        if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
+        // KiCad only tells of a file of its own that it could not remove; this tells why.
+        if !done.why.is_empty() { out.late = "Error: ${done.why}" } else if done.lost { out.late = "Export failed: the board could not be converted. Nothing was written.\n\nCould not export the downgraded board." }
         merge_losses(mut out.losses, done.losses)
         made.insert(pcb.clone(), done.text.clone())
     }
@@ -432,6 +433,7 @@ pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     if fated(plan.losses, "block") { std.sys.Stdio.eprintln("Cannot export: the project uses features the target cannot represent."); return REFUSED }
     if lossy(plan.losses) && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     let wrong = save_project(dir, to, plan.files, plan.late)
+    if wrong.starts_with("Error: ") { kicad_cli.upgrade.say_fills(.Some(wrong), 1); return REFUSED }
     if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
     // KiCad converts the copy in place: it reads that, and once more what it saved.
     if plan.fills is .Some(said) { kicad_cli.upgrade.say_fills(.Some(said.replace("\nfile: $dir/", "\nfile: $to/")), 2) }

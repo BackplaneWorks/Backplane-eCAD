@@ -1018,42 +1018,56 @@ priv fn natural(s: str) -> str {
     out
 }
 
-/// Where KiCad puts a text or shape among its neighbours.
-priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
-    let kind = t.head()[3..t.head().len()]
-    let layer = layer_place(t)
-    if kind == "text" {
-        let across: u64 = 1
-        let up: u64 = 1
-        let flipped: u64 = 0
-        let turn = place(t.value("at", 2))
-        let stroke = place("0")
-        let size = "${place("0")}${place("0")}"
-        let slant = "0"
-        let face = ""
-        if t.find("effects") is .Some(e) {
-            if e.find("justify") is .Some(j) {
-                for w in j.parts() {
-                    match w.raw() { "left" => { across = 0 }, "right" => { across = 2 }, "top" => { up = 0 }, "bottom" => { up = 2 }, "mirror" => { flipped = 1 }, _ => {} }
-                }
+/// What KiCad compares of how a text looks, in its order: on the board, or in a footprint.
+priv fn text_look(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
+    let across: u64 = 1
+    let up: u64 = 1
+    let flipped: u64 = 0
+    let turn = place(t.value("at", 2))
+    if turn == place("") { turn = place(t.value("angle", 0)) }
+    let stroke = place("0")
+    let size = "${place("0")}${place("0")}"
+    let slant = "0"
+    let heavy = "0"
+    let apart = place("1")
+    let face = ""
+    if t.find("effects") is .Some(e) {
+        if e.find("justify") is .Some(j) {
+            for w in j.parts() {
+                match w.raw() { "left" => { across = 0 }, "right" => { across = 2 }, "top" => { up = 0 }, "bottom" => { up = 2 }, "mirror" => { flipped = 1 }, _ => {} }
             }
-            if e.find("font") is .Some(font) { face = font.value("face", 0); stroke = place(font.value("thickness", 0)); if font.value("italic", 0) == "yes" { slant = "1" }; size = "${place(font.value("size", 1))}${place(font.value("size", 0))}" }
         }
-        return if in_footprint { "1$layer${point(t, "at")}$turn$size$stroke$slant$flipped" } else { "1$layer$face\t$size$stroke$turn$slant$across$up$flipped${point(t, "at")}${kicad_sexpr.unquote(t.arg(0))}\t${t.value("uuid", 0)}" }
+        if e.find("font") is .Some(font) {
+            face = font.value("face", 0)
+            stroke = place(font.value("thickness", 0))
+            if font.value("italic", 0) == "yes" { slant = "1" }
+            if font.value("bold", 0) == "yes" { heavy = "1" }
+            if font.find("line_spacing").is_some() { apart = place(font.value("line_spacing", 0)) }
+            // The file says the height first.
+            size = "${place(font.value("size", 1))}${place(font.value("size", 0))}"
+        }
     }
-    let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, "ellipse" => 6, "ellipse_arc" => 7, _ => 8 }
-    if rank == 8 { return "2$layer" }
-    let start = point(t, if kind == "circle" { "center" } else { "start" })
+    if in_footprint { "$turn$size$stroke$heavy$slant$flipped$apart" } else { "$face\t$size$stroke$turn$apart$across$up$slant$heavy$flipped" }
+}
+
+/// The words of a text, which end before those of any longer one.
+priv fn words_of(t: kicad_sexpr.Tree) -> str { "${kicad_sexpr.unquote(t.arg(if t.is("fp_text") { 1 } else { 0 }))}\t" }
+
+/// What KiCad compares of a shape: on the board its ends come first, in a footprint its kind does.
+priv fn shape_place(t: kicad_sexpr.Tree, rank: u64, in_footprint: bool) -> str {
+    let kind = match rank { 3 => "center", _ => "start" }
+    let start = point(t, kind)
     let end = point(t, "end")
     let corners: u64 = 0
     let path = ""
     if t.find("pts") is .Some(p) {
-        let all = corner_places(p, kind == "poly")
+        let all = corner_places(p, rank == 4)
         corners = all.len()
-        if kind == "curve" && corners > 0 { start = all[0].clone(); end = all[corners - 1].clone() }
+        if rank == 5 && corners > 0 { start = all[0].clone(); end = all[corners - 1].clone() }
         for c in all { path.push(c) }
     }
-    if rank > 5 {
+    if rank == 2 { corners = 1; path = point(t, "mid") }
+    if rank > 5 && rank < 8 {
         let turn = t.value("rotation_angle", 0)
         let (major, minor) = (t.value("major_radius", 0), t.value("minor_radius", 0))
         let (a, b) = kicad_plot.oval_ends(corner_at(t, "center"), nanometres(major), nanometres(minor), number(turn), number(t.value("start_angle", 0)), number(t.value("end_angle", 0)), rank == 7)
@@ -1061,8 +1075,40 @@ priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         end = "${place_at(b.x)}${place_at(b.y)}"
         path = "${point(t, "center")}${place(major)}${place(minor)}${place(turn)}"
     }
-    let rest = "${wide(corners, 9)}$path${t.value("uuid", 0)}"
-    if in_footprint { "0$layer$rank$start$end$rest" } else { "0$layer$start$end$rank$rest" }
+    let width = ""
+    let style = "1"
+    if t.find("stroke") is .Some(s) {
+        width = s.value("width", 0)
+        style = match s.value("type", 0) { "default" => "0", "dash" => "2", "dot" => "3", "dash_dot" => "4", "dash_dot_dot" => "5", _ => "1" }
+    }
+    let layer = layer_place(t)
+    if in_footprint { return "$layer$rank$start$end${wide(corners, 9)}$path${place(width)}" }
+    let inside = match t.value("fill", 0) { "yes" | "solid" => "2", "hatch" => "5", "reverse_hatch" => "6", "cross_hatch" => "7", _ => "1" }
+    let round = if rank == 1 { place(t.value("radius", 0)) } else { "" }
+    "$layer$start$end$rank${wide(corners, 9)}$path$round${place(width)}$style$inside"
+}
+
+/// A text box or a cell of a table. One that is turned has corners, and both ends at the origin.
+priv fn box_place(t: kicad_sexpr.Tree) -> str { "${shape_place(t, if t.find("pts").is_some() { 4 } else { 1 }, false)}${text_look(t, false)}${words_of(t)}" }
+
+/// Where KiCad puts a text or shape among its neighbours.
+priv fn drawing_place(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
+    let kind = t.head()[3..t.head().len()]
+    let id = t.value("uuid", 0)
+    if kind == "text" {
+        let layer = layer_place(t)
+        return if in_footprint { "1$layer${point(t, "at")}${text_look(t, true)}${words_of(t)}$id" } else { "1$layer${text_look(t, false)}${point(t, "at")}${words_of(t)}$id" }
+    }
+    let rank: u64 = match kind { "line" => 0, "rect" => 1, "arc" => 2, "circle" => 3, "poly" => 4, "curve" => 5, "ellipse" => 6, "ellipse_arc" => 7, _ => 8 }
+    if rank == 8 { return if in_footprint { "2${layer_place(t)}$id" } else { "2${box_place(t)}$id" } }
+    "0${shape_place(t, rank, in_footprint)}$id"
+}
+
+/// Where KiCad puts a barcode on the board.
+priv fn code_place(t: kicad_sexpr.Tree) -> str {
+    let kind = match t.value("type", 0) { "code39" => "0", "code128" => "1", "datamatrix" => "2", "qr" => "3", _ => "4" }
+    let level = match t.value("ecc_level", 0) { "M" => "2", "Q" => "3", "H" => "4", _ => "1" }
+    "${layer_place(t)}${point(t, "at")}${t.value("text", 0)}\t${point(t, "size")}${place(t.value("text_height", 0))}$kind${place(t.value("at", 2))}$level"
 }
 
 /// Where KiCad puts an ellipse among the shapes of its footprint: by where its centre is on the board.
@@ -1100,16 +1146,13 @@ priv fn corner_places(p: kicad_sexpr.Tree, closed: bool) -> Vec<str> {
     out
 }
 
-/// PCB_TABLE::Compare orders by dimensions and then the first cell shape.
+/// PCB_TABLE::Compare orders by dimensions and then by the cells, one after another.
 priv fn table_size(t: kicad_sexpr.Tree) -> str {
     let cells: u64 = 0
     if t.find("cells") is .Some(c) { cells = c.parts().len() - 1 }
     let out = "${layer_place(t)}${wide(cells, 9)}${wide(whole_number(t.value("column_count", 0)), 9)}"
     for name in ["column_widths", "row_heights"] { if t.find(name) is .Some(sizes) { let n = sizes.parts().len(); if name == "row_heights" { out.push(wide(n, 9)) }; for i in 1..n { out.push(place(sizes.arg(i - 1))) } } }
-    // A polygonal cell has no start or end, so both compare as the origin.
-    if t.find("cells") is .Some(c) {
-        if c.find("table_cell") is .Some(cell) { out.push("${point(cell, "start")}${point(cell, "end")}") }
-    }
+    if t.find("cells") is .Some(c) { for cell in c.parts() { if is_list(cell, "table_cell") { out.push(box_place(cell)) } } }
     out
 }
 
@@ -1133,11 +1176,54 @@ priv fn place_of(t: kicad_sexpr.Tree, in_footprint: bool) -> str {
         out.push("${wide(count, 9)}$corners${if in_footprint { t.value("uuid", 0) } else { "" }}")
         return out
     }
-    if head == "image" { return "0~" }
-    if head == "table" { return "3${table_size(t)}" }
-    if head == "barcode" || head == "target" || head == "point" { return "4" }
-    if head == "pad" { return "3${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}${point(t, "size")}${land_rank(t)}${layers_place(t)} ${t.value("uuid", 0)}" }
+    // Points and pads come after all drawings. In a footprint many kinds go by nothing but layer and id.
+    let id = t.value("uuid", 0)
+    let plain = "${layer_place(t)}$id"
+    match head {
+        "image" => return "0~$plain",
+        "table" => return if in_footprint { "3$plain" } else { "3${table_size(t)}$id" },
+        "barcode" => return if in_footprint { "4$plain" } else { "4${code_place(t)}$id" },
+        "dimension" => return "5${match t.value("type", 0) { "aligned" => "0", "leader" => "1", "center" => "2", "radial" => "3", _ => "4" }}$plain",
+        "target" => return "6$plain",
+        "grid_item" => return "7$id",
+        "drill_chart" => return "80${table_size(t)}$id",
+        "drill_map" => return "81$plain",
+        "stackup_table" => return "82${table_size(t)}$id",
+        "point" => return ":${layer_place(t)}${point(t, "at")}${place(t.value("size", 0))}$id",
+        _ => {}
+    }
+    if head == "pad" { return ";${natural(kicad_sexpr.unquote(t.arg(0)))} ${point(t, "at")}${point(t, "size")}${land_rank(t)}${layers_place(t)} ${t.value("uuid", 0)}" }
     drawing_place(t, head.starts_with("fp_"))
+}
+
+/// Where KiCad puts something among what else is in the footprint that `stands` there.
+priv fn place_inside(t: kicad_sexpr.Tree, stands: kicad_cli.downgrade.Frame) -> str {
+    let head = t.head()
+    if head.starts_with("fp_ellipse") { return oval_place(t, stands) }
+    if head == "point" {
+        let (x, y) = stands.out(nanometres(t.value("at", 0)), nanometres(t.value("at", 1)))
+        return ":${layer_place(t)}${place_at(x)}${place_at(y)}${place(t.value("size", 0))}${t.value("uuid", 0)}"
+    }
+    if head == "fp_rect" && !stands.square {
+        let as_drawn = kicad_cli.downgrade.turned_box(t, 5000)
+        if as_drawn.find("pts") is .Some(p) { as_drawn = as_drawn.with("pts", stands.moved(p, .Back)) }
+        return place_of(as_drawn, true)
+    }
+    place_of(t, true)
+}
+
+/// A footprint whose polygons and curves went to the board and back, and its barcodes to the footprint, as in KiCad.
+priv fn outlines_settled(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find("fp_poly").is_none() && t.find("fp_curve").is_none() && t.find("barcode").is_none() { return t.clone() }
+    let frame = if t.find("transform") is .Some(p) { kicad_cli.downgrade.frame_at(p.value("translate", 0), p.value("translate", 1), p.value("rotate", 0)) } else { kicad_cli.downgrade.frame_at(t.value("at", 0), t.value("at", 1), t.value("at", 2)) }
+    if frame.square { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x.is("fp_poly") || x.is("fp_curve") { if x.find("pts") is .Some(p) { out.push(x.with("pts", frame.moved(p, .Back))); continue } }
+        if x.is("barcode") { out.push(frame.code_settled(x)); continue }
+        out.push(x.clone())
+    }
+    .List(move out)
 }
 
 /// The nets in KiCad's own order: by number, or as they first come up in a file that does not number them.
@@ -1175,7 +1261,7 @@ priv fn by_kind(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
     out
 }
 
-priv fn is_drawing(head: str) -> bool { head.starts_with("gr_") || head == "image" || head == "table" || head == "barcode" || head == "target" || head == "point" }
+priv fn is_drawing(head: str) -> bool { head.starts_with("gr_") || head == "image" || head == "table" || head == "barcode" || head == "target" || head == "point" || head == "dimension" || head == "grid_item" || head == "drill_chart" || head == "stackup_table" || head == "drill_map" }
 
 priv fn has_word(words: [str], w: str) -> bool {
     for x in words { if x == w { return true } }
@@ -1272,7 +1358,7 @@ priv fn kind_rank(t: kicad_sexpr.Tree) -> u64 {
     if t is .Atom(_) { return 0 }
     let head = t.head()
     if is_drawing(head) { return 2 }
-    match head { "footprint" => 1, "dimension" | "grid_item" | "drill_chart" | "stackup_table" | "drill_map" => 3, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
+    match head { "footprint" => 1, "segment" | "arc" | "via" => 4, "zone" => 5, "group" => 6, "generated" => 7, "constraint" => 8, "net_chains" => 9, "embedded_fonts" | "embedded_files" => 10, _ => 0 }
 }
 
 /// Net chains keep their nets; KiCad finds their end pads again itself.
@@ -1286,17 +1372,34 @@ priv fn without_pads(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 pub fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<kicad_sexpr.Tree> {
     let stands = kicad_cli.downgrade.frame_at("0", "0", "0")
     if in_footprint { for x in items { if x.is("transform") { stands = kicad_cli.downgrade.frame_at(x.value("translate", 0), x.value("translate", 1), x.value("rotate", 0)) } } }
+    if in_footprint { items = drawn_first(move items) }
     let out: Vec<kicad_sexpr.Tree> = []
     let i: u64 = 0
     while i < items.len() {
         let kind = run_kind(items[i])
         if kind == 0 { out.push(taken(mut items, i)); i += 1; continue }
         let keys: Vec<str> = []
-        while i < items.len() && run_kind(items[i]) == kind { keys.push("${if in_footprint && items[i].head().starts_with("fp_ellipse") { oval_place(items[i], stands) } else { place_of(items[i], in_footprint) }} ${wide(i, 9)}"); i += 1 }
+        while i < items.len() && run_kind(items[i]) == kind { keys.push("${if in_footprint { place_inside(items[i], stands) } else { place_of(items[i], false) }} ${wide(i, 9)}"); i += 1 }
         keys.sort()
-        if kind == 3 { settle(mut keys) }
+        if kind == 3 && !in_footprint { settle(mut keys) }
         for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
     }
+    out
+}
+
+/// What a footprint holds: drawings, points and pads, then zones, then groups, from where the first of them stands.
+priv fn drawn_first(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> {
+    let ranks: Vec<u64> = []
+    let first = items.len()
+    for i in 0..items.len() {
+        let kind = run_kind(items[i])
+        let rank: u64 = if kind == 3 { 1 } else if kind == 2 { 2 } else if items[i].is("group") { 3 } else { 0 }
+        if rank > 0 && first == items.len() { first = i }
+        ranks.push(rank)
+    }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for i in 0..first { out.push(taken(mut items, i)) }
+    for rank in [1u64, 2, 3, 0] { for i in first..items.len() { if ranks[i] == rank { out.push(taken(mut items, i)) } } }
     out
 }
 
@@ -1316,7 +1419,7 @@ priv fn settle(mut keys: Vec<str>) {
 
 /// Whether shape `a` goes before `b`: layer, start and end, kind, number of corners, corners. See `drawing_place`.
 priv fn nearly_before(a: str, b: str) -> bool {
-    if !a.starts_with("0") || !b.starts_with("0") || a.starts_with("0~") || b.starts_with("0~") || a.len() < 70 || b.len() < 70 || a[0..4] != b[0..4] { return a < b }
+    if !(a.starts_with("0") || a.starts_with("2")) || a.starts_with("0~") || b.starts_with("0~") || a.len() < 70 || b.len() < 70 || a[0..4] != b[0..4] { return a < b }
     for f in 0..4 {
         let (x, y) = (whole_number(a[4 + 14 * f..18 + 14 * f]), whole_number(b[4 + 14 * f..18 + 14 * f]))
         if (if x > y { x - y } else { y - x }) > 2 { return x < y }
@@ -1338,8 +1441,7 @@ priv fn run_kind(t: kicad_sexpr.Tree) -> i64 {
     let head = t.head()
     if head == "footprint" { return 1 }
     if head == "zone" { return 2 }
-    if is_drawing(head) { return 3 }
-    if head.starts_with("fp_") || head == "pad" { return 4 }
+    if is_drawing(head) || head.starts_with("fp_") || head == "pad" { return 3 }
     0
 }
 
@@ -1603,6 +1705,15 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
     let tree = nameless(read_board(charts ?? src, false, charts.is_some())?.tree)
     let text = tree.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
     if !src.contains("(render_cache") || is_current(src, true) { return text }
+    let now = letters_anew(tree, pro, path, kicad_cli.plot.places_here()) ?? return text
+    now.pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+}
+
+/// Whether KiCad draws the letters of the board's own texts anew when it reads `src`.
+pub fn wants_letters(src: str) -> bool { src.contains("(render_cache") && !is_current(src, true) }
+
+/// The board `tree` with the letters of its own texts drawn anew, or nothing where that changes none.
+pub fn letters_anew(tree: kicad_sexpr.Tree, pro: str, path: str, places: kicad_plot.FontPlaces) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } {
     // Refresh board text as one batch. Keep the original outlines when a
     // font cannot be resolved or a string has no replacement polygons.
     let parts = tree.items()
@@ -1613,7 +1724,7 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
             changed = true
         }
     }
-    if !changed { return text }
+    if !changed { return .None }
     let bare = kicad_sexpr.Tree.List(move parts).pretty()
     // Standalone boards can carry project variables in root properties.
     let vars: Vec<(str, str)> = []
@@ -1621,8 +1732,8 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
         for x in tree.parts() { if x.is("property") { vars.push((x.arg(0), x.arg(1))) } }
     }
     let font = kicad_plot.Font.new()
-    let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, kicad_cli.plot.places_here(), path, .None, vars) else { return text }
-    let fresh = kicad_sexpr.tree(now) catch { _ => return text }
+    let .Some(now) = kicad_plot.letters_by(mut font, bare, "", pro, places, path, .None, vars) else { return .None }
+    let fresh = kicad_sexpr.tree(now) catch { _ => return .None }
     let out = tree.items()
     for i in 0..out.len() {
         if !out[i].is("gr_text") || out[i].find("render_cache").is_none() { continue }
@@ -1630,7 +1741,7 @@ pub fn upgrade_board_at(src: str, path: str) -> str needs { std.sys.Fs, std.sys.
             out[i] = fresh.parts()[i].clone()
         }
     }
-    kicad_sexpr.Tree.List(move out).pretty().replace("(layers \"F&B.Cu\"", "(layers \"*.Cu\"")
+    .Some(kicad_sexpr.Tree.List(move out))
 }
 
 /// `src` as KiCad 10.99 would save it, or why this cannot do it.
@@ -1675,12 +1786,10 @@ priv fn read_board(src: str, lower: bool, refreshed: bool, for_v9: bool = false,
     let whole = everywhere(if version < KICAD_9 { modern(read, version)? } else { dimensions_anew(hidden_fields(read)) }, version < STROKE_KEPT)
     if !lower && (src.contains("(start_shape") || src.contains("(end_shape")) { whole = without_closed_ends(whole) }
     if !lower && !refreshed && whole.find("drill_chart") is .Some(_) { fail NoUpgrade { what: "a drill chart, which KiCad fills in again" } }
-    let tables: Map<str, bool> = Map.new()
-    for x in whole.parts() {
-        if !is_list(x, "table") { continue }
-        let size = table_size(x)
-        if tables.contains(size) { fail NoUpgrade { what: "two tables of one size" } }
-        tables.insert(size, true)
+    if !lower && !library && (src.contains("(fp_poly") || src.contains("(fp_curve") || src.contains("(barcode")) {
+        let rows: Vec<kicad_sexpr.Tree> = []
+        for x in whole.parts() { rows.push(if is_list(x, "footprint") { outlines_settled(x) } else { x.clone() }) }
+        whole = .List(move rows)
     }
     if version < BOARD_FORMAT && turned_table(whole) { fail NoUpgrade { what: "a turned table" } }
     if src.contains("(image") { whole = pictures(whole, version, lower) }
@@ -1796,6 +1905,26 @@ test "a tuning pattern takes the layer of its tracks, a stack of vias keeps its 
     let said = ""
     for g in all(t, "generated") { said.push("${g.value("type", 0)} ${g.value("layer", 0)} ") }
     assert said == "via_stack F.Cu tuning_pattern B.Cu "
+}
+
+test "drawings go by KiCad's comparison of their kind, whatever the order in the file" {
+    let t = upgraded(r#"(gr_text_box "b" (start 92 1) (end 99 9) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000a1") (stroke (width 0.1) (type solid)))
+        (gr_text_box "a" (start 35 1) (end 99 9) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000a2") (stroke (width 0.1) (type solid)))
+        (gr_text "t" (at 1 1) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000a3") (effects (font (size 1 1) (thickness 0.1))))"#)
+    let ids = ""
+    for x in t.parts() { if x.head().starts_with("gr_") { ids.push(x.value("uuid", 0)[34..36]) } }
+    assert ids == "a3a2a1"
+}
+
+test "a rectangle stands among the polygons where its footprint is turned by 30 degrees" {
+    let inside = r#"(fp_rect (start 0 0) (end 4 3) (stroke (width 0.1) (type solid)) (fill no) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000a1")) (fp_circle (center 5 3) (end 2 1) (stroke (width 0.1) (type solid)) (fill no) (layer "F.SilkS") (uuid "00000000-0000-0000-0000-0000000000a2"))"#
+    for turn in [("0", "fp_rect fp_circle "), ("90", "fp_rect fp_circle "), ("30", "fp_circle fp_rect ")] {
+        let t = upgraded("(footprint \"P\" (layer \"F.Cu\") (uuid \"00000000-0000-0000-0000-0000000000f1\") (at 9 9 ${turn.0}) $inside)")
+        let f = t.find("footprint") ?? .List([])
+        let heads = ""
+        for x in f.parts() { if x.is("fp_rect") || x.is("fp_circle") { heads.push("${x.head()} ") } }
+        assert heads == turn.1
+    }
 }
 
 test "upgrade writes a zone ID after its layer and before its hatch" {
