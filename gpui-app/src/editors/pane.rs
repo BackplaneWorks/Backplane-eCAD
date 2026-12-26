@@ -1588,6 +1588,21 @@ fn hit_host_marker<'a>(
     best.map(|(m, _)| m)
 }
 
+/// Compute `(raw, at)` for `common.Control.cursorClick` / `cursorDblClick`:
+/// - Uses the current cursor if set, otherwise viewport center.
+/// - When `keyboard_cursor` is active (e.g. after arrow-key stepping to `X = 5.2` on a `0.2`
+///   track grid while current grid is `0.5`), preserves `raw` verbatim without re-snapping via `meant()`.
+fn resolve_cursor_click_point(
+    cursor: Option<XY>,
+    keyboard_cursor: bool,
+    center: XY,
+    snap: impl FnOnce(XY) -> XY,
+) -> (XY, XY) {
+    let raw = cursor.unwrap_or(center);
+    let at = if keyboard_cursor { raw } else { snap(raw) };
+    (raw, at)
+}
+
 /// Cache stamp for schematic ERC canvas markers so `alone()` skips `canonicalize()` and vector
 /// rebuilds on unchanged frames (e.g. panning/zooming), while invalidating on report changes,
 /// root switches (including copied roots with identical UUIDs), instance switches, or visibility toggles.
@@ -6619,6 +6634,8 @@ impl KicadBloodPane {
                 let threshold = 4. / sheet.view.px_per_mm();
                 sheet.tools.moved_to(target, target, threshold);
             }
+            CursorClick => self.cursor_click(false, cx)?,
+            CursorDblClick => self.cursor_click(true, cx)?,
             ToggleBoundingBoxes => {
                 let sheet = self.sheet()?;
                 sheet.scene.draw_bounding_boxes = !sheet.scene.draw_bounding_boxes;
@@ -7320,6 +7337,101 @@ impl KicadBloodPane {
         let on = self.go_on_routing();
         self.say(on);
         self.sync();
+    }
+    /// Synthesize a left click (`dbl == false`) or left double-click (`dbl == true`) at the active
+    /// cursor (`common.Control.cursorClick` / `cursorDblClick`, `common_tools.cpp:150-177`).
+    /// While a tool is already active (`tools.busy()`), preserves `Finish` behavior for `Enter`/`End`.
+    fn cursor_click(&mut self, dbl: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let busy = self.sheet()?.tools.busy();
+        if busy {
+            let (sheet, filter) = self.picked()?;
+            let (tools, mut pick) = sheet.picking(filter);
+            let edits = tools.finish_here(&mut pick);
+            let mut error = pick.error;
+            let edits = match guard_delete_locked(sheet, edits) {
+                Ok(edits) => edits,
+                Err(why) => {
+                    error.get_or_insert(why);
+                    vec![]
+                }
+            };
+            self.message = error;
+            self.commit(edits);
+            let on = self.go_on_routing();
+            self.say(on);
+            self.sync();
+            return Ok(());
+        }
+        let clicks = if dbl { 2 } else { 1 };
+        let mods = Mods::default();
+        let (raw, at) = {
+            let sheet = self.sheet()?;
+            let center = sheet.view.camera().0;
+            let (raw, at) = resolve_cursor_click_point(sheet.view.cursor, sheet.view.keyboard_cursor, center, |p| {
+                sheet.meant(p, mods)
+            });
+            sheet.children.clear();
+            (raw, at)
+        };
+        if self.aim_origin(raw, mods, true, cx) {
+            self.sync();
+            return Ok(());
+        }
+        if self.click_plan(raw, at, mods.shift, clicks) {
+            self.sync();
+            return Ok(());
+        }
+        self.emit_marker_click_at(raw, cx);
+        self.fit_lines(mods.ctrl);
+        let (sheet, filter) = self.picked()?;
+        if let Some(gid) = sheet.entered_group
+            && !sheet.tools.busy()
+        {
+            let tol = 5. / sheet.view.px_per_mm();
+            let inside = sheet.doc.is_group(gid).unwrap_or(false)
+                && sheet
+                    .doc
+                    .group_leaves(&[gid])
+                    .ok()
+                    .and_then(|leaves| sheet.scene.bounds_of(&leaves))
+                    .is_some_and(|[x0, y0, x1, y1]| {
+                        raw[0] >= x0 - tol && raw[0] <= x1 + tol && raw[1] >= y0 - tol && raw[1] <= y1 + tol
+                    });
+            if !inside {
+                sheet.entered_group = None;
+            }
+        }
+        let (tools, mut pick) = sheet.picking(filter);
+        let edits = tools.down(raw, at, clicks, mods, &mut pick);
+        let mut error = pick.error;
+        let edits = match guard_delete_locked(sheet, edits) {
+            Ok(edits) => edits,
+            Err(why) => {
+                error.get_or_insert(why);
+                vec![]
+            }
+        };
+        self.message = error;
+        self.commit(edits);
+        let on = self.go_on_routing();
+        self.say(on);
+        if let Ok((sheet, filter)) = self.picked() {
+            let (tools, mut pick) = sheet.picking(filter);
+            tools.set_zoom_end(raw);
+            let edits_up = tools.up(at, &mut pick);
+            let zoom_rect = tools.take_zoom_rect();
+            let err = pick.error;
+            if let Some((rect, zoom_out)) = zoom_rect {
+                sheet.view.zoom_to_rect(rect, zoom_out);
+            }
+            if err.is_some() {
+                self.message = err;
+            }
+            self.commit(edits_up);
+            self.say_pins();
+        }
+        self.sync();
+        Ok(())
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.pressed_button.is_some() {
@@ -8513,6 +8625,8 @@ fn palette(id: &str) -> Option<Entry> {
         "view.show_erc_errors" => Command::ShowErcErrors,
         "view.show_erc_warnings" => Command::ShowErcWarnings,
         "view.show_erc_exclusions" => Command::ShowErcExclusions,
+        "view.cursor_click" => Command::CursorClick,
+        "view.cursor_dbl_click" => Command::CursorDblClick,
         "mode.project" => return mode(EditorMode::Project),
         "mode.schematic" => return mode(EditorMode::Schematic),
         "mode.pcb" => return mode(EditorMode::Pcb),
@@ -11460,6 +11574,24 @@ mod run_checks_idle_tests {
         assert_eq!(lookups, 3);
         assert_eq!(scene_markers.len(), 1);
         assert_eq!(scene_markers[0].color, custom.color);
+    }
+
+    #[test]
+    fn cursor_click_preserves_keyboard_step_target_without_resnapping() {
+        use super::resolve_cursor_click_point;
+        let snap_half = |p: [f64; 2]| [(p[0] / 0.5).round() * 0.5, (p[1] / 0.5).round() * 0.5];
+        // Keyboard cursor at X=5.2 (track grid 0.2) with current grid 0.5 must NOT re-snap to 5.0!
+        let (raw, at) = resolve_cursor_click_point(Some([5.2, 0.0]), true, [10.0, 10.0], snap_half);
+        assert_eq!(raw, [5.2, 0.0]);
+        assert_eq!(at, [5.2, 0.0]);
+        // Pointer cursor (keyboard_cursor == false) still snaps through meant().
+        let (raw_p, at_p) = resolve_cursor_click_point(Some([5.2, 0.0]), false, [10.0, 10.0], snap_half);
+        assert_eq!(raw_p, [5.2, 0.0]);
+        assert_eq!(at_p, [5.0, 0.0]);
+        // Missing cursor falls back to viewport center.
+        let (raw_c, at_c) = resolve_cursor_click_point(None, false, [10.2, 4.0], snap_half);
+        assert_eq!(raw_c, [10.2, 4.0]);
+        assert_eq!(at_c, [10.0, 4.0]);
     }
 
     #[test]

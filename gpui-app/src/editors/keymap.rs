@@ -255,6 +255,8 @@ pub enum Command {
     ZoneDisplayTriangulated,
     ZoneDisplayToggle,
     CursorStep { dx: i8, dy: i8, fast: bool },
+    CursorClick,
+    CursorDblClick,
     ToggleBoundingBoxes,
     ShowErcErrors,
     ShowErcWarnings,
@@ -292,7 +294,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
     };
     Some(match (cmd, shift, alt, key) {
         (false, false, false, "escape") => Cancel,
-        (false, false, false, "enter" | "end") => Finish,
+        (false, false, false, "enter") => CursorClick,
+        (false, false, false, "end") => CursorDblClick,
         (false, false, false, "backspace") => StepBack,
         (false, false, false, "tab") if kind == Pcb => Skip,
         (false, shift, false, "tab") if kind == Schematic => NetItem(!shift),
@@ -482,6 +485,10 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
+        assert_eq!(at(Kind::Pcb, "enter"), Some(Command::CursorClick));
+        assert_eq!(at(Kind::Schematic, "enter"), Some(Command::CursorClick));
+        assert_eq!(at(Kind::Pcb, "end"), Some(Command::CursorDblClick));
+        assert_eq!(at(Kind::Schematic, "end"), Some(Command::CursorDblClick));
         assert_eq!(command(Kind::Pcb, "f5", true, false, false), Some(Command::ZoomTool));
         assert_eq!(command(Kind::Schematic, "f5", true, false, false), Some(Command::ZoomTool));
         assert_eq!(at(Kind::Schematic, "u"), Some(Command::EditReference));

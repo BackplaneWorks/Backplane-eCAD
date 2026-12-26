@@ -186,6 +186,8 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.show_erc_errors", "Toggle ERC Errors", "View", ""),
         CommandEntry::new("view.show_erc_warnings", "Toggle ERC Warnings", "View", ""),
         CommandEntry::new("view.show_erc_exclusions", "Toggle ERC Exclusions", "View", ""),
+        CommandEntry::new("view.cursor_click", "Click at Cursor", "View", "Enter"),
+        CommandEntry::new("view.cursor_dbl_click", "Double-Click at Cursor", "View", "End"),
         CommandEntry::new("view.toggle_net_highlight", "Toggle Net Highlight", "View", "Alt+`"),
         CommandEntry::new("view.toggle_last_net_highlight", "Toggle Last Net Highlight", "View", ""),
         CommandEntry::new("mode.project", "Switch to Project Manager", "Mode", "Alt+0"),
@@ -602,7 +604,12 @@ fn command_icon(id: &str) -> Icon {
         "view.show_erc_errors" | "view.show_erc_warnings" | "view.show_erc_exclusions" => Icon::Erc,
         "view.toggle_net_highlight" | "view.toggle_last_net_highlight" => Icon::HighlightNet,
         "view.flip_board" => Icon::FlipBoard,
-        "view.toggle_cursor" | "view.cursor_small" | "view.cursor_full" | "view.cursor_45" => Icon::CursorLive,
+        "view.toggle_cursor"
+        | "view.cursor_small"
+        | "view.cursor_full"
+        | "view.cursor_45"
+        | "view.cursor_click"
+        | "view.cursor_dbl_click" => Icon::CursorLive,
         "mode.project" => Icon::Project,
         "mode.schematic" => Icon::Schematic,
         "mode.pcb" => Icon::Pcb,

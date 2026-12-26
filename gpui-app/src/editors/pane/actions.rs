@@ -190,6 +190,8 @@ const COMMON: &[(&str, Does)] = {
         ("Control.cursorDownFast", Run(CursorStep { dx: 0, dy: 1, fast: true })),
         ("Control.cursorLeftFast", Run(CursorStep { dx: -1, dy: 0, fast: true })),
         ("Control.cursorRightFast", Run(CursorStep { dx: 1, dy: 0, fast: true })),
+        ("Control.cursorClick", Run(CursorClick)),
+        ("Control.cursorDblClick", Run(CursorDblClick)),
     ]
 };
 
@@ -1002,6 +1004,8 @@ mod tests {
         assert_eq!(find("common.Control.toggleBoundingBoxes"), Ok(Does::Run(Command::ToggleBoundingBoxes)));
         assert_eq!(find("common.Control.cursorUp"), Ok(Does::Run(Command::CursorStep { dx: 0, dy: -1, fast: false })));
         assert_eq!(find("common.Control.cursorDownFast"), Ok(Does::Run(Command::CursorStep { dx: 0, dy: 1, fast: true })));
+        assert_eq!(find("common.Control.cursorClick"), Ok(Does::Run(Command::CursorClick)));
+        assert_eq!(find("common.Control.cursorDblClick"), Ok(Does::Run(Command::CursorDblClick)));
         assert_eq!(find("common.Control.cursorLeft"), Ok(Does::Run(Command::CursorStep { dx: -1, dy: 0, fast: false })));
         assert_eq!(find("common.Control.cursorRightFast"), Ok(Does::Run(Command::CursorStep { dx: 1, dy: 0, fast: true })));
         assert_eq!(find("common.Interactive.findPrevious"), Ok(Does::Run(Command::FindPrevious)));
