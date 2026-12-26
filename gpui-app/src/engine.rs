@@ -1137,6 +1137,25 @@ impl Document {
         }
         self.saved.dirty(self.engine.revision())
     }
+    /// `dirty` after catching up: until then what an agent changed and saved counts as unsaved. For what asks
+    /// the person or writes the file, not for each frame.
+    pub fn unsaved_now(&mut self) -> bool {
+        let _turn = self.turn();
+        self.dirty()
+    }
+    /// Save those with changes. One that cannot be written does not keep the others from it.
+    pub fn save_each<'a>(docs: impl Iterator<Item = &'a mut Document>) -> Result<(), String> {
+        let failed: Vec<String> = docs
+            .filter_map(|doc| {
+                if !doc.unsaved_now() {
+                    return None;
+                }
+                let why = doc.save().err()?;
+                Some(format!("{}: {why}", doc.path().file_name().unwrap_or_default().to_string_lossy()))
+            })
+            .collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
     /// Render the current in-memory revision, including unsaved edits by every
     /// actor. A snapshot never advances the save point or changes the path.
     pub fn text(&mut self) -> Result<String, String> {

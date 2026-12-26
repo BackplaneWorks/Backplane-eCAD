@@ -1514,8 +1514,7 @@ impl KicadBloodPane {
             .chain(self.parked_schematics.values_mut())
             .filter_map(|s| {
                 // It may have been saved in another pane.
-                let _ = s.doc.turn();
-                s.doc.dirty().then(|| s.doc.path().to_owned())
+                s.doc.unsaved_now().then(|| s.doc.path().to_owned())
             })
             .collect()
     }
@@ -1528,10 +1527,7 @@ impl KicadBloodPane {
         self.sheets
             .values_mut()
             .chain(self.parked_schematics.values_mut())
-            .try_for_each(|s| {
-                let _ = s.doc.turn();
-                if s.doc.dirty() { s.doc.save() } else { Ok(()) }
-            })?;
+            .try_for_each(|s| if s.doc.unsaved_now() { s.doc.save() } else { Ok(()) })?;
         self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
@@ -1551,21 +1547,10 @@ impl KicadBloodPane {
             return self.sheet()?.doc.save_changed();
         }
         self.make_sheets()?;
-        // One that cannot be written does not keep the others from it.
-        let failed: Vec<String> = self
-            .open_schematics()
-            .filter_map(|s| {
-                if !s.doc.dirty() {
-                    return None;
-                }
-                let why = s.doc.save().err()?;
-                Some(format!("{}: {why}", s.doc.path().file_name().unwrap_or_default().to_string_lossy()))
-            })
-            .collect();
-        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+        Document::save_each(self.open_schematics().map(|s| &mut s.doc))
     }
     fn unsaved_in(&mut self, mode: EditorMode) -> bool {
-        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty())
+        self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.unsaved_now())
     }
 
     fn elapsed(&self) -> f64 {
@@ -1867,7 +1852,7 @@ impl KicadBloodPane {
                                 this.sheets.insert(mode, Sheet::new(*loaded));
                             } else {
                                 // An agent may have worked on it while the new one was being read.
-                                if this.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.dirty()) {
+                                if this.unsaved_in(mode) {
                                     errors.push(format!("Save the open {} first: it was changed meanwhile", mode.label()));
                                     continue;
                                 }
@@ -3093,7 +3078,7 @@ impl KicadBloodPane {
                 .as_ref()
                 .is_some_and(|t| t.nodes.len() > 1);
             let sheet = self.sheets.get_mut(&mode).ok_or_else(|| format!("No {} is open", mode.label()))?;
-            if sheet.doc.dirty() {
+            if sheet.doc.unsaved_now() {
                 return Err("Save before exporting".to_string());
             }
             let layers = fabrication_layers(sheet.layers.iter().map(|l| (l.name.as_str(), l.copper)));
@@ -6653,7 +6638,7 @@ impl KicadBloodPane {
             return Err("There is nothing to annotate".into());
         }
         // The other sheets are changed in their files.
-        if self.parked_schematics.values_mut().any(|s| s.doc.dirty()) {
+        if self.parked_schematics.values_mut().any(|s| s.doc.unsaved_now()) {
             return Err("Save the schematic first: other sheets have unsaved changes".into());
         }
         let sheet = self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?;

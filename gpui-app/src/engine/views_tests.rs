@@ -96,6 +96,43 @@ fn a_save_without_changes_writes_nothing() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+/// A child sheet that has yet to catch up is saved with the others only for what is not in its file.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn saving_all_sheets_writes_only_those_with_changes() {
+    let (root_file, child_file) = (sheet("all-root"), sheet("all-child"));
+    let mut root = Document::open_shared(&root_file).unwrap();
+    let mut agent = Document::open_shared(&child_file).unwrap();
+    let mut child = Document::open_shared(&child_file).unwrap();
+    let first = Stamp::of(&root_file);
+    moved(&mut agent, [51., 49.5], [0., 10.]);
+    agent.save().unwrap();
+    let saved = Stamp::of(&child_file);
+    // Before it caught up it counts as changed, but no one is asked and nothing is written.
+    assert!(child.behind().unwrap() && child.dirty() && !child.unsaved_now());
+    moved(&mut agent, [51., 59.5], [0., 10.]);
+    agent.save().unwrap();
+    let again = Stamp::of(&child_file);
+    assert!(again != saved && child.behind().unwrap());
+    Document::save_each([&mut root, &mut child].into_iter()).unwrap();
+    assert!(Stamp::of(&root_file) == first && Stamp::of(&child_file) == again, "a saved sheet was written again");
+    // What is not saved is asked about and written.
+    moved(&mut agent, [51., 69.5], [0., 10.]);
+    assert!(child.behind().unwrap() && child.unsaved_now());
+    moved(&mut root, [51., 49.5], [0., 10.]);
+    moved(&mut agent, [51., 79.5], [0., 10.]);
+    // The root cannot be written: the child still is, and the message names the root.
+    let changed = std::fs::read_to_string(&root_file).unwrap() + "\n";
+    std::fs::write(&root_file, &changed).unwrap();
+    let why = Document::save_each([&mut root, &mut child].into_iter()).unwrap_err();
+    assert!(why.starts_with("a.kicad_sch: "), "{why}");
+    assert_eq!(std::fs::read_to_string(&root_file).unwrap(), changed);
+    assert_eq!(std::fs::read_to_string(&child_file).unwrap(), agent.text().unwrap());
+    for file in [root_file, child_file] {
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}
+
 /// However many threads open it at once, by whatever name, it is open once.
 #[test]
 #[ignore = "requires the real Blood library"]

@@ -300,7 +300,7 @@ impl KicadBloodPane {
             return self.drop_tab(at, window, cx);
         };
         let lost = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.dirty())
+            .any(|s| s.doc.path() == path && s.doc.alone() && s.doc.unsaved_now())
             || self.open_libraries().map(|l| l.read(cx)).any(|l| l.doc.path == path && l.dirty());
         let id = self.tabs.all[at].clone();
         self.before_closing(if lost { vec![path] } else { vec![] }, window, cx, move |this, window, cx| {
@@ -389,7 +389,7 @@ impl KicadBloodPane {
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {
         self.make_sheets()?;
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter(|s| files.iter().any(|f| f == s.doc.path())) {
-            if sheet.doc.dirty() {
+            if sheet.doc.unsaved_now() {
                 sheet.doc.save()?;
             }
         }
@@ -409,7 +409,7 @@ impl KicadBloodPane {
     /// What only this pane has open, with changes.
     fn only_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = self.sheets.values_mut().chain(self.parked_schematics.values_mut())
-            .filter_map(|s| (s.doc.alone() && s.doc.dirty()).then(|| s.doc.path().to_owned())).collect();
+            .filter_map(|s| (s.doc.alone() && s.doc.unsaved_now()).then(|| s.doc.path().to_owned())).collect();
         all.extend(self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()));
         all
     }
