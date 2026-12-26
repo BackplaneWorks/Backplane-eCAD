@@ -382,6 +382,8 @@ pub struct Scene {
     pub net_color_mode: NetColorMode,
     /// Per-net override colors keyed by `net_key(net_name)` (RRGGBBAA).
     pub net_colors: HashMap<u64, u32>,
+    /// Layer IDs that are copper (`LayerInfo::copper`), used to scope `NetColorMode::All`.
+    pub copper_layers: HashSet<i32>,
     /// Zone fill display mode (`pcbnew.Control.zoneDisplay*`).
     pub zone_display: ZoneDisplayMode,
 }

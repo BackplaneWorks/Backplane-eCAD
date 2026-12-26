@@ -249,7 +249,8 @@ impl Cache {
             && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
             && scene.sketch == self.scene.sketch
             && scene.net_color_mode == self.scene.net_color_mode
-            && (scene.net_color_mode != super::NetColorMode::All || scene.net_colors == self.scene.net_colors)
+            && (scene.net_color_mode != super::NetColorMode::All
+                || (scene.net_colors == self.scene.net_colors && scene.copper_layers == self.scene.copper_layers))
             && scene.zone_display == self.scene.zone_display
     }
     /// Only reuse geometry when its projection, clipping and style are
@@ -658,6 +659,7 @@ fn ensure_mesh(
             sketch: scene.sketch,
             net_color_mode: scene.net_color_mode,
             net_colors: scene.net_colors.clone(),
+            copper_layers: scene.copper_layers.clone(),
             zone_display: scene.zone_display,
             ..Scene::default()
         };
@@ -685,6 +687,7 @@ fn ensure_mesh(
                 sketch: base.sketch,
                 net_color_mode: base.net_color_mode,
                 net_colors: base.net_colors,
+                copper_layers: base.copper_layers,
                 zone_display: base.zone_display,
                 ..Scene::default()
             },
@@ -1380,7 +1383,7 @@ fn shapes<'a>(
             continue;
         } else {
             let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
-            if scene.net_color_mode == super::NetColorMode::All && (0..=31).contains(&item.layer) {
+            if scene.net_color_mode == super::NetColorMode::All && scene.copper_layers.contains(&item.layer) {
                 let net = item_net(scene, item);
                 if net != 0
                     && let Some(&nc) = scene.net_colors.get(&net)
@@ -2478,17 +2481,22 @@ fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
 
     let gnd = net_key("GND");
     let mut scene = Scene::new(vec![
-        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [10., 0.], 0.5) },
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Line([0., 0.], [10., 0.], 0.5) },  // F.Cu (0)
+        Item { id: 2, layer: 32, color: 0x3488c8ff, shape: Shape::Line([0., 2.], [10., 2.], 0.5) }, // In15.Cu (32)
+        Item { id: 3, layer: 62, color: 0x8834c8ff, shape: Shape::Line([0., 4.], [10., 4.], 0.5) }, // In30.Cu (62)
+        Item { id: 4, layer: 1, color: 0x888888ff, shape: Shape::Rect([5., 0.], [1., 1.], 0., 0.) }, // F.Mask (1, non-copper)
     ]);
-    scene.nets = [gnd].into();
+    scene.nets = [gnd, gnd, gnd, gnd].into();
+    scene.copper_layers = [0, 32, 62].into_iter().collect();
     scene.net_colors.insert(gnd, 0x22cc44ff);
     scene.airwires = std::sync::Arc::from([[[0., 0.], [10., 0.]]]);
     scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1, 1], owners: [1, 2], pads: [101, 201], net: gnd }]);
     let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
 
-    let copper_color = |s: &Scene| {
+    let item_color = |s: &Scene, idx: usize| {
         let mut b = Batch::default();
-        geometry(&mut b, s, t, [-5., -5., 20., 20.], false, s.items.iter().map(|i| (i, i.bounds())));
+        let it = &s.items[idx];
+        geometry(&mut b, s, t, [-5., -5., 20., 20.], false, std::iter::once((it, it.bounds())));
         b.flush();
         b.paths[0].1
     };
@@ -2500,15 +2508,24 @@ fn net_color_mode_cycles_and_overrides_copper_and_ratsnest() {
     };
 
     // Default Ratsnest: copper keeps layer color, airwire uses net color (with 0xd8 alpha).
-    assert_eq!(copper_color(&scene), 0xc83434ff);
+    assert_eq!(item_color(&scene, 0), 0xc83434ff);
+    assert_eq!(item_color(&scene, 1), 0x3488c8ff);
+    assert_eq!(item_color(&scene, 2), 0x8834c8ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
     assert_eq!(wire_color(&scene), 0x22cc44d8);
-    // All: both copper and airwire use net color.
+    // All: F.Cu (0), In15.Cu (32), and In30.Cu (62) take net color, while F.Mask (1) stays at its layer color.
     scene.net_color_mode = NetColorMode::All;
-    assert_eq!(copper_color(&scene), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 0), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 1), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 2), 0x22cc44ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
     assert_eq!(wire_color(&scene), 0x22cc44d8);
     // Off: both copper and airwire use default colors.
     scene.net_color_mode = NetColorMode::Off;
-    assert_eq!(copper_color(&scene), 0xc83434ff);
+    assert_eq!(item_color(&scene, 0), 0xc83434ff);
+    assert_eq!(item_color(&scene, 1), 0x3488c8ff);
+    assert_eq!(item_color(&scene, 2), 0x8834c8ff);
+    assert_eq!(item_color(&scene, 3), 0x888888ff);
     assert_eq!(wire_color(&scene), 0xe6fbffd8);
 }
 

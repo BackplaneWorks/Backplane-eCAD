@@ -690,9 +690,23 @@ impl Sheet {
             sheet.scene.veiled |= unseen::veil();
             sheet.show_unseen();
         }
+        sheet.refresh_net_colors();
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
         sheet
+    }
+    /// Refresh copper layer IDs and `.kicad_pro` PCB net/netclass colors on the scene.
+    fn refresh_net_colors(&mut self) {
+        self.scene.copper_layers = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+        if self.doc.path().extension().is_some_and(|e| e == "kicad_pcb") {
+            let pro = self.doc.path().with_extension("kicad_pro");
+            if let Ok(text) = std::fs::read_to_string(&pro) {
+                let names: Vec<String> = self.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
+                self.scene.net_colors = canvas::pcb_net_colors(&text, &names);
+            } else {
+                self.scene.net_colors.clear();
+            }
+        }
     }
     /// Fresh geometry from the engine under the same camera, selection and visibility.
     fn refresh(&mut self) -> Result<(), String> {
@@ -700,6 +714,7 @@ impl Sheet {
         self.scene.refresh_from(self.doc.scene()?);
         self.unrouted = self.doc.unrouted()?;
         self.layers = self.doc.layers()?;
+        self.refresh_net_colors();
         self.show_origins();
         self.show_unrouted(Default::default());
         self.show_unseen();
@@ -6089,11 +6104,7 @@ impl KicadBloodPane {
                 let sheet = self.sheet()?;
                 let next = sheet.scene.net_color_mode.cycle();
                 sheet.scene.net_color_mode = next;
-                let pro = sheet.doc.path().with_extension("kicad_pro");
-                if let Ok(text) = std::fs::read_to_string(&pro) {
-                    let names: Vec<String> = sheet.doc.nets().unwrap_or_default().into_iter().map(|n| n.0).collect();
-                    sheet.scene.net_colors = canvas::pcb_net_colors(&text, &names);
-                }
+                sheet.refresh_net_colors();
                 self.message = Some(format!("Net colors: {}", next.label()));
             }
             ZoneDisplayFilled
