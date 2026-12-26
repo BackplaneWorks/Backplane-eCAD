@@ -1083,7 +1083,7 @@ mod tests {
     use super::{Class, Edit, Form, HashMap, Kind, Line, NetSizes, PathBuf, TextBox, Value, via_sizes};
 
     fn line(id: u64, class: Class, net: &str, layers: &[&str], size: f64, locked: bool) -> Line {
-        Line { id, class, net: net.into(), name: String::new(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked, pts: vec![] }
+        Line { id, class, net: net.into(), name: String::new(), layers: layers.iter().map(|l| l.to_string()).collect(), size, drill: if class.via() { size / 2. } else { 0. }, locked, pts: vec![], rings: vec![] }
     }
     fn form(kind: Kind) -> Form {
         let lines = vec![

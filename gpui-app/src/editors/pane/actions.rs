@@ -53,6 +53,7 @@ enum PlanStep {
     Later,
     Delete,
     Lock,
+    Merge,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Where {
@@ -415,6 +416,7 @@ const BOARD: &[(&str, Does)] = {
         ("Plan.routeLater", PlanDecide(PlanStep::Later)),
         ("Plan.deleteItems", PlanDecide(PlanStep::Delete)),
         ("Plan.toggleLock", PlanDecide(PlanStep::Lock)),
+        ("Plan.mergeGroups", PlanDecide(PlanStep::Merge)),
         ("InteractiveSelection.SelectOnSchematic", Id("view.cross_probe")),
         ("InteractiveSelection.SyncSelection", Id("view.cross_probe")),
         ("EditorControl.highlightNetSelection", Run(Highlight)),
@@ -559,6 +561,12 @@ impl KicadBloodPane {
                         PlanStep::Later => Decision::Shape(Change::Order { ids, later: true }),
                         PlanStep::Delete => Decision::Shape(Change::Delete(ids)),
                         PlanStep::Lock => Decision::Lock(ids),
+                        PlanStep::Merge => {
+                            if ids.len() < 2 {
+                                return;
+                            }
+                            Decision::Shape(Change::Merge(ids))
+                        }
                     };
                     self.act(UiAction::DecidePlan(decision), window, cx);
                 }

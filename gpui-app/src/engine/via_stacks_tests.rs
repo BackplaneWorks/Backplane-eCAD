@@ -353,7 +353,7 @@ fn staggered_microvia_tracks_honor_custom_dru_rules() {
     let bga = bulk::DruArea {
         name: "BGA".into(),
         layers: vec!["*.Cu".into()],
-        poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        rings: vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]],
     };
     // Outside BGA on In1.Cu: Power rule sets 0.40 mm.
     let w_in1 = resolve_staggered_track_width(

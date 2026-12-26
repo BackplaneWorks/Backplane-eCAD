@@ -41,9 +41,10 @@ pub struct Line {
     pub size: f64,
     pub drill: f64,
     pub locked: bool,
-    /// Geometry in mm: `[start, end]` for segments, `[start, mid, end]` for arcs, `[at]` for vias,
-    /// polygon vertices for zones / rule areas.
+    /// Geometry in mm: `[start, end]` for segments, sampled points for arcs, `[at]` for vias.
     pub pts: Vec<[f64; 2]>,
+    /// Polygon rings (outer contour + cutout holes, with `(arc ...)` edges sampled) for zones.
+    pub rings: Vec<Vec<[f64; 2]>>,
 }
 impl Line {
     fn of(id: u64, n: &Sexpr, net: String) -> Self {
@@ -79,16 +80,12 @@ impl Line {
                 _ => ["start", "mid", "end"].into_iter().filter_map(xy).collect(),
             },
             "via" => xy("at").into_iter().collect(),
-            "zone" if class == Class::Zone => n
-                .get("polygon")
-                .and_then(|p| p.get("pts"))
-                .map(|pts| pts.all("xy").filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect())
-                .unwrap_or_default(),
             _ => vec![],
         };
+        let rings = if class == Class::Zone { zone_rings(n) } else { vec![] };
         let size = if class == Class::Track { size("width") } else { size("size") };
         let drill = if class.via() { n.get("drill").and_then(|s| s.num(0)).unwrap_or(0.) } else { 0. };
-        Self { id, class, net, name, layers, size, drill, locked: n.flag("locked"), pts }
+        Self { id, class, net, name, layers, size, drill, locked: n.flag("locked"), pts, rings }
     }
     /// Whether it has anything on the layer.
     pub fn on(&self, layer: &str) -> bool {
@@ -147,23 +144,57 @@ pub struct DruRule {
     pub constraints: Vec<DruConstraint>,
 }
 
-/// A named board zone / rule area for `A.insideArea('...')` DRU predicates.
+/// A named board zone / rule area for `A.insideArea('...')` / `A.intersectsArea('...')` DRU predicates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DruArea {
     pub name: String,
     pub layers: Vec<String>,
-    pub poly: Vec<[f64; 2]>,
+    /// All polygon rings (outer contour + cutout holes), with `(arc ...)` edges sampled.
+    pub rings: Vec<Vec<[f64; 2]>>,
 }
 
-/// Extracts named zones / rule areas with valid polygons from board `Line`s.
+/// Parses all `(polygon (pts ...))` rings of a `(zone ...)`, sampling `(arc ...)` vertices.
+fn zone_rings(n: &Sexpr) -> Vec<Vec<[f64; 2]>> {
+    let xy = |node: &Sexpr, k: &str| node.get(k).and_then(|s| Some([s.num(0)?, s.num(1)?]));
+    n.all("polygon")
+        .filter_map(|p| p.get("pts"))
+        .map(|pts| {
+            let mut ring = Vec::new();
+            for item in &pts.items()[1..] {
+                match item.key() {
+                    "arc" => {
+                        if let (Some(a), Some(b), Some(c)) = (xy(item, "start"), xy(item, "mid"), xy(item, "end")) {
+                            let sampled = sample_arc(a, b, c);
+                            if ring.last() == sampled.first() {
+                                ring.extend_from_slice(&sampled[1..]);
+                            } else {
+                                ring.extend(sampled);
+                            }
+                        }
+                    }
+                    "xy" => {
+                        if let (Some(x), Some(y)) = (item.num(0), item.num(1)) {
+                            ring.push([x, y]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ring
+        })
+        .filter(|r| r.len() >= 3)
+        .collect()
+}
+
+/// Extracts named zones / rule areas with valid polygon rings from board `Line`s.
 pub fn dru_areas_from_lines(lines: &[Line]) -> Vec<DruArea> {
     lines
         .iter()
-        .filter(|l| l.class == Class::Zone && !l.name.is_empty() && l.pts.len() >= 3)
+        .filter(|l| l.class == Class::Zone && !l.name.is_empty() && !l.rings.is_empty())
         .map(|l| DruArea {
             name: l.name.clone(),
             layers: l.layers.clone(),
-            poly: l.pts.clone(),
+            rings: l.rings.clone(),
         })
         .collect()
 }
@@ -347,30 +378,6 @@ fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
     dist_point_to_segment(p, a, b) <= 1e-6
 }
 
-fn point_strictly_in_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let (a, b) = (poly[i], poly[j]);
-        if point_on_segment(p, a, b) {
-            return false;
-        }
-        let cond = (a[1] > p[1]) != (b[1] > p[1]);
-        if cond {
-            let x_int = (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0];
-            if p[0] < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
-
 fn segments_strictly_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let cross = |o: [f64; 2], u: [f64; 2], v: [f64; 2]| (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
     let d1 = cross(a, b, c);
@@ -391,13 +398,42 @@ fn dist_segment_to_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -
         .min(dist_point_to_segment(d, a, b))
 }
 
+fn point_strictly_in_rings(p: [f64; 2], rings: &[Vec<[f64; 2]>]) -> bool {
+    let mut inside_count = 0usize;
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut inside = false;
+        let mut j = n - 1;
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[j]);
+            if point_on_segment(p, a, b) {
+                return false;
+            }
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x_int = (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0];
+                if p[0] < x_int {
+                    inside = !inside;
+                }
+            }
+            j = i;
+        }
+        if inside {
+            inside_count += 1;
+        }
+    }
+    inside_count % 2 == 1
+}
+
 fn line_inside_area(
     line: &Line,
     area: &DruArea,
     active_layer: Option<&str>,
     copper_layers: &[String],
 ) -> bool {
-    if area.poly.len() < 3 || line.pts.is_empty() {
+    if area.rings.is_empty() || line.pts.is_empty() {
         return false;
     }
     let layer_ok = match active_layer {
@@ -409,17 +445,19 @@ fn line_inside_area(
     if !layer_ok {
         return false;
     }
-    // 1. Any vertex strictly inside the polygon always overlaps.
-    if line.pts.iter().any(|&p| point_strictly_in_poly(p, &area.poly)) {
+    // 1. Any vertex strictly inside the solid region (odd parity across outer + cutout rings).
+    if line.pts.iter().any(|&p| point_strictly_in_rings(p, &area.rings)) {
         return true;
     }
-    // 2. Any segment strictly crossing a polygon edge always overlaps.
-    let n = area.poly.len();
+    // 2. Any segment strictly crossing a ring boundary always enters the solid region.
     if line.pts.len() >= 2 {
         for seg in line.pts.windows(2) {
-            for i in 0..n {
-                if segments_strictly_cross(seg[0], seg[1], area.poly[i], area.poly[(i + 1) % n]) {
-                    return true;
+            for ring in &area.rings {
+                let n = ring.len();
+                for i in 0..n {
+                    if segments_strictly_cross(seg[0], seg[1], ring[i], ring[(i + 1) % n]) {
+                        return true;
+                    }
                 }
             }
         }
@@ -435,16 +473,22 @@ fn line_inside_area(
     let limit = half - eps;
     if line.pts.len() == 1 {
         let p = line.pts[0];
-        for i in 0..n {
-            if dist_point_to_segment(p, area.poly[i], area.poly[(i + 1) % n]) < limit {
-                return true;
+        for ring in &area.rings {
+            let n = ring.len();
+            for i in 0..n {
+                if dist_point_to_segment(p, ring[i], ring[(i + 1) % n]) < limit {
+                    return true;
+                }
             }
         }
     } else {
         for seg in line.pts.windows(2) {
-            for i in 0..n {
-                if dist_segment_to_segment(seg[0], seg[1], area.poly[i], area.poly[(i + 1) % n]) < limit {
-                    return true;
+            for ring in &area.rings {
+                let n = ring.len();
+                for i in 0..n {
+                    if dist_segment_to_segment(seg[0], seg[1], ring[i], ring[(i + 1) % n]) < limit {
+                        return true;
+                    }
                 }
             }
         }
@@ -961,19 +1005,15 @@ impl Doc {
             if name.is_empty() {
                 continue;
             }
-            let poly: Vec<[f64; 2]> = n
-                .get("polygon")
-                .and_then(|p| p.get("pts"))
-                .map(|pts| pts.all("xy").filter_map(|p| Some([p.num(0)?, p.num(1)?])).collect())
-                .unwrap_or_default();
-            if poly.len() < 3 {
+            let rings = zone_rings(&n);
+            if rings.is_empty() {
                 continue;
             }
             let layers: Vec<String> = match n.get("layers").or(n.get("layer")) {
                 Some(l) => names(l).collect(),
                 None => vec![],
             };
-            out.push(DruArea { name, layers, poly });
+            out.push(DruArea { name, layers, rings });
         }
         Ok(out)
     }
@@ -1122,6 +1162,7 @@ mod tests {
             drill,
             locked: false,
             pts,
+            rings: vec![],
         };
         let bga_zone = line(r#"(zone (name "BGA") (layer "F.Cu") (keepout (tracks allowed)) (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))"#);
         let areas = dru_areas_from_lines(&[bga_zone]);
@@ -1159,8 +1200,8 @@ mod tests {
         assert_eq!(resolve_via_size(&intersects_dru, &via_tang, "Default", Some((0.6, 0.3)), no_min, &two_cu, &areas), Some((0.6, 0.3)));
         // Circular arc (5,0) via (0,5) to (-5,0): [2.4,2.6]^2 hits chord but misses arc; [3.45,3.6]^2 hits arc.
         let arc_line = line(r#"(arc (start 5 0) (mid 0 5) (end -5 0) (width 0.2) (layer "F.Cu") (net "SIG"))"#);
-        let chord_box = DruArea { name: "CHORD".into(), layers: vec!["F.Cu".into()], poly: vec![[2.4, 2.4], [2.6, 2.4], [2.6, 2.6], [2.4, 2.6]] };
-        let arc_box = DruArea { name: "ARC".into(), layers: vec!["F.Cu".into()], poly: vec![[3.45, 3.45], [3.6, 3.45], [3.6, 3.6], [3.45, 3.6]] };
+        let chord_box = DruArea { name: "CHORD".into(), layers: vec!["F.Cu".into()], rings: vec![vec![[2.4, 2.4], [2.6, 2.4], [2.6, 2.6], [2.4, 2.6]]] };
+        let arc_box = DruArea { name: "ARC".into(), layers: vec!["F.Cu".into()], rings: vec![vec![[3.45, 3.45], [3.6, 3.45], [3.6, 3.6], [3.45, 3.6]]] };
         let arc_dru = parse_dru_rules(
             r#"(version 1)
 (rule "in chord" (condition "A.insideArea('CHORD')") (constraint track_width (opt 0.90mm)))
@@ -1176,7 +1217,7 @@ mod tests {
         let tiny_box = DruArea {
             name: "ARC".into(),
             layers: vec!["F.Cu".into()],
-            poly: vec![[ax - 0.02, ay - 0.02], [ax + 0.02, ay - 0.02], [ax + 0.02, ay + 0.02], [ax - 0.02, ay + 0.02]],
+            rings: vec![vec![[ax - 0.02, ay - 0.02], [ax + 0.02, ay - 0.02], [ax + 0.02, ay + 0.02], [ax - 0.02, ay + 0.02]]],
         };
         assert_eq!(resolve_track_width(&arc_dru, &big_arc, "Default", Some(0.25), None, &[tiny_box]), Some(0.15));
         // Near-tangent large-radius arc (r=100.5, width=0.4, area at y=100.6994 -> gap 0.1994 < 0.1995 hits).
@@ -1184,9 +1225,36 @@ mod tests {
         let near_box = DruArea {
             name: "ARC".into(),
             layers: vec!["F.Cu".into()],
-            poly: vec![[-1.0, 100.6994], [1.0, 100.6994], [1.0, 102.0], [-1.0, 102.0]],
+            rings: vec![vec![[-1.0, 100.6994], [1.0, 100.6994], [1.0, 102.0], [-1.0, 102.0]]],
         };
         assert_eq!(resolve_track_width(&arc_dru, &near_arc, "Default", Some(0.25), None, &[near_box]), Some(0.15));
+
+        // Cutout hole: outer 0..10 with 3..7 hole; track wholly in hole misses, encroaching wall hits.
+        let hole_zone = line(
+            r#"(zone (name "DONUT") (layer "F.Cu")
+                (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+                (polygon (pts (xy 3 3) (xy 7 3) (xy 7 7) (xy 3 7))))"#,
+        );
+        let hole_areas = dru_areas_from_lines(&[hole_zone]);
+        let hole_dru = parse_dru_rules(r#"(version 1) (rule "donut" (condition "A.insideArea('DONUT')") (constraint track_width (opt 0.14mm)))"#);
+        let in_hole = mk(30, Class::Track, "SIG", &["F.Cu"], 0.2, 0.0, vec![[4.0, 5.0], [6.0, 5.0]]);
+        let on_wall = mk(31, Class::Track, "SIG", &["F.Cu"], 0.2, 0.0, vec![[3.05, 4.0], [3.05, 6.0]]);
+        let in_rim = mk(32, Class::Track, "SIG", &["F.Cu"], 0.2, 0.0, vec![[1.0, 5.0], [2.0, 5.0]]);
+        assert_eq!(resolve_track_width(&hole_dru, &in_hole, "Default", Some(0.25), None, &hole_areas), Some(0.25));
+        assert_eq!(resolve_track_width(&hole_dru, &on_wall, "Default", Some(0.25), None, &hole_areas), Some(0.14));
+        assert_eq!(resolve_track_width(&hole_dru, &in_rim, "Default", Some(0.25), None, &hole_areas), Some(0.14));
+
+        // Curved zone edge `(arc ...)`: via inside outward semicircular bulge hits, outside misses.
+        let bulge_zone = line(
+            r#"(zone (name "BULGE") (layer "F.Cu")
+                (polygon (pts (xy 0 0) (xy 10 0) (arc (start 10 0) (mid 15 5) (end 10 10)) (xy 0 10))))"#,
+        );
+        let bulge_areas = dru_areas_from_lines(&[bulge_zone]);
+        let bulge_dru = parse_dru_rules(r#"(version 1) (rule "bulge" (condition "A.intersectsArea('BULGE')") (constraint via_diameter (opt 0.48mm)))"#);
+        let via_in_bulge = mk(33, Class::Through, "SIG", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[13.0, 5.0]]);
+        let via_out_bulge = mk(34, Class::Through, "SIG", &["F.Cu", "B.Cu"], 0.6, 0.3, vec![[16.0, 5.0]]);
+        assert_eq!(resolve_via_size(&bulge_dru, &via_in_bulge, "Default", Some((0.6, 0.3)), no_min, &two_cu, &bulge_areas), Some((0.48, 0.3)));
+        assert_eq!(resolve_via_size(&bulge_dru, &via_out_bulge, "Default", Some((0.6, 0.3)), no_min, &two_cu, &bulge_areas), Some((0.6, 0.3)));
         // Power via gets 30mil (0.762mm) diameter and 0.35mm drill.
         let (vd, vh) = resolve_via_size(&rules, &via_p, "Power", Some((0.6, 0.3)), no_min, &two_cu, &areas).unwrap();
         assert!((vd - 0.762).abs() < 1e-6 && (vh - 0.35).abs() < 1e-6);

@@ -520,6 +520,7 @@ impl StackTrackRules {
             drill: 0.0,
             locked,
             pts: pts.to_vec(),
+            rings: vec![],
         };
         bulk::resolve_track_width(
             &self.rules,
