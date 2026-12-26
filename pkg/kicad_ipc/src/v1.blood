@@ -162,15 +162,20 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
         }
         let spec = part(body, 1)
         if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
-        let .Some(i) = find_doc_spec(s, spec) else { return unhandled(c.kind) }
+        let .Some(i) = find_doc_spec(s, spec) else { return missing_pcb_doc(s, spec, c.kind) }
         let fp_home: Option<eeschema.erc.LibraryHome> = if c.kind == "kiapi.backplane.SaveFootprintToLibrary" { .Some(api_library_home(home)) } else { .None }
         if dispatch_replicate_lib(mut s.docs[i], c, body, fp_home) is .Some(reply) { return reply }
         return unhandled(c.kind)
     }
     for row in BACKPLANE_META_COMMANDS {
         if row.0 != c.kind { continue }
-        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         if row.2 && uint(part(body, 1), 1) != DOC_PCB { return unhandled(c.kind) }
+        if c.kind == "kiapi.backplane.plan.SelectPlanItems" {
+            let spec = part(body, 1)
+            if find_doc_spec(s, spec).is_none() { return missing_pcb_doc(s, spec, c.kind) }
+            return refuse(UNIMPLEMENTED, "SelectPlanItems is unavailable in this server")
+        }
+        if !meta_ready(c.kind) { return refuse(UNIMPLEMENTED, "${cut_dots(c.kind)} is unavailable in this server") }
         if c.kind.starts_with("kiapi.backplane.assembly.") {
             let spec = part(body, 1)
             if uint(spec, 1) != DOC_PCB { return unhandled(c.kind) }
@@ -183,7 +188,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             }
         }
         if c.kind == "kiapi.backplane.plan.RoutePlan" {
-            let .Some(index) = find_doc_spec(s, part(body, 1)) else { return unhandled(c.kind) }
+            let .Some(index) = find_doc_spec(s, part(body, 1)) else { return missing_pcb_doc(s, part(body, 1), c.kind) }
             return route_live_plan(mut s.docs[index], c, body)
         }
         if dispatch_backplane_meta(s, c, body) is .Some(reply) { return reply }
