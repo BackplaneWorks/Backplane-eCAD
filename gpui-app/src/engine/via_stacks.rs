@@ -308,7 +308,7 @@ impl Doc {
         let areas = {
             let dru = self.rules.texts().1;
             if dru.contains("insideArea") || dru.contains("intersectsArea") {
-                self.dru_areas().unwrap_or_default()
+                self.dru_areas()?
             } else {
                 vec![]
             }
