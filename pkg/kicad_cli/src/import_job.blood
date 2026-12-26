@@ -216,7 +216,11 @@ fn refusal(format: str, name: str, d: [u8]) -> Option<(str, str)> {
 
 /// Expat's XML prolog error for a file that does not begin with `<`, or `.None` when left to KiCad.
 fn xml_prolog_error(d: [u8]) -> Option<(str, u64)> {
-    // Expat's UTF-16 auto-detection can trigger on tiny inputs containing NUL.
+    // Expat auto-detects UTF-16/UTF-32 BOMs and BOM-less UTF-16BE/LE (`00 xx` / `xx 00`) as well as tiny NUL inputs.
+    if d.len() >= 2 {
+        let (a, b) = (d[0], d[1])
+        if (a == 0xfe && b == 0xff) || (a == 0xff && b == 0xfe) || (a == 0 && b != 0) || (a != 0 && b == 0) { return .None }
+    }
     if d.len() < 4 { for b in d { if b == 0 { return .None } } }
     let (i, line): (u64, u64) = (0, 1)
     while i < d.len() {
@@ -625,4 +629,7 @@ test "a file that is no board is refused in KiCad's words" {
     assert xml_prolog_error([0xc2]) == .Some(("partial character", 1))
     assert xml_prolog_error([0xf0, 0x90, 0x80]) == .Some(("partial character", 1))
     assert xml_prolog_error([0x00]) is .None && xml_prolog_error([65, 0xc3, 0xa9]) is .None
+    assert xml_prolog_error([0x00, 0x3c, 0x00, 0x65]) is .None && xml_prolog_error([0x41, 0x00, 0x42, 0x00]) is .None
+    assert xml_prolog_error([0xff, 0xfe, 0x3c, 0x00]) is .None && xml_prolog_error([0xfe, 0xff, 0x00, 0x3c]) is .None
+    assert xml_prolog_error([0x00, 0x00, 0x00, 0x00]) == .Some(("not well-formed (invalid token)", 1))
 }
