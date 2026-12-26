@@ -27,10 +27,10 @@ fn a_label_that_leads_to_no_part_has_the_projects_name() {
 }
 
 /// An open sheet that has this text.
-struct Text(&'static str);
+struct Text(String);
 impl Origin for Text {
     fn view(self: Arc<Self>) -> Result<Box<dyn Session + Send>, String> { unreachable!() }
-    fn text(&self) -> Result<Vec<u8>, String> { Ok(self.0.into()) }
+    fn text(&self) -> Result<Vec<u8>, String> { Ok(self.0.clone().into()) }
     fn unsaved(&self) -> Result<bool, String> { Ok(true) }
     fn handle(&self) -> u64 { 7 }
     fn revision(&self) -> Result<u64, String> { Ok(1) }
@@ -38,22 +38,40 @@ impl Origin for Text {
 }
 
 #[test]
-fn a_bus_alias_is_the_one_in_the_editor() {
+fn a_bus_alias_is_the_projects_wherever_it_is() {
     let folder = tempfile::tempdir().unwrap();
     let at = |name: &str| crate::engine::agents::canonical_path(folder.path()).unwrap().join(name);
-    for (name, alias) in [("a", "MINE"), ("b", "OLD"), ("c", "SAVED")] {
-        std::fs::write(at(&format!("{name}.kicad_sch")), format!(r#"(kicad_sch (bus_alias "{alias}" (members "X")))"#)).unwrap();
-    }
-    let known = |beside: &[OpenSheet]| {
-        // `a` is the sheet itself, where the alias was removed.
-        let mut tree = parse("(kicad_sch)").unwrap();
-        borrow_aliases(&mut tree, folder.path(), &at("a.kicad_sch"), beside);
-        tree.all("bus_alias").map(|a| a.arg(0)).collect::<Vec<_>>()
+    std::fs::create_dir(at("sub")).unwrap();
+    let alias = |name: &str, of: &str| format!(r#"(bus_alias "{name}" (members "{of}"))"#);
+    let sheet = |files: &[&str], more: &str| format!("(kicad_sch {more} {})", files.iter().map(|f| format!(r#"(sheet (property "Sheetname" "S") (property "Sheetfile" "{f}" (at 0 0 0)))"#)).collect::<String>());
+    let write = |name: &str, text: String| std::fs::write(at(name), text).unwrap();
+    // The root names a sheet in another folder, and that one names the root again.
+    write("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias("DATA", "ROOT")));
+    write("sub/child.kicad_sch", sheet(&["../sub/deep.kicad_sch", "../root.kicad_sch"], &alias("OLD", "X")));
+    write("sub/deep.kicad_sch", sheet(&[], &alias("DATA", "DEEP")));
+    write("top.kicad_sch", sheet(&[], &alias("TOP", "X")));
+    // Neither of these is of the project.
+    write("other.kicad_sch", sheet(&[], &alias("DATA", "WRONG")));
+    write("sub/other.kicad_sch", sheet(&[], &(alias("DATA", "WRONG") + &alias("NONE", "X"))));
+    write("root.kicad_pro", r#"{"schematic": {"top_level_sheets": [{"filename": "root.kicad_sch"}, {"filename": "top.kicad_sch"}], "bus_aliases": {"LISTED": ["A", "B\"C"], "OLD": ["Y"]}}}"#.into());
+    let known = |file: &str, own: String, beside: &[OpenSheet]| {
+        let mut tree = parse(&own).unwrap();
+        let sources = borrow_aliases(&mut tree, &at(file), &at("root.kicad_sch"), beside);
+        let mut all = tree.all("bus_alias").map(|a| format!("{}={}", a.arg(0), a.get("members").unwrap().items()[1..].iter().map(|m| m.text()).collect::<Vec<_>>().join(","))).collect::<Vec<_>>();
+        all.sort();
+        (all.join(" "), sources.into_iter().map(|s| s.0).collect::<Vec<_>>())
     };
-    let open = |text| [OpenSheet { path: at("b.kicad_sch"), origin: Arc::new(Text(text)), revision: 1 }];
-    assert_eq!(known(&[]), ["OLD", "SAVED"]);
-    assert_eq!(known(&open(r#"(kicad_sch (bus_alias "NEW" (members "X")))"#)), ["NEW", "SAVED"]);
-    assert_eq!(known(&open("(kicad_sch)")), ["SAVED"]);
+    let (deep, sources) = known("sub/deep.kicad_sch", "(kicad_sch)".into(), &[]);
+    assert_eq!(deep, "DATA=ROOT LISTED=A,B\"C OLD=X TOP=X");
+    assert_eq!(sources, ["root.kicad_pro", "root.kicad_sch", "sub/child.kicad_sch", "top.kicad_sch"].map(at));
+    // Its own come first, and from the root it is found though it is in another folder.
+    assert!(known("sub/deep.kicad_sch", sheet(&[], &alias("DATA", "OWN")), &[]).0.starts_with("DATA=OWN "));
+    assert!(known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], ""), &[]).0.starts_with("DATA=DEEP "));
+    // What another sheet has now counts, also when an alias was removed or it names other sheets.
+    let open = |text: String| [OpenSheet { path: at("sub/child.kicad_sch"), origin: Arc::new(Text(text)), revision: 1 }];
+    let root = || sheet(&["sub/child.kicad_sch"], "");
+    assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP LISTED=A,B\"C NEW=X OLD=Y TOP=X");
+    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "LISTED=A,B\"C OLD=Y TOP=X");
 }
 
 #[test]
