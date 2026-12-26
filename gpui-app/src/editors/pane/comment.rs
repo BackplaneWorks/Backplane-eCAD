@@ -1,7 +1,7 @@
 //! KiCad's "Comment to Backplane" key, the capability `comment-key-63`.
 //!
 //! An embedded KiCad posts key message 63 to its host's window. This pane is a view in the host's
-//! own window, so the host hears an event instead, with what is selected:
+//! own window, so the host hears an event instead, with what is selected and a picture of it:
 //! `cx.subscribe(&pane, |host, pane, key: &CommentKey, cx| …)` on the pane it made, also when the
 //! person is in another pane beside it. Without a subscriber the key does nothing. A text field
 //! or a dialog keeps `;` for itself, so the host should not reserve it.
@@ -35,6 +35,20 @@ pub struct CommentKey {
     /// Left, top, right, bottom of what is chosen; of the view when nothing is.
     pub bounds: Option<Rect>,
     pub empty_selection: bool,
+    /// Only on the event: over the socket it is a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<CommentPicture>,
+}
+
+/// What is chosen and a little around it, or the view, at most 800 pixels on a side.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CommentPicture {
+    #[serde(skip)]
+    pub png: Arc<[u8]>,
+    /// What it shows in the document: left, top, right, bottom.
+    pub area: Rect,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -161,7 +175,7 @@ fn titles(sheet: &Sheet) -> HashMap<String, String> {
     layers.iter().flat_map(|l| l.items().iter().skip(1)).filter(|l| l.items().len() > 3).map(|l| (l.arg(0), l.arg(2))).collect()
 }
 
-fn collect(sheet: &mut Sheet) -> CommentKey {
+pub(super) fn collect(sheet: &mut Sheet) -> CommentKey {
     let chosen = sheet.tools.ordered();
     let board = sheet.doc.path().extension().is_some_and(|e| e == "kicad_pcb");
     let titles = if board && !chosen.is_empty() { titles(sheet) } else { HashMap::new() };
@@ -204,6 +218,13 @@ fn framed(key: &CommentKey) -> Option<(Rect, u32, u32)> {
     let scale = SIDE / (r - x).max(b - y);
     let side = |mm: f64| (mm * scale).round().clamp(1., SIDE) as u32;
     scale.is_finite().then(|| ([x, y, r, b], side(r - x), side(b - y)))
+}
+
+fn draw(scene: &canvas::Scene, key: &CommentKey) -> Option<CommentPicture> {
+    let (area, width, height) = framed(key)?;
+    let camera = ([(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.], f64::from(width.max(height)) / (area[2] - area[0]).max(area[3] - area[1]));
+    let png = canvas::capture_png(scene, camera, width, height).ok()?.into();
+    Some(CommentPicture { png, area, width, height })
 }
 
 /// A new file beside the socket, as KiCad names them. The oldest go when there are more than `KEPT`.
@@ -272,12 +293,10 @@ impl KicadBloodPane {
         let scene = self.sheets[&mode].scene.clone();
         cx.background_executor().spawn(async move {
             // As in KiCad a comment without a picture is still one.
-            let picture = socket.zip(framed(&key)).and_then(|(socket, (area, w, h))| {
-                let camera = ([(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.], f64::from(w.max(h)) / (area[2] - area[0]).max(area[3] - area[1]));
-                let png = canvas::capture_png(&scene, camera, w, h).ok()?;
+            let picture = socket.zip(draw(&scene, &key)).and_then(|(socket, drawn)| {
                 let path = new_picture(&socket).ok()?;
-                std::fs::write(&path, png).ok()?;
-                Some(json!({"path": path, "area": area, "width": w, "height": h}))
+                std::fs::write(&path, &drawn.png).ok()?;
+                Some(json!({"path": path, "area": drawn.area, "width": drawn.width, "height": drawn.height}))
             });
             request.reply_ok(json!({"status": 0, "comment": key, "picture": picture}));
         }).detach();
@@ -285,12 +304,19 @@ impl KicadBloodPane {
 
     /// The key itself, on the board or a sheet.
     pub(super) fn comment_key(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let key = self.comment(self.mode())?;
-        // The host knows only the pane it made. That one may be drawing this one now.
+        let mode = self.mode();
+        let mut key = self.comment(mode)?;
+        let scene = self.sheets[&mode].scene.clone();
+        // The host knows only the pane it made.
         let main = self.group.main.clone();
-        cx.defer(move |cx| {
-            let _ = main.update(cx, |_, cx| cx.emit(key));
+        let drawn = cx.background_executor().spawn(async move {
+            key.picture = draw(&scene, &key);
+            key
         });
+        cx.spawn(async move |_, cx| {
+            let key = drawn.await;
+            let _ = main.update(cx, |_, cx| cx.emit(key));
+        }).detach();
         Ok(())
     }
 }
@@ -322,6 +348,22 @@ mod tests {
         assert_eq!(framed(&key([0., 0., 40., 80.], true)), Some(([0., 0., 40., 80.], 400, 800)));
         assert_eq!(framed(&key([0.; 4], true)), None);
         assert_eq!(framed(&CommentKey::default()), None);
+    }
+
+    #[test]
+    fn the_picture_of_an_event_shows_its_area() {
+        let item = canvas::Item { id: 1, layer: 0, color: 0xff00ffff, shape: canvas::Shape::Rect([20., 10.], [20., 10.], 0., 0.) };
+        let scene = canvas::Scene::new(vec![item]);
+        let mut key = CommentKey { bounds: Some([10., 5., 30., 15.]), ..Default::default() };
+        key.picture = draw(&scene, &key);
+        let shown = key.picture.as_ref().unwrap();
+        assert_eq!((shown.area, shown.width, shown.height), ([8., 3., 32., 17.], 800, 467));
+        let png = image::load_from_memory(&shown.png).unwrap().to_rgb8();
+        assert_eq!(png.dimensions(), (800, 467));
+        // 2 mm of the board lie around the item.
+        assert_eq!([(60, 233), (72, 233), (400, 60), (400, 72)].map(|(x, y)| png.get_pixel(x, y).0 == [255, 0, 255]), [false, true, false, true]);
+        assert_eq!(json!(key)["picture"], json!({"area": [8., 3., 32., 17.], "width": 800, "height": 467}));
+        assert!(draw(&scene, &CommentKey::default()).is_none());
     }
 
     #[test]

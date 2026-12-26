@@ -131,7 +131,13 @@ fn main() -> Result<(), String> {
                     timings: false,
                 };
                 let pane = cx.new(|cx| KicadBloodPane::new(options, window, cx));
-                cx.subscribe(&pane, |_, key: &CommentKey, _| eprintln!("Comment key: {}", json!(key))).detach();
+                cx.subscribe(&pane, |_, key: &CommentKey, _| {
+                    eprintln!("Comment key: {}", json!(key));
+                    // KB_COMMENT_PNG=file.png keeps the picture that came with it.
+                    if let (Some(picture), Some(file)) = (&key.picture, std::env::var_os("KB_COMMENT_PNG")) {
+                        let _ = std::fs::write(file, &picture.png);
+                    }
+                }).detach();
                 cx.subscribe(&pane, |_, told: &GraphicsNotice, _| eprintln!("Notice: {}", json!(told))).detach();
                 let client = pane.read(cx).client();
                 // Calls wait for the pane's UI thread. Run them on a separate
