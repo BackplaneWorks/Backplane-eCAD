@@ -44,9 +44,7 @@ def run(exe, kind, name, data, d):
 
 # Files that differ in the same way when the text is just empty: nothing about how it is read.
 KNOWN = {
-    ("words.kicad_pcb", "title_block/title#1"): "a text that names a variable by another variable, which is empty",
     (".kicad_sch", "kicad_sch/text#1"): "SVG has an unseen element for an empty text",
-    ("cells.kicad_sch", "symbol/property#2"): "upgrade keeps an empty field of a library symbol",
 }
 
 def one(t):

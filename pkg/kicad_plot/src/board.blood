@@ -978,7 +978,9 @@ fn BoardPlot.fill(b: BoardPlot, given: str, part: u64, layer: u64, depth: u64) -
             got = .Some("$${$key}")
         }
         if dollar {
-            if b.variable(key, part, layer, depth)? is .Some(v) {
+            if key.is_empty() {
+                got = .Some("")
+            } else if b.variable(key, part, layer, depth)? is .Some(v) {
                 got = .Some(if v.contains(SHUT_DOLLAR) || v.contains(SHUT_AT) { b.fill(open_words(v), part, layer, depth + 1)? } else { v })
             }
         } else { for x in ESCAPES { if x.0 == key { got = .Some(x.1.clone()) } } }

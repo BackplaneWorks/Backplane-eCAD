@@ -631,6 +631,7 @@ priv fn every_field(items: [kicad_sexpr.Tree], t: kicad_sexpr.Tree, part: bool, 
         if !own.is_empty() && part && !fresh { fail NoUpgrade { what: "a library symbol with two $own fields" } }
         if fresh && fixed.is_empty() { out.push(x.clone()); continue }
         let name = x.arg(at)
+        if part && (name == "ki_keywords" || name == "ki_fp_filters") && x.arg(at + 1).trim().is_empty() { continue }
         let n: u64 = 0
         while !fresh && (seen.contains(name) || (!own.is_empty() && n == 0)) { n += 1; name = "${x.arg(at)}_$n" }
         seen.insert(name.clone(), true)
