@@ -253,3 +253,68 @@ fn a_sheet_changed_before_it_is_opened_is_drawn_with_the_change() {
     assert_eq!(drawn.len() + 1, plain.len(), "{plain:?} {drawn:?}");
     std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
 }
+
+/// The document is edited, by the person and in another view, while its file is still being written.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn what_is_edited_during_a_save_stays_unsaved() {
+    let file = sheet("behind");
+    let mut a = Document::open_shared(&file).unwrap();
+    let mut b = Document::open_shared(&file).unwrap();
+    assert!(a.begin_save().unwrap().is_none(), "nothing to save");
+    let was = std::fs::read_to_string(&file).unwrap();
+    moved(&mut a, [51., 49.5], [0., 10.]);
+    let first = a.text().unwrap();
+    let mut saving = a.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), was, "not in place yet");
+    moved(&mut b, [81., 49.5], [0., 10.]);
+    a.finish_save(saving).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    assert!(a.unsaved_now() && b.unsaved_now() && !a.written_elsewhere() && !b.written_elsewhere());
+    // Taking back only the later step leads to what the file has.
+    a.undo().unwrap();
+    assert!(!a.unsaved_now());
+    a.redo().unwrap();
+    assert!(a.unsaved_now());
+
+    // Taken back while it is written: every view knows that the file has the step.
+    let mut saving = a.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    a.undo().unwrap();
+    b.unsaved_now();
+    a.finish_save(saving).unwrap();
+    assert!(b.dirty() && a.dirty() && b.unsaved_now());
+    a.redo().unwrap();
+    assert!(!a.unsaved_now() && !b.unsaved_now());
+    moved(&mut a, [51., 59.5], [0., 10.]);
+
+    // Without an edit in between all is saved.
+    let mut saving = a.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    a.finish_save(saving).unwrap();
+    assert!(!a.unsaved_now() && !b.unsaved_now());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), b.text().unwrap());
+
+    // Saved again before the first one is in place: the later one stays.
+    moved(&mut a, [51., 69.5], [0., 10.]);
+    let mut saving = a.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    moved(&mut b, [81., 59.5], [0., 10.]);
+    b.save().unwrap();
+    let last = std::fs::read_to_string(&file).unwrap();
+    a.finish_save(saving).unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap() == last && !a.unsaved_now());
+
+    // Another program writes the file meanwhile: it is not written over, and the change stays unsaved.
+    moved(&mut a, [51., 79.5], [0., 10.]);
+    let mut saving = a.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    std::fs::write(&file, "someone else").unwrap();
+    assert!(a.finish_save(saving).unwrap_err().contains("changed on disk"));
+    assert!(std::fs::read_to_string(&file).unwrap() == "someone else" && a.unsaved_now());
+    assert!(a.begin_save().is_err());
+    // Nothing is left beside it.
+    assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}

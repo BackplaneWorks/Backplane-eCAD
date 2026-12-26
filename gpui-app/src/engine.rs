@@ -153,6 +153,41 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
 }
 
 fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Result<Option<Stamp>> {
+    stage(path, bytes)?.place(path, expected)
+}
+
+/// What is to become a file, complete on the disk beside it. Dropped, it leaves nothing behind.
+struct Staged {
+    tmp: PathBuf,
+    target: PathBuf,
+    stamp: Option<Stamp>,
+    /// Of the file there was, and of this one.
+    permissions: Option<fs::Permissions>,
+}
+impl Staged {
+    /// Puts it in place of the file, unless that is no longer the expected one.
+    fn place(self, path: &Path, expected: Option<Stamp>) -> io::Result<Option<Stamp>> {
+        if expected.is_some() && (Stamp::of(path) != expected || Stamp::of(&self.target) != expected) {
+            return Err(io::Error::other(CHANGED));
+        }
+        // Writing can take long. Whoever protected the file meanwhile is not overruled.
+        if self.permissions.is_some() && fs::metadata(&self.target).ok().map(|m| m.permissions()) != self.permissions {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The file's permissions changed meanwhile. Save again."));
+        }
+        fs::rename(&self.tmp, &self.target)?;
+        Ok(self.stamp)
+    }
+}
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Gone already when it was put in place.
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+const CHANGED: &str = "File changed on disk. Use Save As to keep your edits, or reopen the file.";
+
+/// The slow part of a save. It waits for the disk.
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if bytes.is_empty() {
@@ -197,26 +232,21 @@ fn write_checked(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> io::Resu
     };
     let result = (|| {
         file.write_all(bytes)?;
-        if let Some(mode) = permissions {
+        if let Some(mode) = permissions.clone() {
             file.set_permissions(mode)?;
         }
         file.sync_all()?;
         drop(file);
-        // Windows finalizes the modification time at close. Check the destination
-        // after staging the bytes so a rewrite during serialization is caught too.
-        let stamp = Stamp::from(&fs::metadata(&tmp)?);
-        if expected.is_some() && (Stamp::of(path) != expected || Stamp::of(&target) != expected) {
-            return Err(io::Error::other(
-                "File changed on disk. Use Save As to keep your edits, or reopen the file.",
-            ));
-        }
-        fs::rename(&tmp, &target)?;
-        Ok(stamp)
+        // Windows finalizes the modification time at close.
+        Ok(Stamp::from(&fs::metadata(&tmp)?))
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+    match result {
+        Ok(stamp) => Ok(Staged { tmp, target, stamp, permissions }),
+        Err(e) => {
+            let _ = fs::remove_file(tmp);
+            Err(e)
+        }
     }
-    result
 }
 
 #[test]
@@ -234,6 +264,30 @@ fn guarded_save_preserves_external_replacements_and_deletions() {
     fs::remove_file(&path).unwrap();
     assert!(write_checked(&path, b"pending", Some(saved)).is_err());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_protected_while_it_is_written_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.data");
+    fs::write(&path, "old").unwrap();
+    let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o600);
+    let stamp = Stamp::of(&path);
+    for expected in [stamp, None] {
+        mode(0o600);
+        let staged = stage(&path, b"new").unwrap();
+        mode(0o400);
+        assert!(staged.place(&path, expected).unwrap_err().to_string().contains("permissions"));
+        assert!(stage(&path, b"new").is_err());
+        assert_eq!((fs::read(&path).unwrap(), fs::metadata(&path).unwrap().permissions().mode() & 0o777), (b"old".to_vec(), 0o400));
+    }
+    mode(0o640);
+    stage(&path, b"new").unwrap().place(&path, stamp).unwrap();
+    assert_eq!((fs::read(&path).unwrap(), fs::metadata(&path).unwrap().permissions().mode() & 0o777), (b"new".to_vec(), 0o640));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -280,6 +334,8 @@ pub struct Document {
     place: Arc<Common>,
     engine: Box<dyn Session + Send>,
     saved: SavePoint,
+    /// The common save that `saved` counts from.
+    based: u64,
     /// The file as it was before it was read, or as it was written here.
     stamp: Option<Stamp>,
     /// What agents did through their server, and who lost a claim to the person, not yet told.
@@ -287,6 +343,28 @@ pub struct Document {
     displaced: Vec<String>,
     /// The person's own steps that can be undone and redone.
     steps: steps::Steps,
+}
+
+/// A file being written while its document is worked on. Dropped unfinished, the file stays as it was.
+pub struct Saving {
+    doc: u64,
+    path: PathBuf,
+    text: String,
+    /// The file it takes the place of.
+    expected: Stamp,
+    revision: u64,
+    staged: Option<Staged>,
+}
+impl Saving {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Waits for the disk; never on the UI thread.
+    pub fn write(&mut self) -> Result<(), String> {
+        let text = std::mem::take(&mut self.text);
+        self.staged = Some(stage(&self.path, text.as_bytes()).map_err(|e| format!("Saving {}: {e}", self.path.display()))?);
+        Ok(())
+    }
 }
 
 /// What the views of one open document have in common.
@@ -535,6 +613,10 @@ trait Session {
     /// End the claim that refused the person. Gives its holder.
     fn take_over(&mut self) -> Result<String, String>;
     fn mark_saved(&mut self) -> Result<(), String>;
+    /// The file is as the document was at this revision.
+    fn mark_saved_at(&mut self, _revision: u64) -> Result<(), String> { Err("Not supported".into()) }
+    /// Whether a document can be edited while its file is written.
+    fn saves_behind(&self) -> bool { false }
     fn zone_read(&mut self, op: &str, input: &Value) -> Result<String, String>;
     fn commit_zones(
         &mut self,
@@ -844,6 +926,7 @@ impl Document {
                 kept_over: Mutex::new(None),
             }),
             saved: SavePoint::at(engine.revision()),
+            based: engine.revision(),
             engine,
             news: vec![],
             displaced: vec![],
@@ -909,7 +992,7 @@ impl Document {
         let engine = origin.view()?;
         let revision = engine.revision();
         let path = place.path().clone();
-        let mut doc = Self { path, saved: SavePoint::at(place.opened), place, engine, stamp, news: vec![], displaced: vec![], steps };
+        let mut doc = Self { path, saved: SavePoint::at(place.opened), based: place.saved.load(Ordering::Relaxed), place, engine, stamp, news: vec![], displaced: vec![], steps };
         // The log tells what was done, and the steps know which revision was which step.
         if revision != doc.place.opened {
             let saved = doc.place.saved.load(Ordering::Relaxed);
@@ -1086,7 +1169,26 @@ impl Document {
             // An agent saved it.
             self.saved = SavePoint::at(self.engine.revision());
         }
+        self.rebase()?;
         Ok(turn)
+    }
+    /// Another view has saved it, perhaps as it was some steps ago: changes count from there now.
+    fn rebase(&mut self) -> Result<(), String> {
+        let saved = self.place.saved.load(Ordering::Relaxed);
+        if saved == self.based {
+            return Ok(());
+        }
+        let revision = self.engine.revision();
+        self.saved = SavePoint::at(revision);
+        if self.engine.unsaved()? {
+            let changes = self.engine.since(saved)?;
+            self.saved = SavePoint::at(saved);
+            for c in &changes {
+                self.saved.record(c.revision, c.replay_of);
+            }
+        }
+        self.based = saved;
+        Ok(())
     }
     /// Items are changed by UUID, so only an edit that looks at what is under a point needs to
     /// catch up first.
@@ -1324,6 +1426,9 @@ impl Document {
             if !self.engine.unsaved().unwrap_or(true) {
                 return false;
             }
+            if self.rebase().is_err() {
+                return true;
+            }
         }
         self.saved.dirty(self.engine.revision())
     }
@@ -1359,6 +1464,44 @@ impl Document {
         let _turn = self.turn()?;
         if self.dirty() || self.written_elsewhere() { self.save() } else { Ok(()) }
     }
+    /// The first part of a save that does not hold anybody up while the disk is slow: `write` what this gives on
+    /// another thread, then `finish_save` with it here. `None` when it is saved already.
+    pub fn begin_save(&mut self) -> Result<Option<Saving>, String> {
+        let _turn = self.turn()?;
+        if !self.dirty() && !self.written_elsewhere() {
+            return Ok(None);
+        }
+        if !self.engine.saves_behind() {
+            return self.save().map(|()| None);
+        }
+        let expected = self.saved_stamp().ok_or("Cannot verify the original file. Use Save As.")?;
+        if Stamp::of(&self.path) != Some(expected) {
+            return Err(format!("Saving {}: {CHANGED}", self.path.display()));
+        }
+        // An agent may hold a chart. That must not keep the rest from being saved.
+        let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
+        let text = self.text()?;
+        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), staged: None }))
+    }
+    /// Puts the written file in place. What was edited meanwhile stays unsaved.
+    pub fn finish_save(&mut self, mut saving: Saving) -> Result<(), String> {
+        let _turn = self.turn()?;
+        if saving.doc != self.engine.handle() || saving.path != self.path {
+            return Err(format!("{} was not saved: another file is open in its place", saving.path.display()));
+        }
+        if self.saved_stamp() != Some(saving.expected) {
+            // Saved again meanwhile, by an agent or on the way to closing it.
+            return if self.dirty() { Err(format!("{} was saved again meanwhile. Save once more for the last changes", saving.path.display())) } else { Ok(()) };
+        }
+        let staged = saving.staged.take().ok_or("The file was not written")?;
+        let stamp = staged.place(&saving.path, Some(saving.expected)).map_err(|e| format!("Saving {}: {e}", saving.path.display()))?;
+        self.engine.mark_saved_at(saving.revision)?;
+        agents::saved(self.engine.handle(), &saving.path, stamp);
+        self.stamp = stamp;
+        self.place.saved.store(saving.revision, Ordering::Relaxed);
+        self.rebase()?;
+        Ok(())
+    }
     pub fn save(&mut self) -> Result<(), String> {
         let _turn = agents::person();
         self.follow_name();
@@ -1388,6 +1531,7 @@ impl Document {
         *self.place.path() = path.to_owned();
         self.place.saved.store(self.engine.revision(), Ordering::Relaxed);
         self.saved = SavePoint::at(self.engine.revision());
+        self.based = self.engine.revision();
         Ok(())
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other

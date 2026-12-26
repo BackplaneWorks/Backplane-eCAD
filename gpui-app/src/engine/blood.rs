@@ -1939,6 +1939,12 @@ impl Session for Doc {
     fn mark_saved(&mut self) -> R<()> {
         status("mark saved", unsafe { api().kb_doc_mark_saved(self.h) })
     }
+    fn mark_saved_at(&mut self, revision: u64) -> R<()> {
+        status("mark saved", unsafe { api().doc_mark_saved_at(self.h, revision) }.ok_or("The engine is older than this app")?)
+    }
+    fn saves_behind(&self) -> bool {
+        api().can_mark_saved_at()
+    }
     fn zone_read(&mut self, op: &str, input: &Value) -> R<String> {
         let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
         let reply = read(65536, |p, n, r| unsafe {

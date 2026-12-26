@@ -298,6 +298,22 @@ pub fn c_mark_saved(doc: u64) -> i32 {
     code
 }
 
+/// Tell the document that its file is as it was at `revision`, for a host that writes it while the document is edited
+/// on. KB_E_INVALID for one that is not reached yet, or older than what is known to be on disk.
+@export("kb_doc_mark_saved_at")
+pub fn c_mark_saved_at(doc: u64, revision: u64) -> i32 {
+    let held = match std.hot.try_box_lease<Session>(doc, KEY) {
+        .Claimed(p) => move p,
+        .Invalid => return E_HANDLE,
+        .Busy => return E_BUSY,
+    }
+    let (lease, s) = move held
+    let good = revision >= s.saved && revision <= kicad_doc.sequence(s.source.doc)
+    if good { s.saved = revision }
+    std.hot.box_restore(move lease, move s)
+    if good { OK } else { E_INVALID }
+}
+
 /// Write atomically (temporary file, then rename) and mark saved.
 @export("kb_doc_save")
 pub fn c_save(doc: u64, path: [u8]) -> i32 {

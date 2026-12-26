@@ -26,6 +26,16 @@ impl Blood {
             unsafe { self.__library.get(b"kb_ipc_discard_sheet\0").ok()? };
         Some(unsafe { f(server, root, root_len, sheet, sheet_len) })
     }
+    /// Optional FFI entrypoint (`kb_doc_mark_saved_at`) introduced after `06e069ab`.
+    /// Returns `None` when running against an older `libkicad_blood` binary.
+    pub unsafe fn doc_mark_saved_at(&self, doc: u64, revision: u64) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, u64) -> i32> =
+            unsafe { self.__library.get(b"kb_doc_mark_saved_at\0").ok()? };
+        Some(unsafe { f(doc, revision) })
+    }
+    pub fn can_mark_saved_at(&self) -> bool {
+        unsafe { self.__library.get::<unsafe extern "C" fn(u64, u64) -> i32>(b"kb_doc_mark_saved_at\0").is_ok() }
+    }
 }
 
 use std::{
