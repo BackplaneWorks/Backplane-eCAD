@@ -232,6 +232,11 @@ sp_board = spline_outline + [
 ]
 emit("splines.t3001", build_t3001(signals=[sp_sig], components=[sp_fp_front, sp_fp_back], board_items=sp_board))
 
+# Case 6: Free spline without Edge.Cuts (tests ComputeBoundingBox(false) shift fallback)
+emit("no_outline_spline.t3001", build_t3001(board_items=[
+    make_spline(4*MM, 20*MM, 18*MM, 24*MM, 10*MM, 28*MM, int(0.2*MM), 21),
+]))
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:
     shutil.rmtree(T)

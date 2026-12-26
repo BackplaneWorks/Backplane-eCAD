@@ -1233,42 +1233,91 @@ fn t3001_shift_drawn(mut d: Drawn, dx: i64, dy: i64) {
     for i in 0..d.rings.len() { t3001_shift_ring(mut d.rings[i], dx, dy) }
 }
 
+fn t3001_bbox_meet(mut has: bool, mut min_x: i64, mut min_y: i64, mut max_x: i64, mut max_y: i64, x0: i64, y0: i64, x1: i64, y1: i64) {
+    if !has {
+        has = true
+        min_x = x0; min_y = y0; max_x = x1; max_y = y1
+    } else {
+        if x0 < min_x { min_x = x0 }
+        if y0 < min_y { min_y = y0 }
+        if x1 > max_x { max_x = x1 }
+        if y1 > max_y { max_y = y1 }
+    }
+}
+
+fn t3001_drawn_bbox(d: Drawn, mut has: bool, mut min_x: i64, mut min_y: i64, mut max_x: i64, mut max_y: i64) {
+    let hw = d.width / 2
+    match d.form {
+        .Curve => {
+            for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) {
+                let p = pt(nearest(q.x), nearest(q.y))
+                t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x - hw, p.y - hw, p.x + hw, p.y + hw)
+            }
+        }
+        .Circle => {
+            let r = nearest(length(minus(d.b, d.a))) + hw
+            t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, d.a.x - r, d.a.y - r, d.a.x + r, d.a.y + r)
+        }
+        .Poly => {
+            for ring in d.rings {
+                for p in ring.points() {
+                    t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x - hw, p.y - hw, p.x + hw, p.y + hw)
+                }
+            }
+        }
+        .Arc => {
+            let ring: Vec<kicad_plot.P> = [d.a]
+            kicad_plot.arc_points(mut ring, d.a, d.m, d.b)
+            for p in ring {
+                t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x - hw, p.y - hw, p.x + hw, p.y + hw)
+            }
+        }
+        _ => {
+            for p in [d.a, d.b] {
+                t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x - hw, p.y - hw, p.x + hw, p.y + hw)
+            }
+        }
+    }
+}
+
 fn t3001_shift_board(mut b: Board) {
     let has = false
     let min_x: i64 = 0
     let min_y: i64 = 0
+    let max_x: i64 = 0
+    let max_y: i64 = 0
     // First try Edge.Cuts bounding box (including half stroke width, matching GetBoardEdgesBoundingBox)
     for d in b.drawn {
         if d.layer != EDGE { continue }
-        let hw = d.width / 2
-        let pts: Vec<kicad_plot.P> = if d.form == Form.Curve {
-            let out: Vec<kicad_plot.P> = []
-            for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { out.push(pt(nearest(q.x), nearest(q.y))) }
-            move out
-        } else { [d.a, d.b] }
-        for p in pts {
-            if !has { has = true; min_x = p.x - hw; min_y = p.y - hw }
-            else {
-                if p.x - hw < min_x { min_x = p.x - hw }
-                if p.y - hw < min_y { min_y = p.y - hw }
+        t3001_drawn_bbox(d, mut has, mut min_x, mut min_y, mut max_x, mut max_y)
+    }
+    // Match target3001_pcb_builder.cpp:187-191: fall back to ComputeBoundingBox(false) if absent or zero-width/height
+    if !has || min_x == max_x || min_y == max_y {
+        has = false
+        for d in b.drawn {
+            t3001_drawn_bbox(d, mut has, mut min_x, mut min_y, mut max_x, mut max_y)
+        }
+        for t in b.tracks {
+            let hw = t.width / 2
+            for p in [t.a, t.b] {
+                t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x - hw, p.y - hw, p.x + hw, p.y + hw)
             }
         }
-    }
-    if !has {
-        for t in b.tracks {
-            for p in [t.a, t.b] {
-                if !has { has = true; min_x = p.x; min_y = p.y }
-                else {
-                    if p.x < min_x { min_x = p.x }
-                    if p.y < min_y { min_y = p.y }
+        for v in b.vias {
+            let r = v.size / 2
+            t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, v.at.x - r, v.at.y - r, v.at.x + r, v.at.y + r)
+        }
+        for z in b.zones {
+            for ring in z.rings {
+                for p in ring.points() {
+                    t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, p.x, p.y, p.x, p.y)
                 }
             }
         }
         for f in b.foots {
-            if !has { has = true; min_x = f.at.x; min_y = f.at.y }
-            else {
-                if f.at.x < min_x { min_x = f.at.x }
-                if f.at.y < min_y { min_y = f.at.y }
+            t3001_bbox_meet(mut has, mut min_x, mut min_y, mut max_x, mut max_y, f.at.x, f.at.y, f.at.x, f.at.y)
+            for d in f.drawn {
+                t3001_drawn_bbox(d, mut has, mut min_x, mut min_y, mut max_x, mut max_y)
             }
         }
     }
