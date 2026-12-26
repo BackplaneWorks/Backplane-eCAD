@@ -14,12 +14,12 @@ fn ora_test_wire() -> Vec<u8> {
 test "OrCAD wire nested record sizes and every truncated prefix" {
     let bytes = ora_test_wire()
     for n in 0..bytes.len() {
-        let r = Reader { d: bytes[0..n].to_vec() }
-        let w = r.ora_raw_wire([], n) catch { _ => continue }
+        let r = ora_reader(bytes[0..n].to_vec())
+        let w = r.ora_structure([]) catch { _ => continue }
         assert false
     }
-    let r = Reader { d: bytes.clone() }
-    let w = r.ora_raw_wire([], bytes.len())?
+    let r = ora_reader(bytes.clone())
+    let .Wire(w) = r.ora_structure([])? else { assert false; return }
     assert w.id == 7 && w.x2 == 20 && w.y1 == 10 && w.line_style == 5
     assert r.left() == 0
 }
@@ -353,4 +353,62 @@ test "a page frame has the two marks of a field before its two texts" {
     let heads: Vec<str> = []
     for t in sh.items { heads.push(t.head()) }
     assert heads == ["text", "text", "polyline", "polyline", "text", "text"]
+}
+
+fn ora_words_said(what: str, data: [u8]) -> str {
+    let r = ora_reader(data.to_vec())
+    let e: str = match what {
+        "text" => { r.ora_lzt() catch { x => return x.what.clone() } }
+        "record" => { r.ora_structure([]) catch { x => return x.what.clone() }; "" }
+        "folders" => { ora_parse_folder_order(data.to_vec()) catch { x => return x.what.clone() }; "" }
+        _ => { r.uint(4) catch { x => return x.what.clone() }; "" }
+    }
+    e
+}
+
+test "an OrCAD stream that ends early says where in KiCad's words" {
+    assert ora_words_said("number", [1, 2]) == "OrCAD stream: read of 4 bytes past end at 0x0 (stream size 0x2)"
+    assert ora_words_said("text", [5, 0, 'a']) == "OrCAD stream: string of length 5 at 0x0 exceeds stream"
+    assert ora_words_said("text", [1, 0, 'a', 'b']) == "OrCAD stream: string at 0x0 missing NUL terminator"
+    assert ora_words_said("record", []) == "OrCAD structure: missing structure type"
+    assert ora_words_said("record", [99]) == "OrCAD structure: unregistered structure type 99"
+    assert ora_words_said("folders", [0, 0, 0, 0, 1, 0, 0, 0, 0, 8, 0]) == "OrCAD Views Directory: invalid folder record"
+}
+
+test "a damaged OrCAD record is told of and left out, and reading goes on behind it" {
+    let bytes = ora_test_wire()
+    // As many names as its record has no room for.
+    let harmed = bytes.clone()
+    harmed[58] = 1
+    let both = harmed.clone()
+    for b in bytes { both.push(b) }
+    let r = ora_reader(both)
+    assert r.ora_structure([])? is .Nothing
+    assert r.told.len() == 1 && r.told[0].starts_with("OrCAD structure type 20 at 0x0: ") && r.told[0].ends_with("; skipped")
+    assert r.pos == bytes.len()
+    assert r.ora_structure([])? is .Wire(_)
+    assert r.left() == 0
+}
+
+test "what an OrCAD cache holds before its damage stays" {
+    let syms: Map<str, OraSymDef> = Map.new()
+    let pkgs: Map<str, OraPackage> = Map.new()
+    let warnings: Vec<str> = []
+    ora_parse_cache([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [], mut syms, mut pkgs, mut warnings)
+    assert warnings.is_empty()
+    ora_parse_cache([0, 0, 0, 0, 0, 0, 0, 0], [], mut syms, mut pkgs, mut warnings)
+    ora_parse_cache([1, 0], [], mut syms, mut pkgs, mut warnings)
+    assert warnings == [
+        "OrCAD Cache: stopped at 0x8 (OrCAD stream: read of 2 bytes past end at 0x8 (stream size 0x8)); symbols after this point fall back to synthesized placeholders",
+        "OrCAD Cache: stopped at 0x2 (OrCAD Cache: invalid marker); symbols after this point fall back to synthesized placeholders",
+    ]
+}
+
+test "OrCAD places begin again behind 32 bits and curves stop there, as in KiCad" {
+    assert ora_units(100) == 254000 && ora_units(-3) == -7620
+    assert ora_units(16777216) == -335544320 && ora_units(-16777216) == 335544320
+    assert ora_near(1.0e12) == 2147483647 && ora_near(-1.0e12) == -2147483648 && ora_near(2.6) == 3
+    // From one end to the other.
+    assert !ora_beside(pt(-2147483648, -2147483648), pt(2147483647, 2147483647), pt(5, 100))
+    assert ora_beside(pt(0, 0), pt(100, 0), pt(50, 1)) && !ora_beside(pt(0, 0), pt(100, 0), pt(50, 3))
 }

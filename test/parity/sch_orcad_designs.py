@@ -4,8 +4,8 @@
     sch_orcad_designs.py path/to/kicad_cli CLAYR6.DSN
 
 Where sch_orcad_cases.py changes bytes where they lie, this adds what that design does not have: off-page connectors,
-ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, references with a #, and part variants. SEED, N, ONLY, KEEP and
-SHOW as there. An exit of 254 counts as left to KiCad.
+ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, references with a #,
+part variants, and (`harm`) streams that cannot be read in full. SEED, N, ONLY, KEEP and SHOW as there. An exit of 254 counts as left to KiCad.
 """
 import concurrent.futures, os, random, re, struct, subprocess, sys, tempfile
 from collections import Counter
@@ -448,6 +448,8 @@ def build(data, seed, only):
             kinds.append(rng.choice(["block", "pages", "part", "hash"]))
     if "picture" in kinds or "emf" in kinds:
         pictures(tree, page, rng, done, "emf" in kinds)
+    if "harm" in kinds and rng.random() < .7:
+        kinds.append(rng.choice(["spare", "block", "pages"]))
     if "elsewhere" in kinds:
         # Pictures on the pages of other folders and not on the first page.
         other = Page(source)
@@ -499,8 +501,61 @@ def build(data, seed, only):
             done.append(f"spare {f} {p.name.decode()}")
     if len([f for f in tree if len(f) == 3 and f[2] == "Schematic"]) > 1:
         tree[("Views Directory",)] = directory(tree[("Views Directory",)], [f[1] for f in tree if len(f) == 3 and f[0] == "Views" and f[2] == "Schematic"])
+    if "harm" in kinds:
+        packages(tree, rng, done)
     tree[("Library",)] = strings.data()
+    if "harm" in kinds:
+        harm(tree, rng, done)
     return compound(tree), done
+
+
+def short_package(rng, name, letters, numbers):
+    """A changed part the way designs before 2003 keep it: its records have no lengths."""
+    head = lambda kind, props=(): bytes([kind]) + struct.pack("<h", len(props)) + b"".join(struct.pack("<2H", *p) for p in props)
+    lib, out = word(b"OLD.OLB"), struct.pack("<H", 1)
+    out += head(6, [(rng.randrange(40), rng.randrange(40))] * rng.randint(0, 2)) + word(name) + lib + struct.pack("<H", 1) + word(name + b".Normal") + struct.pack("<H", 1)
+    box = bytes([40]) + struct.pack("<4i4I", 0, 0, 30, 20, 0, 0, 1, 0)
+    line = bytes([41]) + struct.pack("<4i2I", 0, 10, 30, 10, 0, 1)
+    text = bytes([46]) + struct.pack("<6i2H", 0, 0, 10, 10, 0, 0, 1, 0) + word(b"old")
+    group = bytes([48, 48]) + struct.pack("<3hH", 0, 5, 5, 2) + bytes([41, 0]) + line[1:] + bytes([40, 0]) + box[1:] + word(b"")
+    drawn = rng.sample([box, line, text, group], rng.randint(1, 4))
+    out += head(24, [(3, 0xFFFF)] * rng.randint(0, 1)) + word(name + b".Normal") + lib + struct.pack("<IH", 48, len(drawn)) + b"".join(drawn) + struct.pack("<4h", 0, 0, 30, 20)
+    out += struct.pack("<H", len(numbers))
+    for k, _ in enumerate(numbers):
+        shown = [head(39) + struct.pack("<H2hHBHB", 5, 3, 3, 1, 48, 0x100, 0)] * rng.randint(0, 1)
+        out += head(26) + word(b"P%d" % k) + struct.pack("<4iHHI", 0, 10 * k, -10, 10 * k, 1, 0, 4) + bytes([26, 0, 0, 0]) + struct.pack("<H", len(shown)) + b"".join(shown)
+    out += struct.pack("<H", 0) + word(b"") + word(b"") + word(b"X") + word(b"") + struct.pack("<H", rng.choice([0, 2]))
+    out += head(31) + word(name) + lib + word(rng.choice([b"", letters])) + word(b"") + word(b"OLDCASE") + struct.pack("<H", 1)
+    return out + head(32) + word(b"") + word(b"") + struct.pack("<H", len(numbers)) + b"".join(word(n) + b"\x7f" for n in numbers)
+
+
+def packages(tree, rng, done):
+    """Parts that were changed in the design, each in a stream of its own."""
+    lists = cache_items(tree[("Cache",)])
+    for name, rows in rng.sample([p for p in lists[3] if p[1]], rng.randint(1, 4)):
+        path = ("Packages", name.decode())
+        if rng.random() < .3:
+            tree[path] = short_package(rng, name, b"R", [b"1", b"2"])
+            done.append(f"short package {name.decode()}")
+            continue
+        cells = [r[0][2] for n, r in lists[2] if n == name and r]
+        looks = [r[0][2] for n, r in lists[1] if n == name + b".Normal" and r]
+        tree[path] = struct.pack("<H", len(cells)) + b"".join(c + struct.pack("<H", len(looks)) + b"".join(looks) for c in cells) + rows[0][2]
+        done.append(f"package {name.decode()}")
+    tree[("Packages",)] = None
+
+
+def harm(tree, rng, done):
+    """Streams that end early, are gone or have a byte changed."""
+    read = [k for k in tree if tree[k] and (k in [("Cache",), ("Views Directory",)] or k[0] == "Packages" or k[-1] == "Schematic" or "Pages" in k or k[-2:] == ("Hierarchy", "Hierarchy"))]
+    for k in rng.sample(read, min(len(read), rng.choice([1, 2, 2, 3, 5]))):
+        b, how = tree[k], rng.choice(["byte", "byte", "end", "more", "gone", "empty"])
+        at = rng.randrange(len(b))
+        if how == "gone" and "Pages" not in k:
+            del tree[k]
+        else:
+            tree[k] = {"byte": b[:at] + bytes([rng.choice([0, 1, 255, b[at] ^ 4])]) + b[at + 1:], "end": b[:at], "more": b + bytes(rng.randint(1, 9)), "empty": b"\0"}.get(how, b)
+        done.append(f"{how} {'/'.join(k)} {at:#x}")
 
 
 def pictures(tree, page, rng, done, newer=False):

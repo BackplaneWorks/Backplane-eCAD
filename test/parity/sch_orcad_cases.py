@@ -5,7 +5,8 @@
 
 No other Capture design is at hand, so its bytes are changed where they lie: words of texts, fonts, names of
 nets, places of wires, turned graphics, how parts lie, their pins, symbols and pin numbers,
-how shapes are filled, shapes turned into texts. SEED and N pick the cases, ONLY one kind of change (or several, as `word+place`), KEEP a folder for them.
+how shapes are filled, shapes turned into texts, or (`cache`, `sheet`, `order`, `tree`, `folders`, `stock`) single bytes
+of a stream that then cannot be read in full. SEED and N pick the cases, ONLY one kind of change (or several, as `word+place`), KEEP a folder for them.
 Counts as different: exit status, messages, report, library, table and sheets, with ids and their order.
 Counted by themselves: sheets that only differ in which id a wire has that KiCad joined of two. That hangs on the
 shape of its item tree, which any change elsewhere on the sheet can turn around.
@@ -16,6 +17,9 @@ from pathlib import Path
 
 KICAD = os.environ.get("KICAD", str(Path.home() / ".backplane-gpui-fresh/home/kicad/10.99.0-bp.17.4/bin/kicad-cli"))
 MARK = bytes.fromhex("ffe45c39")
+
+
+HARMED = {"cache": "Cache", "sheet": "PAGE1", "order": "Schematic", "tree": "Hierarchy", "folders": "Views Directory", "stock": "Library"}
 
 
 class Box:
@@ -199,6 +203,16 @@ def change(data, rng, only):
                     put(library, fonts[font - 1] - 24, struct.pack("<i", rng.choice([5, 8])))
                     put(library, fonts[font - 1] - 1, b"1")
                 done.append(f"word {at} {word} {(x, y, w, h)} font {font}")
+        elif kind in HARMED:
+            # Bytes of a stream that no longer hold together: anywhere in it, or where records and texts start.
+            key = next(k for k in box.streams if k[1] == HARMED[kind])
+            c = box.read(key)
+            heads = [m.start() + d for m in re.finditer(re.escape(MARK), c) for d in (-20, -11, -10, -2, -1, 0, 4, 8, 9)] + [at - d for at, _ in lzts(c) for d in (1, 2)]
+            for _ in range(rng.choice([1, 1, 1, 2, 4])):
+                at = min(max(rng.choice(heads) if heads and rng.random() < .7 else rng.randrange(len(c)), 0), len(c) - 1)
+                new = rng.choice([0, 1, 2, 0xff, c[at] ^ 1 << rng.randrange(8), rng.randrange(256)])
+                put(key, at, bytes([new]))
+                done.append(f"{kind} {at:#x} {c[at]} {new}")
         elif kind == "turn":
             # Graphics on the page: the byte before two zeros and the count of shown names.
             hits = [(at, w) for at, w in lzts(b) if b" " in w or w.isdigit()]

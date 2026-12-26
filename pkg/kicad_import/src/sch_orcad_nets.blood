@@ -559,7 +559,7 @@ fn OraNets.entries(n: OraNets, page: OraPage, shared: bool, mut own_name: Map<u6
 fn ora_add_names(mut m: Map<u64, Vec<str>>, k: u64, names: [str]) { let l = m.remove(k) ?? []; ora_put_all(mut l, names); m.insert(k, move l) }
 fn ora_add_spot(mut m: Map<(i64, i64), Vec<str>>, p: kicad_plot.P, s: str) { let l = m.remove((p.x, p.y)) ?? []; ora_put(mut l, s); m.insert((p.x, p.y), move l) }
 fn ora_first(l: [str]) -> str { let k = l.to_vec(); k.sort(); k[0].clone() }
-fn ora_grown(p: kicad_plot.P) -> kicad_plot.P { pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU) }
+fn ora_grown(p: kicad_plot.P) -> kicad_plot.P { pt(ora_units(p.x), ora_units(p.y)) }
 fn ora_tags_at(mut tags: Vec<OraTag>, trial: [OraTag], p: kicad_plot.P) { for t in trial { let own = t.clone(); own.at = ora_grown(p); tags.push(own) } }
 
 /// KiCad's placeWires for a page that stands for itself.
@@ -876,10 +876,10 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
             }
             let turn: i64 = if up { 90 } else { 0 }
             if live && ((text != shown && !mapped) || !ora_on(hold, at)) {
-                out.tags.push(OraTag { at: pt(hold.x * ORA_IU_PER_DBU, hold.y * ORA_IU_PER_DBU), text: text.clone(), given: true, net: w.id })
+                out.tags.push(OraTag { at: pt(ora_units(hold.x), ora_units(hold.y)), text: text.clone(), given: true, net: w.id })
                 live = false
             }
-            if live { out.tags.push(OraTag { at: pt(at.x * ORA_IU_PER_DBU, at.y * ORA_IU_PER_DBU), text, look: "$turn|$look", given: true, net: w.id }) }
+            if live { out.tags.push(OraTag { at: pt(ora_units(at.x), ora_units(at.y)), text, look: "$turn|$look", given: true, net: w.id }) }
             else { out.notes.push("(text ${quoted(shown)} (at ${ora_xy(at.x, at.y)} $turn) $look)") }
             out.mark()
         }
@@ -947,8 +947,8 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
                     if d.port_type == 7 && (d.shape_bits & 0x80) != 0 && d.hotpt_x == d.start_x && d.hotpt_y == d.start_y && !d.name.is_empty() && !d.name.starts_with(r"$PIN") && d.name == name { out.implied.push((u, i)); continue }
                 }
             }
-            out.tags.push(OraTag { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: name.clone(), given: !ora_is_numeric_net(name) })
-            if own != name { out.tags.push(OraTag { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: own, given: !ora_is_numeric_net(name) }) }
+            out.tags.push(OraTag { at: pt(ora_units(p.x), ora_units(p.y)), text: name.clone(), given: !ora_is_numeric_net(name) })
+            if own != name { out.tags.push(OraTag { at: pt(ora_units(p.x), ora_units(p.y)), text: own, given: !ora_is_numeric_net(name) }) }
         }
     }
     out.mark()
@@ -966,19 +966,23 @@ struct OraGround {
 /// SEG::Contains, which also takes what is a unit beside the line.
 fn ora_beside(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> bool {
     let (dx, dy, x, y) = (b.x - a.x, b.y - a.y, p.x - a.x, p.y - a.y)
-    let (dot, whole) = (x * dx + y * dy, dx * dx + dy * dy)
-    if dot <= 0 { return x * x + y * y <= 3 }
-    if dot >= whole { return (p.x - b.x) * (p.x - b.x) + (p.y - b.y) * (p.y - b.y) <= 3 }
-    let cross = (dx * y - dy * x).to_f64()
+    let (dot, whole) = (ora_sum(x, dx, y, dy), ora_sum(dx, dx, dy, dy))
+    if dot <= 0 { return ora_sum(x, x, y, y) <= 3 }
+    if dot >= whole { return ora_sum(p.x - b.x, p.x - b.x, p.y - b.y, p.y - b.y) <= 3 }
+    let cross = dx.to_f64() * y.to_f64() - dy.to_f64() * x.to_f64()
+    if cross < 9000000000000000.0 && cross > -9000000000000000.0 { cross = (dx * y - dy * x).to_f64() }
     cross * cross / whole.to_f64() < 3.5
 }
 
+/// `a` times `b` and `c` times `d` in 64 bits, which wires from one end of what 32 bits hold to the other run over.
+fn ora_sum(a: i64, b: i64, c: i64, d: i64) -> i64 { a.wrapping_mul(b).wrapping_add(c.wrapping_mul(d)) }
+
 fn ora_along(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> bool {
-    (p.x - a.x) * (b.y - a.y) == (p.y - a.y) * (b.x - a.x)
+    (p.x - a.x).wrapping_mul(b.y - a.y) == (p.y - a.y).wrapping_mul(b.x - a.x)
         && p.x >= std.num.min(a.x, b.x) && p.x <= std.num.max(a.x, b.x) && p.y >= std.num.min(a.y, b.y) && p.y <= std.num.max(a.y, b.y)
 }
 
-fn ora_one_way(a: (kicad_plot.P, kicad_plot.P), b: (kicad_plot.P, kicad_plot.P)) -> bool { (a.1.x - a.0.x) * (b.1.y - b.0.y) == (a.1.y - a.0.y) * (b.1.x - b.0.x) }
+fn ora_one_way(a: (kicad_plot.P, kicad_plot.P), b: (kicad_plot.P, kicad_plot.P)) -> bool { (a.1.x - a.0.x).wrapping_mul(b.1.y - b.0.y) == (a.1.y - a.0.y).wrapping_mul(b.1.x - b.0.x) }
 
 fn OraGround.safe(g: OraGround, p: kicad_plot.P, home: kicad_plot.P, bare: bool) -> bool {
     let k = (p.x, p.y)
@@ -1293,7 +1297,7 @@ fn OraNets.far_labels(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, Ora
             let nets = page.source_net(p, words, bus) ?? fail broken(trouble)
             if !bus && nets.is_empty() { bus = true; nets = page.source_net(p, words, true) ?? fail broken(trouble) }
             let wires: Vec<(kicad_plot.P, kicad_plot.P)> = []
-            for w in page.wires { if w.is_bus == bus && nets.contains(w.id) && w.covers(p.x, p.y) { wires.push((pt(w.x1 * ORA_IU_PER_DBU, w.y1 * ORA_IU_PER_DBU), pt(w.x2 * ORA_IU_PER_DBU, w.y2 * ORA_IU_PER_DBU))) } }
+            for w in page.wires { if w.is_bus == bus && nets.contains(w.id) && w.covers(p.x, p.y) { wires.push((pt(ora_units(w.x1), ora_units(w.y1)), pt(ora_units(w.x2), ora_units(w.y2)))) } }
             let turn: i64 = 0
             for w in page.wires {
                 if !w.ends_at(p.x, p.y) { continue }
@@ -1306,13 +1310,13 @@ fn OraNets.far_labels(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, Ora
             let kind = if l == 1 && !up { "hierarchical_label" } else { "global_label" }
             let upper = ora_lower(c.name)
             let shape = if l == 0 { "bidirectional" } else if upper.contains("left") { "input" } else if upper.contains("right") { "output" } else { "bidirectional" }
-            out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: net.clone(), kind, shape, turn, look: "(effects $font (justify ${if turn >= 180 { "right" } else { "left" }}))", wires, trouble: trouble.clone() })
+            out.push(OraFar { at: pt(ora_units(p.x), ora_units(p.y)), text: net.clone(), kind, shape, turn, look: "(effects $font (justify ${if turn >= 180 { "right" } else { "left" }}))", wires, trouble: trouble.clone() })
             if l == 0 && n.s.inside {
                 // The pin of the block that shows this page.
                 for q in n.s.pins {
                     if !ora_ieq(q.0, net) { continue }
                     let back = (turn + 180) % 360
-                    out.push(OraFar { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: q.0.clone(), kind: "hierarchical_label", shape: q.1.clone(), turn: back, look: "(effects $font (justify ${if back >= 180 { "right" } else { "left" }}))", wires: out[out.len() - 1].wires.clone(), trouble: trouble.clone() })
+                    out.push(OraFar { at: pt(ora_units(p.x), ora_units(p.y)), text: q.0.clone(), kind: "hierarchical_label", shape: q.1.clone(), turn: back, look: "(effects $font (justify ${if back >= 180 { "right" } else { "left" }}))", wires: out[out.len() - 1].wires.clone(), trouble: trouble.clone() })
                     break
                 }
             }

@@ -3,7 +3,7 @@ namespace kicad_import
 // OrCAD Capture v3 schematic importer: full pages, components, library symbols,
 // title blocks, power symbols, graphics, buses, ports, and multi-page/folder hierarchy.
 
-fn ora_xy(x: i64, y: i64) -> str { "${mm(x * 254000)} ${mm(y * 254000)}" }
+fn ora_xy(x: i64, y: i64) -> str { "${ora_dbu_mm(x)} ${ora_dbu_mm(y)}" }
 
 fn SchSheet.ora_add(mut sh: SchSheet, s: str) fails { Broken } {
     let t = kicad_sexpr.tree(s) catch { _ => fail broken("") }
@@ -255,8 +255,8 @@ fn OraState.apply_title_block(st: OraState, mut pens: OraPens, page: OraPage, mu
             let use_tpl = dp.font_idx == 0 && has_tpl
             let tsz = ora_text_size_iu(st.lib, fid, use_tpl)
             let base = ora_text_baseline_offset(st.lib, tsz, fid, use_tpl)
-            let px = (tb.bbox.x1 + dp.x) * ORA_IU_PER_DBU + (if (dp.rotation & 1) != 0 { base } else { 0 })
-            let py = (tb.bbox.y1 + dp.y) * ORA_IU_PER_DBU + (if (dp.rotation & 1) != 0 { 0 } else { base })
+            let px = ora_units(tb.bbox.x1 + dp.x) + (if (dp.rotation & 1) != 0 { base } else { 0 })
+            let py = ora_units(tb.bbox.y1 + dp.y) + (if (dp.rotation & 1) != 0 { 0 } else { base })
             let ang: i64 = if (dp.rotation & 1) != 0 { 90 } else { 0 }
             let font = ora_font_sexpr(st.lib, fid, use_tpl, 40)
             sh.ora_add("(text ${quoted(content)} (at ${ora_iu_mm(px)} ${ora_iu_mm(py)} $ang) (effects $font (justify left top)))")?
@@ -423,8 +423,8 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         let pts = ""
         for k in 0..33u64 {
             let a = 2.0 * 3.14159265358979323846 * k.to_f64() / 32.0
-            let px = nearest((cx + rx * std.f64.cos(a)) * 2540.0)
-            let py = nearest((cy + ry * std.f64.sin(a)) * 2540.0)
+            let px = ora_near((cx + rx * std.f64.cos(a)) * 2540.0)
+            let py = ora_near((cy + ry * std.f64.sin(a)) * 2540.0)
             if !pts.is_empty() { pts.push(" ") }
             pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(py)})")
         }
@@ -447,8 +447,8 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         let pts = ""
         for k in 0..(steps + 1) {
             let a = a0 + (a1 - a0) * k.to_f64() / steps.to_f64()
-            let px = nearest((cx + rx * std.f64.cos(a) + ox.to_f64()) * 2540.0)
-            let py = nearest((cy + ry * std.f64.sin(a) + oy.to_f64()) * 2540.0)
+            let px = ora_near((cx + rx * std.f64.cos(a) + ox.to_f64()) * 2540.0)
+            let py = ora_near((cy + ry * std.f64.sin(a) + oy.to_f64()) * 2540.0)
             if !pts.is_empty() { pts.push(" ") }
             pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(py)})")
         }
@@ -473,8 +473,8 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         let sx = nearest(sx0.to_f64() * scale_x)
         let sy = nearest(sy0.to_f64() * scale_y)
         let base = if generic_base { nearest(sy.to_f64() * 8.0 / 21.0) } else { ora_text_baseline_offset(lib, sy, prim.font_idx.to_i64(), false) }
-        let px = (prim.x1 + ox) * ORA_IU_PER_DBU + (if vertical { base } else { 0 })
-        let py = (prim.y1 + oy) * ORA_IU_PER_DBU + (if vertical { 0 } else { base })
+        let px = ora_units(prim.x1 + ox) + (if vertical { base } else { 0 })
+        let py = ora_units(prim.y1 + oy) + (if vertical { 0 } else { base })
         let r = prim.font_idx.to_i64()
         let face = ""
         let bold = false
@@ -542,8 +542,8 @@ fn OraState.place_instance(mut st: OraState, mut pens: OraPens, page: str, inst:
     let h = bb.y2 - bb.y1
     let ori = (inst.rotation & 3) | (if inst.mirror { 4 } else { 0 })
     let off = ora_orient_offset(ori, w, h)
-    let px_iu = (inst.x + off.x) * ORA_IU_PER_DBU
-    let py_iu = (inst.y + off.y) * ORA_IU_PER_DBU
+    let px_iu = ora_units(inst.x + off.x)
+    let py_iu = ora_units(inst.y + off.y)
     let (angle, mirror) = ora_orient_angle_mirror(ori)
     let flips_xy = ora_orient_flips_xy(ori)
 
@@ -727,8 +727,8 @@ fn OraState.place_power(mut st: OraState, g: OraGraphicInst, raw_net: str, spot:
     // The symbol goes to where its pin is needed.
     if has_def && !sdef.pins.is_empty() {
         let pin = ora_orient_transform(ori, w, h, bx, by, sdef.pins[0].hotpt_x, sdef.pins[0].hotpt_y)
-        px_iu += (spot.x - pin.x) * ORA_IU_PER_DBU
-        py_iu += (spot.y - pin.y) * ORA_IU_PER_DBU
+        px_iu += ora_units(spot.x - pin.x)
+        py_iu += ora_units(spot.y - pin.y)
     }
     let (angle, mirror) = ora_orient_angle_mirror(ori)
     let flips_xy = ora_orient_flips_xy(ori)
@@ -845,8 +845,8 @@ fn ora_name_note(lib: OraLib, inst: OraPlacedInst, dp: OraDisplayProp, value: st
     let own = dp.font_idx == 0 && templates
     let base = ora_text_baseline_offset(lib, ora_text_size_iu(lib, id, own), id, own)
     let up = (dp.rotation & 1) != 0
-    let x = (inst.x + dp.x) * ORA_IU_PER_DBU + (if up { base } else { 0 })
-    let y = (inst.y + dp.y) * ORA_IU_PER_DBU + (if up { 0 } else { base })
+    let x = ora_units(inst.x + dp.x) + (if up { base } else { 0 })
+    let y = ora_units(inst.y + dp.y) + (if up { 0 } else { base })
     let turn: i64 = if up { 90 } else { 0 }
     .Some("(text ${quoted(text)} (at ${ora_iu_mm(x)} ${ora_iu_mm(y)} $turn) (effects ${ora_font_sexpr(lib, id, own, dp.color.to_i64())} (justify left top)))")
 }
@@ -875,7 +875,7 @@ fn ora_fmt_dp_prop(lib: OraLib, inst_x: i64, inst_y: i64, ori: i64, flips_xy: bo
 
 fn SchSheet.ora_frame(mut sh: SchSheet, settings: [u8]) fails { Broken } {
     if settings.len() != 156 { fail broken("") }
-    let r = Reader { d: settings.to_vec() }
+    let r = ora_reader(settings.to_vec())
     let s = r.ora_page_settings()?
     sh.ora_frame_settings(s)?
 }
@@ -886,7 +886,8 @@ fn ora_page(move data: Vec<u8>, source: str, lib_bytes: [u8]) -> SchSheet fails 
         fonts: [], template_fonts: [], pin_name_font: -1, pin_number_font: -1,
         part_fields: [], pin_to_pin: 100, strings: [], part_aliases: [], schematic_name: "",
     } }
-    let p = ora_parse_full_page(move data, lib.strings)?
+    let warnings: Vec<str> = []
+    let p = ora_parse_full_page(move data, lib.strings, mut warnings)?
     let st = OraState { lib, syms: Map.new(), pkgs: Map.new(), occ_root: OraOccScope {}, source_id: source.clone() }
     let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }
     let items = st.convert_page(mut pens, p, 0, OraScope { known: true })?
@@ -910,14 +911,21 @@ fn ora_collect_occ_links(scope: OraOccScope, mut links: Map<u64, str>) {
     }
 }
 
-/// The pages of a folder in the order it gives.
-fn Compound.ora_pages(c: Compound, folder: str, have: [(str, str)], strings: [str]) -> Vec<OraPage> fails { Broken } {
+/// The pages of a folder in the order it gives, or by name when that cannot be read. A page that cannot be read is left out.
+fn Compound.ora_pages(c: Compound, folder: str, have: [(str, str)], strings: [str], mut warnings: Vec<str>) -> Vec<OraPage> {
     let order: Vec<str> = []
     let known = false
     for key in c.places.keys() {
         let parts = key.split("\\")
         if parts.len() == 3 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == folder && called(parts[2], "Schematic") {
-            if c.stream(key) is .Some(b) { order = ora_parse_page_order(move b)?; known = true }
+            if c.stream(key) is .Some(b) {
+                known = true
+                order = ora_parse_page_order(move b) catch { e => {
+                    warnings.push("The page display order for schematic folder '$folder' could not be read (${e.what}); pages are imported in name order.")
+                    known = false
+                    []
+                } }
+            }
         }
     }
     let row: Vec<(str, str)> = []
@@ -928,7 +936,10 @@ fn Compound.ora_pages(c: Compound, folder: str, have: [(str, str)], strings: [st
     for h in rest { row.push(h.clone()) }
     let out: Vec<OraPage> = []
     for i in 0..row.len() {
-        let p = ora_parse_full_page(c.stream(row[i].1) ?? fail broken(""), strings)?
+        let p = ora_parse_full_page(c.stream(row[i].1) ?? [], strings, mut warnings) catch { e => {
+            warnings.push("Page '${row[i].0}' could not be parsed and was skipped: ${e.what}")
+            continue
+        } }
         p.source_page_number = i + 1
         p.source_page_count = row.len()
         out.push(move p)
@@ -1006,67 +1017,87 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     let syms: Map<str, OraSymDef> = Map.new()
     let pkgs: Map<str, OraPackage> = Map.new()
     if c.stream("Cache") is .Some(cache_bytes) {
-        ora_parse_cache(move cache_bytes, lib.strings, mut syms, mut pkgs)?
-    }
+        ora_parse_cache(move cache_bytes, lib.strings, mut syms, mut pkgs, mut told)
+    } else { told.push("The design has no 'Cache' stream; placeholder symbols will be synthesized for all parts.") }
     // Parse Packages/* streams
     for key in c.places.keys() {
         let parts = key.split("\\")
         if parts.len() == 2 && called(parts[0], "Packages") {
             if c.stream(key) is .Some(pb) {
-                ora_parse_package_stream(move pb, lib.strings, mut syms, mut pkgs)?
+                ora_parse_package_stream(move pb, lib.strings, mut syms, mut pkgs) catch { e => told.push("Package stream '${ora_normalize_cfb_name(parts[1])}' could not be parsed: ${e.what}") }
             }
         }
     }
 
+    if !c.folders.any({ f => called(f, "Views") }) { fail broken("The file does not contain a 'Views' storage; it is not a supported OrCAD Capture design.") }
+
     // The folders of the design, and those it shows in their order.
     let folder_pages: Map<str, Vec<(str, str)>> = Map.new()
     let folders: Vec<str> = []
+    for f in c.folders { let parts = f.split("\\"); if parts.len() == 2 && called(parts[0], "Views") { ora_put(mut folders, ora_normalize_cfb_name(parts[1])) } }
     for key in c.places.keys() {
         let parts = key.split("\\")
         if parts.len() < 3 || !called(parts[0], "Views") { continue }
         let name = ora_normalize_cfb_name(parts[1])
-        ora_put(mut folders, name)
         if parts.len() == 4 && called(parts[2], "Pages") { Map.push_entry(mut folder_pages, name, (ora_normalize_cfb_name(parts[3]), key.clone())) }
     }
+    let stored = folders.clone()
     if c.stream("Views Directory") is .Some(b) {
         let shown: Vec<str> = []
-        for f in ora_parse_folder_order(move b)? { if folders.contains(f) { ora_put(mut shown, f) } }
-        folders = move shown
+        let listed = true
+        let none: Vec<str> = []
+        let order = ora_parse_folder_order(move b) catch { e => {
+            told.push("The schematic folder directory could not be read (${e.what}); all stored folders are imported.")
+            listed = false
+            none
+        } }
+        for f in order { if folders.contains(f) { ora_put(mut shown, f) } }
+        if listed { folders = move shown } else { folders.sort() }
     } else { folders.sort() }
     if folders.is_empty() { fail broken("The design contains no schematic folders.") }
 
-    let warnings: Vec<str> = []
     let root_folder = ""
     for f in folders { if root_folder.is_empty() && !lib.schematic_name.is_empty() && ora_ieq(f, lib.schematic_name) { root_folder = f.clone() } }
     if root_folder.is_empty() {
         root_folder = folders[0].clone()
-        warnings.push(if lib.schematic_name.is_empty() { "The design does not name its root schematic; the first schematic folder is used instead." }
+        told.push(if lib.schematic_name.is_empty() { "The design does not name its root schematic; the first schematic folder is used instead." }
             else { "The design names '${lib.schematic_name}' as its root schematic, but no such folder is present; the first schematic folder is used instead." })
     }
 
-    let parsed_pages: Vec<OraPage> = c.ora_pages(root_folder, folder_pages.lookup(root_folder) ?? [], lib.strings)?
-    if parsed_pages.is_empty() { fail broken("No schematic pages could be read from the design.") }
+    let parsed_pages: Vec<OraPage> = c.ora_pages(root_folder, folder_pages.lookup(root_folder) ?? [], lib.strings, mut told)
 
     // Occurrence tree
     let occ_root = OraOccScope {}
     for key in c.places.keys() {
         let parts = key.split("\\")
         if parts.len() == 4 && called(parts[0], "Views") && ora_normalize_cfb_name(parts[1]) == root_folder && called(parts[2], "Hierarchy") && called(parts[3], "Hierarchy") {
-            if c.stream(key) is .Some(hb) { occ_root = ora_parse_occ_tree(move hb, lib.strings) }
+            if c.stream(key) is .Some(hb) { occ_root = ora_parse_occ_tree(move hb, lib.strings, mut told) }
         }
     }
+    if parsed_pages.is_empty() { fail broken("No schematic pages could be read from the design.") }
     let hier_links: Map<u64, str> = Map.new()
     ora_collect_occ_links(occ_root, mut hier_links)
     let tree = OraTree { pages: parsed_pages.clone() }
     tree.add_room(occ_root, 0, "")
     let spare: Vec<OraPage> = []
-    let rest: Vec<(str, str)> = []
-    for f in folders { if !ora_ieq(f, root_folder) { rest.push((ora_lower(f), f.clone())) } }
-    rest.sort()
-    for f in rest { 
-        let own = c.ora_pages(f.1, folder_pages.lookup(f.1) ?? [], lib.strings)?
-        if hier_links.values().any({ name => ora_lower(name) == f.0 }) { tree.folders.insert(f.0.clone(), move own) } else { for q in own { spare.push(q.clone()) } }
+    // First the folders that blocks show, by the numbers of these, and then the others the design lists.
+    let root_key = ora_lower(root_folder)
+    let by_name: Map<str, str> = Map.new()
+    stored.sort()
+    for f in stored { if !by_name.contains(ora_lower(f)) { by_name.insert(ora_lower(f), f.clone()) } }
+    for id in ora_sorted_keys(hier_links.keys()) {
+        let key = ora_lower(hier_links.lookup(id) ?? "")
+        if key == root_key || tree.folders.contains(key) { continue }
+        let .Some(f) = by_name.lookup(key) else { continue }
+        tree.folders.insert(key, c.ora_pages(f, folder_pages.lookup(f) ?? [], lib.strings, mut told))
     }
+    let loose: Map<str, Vec<OraPage>> = Map.new()
+    for f in folders {
+        let key = ora_lower(f)
+        if key == root_key || tree.folders.contains(key) { continue }
+        loose.insert(key, c.ora_pages(f, folder_pages.lookup(f) ?? [], lib.strings, mut told))
+    }
+    for key in ora_sorted_words(loose.keys()) { for q in loose.lookup(key) ?? [] { spare.push(q.clone()) } }
 
     let source_id = pcbnew.embedded_codec.murmur128(c.data, 0x68AF835D, false)
     let pens = OraPens.new(lib, places)
@@ -1083,7 +1114,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     tree.look_over(mut st.names)
 
     let design = SchDesign.new()
-    design.warnings = move warnings
+    design.warnings = told.clone()
     for p in parsed_pages {
         for blk in p.blocks {
             let below = ora_lower(if blk.child_name.is_empty() { hier_links.lookup(blk.db_id) ?? "" } else { blk.child_name.clone() })
@@ -1092,7 +1123,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
     }
 
     let (cis, chosen) = c.ora_variants(st.occ_root) catch { e => {
-        for t in design.warnings { told.push(t.clone()) }
+        told = design.warnings.clone()
         fail e
     } }
     if !chosen.is_empty() {
@@ -1180,7 +1211,7 @@ pub fn read_orcad(move data: Vec<u8>, leaf: str, places: kicad_plot.FontPlaces, 
 
     st.keep_looks(mut pens, mut design)?
 
-    for t in design.warnings { told.push(t.clone()) }
+    told = design.warnings.clone()
     st.wirings.sort_by { a, b => if a.sheet < b.sheet { Ordering.Less } else if a.sheet > b.sheet { Ordering.Greater } else { Ordering.Equal } }
     let names: Vec<str> = []
     for w in st.wirings { names.push(if w.sheet > 0 { design.sheets[w.sheet].file.clone() } else { top_file.clone() }) }
