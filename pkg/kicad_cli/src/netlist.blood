@@ -217,7 +217,7 @@ priv fn cli_netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, 
     let c = talk.circuit(l, path, texts, format != "spicemodel")?
     c.solve_ibis("", "", "")
     talk.notes = c.notes()
-    if format == "spicemodel" { spicemodel_text(l.model, l.name, c.text(), texts) } else { c.text() }
+    if format == "spicemodel" { spicemodel_text(l.model, path, l.name, c.text(), texts) } else { c.text() }
 }
 
 /// `export_netlist` of the files on disk, with what is said about simulation models.
@@ -258,7 +258,7 @@ priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home
         return orcad_text(model, more, l.known.drawn, timestamp())
     }
     if format == "spice" { return talk.circuit(l, path, texts, true)?.text() }
-    if format == "spicemodel" { return spicemodel_text(l.model, l.name, talk.circuit(l, path, texts, false)?.text(), texts) }
+    if format == "spicemodel" { return spicemodel_text(l.model, path, l.name, talk.circuit(l, path, texts, false)?.text(), texts) }
     ""
 }
 
@@ -467,12 +467,29 @@ priv fn hier_label_shapes(model: eeschema.erc.Model, texts: Map<str, str>) -> (M
     (move by_uid, move by_name)
 }
 
-priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str, texts: Map<str, str>) -> str needs { std.sys.Fs } {
+priv fn spicemodel_text(model: eeschema.erc.Model, path: str, proj_name: str, deck: str, texts: Map<str, str>) -> str needs { std.sys.Fs } {
     let (by_uid, by_name) = hier_label_shapes(model, texts)
     let ports: Map<str, (str, str)> = Map.new()
     let keys: Vec<str> = []
-    for f in model.facts {
+    // Of several labels on one net KiCad takes the name of the first in its tree.
+    let named: Vec<(u64, u64, u64)> = []
+    let first: Map<str, str> = Map.new()
+    let several = false
+    for i in 0..model.facts.len() {
+        let f = model.facts[i]
         if f.kind != eeschema.erc.Kind.HierLabel { continue }
+        named.push((f.sheet, i, i))
+        if f.component >= model.components.len() { continue }
+        let net = "${f.sheet} ${model.components[f.component].name}"
+        if first.lookup(net) is .Some(name) { several = several || name != f.name } else { first.insert(net, f.name.clone()) }
+    }
+    if several {
+        let held = kicad_plot.held_order(path, texts)
+        for k in 0..named.len() { named[k].1 = held.lookup("${model.sheets[named[k].0].file} ${model.facts[named[k].2].id.lower()}") ?? named[k].1 }
+        named.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    }
+    for (_, _, which) in named {
+        let f = model.facts[which]
         // Sheets left out of simulation have no ports.
         if model.sheets[f.sheet].no_sim { continue }
         if f.component >= model.components.len() { continue }

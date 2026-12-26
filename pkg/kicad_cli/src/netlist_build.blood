@@ -735,7 +735,11 @@ priv fn groups_doc(model: eeschema.erc.Model, more: Extras) -> Doc {
     for sh in model.sheets {
         let .Some(facts) = more.facts.get_view(facts_place(more, sh)) else { continue }
         let at = sheet_tstamps(sh.uuid_path)
-        for g in facts.groups {
+        let seen: Vec<(u64, u64)> = []
+        for k in 0..facts.groups.len() { seen.push((more.drawn.lookup("${sh.file} ${facts.groups[k].id.lower()}") ?? k, k)) }
+        seen.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for (_, k) in seen {
+            let g = facts.groups[k]
             let one = doc("group", [("name", g.name.clone()), ("uuid", "$at${g.id}"), ("lib_id", g.lib_id.clone())])
             let list = doc("members", [])
             for m in as_held(g.members) {
@@ -869,6 +873,11 @@ priv fn read_extras(model: eeschema.erc.Model, settings: eeschema.erc.Settings, 
         if (try kicad_plot.symbol_order_of(path, kicad_plot.SchematicOptions { varied: settings.varied.clone(), answered: true }, model, wanted)).ok() is .Some(drawn) {
             for file in drawn.keys() { if drawn.get_view(file) is .Some(ids) { for k in 0..ids.len() { more.drawn.insert("$file ${ids[k]}", k) } } }
         }
+    }
+    // Several groups of a sheet come as KiCad's tree has them.
+    if more.facts.keys().any({ f => (more.facts.get_view(f) is .Some(own)) && own.groups.len() > 1 }) {
+        let held = kicad_plot.held_order(path, texts)
+        for place in held.keys() { if held.lookup(place) is .Some(k) && !more.drawn.contains(place) { more.drawn.insert(place.clone(), k) } }
     }
     for k in settings.text_vars.keys() { more.text_vars.push((k.clone(), settings.text_vars.lookup(k) ?? "")) }
     more.text_vars.sort_by { a, b => a.0.cmp(b.0) }
