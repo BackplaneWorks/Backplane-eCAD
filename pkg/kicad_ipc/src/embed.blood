@@ -90,8 +90,12 @@ pub fn refresh(mut s: Server) needs { std.sys.Fs, std.sys.Random } {
         let d = s.docs[i]
         if d.src.text.is_empty() || modified(d) || !d.txs.is_empty() || stamp(d.path) == d.stamp { continue }
         let id = d.id.clone()
+        let lazy_owned = d.lazy_owned
+        let lazy_owners = d.lazy_owners.clone()
         let fresh = open_doc(d.kind, d.path.clone()) catch { Failed { .. } => continue }
         fresh.id = id
+        fresh.lazy_owned = lazy_owned
+        fresh.lazy_owners = move lazy_owners
         s.docs[i] = move fresh
     }
 }
@@ -156,16 +160,23 @@ pub fn detach(mut s: Server, id: str) -> bool {
 }
 
 /// Explicitly discard server-owned lazy child sheets owned by `root_path` (called only when the
-/// user chooses Discard or `Close(CM_DISCARD)`). Shared children still owned by another open root
-/// stay intact.
+/// user chooses Discard or `Close(CM_DISCARD)`). Only currently host-attached owners keep a shared
+/// child alive (historical detached owners do not retain it).
 pub fn discard_lazy(mut s: Server, root_path: str) {
     let norm = normalize_path(file_path(root_path))
     if norm.is_empty() { return }
+    let attached: Set<str> = Set.new()
+    for d in s.docs {
+        if d.src.text.is_empty() && d.kind == DOC_SCH {
+            let p = normalize_path(d.path)
+            if p != norm { let _ = attached.insert(p) }
+        }
+    }
     for i in 0..s.docs.len() {
         if !s.docs[i].src.text.is_empty() && s.docs[i].lazy_owned {
             let kept: Vec<str> = []
             for o in s.docs[i].lazy_owners {
-                if o != norm { kept.push(o.clone()) }
+                if o != norm && attached.contains(o) { kept.push(o.clone()) }
             }
             s.docs[i].lazy_owners = move kept
         }

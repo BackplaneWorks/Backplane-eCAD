@@ -479,11 +479,31 @@ impl KicadBloodPane {
         }
     }
 
+    fn all_open_schematic_paths(&self, cx: &App) -> std::collections::HashSet<PathBuf> {
+        let canon_of = |p: &Path| {
+            crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
+        };
+        let mut out: std::collections::HashSet<PathBuf> = self
+            .sheets
+            .values()
+            .chain(self.parked_schematics.values())
+            .map(|s| canon_of(s.doc.path()))
+            .collect();
+        for peer in self.other_panes() {
+            let p = peer.read(cx);
+            for s in p.sheets.values().chain(p.parked_schematics.values()) {
+                out.insert(canon_of(s.doc.path()));
+            }
+        }
+        out
+    }
+
     fn close_local(
         &mut self,
         kind: u64,
         mode_code: u64,
         tx_targets: &[(EditorMode, u64, PathBuf)],
+        all_open_paths: &std::collections::HashSet<PathBuf>,
         engine_docs: &crate::engine::agents::EngineDocs,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -550,20 +570,29 @@ impl KicadBloodPane {
         if frame.modified {
             modified_frames.push(frame.clone());
         }
-        // Intersect engine-only modified schematics (excluding sheets open in this pane, which keep
+        // Intersect engine-only modified schematics (excluding sheets open in ANY pane, which keep
         // GPUI's `unsaved_now()` SavePoint check so edit->undo stays clean) with the union of
         // hierarchies being closed on this pane (`../shared/Child` included, unrelated projects excluded).
+        let closing_roots: Vec<PathBuf> = if mode == EditorMode::Schematic {
+            let mut roots: Vec<PathBuf> = self
+                .schematic_root_path()
+                .into_iter()
+                .chain(self.hierarchy.trees().map(|t| t.root_file.clone()))
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            roots.retain(|p| {
+                seen.insert(
+                    crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.clone()),
+                )
+            });
+            roots
+        } else {
+            Vec::new()
+        };
         let engine_only_modified: Vec<(PathBuf, String)> = if mode == EditorMode::Schematic {
             let canon_of = |p: &Path| {
                 crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
             };
-            let open_paths: std::collections::HashSet<PathBuf> = self
-                .sheets
-                .get(&EditorMode::Schematic)
-                .into_iter()
-                .chain(self.parked_schematics.values())
-                .map(|s| canon_of(s.doc.path()))
-                .collect();
             let mut hierarchy_files: std::collections::HashSet<PathBuf> =
                 std::collections::HashSet::new();
             for tree in self.hierarchy.trees() {
@@ -584,7 +613,7 @@ impl KicadBloodPane {
                         return false;
                     }
                     let c = canon_of(&d.path);
-                    !open_paths.contains(&c)
+                    !all_open_paths.contains(&c)
                         && (hierarchy_files.contains(&c)
                             || fallback_dir.as_ref().is_some_and(|dir| c.starts_with(dir)))
                 })
@@ -695,6 +724,11 @@ impl KicadBloodPane {
             for (_, mut s) in self.parked_schematics.drain() {
                 s.doc.withdraw();
                 cx.background_executor().spawn(async move { drop(s.doc) }).detach();
+            }
+            if mode_code == 2 {
+                for root in &closing_roots {
+                    let _ = crate::engine::agents::discard_lazy_children(root);
+                }
             }
         }
         if matches!(mode, EditorMode::Symbol | EditorMode::Footprint) {
@@ -992,27 +1026,29 @@ impl KicadBloodPane {
                 );
             }
         };
-        // Snapshot open transaction targets before entering any peer.update() to avoid reentrant GPUI leases.
+        // Snapshot open transaction targets and open schematic paths across all panes before
+        // entering any peer.update() to avoid reentrant GPUI leases.
         let tx_targets = self.transaction_targets(cx);
+        let all_open_paths = self.all_open_schematic_paths(cx);
         // Close the first matching registration in `GetFrames` order.
         let mut outcome: Option<Result<Vec<Vec<u8>>, Refused>> = None;
         if let Some(first_pane) = self.events.first_pane_for(kind as u8) {
             if self.events.pane_id() == first_pane {
-                outcome = self.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx);
+                outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx);
             } else if let Some(peer) = self
                 .other_panes()
                 .into_iter()
                 .find(|p| p.read(cx).events.pane_id() == first_pane)
             {
-                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx));
+                outcome = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx));
             }
         }
         if outcome.is_none() {
-            outcome = self.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx);
+            outcome = self.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx);
         }
         if outcome.is_none() {
             for peer in self.other_panes() {
-                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &engine_docs, window, cx)) {
+                if let Some(res) = peer.update(cx, |p, cx| p.close_local(kind, mode_code, &tx_targets, &all_open_paths, &engine_docs, window, cx)) {
                     outcome = Some(res);
                     break;
                 }

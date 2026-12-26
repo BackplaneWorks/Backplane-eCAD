@@ -4,6 +4,16 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+impl Blood {
+    /// Optional FFI entrypoint (`kb_ipc_discard_lazy`) introduced after `6c161c3f`.
+    /// Returns `None` when running against an older `libkicad_blood` binary.
+    pub unsafe fn ipc_discard_lazy(&self, server: u64, path: *const u8, len: usize) -> Option<i32> {
+        let f: libloading::Symbol<unsafe extern "C" fn(u64, *const u8, usize) -> i32> =
+            unsafe { self.__library.get(b"kb_ipc_discard_lazy\0").ok()? };
+        Some(unsafe { f(server, path, len) })
+    }
+}
+
 use std::{
     path::{Path, PathBuf},
     sync::RwLock,

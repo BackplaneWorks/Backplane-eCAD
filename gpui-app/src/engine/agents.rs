@@ -143,6 +143,7 @@ static DESK: Mutex<Desk> = Mutex::new(Desk {
 pub(crate) struct EngineDoc {
     pub path: PathBuf,
     pub kind: String,
+    pub seq: u64,
     pub modified: bool,
     pub open_commits: u64,
 }
@@ -223,6 +224,7 @@ pub(crate) fn snapshot_engine_docs() -> Result<EngineDocs, String> {
             Some(EngineDoc {
                 path: PathBuf::from(d["doc_id"].as_str()?),
                 kind: d["kind"].as_str().unwrap_or_default().to_owned(),
+                seq: d["seq"].as_u64().unwrap_or(0),
                 modified: d["modified"].as_bool().unwrap_or(false),
                 open_commits: d["open_commits"].as_u64().unwrap_or(0),
             })
@@ -291,6 +293,25 @@ pub(crate) fn save_schematic_root(root: &Path) -> Result<(), String> {
         }
         _ => Err("engine is busy".into()),
     }
+}
+
+/// Explicitly discard server-owned lazy child sheets owned by `root_path` (called only when the
+/// user chooses Discard or `Close(CM_DISCARD)`). Returns `Err` if the engine is busy or the loaded
+/// `libkicad_blood` predates `kb_ipc_discard_lazy`.
+pub(crate) fn discard_lazy_children(root_path: &Path) -> Result<(), String> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return Ok(());
+    }
+    let canon = canonical_path(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+    let Some(name) = canon.to_str() else {
+        return Ok(());
+    };
+    let a = library()?;
+    let Some(code) = (unsafe { a.ipc_discard_lazy(server, name.as_ptr(), name.len()) }) else {
+        return Err("engine does not support kb_ipc_discard_lazy".into());
+    };
+    status("discard lazy children", code)
 }
 
 /// Save an engine-only modified document under the caller's turn.
