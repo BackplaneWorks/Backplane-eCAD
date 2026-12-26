@@ -36,7 +36,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "arc" => "start mid end radius stroke start_shape end_shape fill uuid",
         "bezier" => "pts stroke fill uuid",
         "circle" => "center radius stroke fill uuid locked",
-        "rectangle" => "start end stroke fill uuid locked",
+        "rectangle" => "start end radius stroke fill uuid locked",
         "polyline" => "pts stroke fill start_shape end_shape uuid",
         "start_shape" | "end_shape" => "length width stroke",
         "pts" => "xy",
@@ -164,6 +164,16 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
             if t.find("mid") is .Some(_) { continue }
             if parent != "symbol" { fail NoUpgrade { what: "an arc given by its radius" } }
             children.push(x.clone())
+            continue
+        }
+        if name == "radius" && head == "rectangle" {
+            // Corners go round by half the shorter side at most.
+            let across = steps(t.value("end", 0)) - steps(t.value("start", 0))
+            let down = steps(t.value("end", 1)) - steps(t.value("start", 1))
+            let side = if across.abs() < down.abs() { across.abs() } else { down.abs() }
+            let round = (number(x.arg(0)) * 10000.0).to_i64()
+            if round > side / 2 { round = side / 2 }
+            if round > 0 { children.push(node("radius", from_steps(round))) }
             continue
         }
         if name == "effects" && x.parts().len() == 1 { continue }
@@ -303,7 +313,7 @@ priv fn shape_rest(t: kicad_sexpr.Tree) -> str {
     let spots: Vec<(str, str)> = []
     let kind = "9"
     match t.head() {
-        "rectangle" => { kind = "1"; spots = [(t.value("start", 0), t.value("start", 1)), (t.value("end", 0), t.value("end", 1))] }
+        "rectangle" => { kind = "1"; spots = [(t.value("start", 0), t.value("start", 1)), (t.value("end", 0), t.value("end", 1))]; if t.find("radius").is_some() { spots.push((t.value("radius", 0), "0")) } }
         "arc" => { kind = "2"; spots = [(t.value("start", 0), t.value("start", 1)), (t.value("end", 0), t.value("end", 1)), (t.value("mid", 0), t.value("mid", 1))] }
         "circle" => { kind = "3"; spots = [(t.value("center", 0), t.value("center", 1)), ("${number(t.value("center", 0)) + number(t.value("radius", 0))}", t.value("center", 1))] }
         "polyline" => { kind = "4"; spots = [("0", "0"), ("0", "0")]; for p in points(t) { spots.push(p.clone()) } }

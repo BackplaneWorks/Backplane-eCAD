@@ -126,7 +126,7 @@ test "downgrade variant selects the schematic instance path and keeps its refere
 test "downgrade variant refuses incompatible values in a reused sheet" {
     let tree = kicad_sexpr.tree(r#"(kicad_sch (symbol (dnp no) (property "Reference" "U1")
         (instances (project "p" (path "/a" (variant (name "B") (dnp yes))) (path "/b")))))"#)?
-    let h = Hierarchy { project: "p", folder: "", lost: [], leaves: [Leaf { rel: "child", path: "child", tree: move tree }],
+    let h = Hierarchy { omit: false, variant: true, usual: PLAIN_LINE, varied: Map.new(), project: "p", folder: "", lost: [], leaves: [Leaf { rel: "child", path: "child", tree: move tree, early: Map.new() }],
         spots: [Spot { ids: "/a", page: "2", leaf: 0 }, Spot { ids: "/b", page: "3", leaf: 0 }] }
     assert bake_sheets(mut h, "B")?.contains("Shared symbol 'U1' has different effective values")
 }

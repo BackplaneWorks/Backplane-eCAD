@@ -3,7 +3,7 @@
 
 usage: KICAD_QA=.../qa/data downgrade_libraries.py OURS KICAD [LIBRARIES-PER-KIND]
 
-Folders with what KiCad does not copy, links, hidden folders, taken and overlapping outputs, broken libraries. Ids
+Folders with what KiCad does not copy, links, outputs that lead back into the library, a save that fails, hidden folders, taken and overlapping outputs, broken libraries. Ids
 KiCad makes up are not compared, nor the order of the report's lines, which follows the file system in KiCad.
 Given a relative path, KiCad's `sch downgrade` reads no symbols and reports no losses, so the paths here are absolute.
 A broken library is left to KiCad and counts as such. Exits 1 on any other difference.
@@ -42,6 +42,10 @@ for kind,files in (('pcb',fps),('sch',syms)):
     s=scene(kind,'bad',sel[:1],lambda s:(s/'lib/broken').symlink_to('nowhere')); add(kind,s,['--force'],'broken link')
     s=scene(kind,'hidden',sel[:1],lambda s:shutil.copy(sel[1],s/'lib/.hid')); add(kind,s,['--force','--target','9.0'],'library in hidden folder')
     s=scene(kind,'std',sel[:1]); add(kind,s,['--force','LIB=nolib'],'no folder'); add(kind,s,['--force','LIB=lib/'],'slash'); add(kind,s,['--force'],'relative'); add(kind,s,['--force','LIB=lib/readme.txt'],'a file'); add(kind,s,['--force','--variant','x'],'variant'); add(kind,s,['--force','LIB=.'],'dot'); add(kind,s,['--force','LIB=lib','OUT=lib/out'+('/b.kicad_pcb' if kind=='pcb' else '')],'out inside'); add(kind,s,['--force','LIB=lib','OUT=occ'+('/b.kicad_pcb' if kind=='pcb' else '')],'taken'); add(kind,s,['--force','LIB=lib','OUT=deep/er'+('/b.kicad_pcb' if kind=='pcb' else '')],'deep')
+    s=scene(kind,'alias',sel[:1],lambda s:(s/'way').symlink_to('lib'))
+    for to in ('way','way/nested','way/a/b'): add(kind,s,['--force','LIB=lib','OUT='+to+('/b.kicad_pcb' if kind=='pcb' else '')],'out inside by a link')
+    if kind=='pcb':
+        add(kind,s,['--force','LIB=lib','OUT=new/er/'+'b'*250+'.kicad_pcb'],'a name too long to save')
     s=scene(kind,'junk',sel[:1],lambda s:(s/('lib/j.kicad_mod' if kind=='pcb' else 'lib/j.kicad_sym')).write_text('(junk')); add(kind,s,['--force'],'junk library'); add(kind,s,['--dry-run'],'junk dry')
     s=scene(kind,'over',sel[:1],lambda s:(shutil.copytree(s/'lib',s/'pic_programmer.kicad_sch'))); add(kind,s,['--force','LIB=pic_programmer.kicad_sch'],'overlap')
 def tree(d):
@@ -55,7 +59,7 @@ U=re.compile(r'"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}"'); LOG=re.compile(r'^\d\d
 def run(c,side):
     kind,s,opts,label=c; w=T/side/str(cases.index(c)); shutil.copytree(s,w/'p',symlinks=True); w=w/'p'
     src='in/pic_programmer.kicad_'+kind; (w/'occ/lib').mkdir(parents=True); shutil.copytree(os.path.dirname(board),w/'in')
-    before=set(tree(w))
+    before=tree(w)
     lib,out='lib','out/b.kicad_pcb' if kind=='pcb' else 'out'; o=[]
     for x in opts:
         if x.startswith('LIB='): lib=x[4:]
@@ -64,13 +68,15 @@ def run(c,side):
     if kind=='sch' and label!='relative': lib=os.path.join(w,lib) if lib!='.' else lib
     r=subprocess.run([K if side=='k' else O,kind,'downgrade',*o,'--libraries',lib,'--report','rep.txt','-o',out,src],cwd=w,capture_output=True,text=True,timeout=100,env=dict(os.environ,BLOOD_KICAD_NO_BRIDGE='1'))
     fix=lambda t:U.sub('ID',LOG.sub('',t).replace(str(T/side),'T'))
-    made={a:U.sub('ID',b) for a,b in tree(w).items() if a not in before}
+    made={a:U.sub('ID',b) for a,b in tree(w).items() if before.get(a)!=b}
     if 'rep.txt' in made: made['rep.txt']='\n'.join(sorted(made['rep.txt'].split('\n')))
     return r.returncode,'\n'.join(sorted(fix(r.stdout).split('\n'))),fix(r.stderr),made
 def one(c):
     k,o=run(c,'k'),run(c,'o'); bad=[]
     for nm,a,b in zip(('rc','out','err'),k,o):
         if a!=b: bad.append(f'{nm}: K {a!r:.300} | O {b!r:.300}')
+    # KiCad puts what its system says about the name into words of its own. No file may be left behind.
+    if 'too long' in c[3]: bad=[] if k[0] and o[0] else bad
     for f in sorted(set(k[3])|set(o[3])):
         a,b=k[3].get(f),o[3].get(f)
         if a!=b:

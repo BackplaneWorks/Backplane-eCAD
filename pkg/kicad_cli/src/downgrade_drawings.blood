@@ -1,0 +1,311 @@
+/// What a sheet or a symbol has that KiCad 10.0 or 9.0 does not know, taken out or drawn in another way.
+///
+/// This comes before `upgrade_schematic`, which then puts everything in the order KiCad has at the end.
+namespace kicad_cli.downgrade;
+
+/// `up` in symbols, whose y goes up. `usual` is the width of lines that give none.
+struct Early { v9: bool, omit: bool, up: bool, usual: i64 }
+
+priv const DRAWN: Vec<str> = ["arc", "bezier", "circle", "rectangle", "polyline", "ellipse", "ellipse_arc"]
+
+/// The width of a line in a symbol that gives none: 6 mils.
+const PLAIN_LINE: i64 = 1524
+
+priv fn sheet_length(s: str) -> i64 { kicad_sexpr.fixed(s, 4) ?? 0 }
+
+/// The colour of a stroke or fill; the same for none and for one that is not set.
+priv fn color_text(t: kicad_sexpr.Tree) -> str {
+    let c = t.find("color") ?? return "0 0 0 0"
+    let s = ""
+    for i in 0..4 { s = "${if i == 0 { "" } else { "$s " }}${kicad_sexpr.fixed(c.arg(i), 6) ?? 0}" }
+    s
+}
+
+priv fn has_ending(t: kicad_sexpr.Tree) -> bool {
+    for name in ["start_shape", "end_shape"] { if t.find(name) is .Some(e) { if e.arg(0) != "none" { return true } } }
+    false
+}
+
+/// Whether the ink of a line and its ends looks the same as one polygon.
+priv fn Early.one_ink(e: Early, t: kicad_sexpr.Tree) -> bool {
+    if t.find("fill") is .Some(f) { if !has(["", "none"], f.value("type", 0)) { return false } }
+    let plain = ["", "solid", "default"]
+    let line = t.find("stroke") ?? t.clone()
+    if !has(plain, line.value("type", 0)) || sheet_length(line.value("width", 0)) < 0 { return false }
+    for name in ["start_shape", "end_shape"] {
+        let end = t.find(name) ?? continue
+        if end.arg(0) == "none" { continue }
+        let stroke = end.find("stroke") ?? continue
+        if !has(plain, stroke.value("type", 0)) { return false }
+        let color = color_text(stroke)
+        if color != "0 0 0 0" && color != color_text(line) { return false }
+    }
+    true
+}
+
+/// The older versions repeat the first corner at the end.
+priv fn Early.corners(e: Early, points: [kicad_plot.P]) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("pts")]
+    for i in 0..points.len() {
+        let p = points[i]
+        if i > 0 && p.x == points[i - 1].x && p.y == points[i - 1].y { continue }
+        out.push(kicad_sexpr.atoms("xy", [kicad_scene.millimetres(p.x * 100), kicad_scene.millimetres(if e.up { -p.y } else { p.y } * 100)]))
+    }
+    let n = points.len()
+    if n > 0 && (points[0].x != points[n - 1].x || points[0].y != points[n - 1].y) { out.push(out[1].clone()) }
+    .List(move out)
+}
+
+/// `t` as a polygon with these corners and all it says besides its form.
+priv fn as_polygon(t: kicad_sexpr.Tree, pts: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("polyline")]
+    if t.parts().len() > 1 && t.parts()[1].raw() == "private" { out.push(kicad_sexpr.atom("private")) }
+    out.push(pts.clone())
+    for name in ["stroke", "fill", "uuid"] { if t.find(name) is .Some(x) { out.push(x.clone()) } }
+    .List(move out)
+}
+
+/// The drawing `t` as the target has it: none, one or, for a line with endings, several.
+priv fn Early.drawing(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> Vec<kicad_sexpr.Tree> fails { kicad_cli.upgrade.NoUpgrade } {
+    let bare = t.without(["start_shape", "end_shape"])
+    let kind = t.head()
+    let round = has(["ellipse", "ellipse_arc"], kind)
+    let hatched = t.find("fill") is .Some(f) && f.value("type", 0).ends_with("hatch")
+    if round { add(mut n, "Ellipse graphics") }
+    if has_ending(t) {
+        add(mut n, "Line endings")
+        let closed = kicad_plot.sheet_closed(t, e.up) catch { kicad_plot.Unsupported { what } => fail refuse(what) }
+        if !e.omit && !closed && !e.one_ink(t) { add(mut n, STYLED) } else if !e.omit && !closed {
+            let rings = kicad_plot.sheet_ending_ink(t, e.up, e.usual) catch { kicad_plot.Unsupported { what } => fail refuse(what) }
+            let out: Vec<kicad_sexpr.Tree> = []
+            let color = (t.find("stroke") ?? t.clone()).find("color")
+            let fill: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("fill"), node("type", "outline")]
+            if color is .Some(c) { if color_text(t.find("stroke") ?? t.clone()) != "0 0 0 0" { fill[1] = node("type", "color"); fill.push(c.clone()) } }
+            let look: kicad_sexpr.Tree = .List([kicad_sexpr.atom("stroke"), node("width", "-0.0001"), node("type", "solid")])
+            for i in 0..rings.len() {
+                let one = as_polygon(t.without(["stroke", "fill", "uuid"]), e.corners(rings[i])).items().clone()
+                one.push(look.clone())
+                one.push(.List(fill.clone()))
+                if t.find("uuid") is .Some(x) { one.push(if i == 0 { x.clone() } else { kicad_cli.upgrade.made_id("ending/${x.arg(0)}/$i") }) }
+                out.push(.List(move one))
+            }
+            if !out.is_empty() { return out }
+        }
+    }
+    let corner = kind == "rectangle" && sheet_length(bare.value("radius", 0)) > 0
+    if corner && e.v9 {
+        let (a, z) = (kicad_plot.P { x: sheet_length(t.value("start", 0)), y: sheet_length(t.value("start", 1)) }, kicad_plot.P { x: sheet_length(t.value("end", 0)), y: sheet_length(t.value("end", 1)) })
+        let (w, h) = (std.num.max(a.x - z.x, z.x - a.x), std.num.max(a.y - z.y, z.y - a.y))
+        let radius = std.num.min(sheet_length(t.value("radius", 0)), std.num.min(w, h) / 2)
+        if radius <= 0 { return [bare.without(["radius"])] }
+        add(mut n, "Rounded rectangles")
+        if e.omit { if hatched { add(mut n, "Hatched shape fills") }; return [] }
+        let s: i64 = if e.up { -1 } else { 1 }
+        let ring: Vec<pcbnew.polygon.Point> = [pcbnew.polygon.point(a.x, s * a.y), pcbnew.polygon.point(z.x, s * a.y), pcbnew.polygon.point(z.x, s * z.y), pcbnew.polygon.point(a.x, s * z.y)]
+        let points: Vec<kicad_plot.P> = []
+        for r in pcbnew.polygon.smooth_corners([ring], true, radius, 100) { for p in r { points.push(kicad_plot.P { x: p.x, y: p.y }) } }
+        return [as_polygon(bare, e.corners(points))]
+    }
+    if kind == "arc" && !e.up && kicad_plot.sheet_arc_turned(bare, false) {
+        let row = bare.items().clone()
+        for i in 0..row.len() {
+            if row[i].is("start") { row[i] = kicad_sexpr.atoms("start", [bare.value("end", 0), bare.value("end", 1)]) } else if row[i].is("end") { row[i] = kicad_sexpr.atoms("end", [bare.value("start", 0), bare.value("start", 1)]) }
+        }
+        return [.List(move row)]
+    }
+    if !round { return [move bare] }
+    if e.omit { if hatched { add(mut n, "Hatched shape fills") }; return [] }
+    [as_polygon(bare, e.corners(kicad_plot.sheet_oval(t, e.up)))]
+}
+
+/// `t` without locks and properties of its own, however deep.
+priv fn unlocked(t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree {
+    let .List(items) = t else { return t.clone() }
+    if has(["data", "pts"], t.head()) { return t.clone() }
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items {
+        if x is .List(_) {
+            // Those of the pins of a placed symbol are lost already when KiCad reads the sheet.
+            if x.is("custom_property") { if !t.is("pin") || t.find("at").is_some() { add(mut n, "Custom user properties") }; continue }
+            if x.is("locked") { if x.arg(0) == "yes" { add(mut n, "Locked items") }; continue }
+        }
+        out.push(unlocked(x, mut n))
+    }
+    .List(move out)
+}
+
+/// A symbol of a library with older drawings only.
+fn Early.part(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x.is("symbol") {
+            // A unit without anything in it is not written.
+            let one = e.part(x, mut n)?
+            if one.parts().any({ y => y is .List(_) && !y.is("unit_name") }) { out.push(move one) }
+        } else if x is .List(_) && has(DRAWN, x.head()) { for y in e.drawing(x, mut n)? { out.push(y.clone()) } } else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
+priv fn own_map(t: kicad_sexpr.Tree) -> bool {
+    let m = t.find("pin_map_override") ?? return false
+    !has(["", "library_default"], m.value("mode", 0)) || m.find("edit").is_some()
+}
+
+priv fn mapped(t: kicad_sexpr.Tree) -> bool { t.find("pin_maps").is_some() || t.find("associated_footprints").is_some() }
+
+/// The variants at the places of an item.
+priv fn placed_variants(t: kicad_sexpr.Tree) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let all = t.find("instances") ?? return out
+    for p in all.parts() { if p.is("project") { for q in p.parts() { if q.is("path") { for v in q.parts() { if v.is("variant") { out.push(v.clone()) } } } } } }
+    out
+}
+
+/// Whether a rule area is another in some variant.
+priv fn area_varies(t: kicad_sexpr.Tree) -> bool {
+    for v in placed_variants(t) { for (name, usual) in [("dnp", "no"), ("exclude_from_sim", "no"), ("in_bom", "yes")] {
+        let now = v.find(name) ?? continue
+        let base = if t.find(name) is .Some(b) { b.arg(0) } else { usual.clone() }
+        if now.arg(0) != base { return true }
+    } }
+    false
+}
+
+/// `t` without the pin maps of its places.
+priv fn unmapped(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() { if x is .List(_) && has(["instances", "project", "path", "variant"], x.head()) { out.push(unmapped(x)) } else if !x.is("pin_map_override") { out.push(x.clone()) } }
+    .List(move out)
+}
+
+priv fn body_of(t: kicad_sexpr.Tree) -> str { let s = t.value("body_style", 0); if s.is_empty() { t.value("convert", 0) } else { s } }
+
+/// The symbol `t` of the sheet's own library with nothing but body style `style`, as its first.
+priv fn baked_body(t: kicad_sexpr.Tree, name: str, style: str) -> kicad_sexpr.Tree {
+    let was = own_name(t.arg(0))
+    let out: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted(name)]
+    for x in t.parts() {
+        if x is .Atom(_) || x.is("body_styles") { continue }
+        if !x.is("symbol") { out.push(x.clone()); continue }
+        let tail = x.arg(0)[was.len()..x.arg(0).len()].clone()
+        let bits = tail.split("_")
+        if bits.len() != 3 || (bits[2] != "0" && bits[2] != style) { continue }
+        let row = x.items().clone()
+        row[1] = kicad_sexpr.quoted("${own_name(name)}_${bits[1]}_${if bits[2] == "0" { "0" } else { "1" }}")
+        out.push(.List(move row))
+    }
+    .List(move out)
+}
+
+/// The name a placed symbol has in the sheet's own library.
+priv fn library_of(x: kicad_sexpr.Tree) -> str { let s = x.value("lib_name", 0); if s.is_empty() { x.value("lib_id", 0) } else { s } }
+
+/// The sheet file `t` without what the target does not know. `n` counts it, by the names of `sheet_rules`.
+priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, variant: bool, mut n: Map<str, u64>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let on = Early { v9: v9, omit: omit, up: false, usual: usual }
+    let parts: Map<str, kicad_sexpr.Tree> = Map.new()
+    if t.find("lib_symbols") is .Some(all) { for x in all.parts() { if x.is("symbol") { parts.insert(x.arg(0), x.clone()) } } }
+    // Symbols that show a body style of their own come first, as their new entries lose the rest like all others.
+    let named: Map<str, str> = Map.new()
+    let gone: Map<str, bool> = Map.new()
+    let used: Map<str, bool> = Map.new()
+    let left: Map<str, bool> = Map.new()
+    let first: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if !v9 || !x.is("symbol") || has(["", "1", "2"], body_of(x)) { if x.is("symbol") { left.insert(library_of(x), true) }; first.push(x.clone()); continue }
+        add(mut n, "Selected custom body styles")
+        let style = body_of(x)
+        let from = library_of(x)
+        let .Some(part) = parts.lookup(from) else { add(mut n, "Unresolved custom body styles"); left.insert(from.clone(), true); first.push(x.clone()); continue }
+        if omit {
+            let _ = unlocked(x, mut n)
+            if own_map(x) || mapped(part) || placed_variants(x).any({ v => own_map(v) }) { add(mut n, "Pin-to-pad maps") }
+            gone.insert(x.value("uuid", 0), true)
+            used.insert(from.clone(), true)
+            continue
+        }
+        if part.find("extends").is_some() { fail refuse("a body style of a derived symbol") }
+        used.insert(from.clone(), true)
+        let key = "$from $style"
+        if named.lookup(key).is_none() {
+            let base = "${from}__KiCad9_body_$style"
+            let name = base.clone()
+            let k: u64 = 1
+            while parts.contains(name) { name = "${base}_$k"; k += 1 }
+            parts.insert(name.clone(), baked_body(part, name, style))
+            named.insert(key.clone(), name)
+        }
+        let row: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.strings("lib_name", [named.lookup(key) ?? ""])]
+        for y in x.parts() { if y is .List(_) && !has(["lib_name", "body_style", "convert"], y.head()) { row.push(y.clone()) } }
+        first.push(.List(move row))
+    }
+    let more: Map<str, Vec<str>> = Map.new()
+    let out: Vec<kicad_sexpr.Tree> = []
+    for raw in first {
+        if raw is .Atom(_) { out.push(raw.clone()); continue }
+        if raw.is("lib_symbols") {
+            let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+            let inner = Early { up: true, usual: PLAIN_LINE, ..on.clone() }
+            let names: Vec<str> = []
+            for x in raw.parts() { if x.is("symbol") { names.push(x.arg(0)) } }
+            for name in names {
+                let x = parts.lookup(name) ?? continue
+                // Once no symbol needs it any more, the sheet lets go of it.
+                if used.contains(name) && !left.contains(name) {
+                    if mapped(x) { add(mut n, "Pin-to-pad maps") }
+                    let _ = inner.part(unlocked(x, mut n), mut n)?
+                    sheet_tally(x, "lib_symbols", mut n, v9)?
+                    continue
+                }
+                if mapped(x) { add(mut n, "Pin-to-pad maps") }
+                rows.push(inner.part(unlocked(x.without(["pin_maps", "associated_footprints"]), mut n), mut n)?)
+            }
+            // What only stands here for a body style was counted where it comes from.
+            for key in named.keys() {
+                let own: Map<str, u64> = Map.new()
+                let x = parts.lookup(named.lookup(key) ?? "") ?? continue
+                rows.push(inner.part(unlocked(x.without(["pin_maps", "associated_footprints"]), mut own), mut own)?)
+            }
+            out.push(.List(move rows))
+            continue
+        }
+        let x = unlocked(raw, mut n)
+        if has(DRAWN, x.head()) {
+            let made = on.drawing(x, mut n)?
+            let id = x.value("uuid", 0)
+            if made.is_empty() { gone.insert(id, true) } else if made.len() > 1 { let ids: Vec<str> = []; for i in 1..made.len() { ids.push(made[i].value("uuid", 0)) }; more.insert(id, move ids) }
+            for y in made { out.push(y.clone()) }
+        } else if x.is("symbol") {
+            let own = own_map(x) || placed_variants(x).any({ v => own_map(v) })
+            if own && variant { fail refuse("alternate symbol or pin map in selected variant") }
+            if own || (parts.lookup(library_of(x)) is .Some(p) && mapped(p)) { add(mut n, "Pin-to-pad maps") }
+            out.push(unmapped(x))
+        } else if x.is("rule_area") {
+            if x.find("instances").is_some() && variant { fail refuse("variant with rule area flags") }
+            if area_varies(x) { add(mut n, "Rule area variants") }
+            out.push(x.without(["instances"]))
+        } else { out.push(move x) }
+    }
+    let kept: Vec<kicad_sexpr.Tree> = []
+    for i in 0..out.len() {
+        if !out[i].is("group") { kept.push(out[i].clone()); continue }
+        let left = false
+        let row = out[i].items().clone()
+        for j in 0..row.len() {
+            if !row[j].is("members") { continue }
+            let ids: Vec<str> = []
+            for k in 1..row[j].items().len() {
+                let id = row[j].arg(k - 1)
+                if !gone.contains(id) { ids.push(id.clone()) }
+                for y in more.lookup(id) ?? [] { ids.push(y.clone()) }
+            }
+            ids.sort()
+            left = !ids.is_empty()
+            row[j] = kicad_sexpr.strings("members", ids)
+        }
+        // A group without anything in it is not written, but 9.0 still tells of it.
+        if left || v9 { kept.push(.List(move row)) }
+    }
+    .List(move kept)
+}

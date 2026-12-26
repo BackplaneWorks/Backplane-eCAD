@@ -1,0 +1,93 @@
+/// Drawings of a schematic as polygons, for versions of KiCad that do not know them: sch_downgrade.cpp.
+/// Lengths are the schematic's own, 100 nm. Points are those on the sheet: y goes down, also in a symbol.
+namespace kicad_plot
+
+/// How far a polygon may lie off what it stands for.
+priv const SHEET_ERROR: i64 = 100
+
+/// The corners of an ellipse or, for `ellipse_arc`, of a part of one. A whole one does not come back to its first.
+pub fn sheet_oval(t: kicad_sexpr.Tree, up: bool) -> Vec<P> { read_oval(t, t.head() == "ellipse_arc", up).points(SHEET_ERROR) }
+
+/// Whether the drawing is closed by itself and so has no ends.
+pub fn sheet_closed(t: kicad_sexpr.Tree, up: bool) -> bool fails { Unsupported } {
+    let kind = t.head()
+    if kind != "bezier" { return kind == "circle" || kind == "rectangle" || kind == "ellipse" }
+    let pts = read_points(t, up)?
+    pts.len() == 4 && is_at(pts[0], pts[3]) && curve_points(pts[0], pts[1], pts[2], pts[3], FINE).len() > 2
+}
+
+/// Whether KiCad keeps an arc the other way round than it is written.
+pub fn sheet_arc_turned(t: kicad_sexpr.Tree, up: bool) -> bool {
+    if t.find("mid").is_none() { return false }
+    let f = read_figure(t.without(["start_shape", "end_shape", "fill"]), up, 20260101) catch { _ => return false }
+    let g = f ?? return false
+    let a = if up { flip(point(t, "start")) } else { point(t, "start") }
+    g.kind == 'a' && !is_at(g.pts[0], a)
+}
+
+/// EDA_SHAPE::ShortenArcForEndings. The arc goes the rising way from its first end to its last, whatever its middle says. `turned` tells that
+/// the ends were written the other way round, as the centre was worked out from them so.
+priv fn sheet_shorter_arc(pts: [P], turned: bool, first: i64, last: i64) -> Option<(P, P, P)> {
+    let (a, b) = (pts[0], pts[2])
+    if first + last <= 0 { return .Some((a, pts[1], b)) }
+    let c = if turned { arc_center(real(b), real(pts[1]), real(a)) } else { arc_center(real(a), real(pts[1]), real(b)) }
+    let o = P { x: near(c.x), y: near(c.y) }
+    let radius = high(1, near(apart(real(o), real(a)))).to_f64()
+    let from = bearing((a.x - o.x).to_f64(), (a.y - o.y).to_f64())
+    let sweep = arc_span(a, o, b)
+    if (first + last).to_f64() >= std.f64.abs(radius * (sweep * RADIANS)) { return .None }
+    let start = from + first.to_f64() / radius / RADIANS
+    let rest = sweep - (first + last).to_f64() / radius / RADIANS
+    let p = spin_about(a, o, -(start - from))
+    .Some((p, spin_about(p, o, -rest / 2.0), spin_about(p, o, -rest)))
+}
+
+/// Which way the endings of an arc look.
+priv fn sheet_arc_ways(pts: [P]) -> (f64, f64) {
+    let (o, _, from, sweep) = shape_arc(pts[0], pts[1], pts[2])
+    let to = turn(bearing((pts[2].x - o.x).to_f64(), (pts[2].y - o.y).to_f64()))
+    if sweep < 0.0 { (turn(from) + 90.0, to - 90.0) } else { (turn(from) - 90.0, to + 90.0) }
+}
+
+/// EDA_SHAPE::TransformWithLineEndingsToPolygon: outlines without holes. `usual` is the width of lines that give none.
+pub fn sheet_ending_ink(t: kicad_sexpr.Tree, up: bool, usual: i64) -> Vec<Vec<P>> fails { Unsupported } {
+    let f = read_figure(t, up, 20260101)? ?? fail Unsupported { what: "drawing ${t.head()}" }
+    let line = if f.stroke.width == 0 { usual } else { f.stroke.width }
+    let (first, last) = (f.first.depth(line), f.last.depth(line))
+    let short = first + last > 0
+    let ink = PolySet.new()
+    let way: Vec<P> = []
+    let drawn: Vec<P> = []
+    // On a sheet, two points are a line of its own kind.
+    let straight = f.kind == 'l' && !up && f.pts.len() == 2
+    if straight {
+        for p in f.pts { drawn.push(p) }
+        if shorter_segment(f.pts[0], f.pts[1], first, last) is .Some(s) { way = [s.0, s.1] }
+    } else if f.kind == 'l' {
+        drawn = shorter_line(f.pts, first, last)
+        // KiCad draws no polygon of two corners.
+        if f.pts.len() > 2 { way = drawn.clone() }
+    } else if f.oval is .Some(o) {
+        way = if short { shorter_line(o.points(FINE), first, last) } else { o.points(SHEET_ERROR) }
+    } else if f.kind == 'z' {
+        if short {
+            if cubic_of(f.pts).shorter(first, last) is .Some(q) { for v in cut_curve(q, FINE.to_f64()) { way.push(cut_short(v)) } }
+        } else { for v in curve_points(f.pts[0], f.pts[1], f.pts[2], f.pts[3], SHEET_ERROR) { way.push(P { x: near(v.x), y: near(v.y) }) } }
+    } else if f.kind == 'a' {
+        if sheet_shorter_arc(f.pts, sheet_arc_turned(t, up), first, last) is .Some(s) { ink.arc(s.0, s.1, s.2, line, SHEET_ERROR, true) }
+    }
+    for i in 1..way.len() { ink.oval(way[i - 1], way[i], line, SHEET_ERROR, 0) }
+    // Unlike in a plot, the endings of a chain of lines look along it as it was before it was shortened.
+    let (one, two) = if f.kind == 'a' { sheet_arc_ways(f.pts) } else { ending_ways(f, f.pts, if straight { drawn } else { f.pts }, line) }
+    for (e, at, angle) in [(f.first, f.pts[0], one), (f.last, f.pts[f.pts.len() - 1], two)] {
+        if e.kind == 'n' { continue }
+        let pts = e.outline(at, angle, line)
+        let open = e.kind == 'o'
+        let pen = if open && e.pen <= 0 { line } else { e.pen }
+        if !open { ink.add(pts) }
+        if pen > 0 { for k in 1..pts.len() { if !is_at(pts[k - 1], pts[k]) { ink.oval(pts[k - 1], pts[k], pen, SHEET_ERROR, 0) } } }
+    }
+    let rings: Vec<Vec<P>> = []
+    for poly in (move ink).simplified().fractured().polys { if !poly.is_empty() { rings.push(poly[0].clone()) } }
+    rings
+}

@@ -176,10 +176,11 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     if a.dry { return 0 }
     if blocked { std.sys.Stdio.eprintln("Cannot export: the board uses features the target cannot represent."); return REFUSED }
     if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
-    if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
-    let wrong = beside.save()
-    if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
-    kicad_cli.paths.save_bytes(output, std.bytes.of_str(done.text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
+    let made = Made {}
+    if !made.create(kicad_cli.paths.parent(from_root(output)), false) { made.undo(); std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
+    let wrong = beside.save(mut made)
+    if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
+    kicad_cli.paths.save_bytes(output, std.bytes.of_str(done.text)) catch { _ => { made.undo(); std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
     // KiCad reads the board again to check what it saved.
     kicad_cli.upgrade.say_fills(warning, 1)
     say("Saved downgraded board to '${from_root(output)}'\n")

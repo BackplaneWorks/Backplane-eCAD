@@ -8,7 +8,19 @@ namespace kicad_cli.downgrade;
 pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = false) -> Lowered fails { kicad_cli.upgrade.NoUpgrade } {
     let v9 = target.sheet < "20260101"
     if new_words(src, v9) { fail refuse("text the older version reads differently") }
-    let whole = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(src)?) catch { _ => fail refuse("a file that cannot be read") }
+    // First what the target has no word for goes, so that the rest gets the order it has at the end.
+    let on = Early { v9: v9, omit: omit, up: true, usual: PLAIN_LINE }
+    let counts: Map<str, Map<str, u64>> = Map.new()
+    let bare: Vec<kicad_sexpr.Tree> = []
+    for x in (kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }).parts() {
+        if !x.is("symbol") { bare.push(x.clone()); continue }
+        let n: Map<str, u64> = Map.new()
+        if mapped(x) { add(mut n, "Pin-to-pad maps") }
+        bare.push(on.part(unlocked(x.without(["pin_maps", "associated_footprints"]), mut n), mut n)?)
+        counts.insert(x.arg(0), move n)
+    }
+    let ready: kicad_sexpr.Tree = .List(move bare)
+    let whole = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(ready.pretty())?) catch { _ => fail refuse("a file that cannot be read") }
     let rows: Map<str, Vec<Loss>> = Map.new()
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     let w = Lower { v9: v9, omit: omit, roots: [], project: "", here: "", known: Map.new() }
@@ -19,9 +31,9 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
             "generator_version" => out.push(kicad_sexpr.strings("generator_version", [target.id.clone()])),
             "symbol" => {
                 let found: Vec<Loss> = []
-                let n: Map<str, u64> = Map.new()
-                if x.find("pin_maps") is .Some(_) || x.find("associated_footprints") is .Some(_) { add(mut n, "Pin-to-pad maps") }
-                sheet_tally(x.without(["pin_maps", "associated_footprints"]), "lib_symbols", mut n, v9)?
+                let n = counts.lookup(x.arg(0)) ?? Map.new()
+                sheet_tally(x, "lib_symbols", mut n, v9)?
+                if n.lookup(STYLED) is .Some(count) { found.push(styled_loss(count, true)) }
                 for r in sheet_rules() {
                     if target.sheet >= r.since { continue }
                     let count = n.lookup(r.what) ?? continue
@@ -33,11 +45,6 @@ pub fn downgrade_symbols(src: str, target: Target, omit: bool, by_depth: bool = 
             }
             _ => out.push(x.clone()),
         }
-    }
-    if src.contains("(custom_property") {
-        // Pins with properties of their own stand last. Without them they have their place among the others.
-        let bare = kicad_sexpr.tree(kicad_cli.upgrade.upgrade_symbols(without_deep(kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }, "custom_property").pretty())?) catch { _ => fail refuse("a file that cannot be read") }
-        for x in bare.parts() { if x.is("symbol") { parts.insert(x.arg(0), library_part(w, x)?) } }
     }
     // The older versions wrote the symbols by name, wherever the one they derive from stands.
     let names = rows.keys()
@@ -81,14 +88,6 @@ pub fn downgrade_footprint(src: str, name: str, target: Target, omit: bool) -> L
 /// The name of a footprint without that of its library.
 priv fn own_name(s: str) -> str { let i = s.find(":") ?? return s.clone(); s[i + 1..s.len()].clone() }
 
-/// `t` without any list called `name`, however deep.
-priv fn without_deep(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
-    if t is .Atom(_) { return t.clone() }
-    let out: Vec<kicad_sexpr.Tree> = []
-    for x in t.parts() { if !x.is(name) { out.push(without_deep(x, name)) } }
-    .List(move out)
-}
-
 priv fn merge_losses(mut losses: Vec<Loss>, more: [Loss]) {
     for l in more {
         let known = false
@@ -100,6 +99,40 @@ priv fn merge_losses(mut losses: Vec<Loss>, more: [Loss]) {
 /// Whether a file of a library folder is one an editor only keeps for itself.
 priv fn working_file(name: str) -> bool {
     name.starts_with("_autosave-") || name.ends_with(".lck") || name.ends_with(".kicad_prl") || name.contains(".downgrade_tmp.") || name.contains(".downgrade_backup.")
+}
+
+/// `path` with the links of all folders in it that are there already.
+fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let there = path.clone()
+    let rest = ""
+    while !there.is_empty() && there != "/" && !(std.sys.Fs.exists(there) ?? false) {
+        rest = "/${kicad_cli.paths.leaf(there)}$rest"
+        there = kicad_cli.paths.parent(there)
+    }
+    let real = std.sys.Fs.resolve(there) catch { _ => return path.clone() }
+    if real == "/" { rest } else { "$real$rest" }
+}
+
+/// The folders an export made, to be taken away again when it fails. Those marked are only its own, with all in them.
+struct Made { dirs: Vec<(str, bool)> = [] }
+
+fn Made.create(mut m: Made, path: str, own: bool) -> bool needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let at = path.clone()
+    while !at.is_empty() && at != "/" && at != "." && !(std.sys.Fs.exists(at) ?? false) { missing.push(at.clone()); at = kicad_cli.paths.parent(at) }
+    for i in 0..missing.len() {
+        let d = missing[missing.len() - 1 - i].clone()
+        std.sys.Fs.make_dir_all(d) catch { _ => return false }
+        m.dirs.push((d, own && i + 1 == missing.len()))
+    }
+    true
+}
+
+fn Made.undo(m: Made) needs { std.sys.Fs } {
+    for i in 0..m.dirs.len() {
+        let (d, own) = m.dirs[m.dirs.len() - 1 - i].clone()
+        if own { std.sys.Fs.remove_tree(d) ?? () } else if (std.sys.Fs.list(d) ?? []).all({ e => e.name == "." || e.name == ".." }) { std.sys.Fs.remove_tree(d) ?? () }
+    }
 }
 
 /// The folder of `--libraries`: where its copy goes, and the files that go there.
@@ -114,7 +147,8 @@ fn LibraryCopy.of(from: str, into: str) -> LibraryCopy needs { std.sys.Fs } {
     if into.is_empty() { return LibraryCopy { from: real } }
     let to = kicad_cli.paths.join(into, kicad_cli.paths.leaf(real))
     if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { wrong: TAKEN.clone() } }
-    if to.starts_with("$real/") { return LibraryCopy { wrong: "The library output must be outside the source library folder." } }
+    let there = real_path(to)
+    if there == real || there.starts_with("$real/") { return LibraryCopy { wrong: "The library output must be outside the source library folder." } }
     LibraryCopy { from: real, to: to }
 }
 
@@ -166,9 +200,9 @@ priv fn copied_folders(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys
 }
 
 /// Writes the copy, or says what went wrong.
-fn LibraryCopy.save(c: LibraryCopy) -> str needs { std.sys.Fs } {
+fn LibraryCopy.save(c: LibraryCopy, mut made: Made) -> str needs { std.sys.Fs } {
     if c.to.is_empty() { return "" }
-    std.sys.Fs.make_dir_all(c.to) catch { _ => return "Could not create the library output folder." }
+    if !made.create(c.to, true) { return "Could not create the library output folder." }
     for d in c.folders { std.sys.Fs.make_dir_all("${c.to}/$d") catch { _ => return "Could not copy the library folder." } }
     for f in c.files {
         let to = "${c.to}/${f.0}"
@@ -298,11 +332,24 @@ test "a library folder comes along without what other programs keep in it" {
         assert c.wrong.is_empty() && c.to == "/q/lib"
         let losses: Vec<Loss> = []
         c.lower(true, target, Ask {}, mut losses)?
-        assert c.save().is_empty() && losses.is_empty()
+        let made = Made {}
+        assert c.save(mut made).is_empty() && losses.is_empty()
         assert std.sys.Fs.read_text("/q/lib/a.kicad_sym")?.contains("20241209")
         assert std.sys.Fs.exists("/q/lib/sub/note.txt")? && std.sys.Fs.exists("/q/lib/x-backups")?
         for gone in ["/q/lib/.venv", "/q/lib/x-backups/c.txt", "/q/lib/tool", "/q/lib/a.lck"] { assert !std.sys.Fs.exists(gone)? }
         assert LibraryCopy.of("/p/lib", "/q").wrong == TAKEN
         assert LibraryCopy.of("/p/lib", "/p/lib/sub").wrong.contains("outside")
+    }
+}
+
+test "a failed export takes away only the folders it made" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/there/old")?
+        std.sys.Fs.write("/there/old/kept.txt", std.bytes.of_str("x"))?
+        let m = Made {}
+        assert m.create("/there/old", true) && m.create("/there/new/sub", false) && m.create("/there/own", true)
+        std.sys.Fs.write("/there/own/a.txt", std.bytes.of_str("x"))?
+        m.undo()
+        assert std.sys.Fs.exists("/there/old/kept.txt")? && !std.sys.Fs.exists("/there/new")? && !std.sys.Fs.exists("/there/own")?
     }
 }

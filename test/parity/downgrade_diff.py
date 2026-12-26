@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 LOG = re.compile(r"^\d\d:\d\d:\d\d (?:[AP]M)?: .*\n?", re.M)
 CLOCK = re.compile(r"^\d\d:\d\d:\d\d(?: [AP]M)?: (?=Warning: )", re.M)
-ID = re.compile(r'"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"')
+# 9.0 has the ids of drawings without quotes.
+ID = re.compile(r'(?:(?<=")|(?<=\(uuid ))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=["\)])')
 
 
 def messages(text):
@@ -53,7 +54,7 @@ def settled(lines):
 
     def close():
         nonlocal group
-        if any('\t\t(uuid "NEW")' in x for x in group):
+        if any('\t\t(uuid "NEW")' in x or '\t\t(uuid NEW)' in x for x in group):
             group.sort()
         for x in group:
             out.extend(x)
@@ -175,7 +176,7 @@ def main():
         finally:
             shutil.rmtree(ours_dir, ignore_errors=True)
         known = set(re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", old))
-        same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else '"NEW"', t).splitlines()
+        same = lambda t: ID.sub(lambda m: m[0] if m[1] in known else "NEW", t).splitlines()
         rows, bad = [], []
         for name, x, y in zip(("code", "messages", "report", "file"), theirs, mine):
             x, y = same(str(x)), same(str(y))
