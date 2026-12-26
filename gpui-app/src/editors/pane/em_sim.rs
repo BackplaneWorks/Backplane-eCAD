@@ -220,12 +220,19 @@ pub(crate) struct EmSim {
 fn sidecar(board: &Path) -> PathBuf {
     board.with_extension("kicad_ems")
 }
+/// The setup beside a board, which is empty as long as there is no file.
 fn read_setup(path: &Path) -> Result<Value, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        text => parse_setup(path, text),
+    }
+}
+/// A setup file that was asked for, so there has to be one.
+fn chosen_setup(path: &Path) -> Result<Value, String> {
+    parse_setup(path, std::fs::read_to_string(path))
+}
+fn parse_setup(path: &Path, text: std::io::Result<String>) -> Result<Value, String> {
+    let text = text.map_err(|e| format!("{}: {e}", path.display()))?;
     let setup: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if setup.is_object() { Ok(setup) } else { Err(format!("{} is not an EM setup", path.display())) }
 }
@@ -696,7 +703,7 @@ impl EmSim {
     }
     fn read_from(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.is_running() { return }
-        match read_setup(path) {
+        match chosen_setup(path) {
             Ok(setup) => {
                 self.chosen = setup["selected_item_uuids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
                 self.setup = Some(setup);
@@ -1008,10 +1015,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = sidecar(&dir.path().join("a.kicad_pcb"));
         assert_eq!(read_setup(&path).unwrap(), json!({}));
+        // One that was picked to be loaded and is gone is no empty setup.
+        assert!(chosen_setup(&path).unwrap_err().starts_with(&path.display().to_string()));
         write(&path, "[]").unwrap();
         assert!(read_setup(&path).unwrap_err().ends_with("is not an EM setup"));
         write(&path, "{\"scope\":2}").unwrap();
         assert_eq!(read_setup(&path).unwrap()["scope"], 2);
+        assert_eq!(chosen_setup(&path).unwrap()["scope"], 2);
         // KiCad's settings keep what else is in them.
         let ours = dir.path().join("10.99/pcbnew.json");
         remember(&ours, &json!({"backend": 1})).unwrap();
