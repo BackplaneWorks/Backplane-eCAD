@@ -498,13 +498,31 @@ impl KicadBloodPane {
         out
     }
 
-    /// Canonical root paths of schematic trees that still have at least one live (open or parked)
-    /// sheet on this pane (ignoring stale cached `hierarchy.trees()` after a pane's schematic closed).
+    /// Canonical root paths of schematic trees that still have at least one live tab (matched by
+    /// `(file, instance)` via `schematic_tab_in_tree`, falling back to open sheets when tabless).
     fn live_schematic_roots(&self) -> std::collections::HashSet<PathBuf> {
         let mut out = std::collections::HashSet::new();
         let canon_of = |p: &Path| {
             crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
         };
+        let tabs = self.tabs.schematic_tabs();
+        if !tabs.is_empty() {
+            for tree in self.hierarchy.trees() {
+                if tabs
+                    .iter()
+                    .any(|(file, instance)| schematic_tab_in_tree(tree, file, *instance))
+                {
+                    out.insert(canon_of(&tree.root_file));
+                }
+            }
+            if out.is_empty()
+                && self.sheets.contains_key(&EditorMode::Schematic)
+                && let Some(r) = self.schematic_root_path()
+            {
+                out.insert(canon_of(&r));
+            }
+            return out;
+        }
         let live_paths: Vec<PathBuf> = self
             .sheets
             .get(&EditorMode::Schematic)
@@ -747,7 +765,7 @@ impl KicadBloodPane {
             }
         }
         // For `Close(2, CM_DISCARD)` with known lazy engine edits, discard non-retained roots'
-        // lazy children BEFORE dropping tabs so a busy/unsupported engine leaves the frame open.
+        // matched lazy sheets BEFORE dropping tabs so a busy/unsupported engine leaves the frame open.
         if mode == EditorMode::Schematic && mode_code == 2 && !engine_only_modified.is_empty() {
             let my_id = self.events.pane_id();
             for root in &closing_roots {
@@ -756,13 +774,15 @@ impl KicadBloodPane {
                 let retained_elsewhere = all_pane_roots
                     .iter()
                     .any(|(pid, roots)| *pid != my_id && roots.contains(&canon));
-                if !retained_elsewhere
-                    && let Err(why) = crate::engine::agents::discard_lazy_children(root)
-                {
-                    return Some(Err((
-                        3,
-                        format!("KiCad did not close (a save failed or a frame is busy): {why}"),
-                    )));
+                if !retained_elsewhere {
+                    for (sheet_path, _) in &engine_only_modified {
+                        if let Err(why) = crate::engine::agents::discard_lazy_sheet(root, sheet_path) {
+                            return Some(Err((
+                                3,
+                                format!("KiCad did not close (a save failed or a frame is busy): {why}"),
+                            )));
+                        }
+                    }
                 }
             }
         }
