@@ -177,6 +177,8 @@ pub enum Command {
     NextLayerPair,
     /// Of the lines being drawn: thicker, or thinner.
     LineWidth { up: bool },
+    /// Ask for the width of tracks and the size of vias.
+    CustomSizes,
     /// How tracks bend: this way, or the next one there is.
     TrackCorners(Option<super::track_corners::Corners>),
     /// Of the bumps that make a track longer.
@@ -328,6 +330,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "s") if kind == Schematic => Sheet,
         (false, false, false, "j") if kind == Schematic => Junction,
         (false, false, false, "q") if kind == Schematic => NoConnect,
+        (false, false, false, "q") => CustomSizes,
         (false, false, false, "t") if kind == Schematic => Text,
         (true, true, false, "t") if kind == Pcb => Text,
         (false, false, false, "x") if kind == Pcb => Route,

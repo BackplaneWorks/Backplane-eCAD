@@ -454,6 +454,7 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveRouter.SelLayerAndPlaceBlindVia", Nothing),
         ("InteractiveRouter.SelLayerAndPlaceMicroVia", Nothing),
         ("InteractiveRouter.SwitchPosture", Nothing),
+        ("InteractiveRouter.CustomTrackViaSize", Nothing),
         ("InteractiveRouter.SwitchRoundingToNext", Nothing),
         ("InteractiveRouter.SwitchRounding45", Nothing),
         ("InteractiveRouter.SwitchRounding90", Nothing),

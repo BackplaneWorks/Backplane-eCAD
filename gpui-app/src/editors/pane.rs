@@ -104,6 +104,8 @@ mod relabel;
 mod sheet_tools;
 #[path = "pane/corner_modes.rs"]
 mod corner_modes;
+#[path = "pane/custom_sizes.rs"]
+mod custom_sizes;
 #[path = "pane/line_width.rs"]
 mod line_width;
 #[path = "pane/tune_steps.rs"]
@@ -1944,6 +1946,8 @@ pub struct KicadBloodPane {
     pad_settings: Option<crate::engine::PadSettings>,
     viewer: Option<Entity<viewer3d::Viewer3dView>>,
     prompt: Option<Prompt>,
+    /// While sizes are asked for with `Q`: what they were, for Esc.
+    sizes_before: Option<custom_sizes::Sizes>,
     found: find::Found,
     navigator: net_tree::Navigator,
     ipc: IpcBridge,
@@ -2287,6 +2291,7 @@ impl KicadBloodPane {
             pad_settings: None,
             viewer: None,
             prompt: None,
+            sizes_before: None,
             found: Default::default(),
             navigator: Default::default(),
             events: crate::nng::events::Teller::new(ipc.events()),
@@ -2844,6 +2849,8 @@ impl KicadBloodPane {
 
     fn enter(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
         self.prompt = None;
+        let back = self.put_sizes_back();
+        self.say(back);
         self.drop_reread(cx);
         self.refocus = true;
         self.studio_generation += 1;
@@ -5359,6 +5366,7 @@ impl KicadBloodPane {
     // Input
 
     fn ask(&mut self, ask: Ask, value: impl Into<String>) {
+        self.sizes_before = None;
         let choices = match &ask {
             Ask::Property { id, fields, index } if self.mode() == EditorMode::Schematic => {
                 let (key, now) = &fields[*index];
@@ -5444,17 +5452,23 @@ impl KicadBloodPane {
         sheet.tools.follow_layer();
         Ok(())
     }
-    fn set_option(&mut self, option: &Opt, value: &str) {
+    /// Whether it was taken.
+    fn set_option(&mut self, option: &Opt, value: &str) -> bool {
         let result = self.sheet().and_then(|s| {
             if *option == Opt::Another && !value.is_empty() && !tool_options::other_layers(&s.tools, &s.layers).iter().any(|l| l == value) {
                 return Err(format!("{value} is not another layer without copper"));
             }
             option.set(&mut s.tools, value)
         });
+        // What is being drawn may fit now, or not any more.
+        let result = result.and_then(|_| self.sized_anew());
+        let taken = result.is_ok();
         self.say(result);
+        taken
     }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
+        let before = self.sizes_before.take();
         let new_net = prompt.makes_net();
         let (value, typed, ask) = (prompt.answer(), prompt.value, prompt.ask);
         if value.is_empty() && !matches!(ask, Ask::Property { .. } | Ask::Option(_) | Ask::With { .. }) {
@@ -5509,7 +5523,12 @@ impl KicadBloodPane {
                 let result = self.open_parts(Some(value));
                 return self.say(result);
             }
-            Ask::Option(option) => return self.set_option(&option, &value),
+            Ask::Option(option) => {
+                if !self.set_option(&option, &value) && before.is_some() {
+                    self.ask_again(option, value, before);
+                }
+                return;
+            }
             Ask::Replace(lines) => {
                 let result = self.ask_with(value, lines);
                 return self.say(result);
@@ -5922,7 +5941,12 @@ impl KicadBloodPane {
         let Some(prompt) = &mut self.prompt else { return };
         self.pictured.over = None;
         match key {
-            "escape" => self.prompt = None,
+            "escape" => {
+                self.prompt = None;
+                let back = self.put_sizes_back();
+                self.say(back);
+                self.sync();
+            }
             "enter" => {
                 self.answer(window, cx);
                 self.sync();
@@ -5938,7 +5962,11 @@ impl KicadBloodPane {
             "tab" => {
                 if let Ask::Option(option) = prompt.ask.clone() {
                     let value = prompt.answer();
-                    self.set_option(&option, &value);
+                    let before = self.sizes_before.take();
+                    if !self.set_option(&option, &value) && before.is_some() {
+                        self.ask_again(option, value, before);
+                        return self.sync();
+                    }
                     let (board, mils) = (self.mode() == EditorMode::Pcb, self.ui.status_bar.use_mils);
                     let Ok(sheet) = self.sheet() else { return };
                     let all = tool_options::typed(&sheet.tools, board);
@@ -5946,6 +5974,7 @@ impl KicadBloodPane {
                     if let Some(next) = all.get(next).cloned() {
                         let value = next.value(&mut sheet.tools, mils);
                         self.ask(Ask::Option(next), value);
+                        self.sizes_before = before;
                     }
                     self.sync();
                 } else if let Ask::Property { id, fields, index } = prompt.ask.clone() {
@@ -6171,6 +6200,7 @@ impl KicadBloodPane {
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
             NextLayerPair => self.next_pair()?,
+            CustomSizes => self.ask_sizes()?,
             TrackCorners(to) => self.bend_tracks(to)?,
             LineWidth { up } => self.step_line_width(up)?,
             BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
@@ -8504,6 +8534,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "route.custom_sizes" => Command::CustomSizes,
         "route.corners_next" => Command::TrackCorners(None),
         "route.corners_45" => Command::TrackCorners(Some(Corners::Sharp45)),
         "route.corners_round_45" => Command::TrackCorners(Some(Corners::Round45)),
