@@ -102,10 +102,86 @@ priv fn working_file(name: str) -> bool {
     name.starts_with("_autosave-") || name.ends_with(".lck") || name.ends_with(".kicad_prl") || name.contains(".downgrade_tmp.") || name.contains(".downgrade_backup.")
 }
 
+/// The folder of `--libraries`: where its copy goes, and the files that go there.
+struct LibraryCopy { from: str = "", to: str = "", wrong: str = "", folders: Vec<str> = [], files: Vec<(str, Vec<u8>)> = [] }
+
+/// The library folder `from`, copied into the folder `into`; nowhere when that is empty.
+fn LibraryCopy.of(from: str, into: str) -> LibraryCopy needs { std.sys.Fs } {
+    if from.is_empty() { return LibraryCopy {} }
+    let real = std.sys.Fs.resolve(from) catch { _ => return LibraryCopy { wrong: "The library folder is not accessible." } }
+    let why = uncopyable(real)
+    if !why.is_empty() { return LibraryCopy { wrong: why } }
+    if into.is_empty() { return LibraryCopy { from: real } }
+    let to = kicad_cli.paths.join(into, kicad_cli.paths.leaf(real))
+    if (try std.sys.Fs.lstat(to)).is_ok() { return LibraryCopy { wrong: TAKEN.clone() } }
+    if to.starts_with("$real/") { return LibraryCopy { wrong: "The library output must be outside the source library folder." } }
+    LibraryCopy { from: real, to: to }
+}
+
+/// Reads the folder, lowers its symbols or footprints and adds what they lose. KiCad counts the libraries in
+/// the folders of other programs, too, but does not copy those.
+fn LibraryCopy.lower(mut c: LibraryCopy, sym: bool, target: Target, a: Ask, mut losses: Vec<Loss>) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    if c.from.is_empty() { return }
+    for part in c.from.split("/") { if working_folder(part) { fail refuse("libraries in a backup folder") } }
+    let names: Vec<str> = []
+    walk(c.from, "", mut names)?
+    copied_folders(c.from, "", mut c.folders)
+    for name in names {
+        let whole = "${c.from}/$name"
+        let kept = !working_file(kicad_cli.paths.leaf(name)) && !in_foreign_folder(c.from, name)
+        let mine = name.ends_with(if sym { ".kicad_sym" } else { ".kicad_mod" })
+        if mine {
+            let src = read_file(whole)?
+            // The report passes over a broken library. Only a copy fails on it.
+            if a.dry && (try kicad_sexpr.tree(src)).is_err() { continue }
+            let done = if sym { downgrade_symbols(src, target, a.omit, true)? } else { downgrade_footprint(src, "", target, a.omit)? }
+            merge_losses(mut losses, done.losses)
+            if kept { c.files.push((name.clone(), std.bytes.of_str(done.text))) }
+        } else if kept && !c.to.is_empty() { c.files.push((name.clone(), std.sys.Fs.read(whole) catch { _ => fail refuse("a file that cannot be read") })) }
+    }
+}
+
+/// Whether a file of the folder `dir` lies in one that KiCad does not copy.
+priv fn in_foreign_folder(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let above = kicad_cli.paths.parent(name)
+    while !above.is_empty() && above != "." {
+        let here = "$dir/$above"
+        if foreign_name(kicad_cli.paths.leaf(above)) || (std.sys.Fs.exists("$here/CACHEDIR.TAG") ?? false) || (std.sys.Fs.exists("$here/pyvenv.cfg") ?? false) { return true }
+        above = kicad_cli.paths.parent(above)
+    }
+    false
+}
+
+/// The folders KiCad copies from `dir`, also the empty ones.
+priv fn copied_folders(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(kicad_cli.paths.join(dir, prefix)) ?? []
+    for e in entries {
+        if e.kind != .Dir || e.name == "." || e.name == ".." || working_file(e.name) { continue }
+        let name = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if in_foreign_folder(dir, "$name/x") { continue }
+        out.push(name.clone())
+        // A backup folder comes along without what is in it.
+        if !working_folder(e.name) { copied_folders(dir, name, mut out) }
+    }
+}
+
+/// Writes the copy, or says what went wrong.
+fn LibraryCopy.save(c: LibraryCopy) -> str needs { std.sys.Fs } {
+    if c.to.is_empty() { return "" }
+    std.sys.Fs.make_dir_all(c.to) catch { _ => return "Could not create the library output folder." }
+    for d in c.folders { std.sys.Fs.make_dir_all("${c.to}/$d") catch { _ => return "Could not copy the library folder." } }
+    for f in c.files {
+        let to = "${c.to}/${f.0}"
+        if !kicad_cli.paths.ensure_parent(to) { return "Could not copy the library folder." }
+        kicad_cli.paths.save_bytes(to, f.1) catch { _ => return "Could not copy the library folder." }
+    }
+    ""
+}
+
 /// `sym downgrade` and `fp downgrade`.
 pub fn run_library(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
-    if !a.variant.is_empty() || !a.json.is_empty() { fail refuse("option --variant or --report-json") }
+    if !a.variant.is_empty() || !a.json.is_empty() || !a.libraries.is_empty() { fail refuse("option --variant, --libraries or --report-json") }
     let sym = args[0] == "sym"
     let kind = if sym { "symbol" } else { "footprint" }
     let input = plain_path(a.input)
@@ -208,5 +284,25 @@ test "a library footprint may name nets that no board has" {
             let own = downgrade_footprint(src.replace("\"z\"", "\"lib:own\""), "", target, false) catch { _ => { assert false; Lowered { text: "", losses: [] } } }
             assert own.text.starts_with("(footprint \"own\"")
         }
+    }
+}
+
+test "a library folder comes along without what other programs keep in it" {
+    provide { std.sys.MemFs() } {
+        for f in [("/p/lib/a.kicad_sym", "(kicad_symbol_lib (version 20211014) (generator x))"), ("/p/lib/sub/note.txt", "n"), ("/p/lib/.venv/b.txt", "b"), ("/p/lib/x-backups/c.txt", "c"), ("/p/lib/tool/pyvenv.cfg", ""), ("/p/lib/a.lck", "")] {
+            assert kicad_cli.paths.ensure_parent(f.0)
+            std.sys.Fs.write(f.0, std.bytes.of_str(f.1))?
+        }
+        let .Some(target) = find_target("9.0") else { assert false; return }
+        let c = LibraryCopy.of("/p/lib", "/q")
+        assert c.wrong.is_empty() && c.to == "/q/lib"
+        let losses: Vec<Loss> = []
+        c.lower(true, target, Ask {}, mut losses)?
+        assert c.save().is_empty() && losses.is_empty()
+        assert std.sys.Fs.read_text("/q/lib/a.kicad_sym")?.contains("20241209")
+        assert std.sys.Fs.exists("/q/lib/sub/note.txt")? && std.sys.Fs.exists("/q/lib/x-backups")?
+        for gone in ["/q/lib/.venv", "/q/lib/x-backups/c.txt", "/q/lib/tool", "/q/lib/a.lck"] { assert !std.sys.Fs.exists(gone)? }
+        assert LibraryCopy.of("/p/lib", "/q").wrong == TAKEN
+        assert LibraryCopy.of("/p/lib", "/p/lib/sub").wrong.contains("outside")
     }
 }

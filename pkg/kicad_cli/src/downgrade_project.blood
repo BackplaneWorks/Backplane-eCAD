@@ -396,6 +396,7 @@ priv fn save_project(dir: str, to: str, files: [(str, Vec<u8>)], late: str) -> s
 /// Runs `project downgrade`.
 pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
+    if !a.libraries.is_empty() { fail refuse("option --libraries") }
     let input = from_root(kicad_cli.paths.portable(a.input))
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Project file does not exist or is not accessible"); return BAD_INPUT }
     let .Some(target) = find_target(a.target) else { std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}"); return BAD_ARGS }

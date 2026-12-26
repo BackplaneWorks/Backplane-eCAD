@@ -663,7 +663,10 @@ priv fn same_aliases(a: Map<str, Vec<str>>, b: Map<str, Vec<str>>) -> bool {
 
 /// The schematic `input` and all sheets below it, written into the folder `output`.
 priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+    let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { from_root(output) })
+    if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
     let done = lower_sheets(a, input, target, mut losses)?
+    if done.counted { beside.lower(true, target, a, mut losses)? }
     if done.counted { say_losses(losses) }
     for s in done.said { std.sys.Stdio.eprintln(s) }
     if done.code != 0 || a.dry { return done.code }
@@ -673,6 +676,19 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
     if !done.project.is_empty() {
         let leaf = kicad_cli.paths.leaf(input)
         files.push(("${leaf[0..leaf.len() - 10]}.kicad_pro", done.project.clone()))
+    }
+    if !beside.to.is_empty() {
+        let names: Vec<str> = ["${kicad_cli.paths.leaf(input).replace(".kicad_sch", "")}.kicad_pro"]
+        for f in files { names.push(f.0.clone()) }
+        for name in names {
+            let path = kicad_cli.paths.join(from_root(output), name)
+            if path == beside.to || path.starts_with("${beside.to}/") || beside.to.starts_with("$path/") {
+                std.sys.Stdio.eprintln("The copied library folder overlaps a schematic or project output path. Choose a different library folder.")
+                return BAD_ARGS
+            }
+        }
+        let wrong = beside.save()
+        if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
     }
     for f in files {
         let to = kicad_cli.paths.join(output, f.0)

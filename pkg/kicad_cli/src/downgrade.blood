@@ -23,6 +23,7 @@ pub struct Ask {
     pub report: str = ""
     pub json: str = ""
     pub variant: str = ""
+    pub libraries: str = ""
     pub force: bool = false
     pub dry: bool = false
     pub omit: bool = false
@@ -39,11 +40,11 @@ pub fn ask(args: [str]) -> Ask fails { kicad_cli.upgrade.NoUpgrade } {
             "--force" => a.force = true,
             "--dry-run" => a.dry = true,
             "--drop-approximations" => a.omit = true,
-            "-o" | "--output" | "--target" | "--report" | "--report-json" | "--variant" => {
+            "-o" | "--output" | "--target" | "--report" | "--report-json" | "--variant" | "--libraries" => {
                 if i == args.len() { fail kicad_cli.upgrade.NoUpgrade { what: "option without a value" } }
                 let v = args[i].clone()
                 i += 1
-                match word { "--target" => a.target = v, "--report" => a.report = v, "--report-json" => a.json = v, "--variant" => a.variant = v, _ => a.output = v }
+                match word { "--target" => a.target = v, "--report" => a.report = v, "--report-json" => a.json = v, "--variant" => a.variant = v, "--libraries" => a.libraries = v, _ => a.output = v }
             }
             _ => {
                 if word.starts_with("-") || !a.input.is_empty() { fail kicad_cli.upgrade.NoUpgrade { what: "option ${if word.starts_with("-") { word } else { "count" }}" } }
@@ -139,9 +140,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         std.sys.Stdio.eprintln("Unknown target version '${a.target}'. Valid targets: ${target_names()}")
         return BAD_ARGS
     }
-    if taken { std.sys.Stdio.eprintln(TAKEN); return BAD_ARGS }
+    let library = plain_path(a.libraries)
+    let wrong = if !library.is_empty() && led_kind(library) != .Some(.Dir) { "The library folder '${a.libraries}' does not exist." } else if taken { TAKEN.clone() } else { "" }
     let losses: Vec<Loss> = []
-    let code = if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
+    let code = if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); BAD_ARGS } else if pcb { lower_board(a, input, output, target, mut losses)? } else { lower_schematic(a, input, output, target, mut losses)? }
     if !a.report.is_empty() {
         kicad_cli.paths.put_bytes(kicad_cli.paths.portable(a.report), std.bytes.of_str(report_text(target.name, losses))) catch { _ => {
             std.sys.Stdio.eprintln("Could not write the report to '${a.report}'.")
@@ -153,6 +155,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
 priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses: Vec<Loss>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     if !a.variant.is_empty() && target.board >= "20260101" { std.sys.Stdio.eprintln("The target supports variants, so there is nothing to flatten."); return BAD_ARGS }
+    let beside = LibraryCopy.of(plain_path(a.libraries), if a.dry { "" } else { kicad_cli.paths.parent(from_root(output)) })
+    if !beside.wrong.is_empty() { std.sys.Stdio.eprintln(beside.wrong); return BAD_ARGS }
     check_companion(input)?
     let src = std.sys.Fs.read_text(input) catch { _ => fail kicad_cli.upgrade.NoUpgrade { what: "a file that cannot be read" } }
     let stem = if input.ends_with(".kicad_pcb") { input[0..input.len() - 10].clone() } else { input.clone() }
@@ -161,6 +165,7 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     if message == BASE_BOARD { say("$message\n") } else if !message.is_empty() { std.sys.Stdio.eprintln(message); return BAD_ARGS }
     let done = downgrade_board(src, project, target, a.omit, a.dry)?
     losses = done.losses.clone()
+    beside.lower(false, target, a, mut losses)?
     let warning = kicad_cli.upgrade.fill_warning(src)
     kicad_cli.upgrade.say_fills(warning.clone(), 1)
     let blocked = false
@@ -172,6 +177,8 @@ priv fn lower_board(a: Ask, input: str, output: str, target: Target, mut losses:
     if blocked { std.sys.Stdio.eprintln("Cannot export: the board uses features the target cannot represent."); return REFUSED }
     if !losses.is_empty() && !a.force { std.sys.Stdio.eprintln("Export would lose data. Re-run with --force to export anyway."); return REFUSED }
     if !kicad_cli.paths.ensure_parent(output) { std.sys.Stdio.eprintln("Could not create the output folder."); return BAD_OUTPUT }
+    let wrong = beside.save()
+    if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return REFUSED }
     kicad_cli.paths.save_bytes(output, std.bytes.of_str(done.text)) catch { _ => { std.sys.Stdio.eprintln("Could not export the downgraded board."); return REFUSED } }
     // KiCad reads the board again to check what it saved.
     kicad_cli.upgrade.say_fills(warning, 1)
