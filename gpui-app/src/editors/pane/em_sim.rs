@@ -191,9 +191,10 @@ pub(crate) struct EmSim {
     asked: u64,
     pub(super) reading: bool,
     run_next: bool,
+    /// A change goes to the file with the next model that the engine makes of it.
     save_next: bool,
     running: Option<Running>,
-    /// The setup could not be written.
+    /// The setup could not be written, or was loaded from another file.
     unsaved: bool,
     /// It has a scope or a selection that is not in the file yet, as KiCad writes those with the next run.
     ahead: bool,
@@ -319,8 +320,9 @@ impl EmSim {
     pub fn path(&self) -> PathBuf {
         sidecar(&self.board)
     }
+    /// Whether there is something here that the file does not have, though it may be about to.
     pub fn unsaved(&self) -> bool {
-        self.unsaved
+        self.unsaved || self.save_next
     }
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
@@ -372,12 +374,12 @@ impl EmSim {
                 text
             }
             Err(e) => {
-                (self.run_next, self.save_next) = (false, false);
+                self.run_next = false;
                 return self.say(e, true);
             }
         };
         let Some(setup) = &self.setup else {
-            (self.run_next, self.save_next) = (false, false);
+            self.run_next = false;
             return self.say(format!("{} cannot be read. Load another setup.", self.path().display()), true);
         };
         self.asked += 1;
@@ -393,14 +395,14 @@ impl EmSim {
     fn modelled(&mut self, q: Question, made: Result<Model, String>, cx: &mut Context<Self>) {
         cx.notify();
         self.reading = false;
-        let (run, save) = (std::mem::take(&mut self.run_next), std::mem::take(&mut self.save_next));
+        let run = std::mem::take(&mut self.run_next);
         let mut model = match made {
             Ok(model) => model,
             Err(e) => return self.say(e, true),
         };
         // The engine's form of the setup has every setting in it.
         if let Ok(setup) = serde_json::from_str::<Value>(&model.setup) { self.setup = Some(setup) }
-        if save { self.store() }
+        if self.save_next { self.store() }
         let error = std::mem::take(&mut model.error);
         self.picked = self.picked.filter(|i| *i < model.ports.len());
         let (none, wrong) = (model.ports.is_empty(), model.wrong.clone());
@@ -476,7 +478,8 @@ impl EmSim {
     fn store(&mut self) {
         let Some(setup) = &self.setup else { return };
         let done = write(&self.path(), &format!("{setup:#}\n"));
-        self.unsaved = done.is_err();
+        // What failed is tried again only when asked for, not with each look at the board.
+        (self.unsaved, self.save_next) = (done.is_err(), false);
         self.ahead &= self.unsaved;
         if let Err(e) = done { self.say(e, true) }
     }
@@ -696,6 +699,7 @@ impl EmSim {
                 self.chosen = setup["selected_item_uuids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
                 self.setup = Some(setup);
                 self.ahead = false;
+                (self.unsaved, self.save_next) = (!is_file(path, &self.path()), false);
                 self.say(format!("Loaded EM setup from {}", path.display()), false);
                 self.sync(false, cx);
             }
@@ -883,7 +887,7 @@ impl KicadBloodPane {
             }
             "em.idle" if found.iter().any(|v| v.read(cx).is_running()) => request.reply_err("Settings require a saved board and an idle simulator"),
             // A form would put the old settings back, and an edit that is not in the file yet would be lost or write over them.
-            "em.idle" if found.iter().any(|v| { let v = v.read(cx); v.form.is_some() || v.run_next || v.save_next || v.unsaved }) => request.reply_err(actions::OCCUPIED),
+            "em.idle" if found.iter().any(|v| { let v = v.read(cx); v.form.is_some() || v.run_next || v.unsaved() }) => request.reply_err(actions::OCCUPIED),
             "em.changed" => {
                 request.reply_ok(json!({}));
                 cx.defer(move |cx| for v in &found {
