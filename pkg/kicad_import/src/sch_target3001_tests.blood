@@ -186,4 +186,19 @@ test "target3001 JPEG_PICTURE decodes PNG, stretches, rotates, and falls back on
     e_bad.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", "not-an-image")] }
     e_bad.rect = T3001Rect { width: 10000000, height: 10000000, direction: 0.0 }
     assert t3001_make_picture(e_bad)?.is_none()
+
+    // 1x1 JPEG: stretched imports natively as PNG; unstretched defers to KiCad for libjpeg re-encoding.
+    let jpg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+    let e_jpg_stretch = t3001_empty_elem()
+    e_jpg_stretch.tag = T3001_TAG_RECTANGLE
+    e_jpg_stretch.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", jpg_b64.replace("+", "_"))] }
+    e_jpg_stretch.rect = T3001Rect { width: 40000000, height: 10000000, direction: 0.0 }
+    let .Some((jtree, _)) = t3001_make_picture(e_jpg_stretch)? else { assert false }
+    assert jtree.is("image") && jtree.find("data").is_some()
+
+    let e_jpg_same = t3001_empty_elem()
+    e_jpg_same.tag = T3001_TAG_RECTANGLE
+    e_jpg_same.base = T3001Base { x: 0, y: 0, layer: 101, props: [("JPEG_PICTURE", jpg_b64.replace("+", "_"))] }
+    e_jpg_same.rect = T3001Rect { width: 10000000, height: 10000000, direction: 0.0 }
+    assert (try t3001_make_picture(e_jpg_same)).is_err()
 }

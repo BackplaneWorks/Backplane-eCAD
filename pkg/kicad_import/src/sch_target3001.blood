@@ -321,21 +321,22 @@ fn t3001_make_picture(e: T3001Elem) -> Option<(kicad_sexpr.Tree, SchBox)> fails 
     let size_x = size_of(t3001_to_sch(e.rect.width))
     let size_y = size_of(t3001_to_sch(e.rect.height))
     if data.is_empty() || size_x == 0 || size_y == 0 { return .None }
-    // KiCad re-encodes JPEG images via libjpeg; defer actual JPEG bytes to KiCad.
-    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF { fail broken("") }
+    let is_jpg = data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
     let .Some(pic) = kicad_plot.read_loose(data) else { return .None }
     let w = pic.k.w.to_i64()
     let h = pic.k.h.to_i64()
     if w <= 0 || h <= 0 { return .None }
-    let dpi: i64 = if kicad_plot.png_facts(pic.said) is .Some(pf) { pf.2 } else { 300 }
     let stretched_w = std.num.max(w, t3001_round(h.to_f64() * size_x.to_f64() / size_y.to_f64()))
     let stretched_h = std.num.max(h, t3001_round(w.to_f64() * size_y.to_f64() / size_x.to_f64()))
     let final_pic = if stretched_w > w + 1 || stretched_h > h + 1 {
         if stretched_w > 32767 || stretched_h > 32767 { fail broken("") }
         kicad_plot.resized(pic, stretched_w.to_u64(), stretched_h.to_u64())
     } else {
+        // Unstretched JPEGs keep wxBITMAP_TYPE_JPEG and are re-encoded via libjpeg by KiCad.
+        if is_jpg { fail broken("") }
         pic
     }
+    let dpi: i64 = if kicad_plot.png_facts(final_pic.said) is .Some(pf) { pf.2 } else { 300 }
     let fw = final_pic.k.w.to_i64()
     let fh = final_pic.k.h.to_i64()
     let png_bytes = kicad_plot.picture_file(final_pic)
