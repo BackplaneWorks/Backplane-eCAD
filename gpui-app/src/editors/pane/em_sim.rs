@@ -254,10 +254,10 @@ fn filed(p: &Port, id: usize) -> Value {
         "width_mm": p.width, "x_mm": p.x, "y_mm": p.y,
     })
 }
-/// Takes `solver` into the program's own settings, which are KiCad's.
-fn remember(config: &Path, solver: &Value) -> Result<(), String> {
-    let path = config.join("pcbnew.json");
-    let mut all: Value = match std::fs::read_to_string(&path) {
+/// Takes `solver` into the program's own settings at `path`, which are KiCad's.
+fn remember(path: &Path, solver: &Value) -> Result<(), String> {
+    if path.as_os_str().is_empty() { return Err("KiCad's settings folder was not found".into()) }
+    let mut all: Value = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -265,11 +265,11 @@ fn remember(config: &Path, solver: &Value) -> Result<(), String> {
     if !all.is_object() { return Err(format!("{} has no settings", path.display())) }
     if !all["openems"].is_object() { all["openems"] = json!({}) }
     for (key, value) in solver.as_object().into_iter().flatten() {
-        // One of them has another name there.
-        let key = if key == "output_csx_xml" { "output_csxcad_xml" } else { key };
-        all["openems"][key] = value.clone();
+        // The form does not show this one.
+        if key != "openems_binary_path" { all["openems"][key] = value.clone() }
     }
-    write(&path, &format!("{all:#}\n"))
+    if let Some(folder) = path.parent() { std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))? }
+    write(path, &format!("{all:#}\n"))
 }
 /// What a host can set, where the file has it otherwise than before.
 fn take_over(setup: &mut Value, before: &Value, after: &Value) {
@@ -489,6 +489,12 @@ impl EmSim {
     }
 
     /// Changes the setup, and shows and saves what becomes of it.
+    fn set_solver(&mut self, solver: Value, global: bool, cx: &mut Context<Self>) {
+        if self.is_running() { return }
+        // The next change starts from these, also before the board was read with them.
+        if let Some(m) = self.model.as_mut() { Arc::make_mut(m).solver = solver.clone() }
+        self.change(|s| { s["solver"] = solver; s["use_global_solver_settings"] = json!(global) }, cx);
+    }
     fn change(&mut self, with: impl FnOnce(&mut Value), cx: &mut Context<Self>) {
         if self.is_running() { return }
         if let Some(setup) = self.setup.as_mut() {
@@ -563,7 +569,7 @@ impl EmSim {
                 let mut solver = self.solver().clone();
                 if !solver.is_object() { return }
                 solver["backend"] = json!(n);
-                self.change(|s| { s["solver"] = solver; s["use_global_solver_settings"] = json!(false) }, cx);
+                self.set_solver(solver, false, cx);
             }
             Command::ExportXml => match self.model.as_ref().filter(|m| !m.xml.is_empty()).map(|m| m.xml.clone()) {
                 Some(xml) => self.export(xml, "simulation.xml".into(), "last_csxcad_xml_path", "Exported CSXCAD XML", cx),
@@ -636,15 +642,12 @@ impl EmSim {
                 cx.notify();
                 let Some(form) = this.form.as_mut().filter(|f| f.checking) else { return };
                 form.checking = false;
-                let wrong = made.map_or_else(|e| e, |m| if m.error.is_empty() { m.wrong } else { m.error });
+                let (wrong, shared) = made.map_or_else(|e| (e, String::new()), |m| (if m.error.is_empty() { m.wrong } else { m.error }, m.shared));
                 if !wrong.is_empty() { return form.note = wrong }
                 let About::Solver { global, .. } = form.about else { return };
-                if global {
-                    let config = crate::engine::kicad_settings().ok_or_else(|| "KiCad's settings folder was not found".to_owned());
-                    if let Err(e) = config.and_then(|c| remember(&c, &solver)) { return form.note = e }
-                }
+                if global && let Err(e) = remember(Path::new(&shared), &solver) { return form.note = e }
                 this.form = None;
-                this.change(|s| { s["solver"] = solver; s["use_global_solver_settings"] = json!(global) }, cx);
+                this.set_solver(solver, global, cx);
             });
         }).detach();
     }
@@ -999,13 +1002,16 @@ mod tests {
         write(&path, "{\"scope\":2}").unwrap();
         assert_eq!(read_setup(&path).unwrap()["scope"], 2);
         // KiCad's settings keep what else is in them.
-        std::fs::write(dir.path().join("pcbnew.json"), r#"{"a":1,"openems":{"backend":0,"other":5}}"#).unwrap();
-        remember(dir.path(), &json!({"backend": 1, "output_csx_xml": false})).unwrap();
-        let all: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("pcbnew.json")).unwrap()).unwrap();
-        assert_eq!(all, json!({"a": 1, "openems": {"backend": 1, "other": 5, "output_csxcad_xml": false}}));
-        std::fs::write(dir.path().join("pcbnew.json"), "{ broken").unwrap();
-        assert!(remember(dir.path(), &json!({"backend": 1})).is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join("pcbnew.json")).unwrap(), "{ broken");
+        let ours = dir.path().join("10.99/pcbnew.json");
+        remember(&ours, &json!({"backend": 1})).unwrap();
+        std::fs::write(&ours, r#"{"a":1,"openems":{"backend":0,"other":5,"binary_path":"/bin/x"}}"#).unwrap();
+        remember(&ours, &json!({"backend": 1, "output_csxcad_xml": false, "openems_binary_path": ""})).unwrap();
+        let all: Value = serde_json::from_str(&std::fs::read_to_string(&ours).unwrap()).unwrap();
+        assert_eq!(all, json!({"a": 1, "openems": {"backend": 1, "other": 5, "output_csxcad_xml": false, "binary_path": "/bin/x"}}));
+        std::fs::write(&ours, "{ broken").unwrap();
+        assert!(remember(&ours, &json!({"backend": 1})).is_err() && remember(Path::new(""), &json!({})).is_err());
+        assert_eq!(std::fs::read_to_string(&ours).unwrap(), "{ broken");
+        assert_eq!(std::fs::read_dir(ours.parent().unwrap()).unwrap().count(), 1, "no scratch file is left");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no scratch file is left");
     }
 }

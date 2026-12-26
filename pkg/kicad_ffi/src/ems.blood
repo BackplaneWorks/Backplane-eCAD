@@ -40,7 +40,7 @@ priv struct EmsSolver {
     cpu_threads: i64
     gpu_device_index: i64
     gpu_auto_fallback: bool
-    binary_path: str
+    openems_binary_path: str
     f_start_ghz: f64
     f_stop_ghz: f64
     freq_points: i64
@@ -55,7 +55,7 @@ priv struct EmsSolver {
     output_sparameters: bool
     output_touchstone: bool
     output_field_dump: bool
-    output_csx_xml: bool
+    output_csxcad_xml: bool
 }
 
 @derive(std.Json)
@@ -97,6 +97,8 @@ priv struct EmsView {
     setup: str = ""
     /// The settings in use, which are the program's own unless the file has its own.
     solver: Option<EmsSolver> = .None
+    /// The file with the program's own settings, there or not.
+    shared: str = ""
     /// Why these settings cannot run, or nothing.
     wrong: str = ""
     cards: Vec<pcbnew.ems.Gpu> = []
@@ -240,20 +242,21 @@ priv fn ems_items(b: pcbnew.board.Board, m: pcbnew.ems.Model) -> Vec<EmsItem> {
 
 priv fn ems_solver(g: pcbnew.ems.Solver) -> EmsSolver {
     EmsSolver {
-        backend: g.backend_used(), cpu_threads: g.cpu_threads, gpu_device_index: g.gpu_index, gpu_auto_fallback: g.gpu_fallback, binary_path: g.binary.clone()
+        backend: g.backend_used(), cpu_threads: g.cpu_threads, gpu_device_index: g.gpu_index, gpu_auto_fallback: g.gpu_fallback, openems_binary_path: g.binary.clone()
         f_start_ghz: g.start_ghz, f_stop_ghz: g.stop_ghz, freq_points: g.points, excitation_type: g.excitation_used(), mesh_density: g.density_used()
         custom_cell_mm: g.cell_mm, graded_mesh_ratio: g.graded_ratio, airbox_padding_mm: g.padding_mm, boundary_type: g.boundary_used()
         end_criteria_db: g.end_db, max_timesteps: g.steps, output_sparameters: g.write_s, output_touchstone: g.write_touchstone
-        output_field_dump: g.write_field, output_csx_xml: g.write_xml
+        output_field_dump: g.write_field, output_csxcad_xml: g.write_xml
     }
 }
+
+priv fn ems_shared() -> str needs { std.sys.Fs, std.sys.Env } { "${kicad_cli.erc.user_library_home().config}/pcbnew.json" }
 
 /// The setup a request is about, with the program's own settings where the file has none.
 priv fn ems_setup(q: EmsAsk) -> pcbnew.ems.Setup needs { std.sys.Fs, std.sys.Env } fails { pcbnew.ems.Bad } {
     let setup = if q.setup.is_empty() { pcbnew.ems.Setup {} } else { pcbnew.ems.read_setup(q.setup)? }
     if setup.shared {
-        let config = kicad_cli.erc.user_library_home().config
-        setup.solver = pcbnew.ems.program_solver(std.sys.Fs.read_text("$config/pcbnew.json") ?? "")
+        setup.solver = pcbnew.ems.program_solver(std.sys.Fs.read_text(ems_shared()) ?? "")
     }
     setup
 }
@@ -273,6 +276,7 @@ priv fn ems_model(q: EmsAsk, setup: pcbnew.ems.Setup) -> (pcbnew.board.Board, pc
 priv fn ems_view(q: EmsAsk) -> EmsView needs { std.sys.Fs, std.sys.Env, pcbnew.ems.Card } {
     let v = EmsView {}
     v.cards = pcbnew.ems.Card.devices()
+    v.shared = ems_shared()
     let setup = try { ems_setup(q)? } catch { pcbnew.ems.Bad { why } => {
         v.error = why
         return v

@@ -335,7 +335,7 @@ impl EmSim {
                     .child(head("Simulation outputs", t))
                     .children(ticks(&[
                         ("output_sparameters", "Compute S-parameters & port impedance"), ("output_touchstone", "Enable Touchstone (.sNp) export"),
-                        ("output_field_dump", "Record 2D E-field magnitude preview"), ("output_csx_xml", "Generate openEMS CSXCAD XML"),
+                        ("output_field_dump", "Record 2D E-field magnitude preview"), ("output_csxcad_xml", "Generate openEMS CSXCAD XML"),
                     ], cx))
                     .child(div().h(px(6.)))
                     .child(tick("em-global", "Also save as global KiCad Preferences (default: this board's .kicad_ems only)", *global, None, Command::Global, t, cx)))

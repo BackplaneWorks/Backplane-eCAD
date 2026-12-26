@@ -85,6 +85,8 @@ pub struct Model {
     pub setup: String,
     /// The settings in use, by their names in the file.
     pub solver: Value,
+    /// The file the engine reads the program's own settings from, there or not.
+    pub shared: String,
     /// Why the settings cannot run.
     pub wrong: String,
     pub cards: Vec<Card>,
@@ -263,6 +265,17 @@ mod tests {
         let model = model(&q).unwrap();
         assert_eq!((model.items.len(), model.sheets[0].name.as_str(), model.solver["freq_points"].as_i64()), (2, "F.Cu", Some(5)));
         assert!(!model.ports.is_empty() && model.xml.contains("ContinuousStructure"));
+        // What the form is given can go into the board's file as it is.
+        let mut solver = model.solver.clone();
+        for (key, value) in [("openems_binary_path", json!("/opt/openEMS")), ("output_csxcad_xml", json!(false)), ("output_field_dump", json!(false)), ("custom_cell_mm", json!(0.4))] {
+            assert!(solver.get(key).is_some(), "{key}");
+            solver[key] = value;
+        }
+        let setup = json!({"use_global_solver_settings": false, "solver": solver}).to_string();
+        let again = super::model(&Question { setup, ..q.clone() }).unwrap();
+        assert_eq!(again.solver, solver);
+        assert_eq!(serde_json::from_str::<Value>(&again.setup).unwrap()["solver"]["openems_binary_path"], "/opt/openEMS");
+        assert!(std::path::Path::new(&again.shared).ends_with("10.99/pcbnew.json"), "{}", again.shared);
         let mut steps = 0;
         let done = run(&q, || false, |_| steps += 1).unwrap();
         assert!(steps > 0 && done.steps > 0 && done.ghz.len() == 5 && done.ms > 0. && !done.touchstone.is_empty());
