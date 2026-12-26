@@ -130,9 +130,7 @@ const COMMON: &[(&str, Does)] = {
         ("Control.panRight", Pan(-1, 0)),
         ("Control.panUp", Pan(0, 1)),
         ("Control.panDown", Pan(0, -1)),
-        ("Interactive.deleteTool", Run(Delete)),
         ("Interactive.findNextMarker", Finding(true)),
-        ("Interactive.selectSetRect", Run(Cancel)),
         ("SuiteControl.openPreferences", Id("file.editing_options")),
     ]
 };
@@ -243,7 +241,6 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InteractiveDrawing.drawPolygon", Shape(GraphicKind::Poly)),
         ("EditorControl.selectOnPCB", Id("view.cross_probe")),
         ("EditorControl.highlightNetTool", Run(Highlight)),
-        ("EditorControl.saveCurrSheetCopyAs", Run(SaveAs)),
         ("EditorControl.generateBOMLegacy", Id("tools.bom")),
         ("EditorControl.importFPAssignments", Id("tools.assign_footprints")),
         ("EditorControl.ddImportGraphics", Run(ImportGraphics)),
@@ -699,6 +696,12 @@ mod tests {
         assert_eq!(refused(undo, 42, BOTH), (3, format!("RunAction: frame 42 {only}")));
         assert_eq!(refused(undo, u64::MAX, BOTH), (3, format!("RunAction: frame -1 {only}")));
         assert_eq!(refused("pcbnew.No.such", 3, BOTH), (3, "RunAction: FT_PCB_EDITOR has no action pcbnew.No.such".into()));
+        // Interactive.deleteTool arms a click-to-delete picker in KiCad; it must not alias immediate Interactive.delete.
+        assert_eq!(choose("common.Interactive.delete", 3, BOTH), Ok((EditorMode::Pcb, Does::Run(Command::Delete))));
+        assert_eq!(refused("common.Interactive.deleteTool", 3, BOTH).0, 3);
+        assert_eq!(refused("common.Interactive.deleteTool", 0, BOTH).0, 5);
+        assert_eq!(refused("common.Interactive.selectSetRect", 3, BOTH).0, 3);
+        assert_eq!(refused("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));
         for (action, open) in [(undo, none), ("pcbnew.No.such", BOTH), ("", BOTH), (erc, |m| m == EditorMode::Pcb)] {
