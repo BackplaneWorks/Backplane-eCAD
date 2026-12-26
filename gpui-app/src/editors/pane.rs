@@ -1110,6 +1110,7 @@ pub struct KicadBloodPane {
     pane_width: Rc<Cell<f32>>,
     compact_tree: bool,
     compact_inspector: bool,
+    chrome: crate::nng::chrome::Chrome,
     /// The side panels that the person opened.
     own_sides: side_panels::Sides,
     /// Multi-sheet schematic hierarchy navigation state.
@@ -1416,6 +1417,7 @@ impl KicadBloodPane {
             pane_width: Default::default(),
             compact_tree: false,
             compact_inspector: false,
+            chrome: crate::nng::chrome::Chrome::default(),
             own_sides: Default::default(),
             hierarchy: HierarchyNavState::default(),
             symbol_browser: SymbolBrowserState::default(),
@@ -4631,6 +4633,9 @@ impl KicadBloodPane {
         if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_theme") {
             return self.route_set_theme(request, cx);
         }
+        if matches!(&request.command, IpcCommand::Raw { cmd, .. } if cmd == "embed.set_chrome") {
+            return self.route_set_chrome(request, cx);
+        }
         if let IpcCommand::Raw { cmd, params } = &request.command
             && let Some(cmd) = crate::ipc::review::command(cmd)
         {
@@ -5903,9 +5908,11 @@ impl KicadBloodPane {
         let cb_opt: tool_options::OptCallback = Rc::new(move |option, window, cx| {
             let _ = weak_opt.update(cx, |this, cx| this.option(option, window, cx));
         });
-        let options = self.sheets.get_mut(&mode).and_then(|s| {
-            tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
-        });
+        let options = self.chrome.top_toolbar.then(|| {
+            self.sheets.get_mut(&mode).and_then(|s| {
+                tool_options::render(&mut s.tools, &s.layers, mode == EditorMode::Pcb, mils, theme, &cb_opt)
+            })
+        }).flatten();
         middle = middle.children(self.angle_field(cx));
         let mut top = div().absolute().top_0().left_0().right_0().children(self.sheets.contains_key(&mode).then(|| self.conflict_bar(cx)).flatten()).children(options);
         if self.ui.review_banner.active && matches!(mode, EditorMode::Schematic | EditorMode::Pcb) {
@@ -6117,7 +6124,7 @@ impl KicadBloodPane {
                 }
             }))
             .when(!tab_row_hidden, |d| d.child(tab_row))
-            .child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width))
+            .when(self.chrome.top_toolbar, |d| d.child(ui::toolbar::top_bar(&self.ui.toolbar, theme, &cb, width)))
             .when(mode == EditorMode::Schematic, |d| {
                 d.child(schematic_hierarchy::breadcrumb_bar(&self.hierarchy, theme, &cb_hier, width))
             })
@@ -6128,7 +6135,7 @@ impl KicadBloodPane {
                     .min_h_0()
                     .relative()
                     .child(measure_width)
-                    .when(editing, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
+                    .when(editing && self.chrome.side_toolbars, |d| d.child(ui::toolbar::render_tool_rail(&self.ui.toolbar, theme, &cb)))
                     .when(dock_tree, |d| {
                         d.child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier))
                     })
@@ -6137,7 +6144,7 @@ impl KicadBloodPane {
                         d.child(side.when(!dock_inspector, |s| s.absolute().top_0().right_0().bottom(px(44.)).h_auto().occlude().bg(theme.panel())))
                     })
                     .when(self.compact_tree, |d| {
-                        d.child(div().absolute().left(px(44.)).top_0().h_full().occlude()
+                        d.child(div().absolute().left(px(if editing && self.chrome.side_toolbars { 44. } else { 0. })).top_0().h_full().occlude()
                             .child(schematic_hierarchy::render_hierarchy_sidebar(&self.hierarchy, theme, &cb_hier)))
                     }),
             )
@@ -6151,7 +6158,7 @@ impl KicadBloodPane {
             .when(mode == EditorMode::Pcb && self.ui.plan.is_open, |d| {
                 d.child(ui::plan_panel::render_plan_panel(&self.ui.plan, theme, &cb))
             })
-            .child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width))
+            .when(self.chrome.status_bar, |d| d.child(ui::status_bar::status_bar(&self.ui.status_bar, theme, &cb, width)))
             .child(ui::command_palette::render_command_palette(&self.ui.command_palette, theme, &cb))
             .child(ui::export_dialog::render_export_dialog(&self.ui.export_dialog, theme, &cb))
             .when(self.symbol_browser.is_open, |d| {
@@ -6555,6 +6562,41 @@ impl KicadBloodPane {
             "gtk_dark": applied.gtk_dark,
             "color_theme": applied.color_theme,
             "icon_theme": applied.icon_theme,
+        }));
+    }
+    pub(super) fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
+        self.chrome = chrome;
+        if self.group.main.entity_id() == self.id() {
+            let peers = self.other_panes();
+            cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_chrome(chrome, cx))));
+        }
+        cx.notify();
+    }
+    fn route_set_chrome(&mut self, request: IpcEnvelope, cx: &mut Context<Self>) {
+        let IpcCommand::Raw { params, .. } = &request.command else { return };
+        let patch = crate::nng::chrome::ChromePatch {
+            menubar: params["menubar"].as_bool(),
+            top_toolbar: params["top_toolbar"].as_bool(),
+            side_toolbars: params["side_toolbars"].as_bool(),
+            status_bar: params["status_bar"].as_bool(),
+        };
+        let mut chrome = self.chrome;
+        chrome.apply(patch);
+        if self.group.main.entity_id() == self.id() {
+            self.set_chrome(chrome, cx);
+        } else {
+            self.set_chrome(chrome, cx);
+            let main = self.group.main.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |m, cx| m.set_chrome(chrome, cx));
+            });
+        }
+        request.reply_ok(serde_json::json!({
+            "status": 0,
+            "menubar": chrome.menubar,
+            "top_toolbar": chrome.top_toolbar,
+            "side_toolbars": chrome.side_toolbars,
+            "status_bar": chrome.status_bar,
         }));
     }
     fn open_board_setup(&mut self) {

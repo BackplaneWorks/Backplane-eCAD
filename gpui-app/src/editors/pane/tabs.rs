@@ -525,11 +525,12 @@ impl KicadBloodPane {
             pane.events = self.events.beside();
             pane
         });
-        let (theme, project) = (self.theme, self.project.read(cx).project().map(|p| p.file.clone()));
+        let (theme, chrome, project) = (self.theme, self.chrome, self.project.read(cx).project().map(|p| p.file.clone()));
         let (mils, grid) = (self.ui.status_bar.use_mils, self.ui.status_bar.grid_style);
         self.group.put(self.id(), down, Leaf::Editor(pane.clone()), cx);
         pane.update(cx, |pane, cx| {
             pane.set_theme(theme, cx);
+            pane.set_chrome(chrome, cx);
             pane.ui.status_bar.use_mils = mils;
             pane.ui.status_bar.grid_style = grid;
             if let Some(file) = project {
