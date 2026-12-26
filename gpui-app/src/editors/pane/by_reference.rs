@@ -1,0 +1,144 @@
+//! KiCad's Move with Reference, Copy with Reference, Get and Move Footprint, and Pack and Move Footprints.
+use super::*;
+
+/// The selection that waits for the point it is held by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub copy: bool,
+    /// It was only under the cursor, and is let go when nothing comes of it.
+    pub pointed: bool,
+}
+
+/// `R1    ( 10k )` as KiCad's list has it, and what is typed for it.
+fn listed(reference: &str, value: &str) -> String {
+    format!("{reference}    ( {value} )")
+}
+fn meant(typed: &str) -> &str {
+    typed.split("    ( ").next().unwrap_or_default().trim()
+}
+
+impl Sheet {
+    /// These footprints by the boxes around them without texts, as KiCad's `GetBoundingBox( false )`.
+    pub(super) fn bodies(&mut self, ids: &[u64]) -> Result<Vec<pack::Part>, String> {
+        let notes: Vec<i32> = self.layers.iter().filter(|l| matches!(l.name.as_str(), "Cmts.User" | "Dwgs.User" | "Eco1.User" | "Eco2.User")).map(|l| l.id).collect();
+        let texts: HashSet<u32> = self.scene.pieces.iter().filter(|p| !is_pad(p.1)).map(|p| p.0).collect();
+        let mut parts: Vec<pack::Part> = self.doc.spots(ids, false)?.into_iter().map(|s| {
+            let [x, y] = s.at;
+            pack::Part { id: s.id, reference: s.reference.unwrap_or_default(), area: [x - 0.25, y - 0.25, x + 0.25, y + 0.25] }
+        }).collect();
+        let place: HashMap<u64, usize> = parts.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        for (i, (item, b)) in self.scene.items().iter().zip(self.scene.boxes()).enumerate() {
+            if let Some(&at) = place.get(&item.id) && !texts.contains(&(i as u32)) && !notes.contains(&item.layer) {
+                let a = &mut parts[at].area;
+                *a = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+            }
+        }
+        Ok(parts)
+    }
+}
+
+impl KicadBloodPane {
+    /// The next click says by which point the selection is moved or copied.
+    pub(super) fn take_reference(&mut self, copy: bool) -> Result<(), String> {
+        if self.board()?.0.tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        if !copy {
+            self.leave_locked()?;
+        }
+        let (sheet, filter) = self.board()?;
+        let pointed = sheet.tools.selection.is_empty();
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.set_mode(Mode::Select);
+        let ids = if copy { tools.asked(&mut pick) } else { tools.chosen(&mut pick) };
+        if let Some(e) = pick.error.take() {
+            return Err(e);
+        }
+        if ids.is_empty() {
+            return Err(format!("Select what to {}", if copy { "copy" } else { "move" }));
+        }
+        self.placing = Some(origins::Waits::Reference(Held { copy, pointed }));
+        let what = if copy { "copy" } else { "move" };
+        self.message = Some(format!("Click the reference point for the {what}. Shift leaves out items, Ctrl the grid, Esc cancels"));
+        Ok(())
+    }
+    /// That point was clicked.
+    pub(super) fn hold_by(&mut self, held: Held, at: XY, cx: &mut Context<Self>) -> Result<(), String> {
+        self.placing = None;
+        self.message = None;
+        let (sheet, filter) = self.board()?;
+        sheet.view.magnet = None;
+        if !held.copy {
+            let (tools, mut pick) = sheet.picking(filter);
+            tools.pick_up_by(at, &mut pick);
+            return pick.error.take().map_or(Ok(()), Err);
+        }
+        let done = self.copy_by(false, Some(at), cx);
+        if held.pointed {
+            self.sheet()?.tools.selection.clear();
+        }
+        done
+    }
+    /// `T`: a footprint is asked for by its reference.
+    pub(super) fn ask_part_to_move(&mut self) -> Result<(), String> {
+        let sheet = self.board()?.0;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the drawing first".into());
+        }
+        let mut parts = vec![];
+        for part in sheet.doc.spots(&[], true)? {
+            let value = sheet.doc.properties(part.id)?.into_iter().find(|p| p.0 == "Value").map(|p| p.1).unwrap_or_default();
+            parts.push(listed(&part.reference.unwrap_or_default(), &value));
+        }
+        if parts.is_empty() {
+            return Err("There are no footprints on this board".into());
+        }
+        parts.sort();
+        self.ask(Ask::PartToMove { parts }, "");
+        Ok(())
+    }
+    pub(super) fn carry_part(&mut self, typed: &str) -> Result<(), String> {
+        let name = meant(typed).to_lowercase();
+        let sheet = self.board()?.0;
+        let found = sheet.doc.spots(&[], true)?.into_iter().find(|p| p.reference.as_ref().is_some_and(|r| r.to_lowercase() == name));
+        let part = found.ok_or_else(|| format!("There is no footprint {}", meant(typed)))?;
+        // As in KiCad its group goes with it.
+        let whole = sheet.doc.promote_in_group(&[part.id], sheet.entered_group)?;
+        sheet.tools.choose(&whole);
+        self.leave_locked()?;
+        if whole.len() == 1 {
+            return self.carry(whole);
+        }
+        let (sheet, filter) = self.board()?;
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.bring(part.at, &mut pick);
+        pick.error.take().map_or(Ok(()), Err)
+    }
+    /// `P`: the selected footprints lie side by side in the hand.
+    pub(super) fn pack_to_move(&mut self) -> Result<(), String> {
+        self.at_hand()?;
+        self.sheet()?.for_pads_their_parts()?;
+        let sheet = self.sheet()?;
+        let entered = sheet.entered_group;
+        let mut parts = vec![];
+        for id in sheet.tools.ordered() {
+            // In a group it goes with that, and a group is not packed.
+            let loose = sheet.doc.parent_group(&[id], false)?.is_none_or(|g| Some(g.0) == entered);
+            if loose && sheet.doc.kind(id)?.0 == "footprint" {
+                parts.push(id);
+            }
+        }
+        if parts.is_empty() {
+            return Err("Select footprints first. Those in a group stay with it".into());
+        }
+        sheet.tools.choose(&parts);
+        self.leave_locked()?;
+        let (sheet, filter) = self.board()?;
+        let ids = sheet.tools.ordered();
+        let parts = sheet.bodies(&ids)?;
+        let spread = pack::packed(&parts);
+        let (tools, mut pick) = sheet.picking(filter);
+        tools.pick_up_spread(spread, &mut pick);
+        pick.error.take().map_or(Ok(()), Err)
+    }
+}

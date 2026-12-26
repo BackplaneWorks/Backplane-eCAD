@@ -421,6 +421,10 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.swap", Run(SwapPlaces)),
         ("InteractiveMove.move", Run(Move)),
         ("InteractiveMove.moveIndividually", Run(MoveEach)),
+        ("InteractiveMove.moveWithReference", Run(MoveByPoint)),
+        ("InteractiveMove.copyWithReference", Run(CopyByPoint)),
+        ("InteractiveEdit.FindMove", Run(FindToMove)),
+        ("InteractiveEdit.packAndMoveFootprints", Run(PackToMove)),
         ("InteractiveRouter.BreakTrack", Id("route.break")),
         ("InteractiveRouter.DiffPair", Run(RoutePair)),
         ("InteractiveRouter.Drag45Degree", Run(Drag)),
@@ -826,7 +830,7 @@ mod tests {
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveRouter.SelectLayerPair", 3, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.InteractiveEdit.packAndMoveFootprints", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.InteractiveEdit.mirrorInteractive", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));
         for (action, open) in [(undo, none), ("pcbnew.No.such", BOTH), ("", BOTH), (erc, |m| m == EditorMode::Pcb)] {

@@ -22,6 +22,14 @@ impl Origin {
     }
 }
 
+/// What the next click on the board says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Waits {
+    Origin(Origin),
+    /// By which point the selection is moved or copied.
+    Reference(by_reference::Held),
+}
+
 /// `setup` with this origin where KiCad writes it. None when it is there already.
 fn moved(setup: &Sexpr, origin: Origin, to: XY) -> Option<Sexpr> {
     let to = to.map(|v| (v * 1e6).round() / 1e6 + 0.);
@@ -80,7 +88,7 @@ impl KicadBloodPane {
         let sheet = self.sheet()?;
         sheet.tools.cancel();
         sheet.tools.set_mode(Mode::Select);
-        self.placing = Some(origin);
+        self.placing = Some(Waits::Origin(origin));
         self.message = Some(format!("{}: click its new place. Shift leaves out items, Ctrl the grid, Esc cancels", origin.name()));
         Ok(())
     }
@@ -105,9 +113,9 @@ impl KicadBloodPane {
         });
         Ok(())
     }
-    /// The pointer moved or clicked while an origin waits for its place. True when that was all.
-    pub(super) fn aim_origin(&mut self, raw: XY, mods: Mods, click: bool) -> bool {
-        let Some(origin) = self.placing else { return false };
+    /// The pointer moved or clicked while an origin or a reference point waits for its place. True when that was all.
+    pub(super) fn aim_origin(&mut self, raw: XY, mods: Mods, click: bool, cx: &mut Context<Self>) -> bool {
+        let Some(waits) = self.placing else { return false };
         let board = self.mode() == EditorMode::Pcb;
         let Ok(sheet) = self.sheet() else { return false };
         // Another page or tool ends it.
@@ -118,18 +126,22 @@ impl KicadBloodPane {
         let at = sheet.aimed(raw, mods);
         sheet.view.magnet = Some(at);
         if click {
-            let done = self.put_origin(origin, at);
+            let done = match waits {
+                Waits::Origin(origin) => self.put_origin(origin, at),
+                Waits::Reference(held) => self.hold_by(held, at, cx),
+            };
             self.say(done);
         }
         true
     }
     /// Stop waiting for a click. True when something waited.
     pub(super) fn drop_origin(&mut self) -> bool {
-        if self.placing.take().is_none() {
-            return false;
-        }
+        let Some(waited) = self.placing.take() else { return false };
         if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
             sheet.view.magnet = None;
+            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. })) {
+                sheet.tools.selection.clear();
+            }
         }
         self.message = None;
         true

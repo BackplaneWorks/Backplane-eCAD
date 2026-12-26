@@ -67,7 +67,7 @@ impl Sheet {
         let pointed = self.tools.selection.is_empty();
         let chosen: Vec<u64> = if !pointed {
             self.tools.selection.iter().copied().collect()
-        } else if *self.tools.mode() == Mode::Select && !self.tools.busy() {
+        } else if !self.tools.busy() {
             // What is under the cursor would be taken.
             let (tools, mut pick) = self.picking(filter);
             pick.hit(tools.at()).into_iter().collect()
@@ -114,7 +114,7 @@ impl Sheet {
 }
 
 impl KicadBloodPane {
-    fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
+    pub(super) fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
         if self.mode() != EditorMode::Pcb {
             return Err("This works on a board".into());
         }
@@ -228,7 +228,7 @@ impl KicadBloodPane {
         let ids = self.sheet()?.tools.in_order();
         self.carry(ids)
     }
-    fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
+    pub(super) fn carry(&mut self, ids: Vec<u64>) -> Result<(), String> {
         let sheet = self.sheet()?;
         let mut spots = sheet.doc.spots(&ids, false)?;
         spots.sort_by_key(|s| ids.iter().position(|id| *id == s.id));
@@ -628,6 +628,19 @@ mod tests {
             sheet.tools.choose(&[pad, c]);
             assert_eq!(sheet.leave_locked(&filter), Ok(usize::from(stays)), "selected at {x}");
         }
+        // Another tool in hand takes what is under the cursor just the same.
+        sheet.tools.selection.clear();
+        sheet.tools.set_mode(super::Mode::Route);
+        for (at, stays) in [([10., 10.], true), ([50., 10.], true), ([30., 10.], false)] {
+            sheet.tools.point(at);
+            assert_eq!(sheet.leave_locked(&filter).is_err(), stays, "with a tool at {at:?}");
+        }
+        // While a new part is placed, Delete does not take what is under it.
+        sheet.tools.set_mode(super::Mode::PlaceFootprint("x:y".into()));
+        sheet.tools.point([30., 10.]);
+        let (tools, mut pick) = sheet.picking(&filter);
+        assert!(tools.places() && tools.delete(&mut pick).is_empty());
+        sheet.tools.set_mode(super::Mode::Select);
         // Inside the group each is by itself.
         sheet.entered_group = Some(group);
         sheet.tools.choose(&[a, b]);

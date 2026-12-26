@@ -854,6 +854,8 @@ pub struct Tools {
     twist: Option<Twist>,
     /// What is in the hand on a sheet as the engine draws it with this twist.
     pub laid: Option<(Twist, Vec<Item>)>,
+    /// How far each of what is carried is from where it was before it was picked up.
+    spread: std::collections::HashMap<u64, XY>,
     /// What a paste stands at, on a board.
     clip_angle: Option<f64>,
     /// By layer, the colour of the one on the other side.
@@ -978,6 +980,7 @@ impl Default for Tools {
             over: false,
             twist: None,
             laid: None,
+            spread: Default::default(),
             clip_angle: None,
             far: HashMap::new(),
             straight_first: true,
@@ -1237,6 +1240,7 @@ impl Tools {
     pub fn cancel(&mut self) {
         self.each = None;
         self.twist = None;
+        self.spread.clear();
         (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.busy() {
             self.leave_steps();
@@ -1299,10 +1303,40 @@ impl Tools {
         self.grabbed = self.cursor;
         self.set_mode(Mode::Select);
         self.twist = None;
+        self.spread.clear();
         (self.pulled, self.held, self.dragged) = (None, None, None);
         if self.ensure_selection(doc) {
             self.phase = Phase::Carry { from: self.cursor, to: self.cursor, drag, picked: true, copy };
         }
+    }
+    /// Whether something new is at the cursor, which `R` and `F` are for then.
+    pub fn places(&self) -> bool {
+        self.mode.puts_parts() || matches!(self.mode, Mode::Label { .. } | Mode::Inside { .. } | Mode::BusEntry | Mode::Unfold { .. })
+    }
+    /// The selection follows the cursor by this point of it.
+    pub fn pick_up_by(&mut self, from: XY, doc: &mut dyn Picker) {
+        self.point(from);
+        self.pick_up(false, false, doc);
+    }
+    /// The selection comes to the cursor with this point of it.
+    pub fn bring(&mut self, from: XY, doc: &mut dyn Picker) {
+        self.pick_up(false, false, doc);
+        if let Phase::Carry { from: held, .. } = &mut self.phase {
+            *held = from;
+        }
+    }
+    /// The selection follows the cursor, each of it this far from where it is now.
+    pub fn pick_up_spread(&mut self, spread: Vec<(u64, XY)>, doc: &mut dyn Picker) {
+        self.pick_up(false, false, doc);
+        self.spread = spread.into_iter().collect();
+    }
+    /// Whether what is carried lies differently in the hand than on the board.
+    pub fn is_spread(&self) -> bool {
+        !self.spread.is_empty() && matches!(self.phase, Phase::Carry { .. })
+    }
+    /// How far this one is in the hand from where it was.
+    fn spread_by(&self, id: u64) -> XY {
+        if self.is_spread() { self.spread.get(&id).copied().unwrap_or_default() } else { [0.; 2] }
     }
     /// Ctrl+M: these follow the cursor one after another, each by its own position.
     pub fn carry_each(&mut self, items: Vec<(u64, XY, String)>) {
@@ -1317,6 +1351,7 @@ impl Tools {
         {
             self.selection = [id].into_iter().collect();
             self.twist = None;
+            self.spread.clear();
             // It comes to the cursor, wherever that is first seen.
             self.seen = true;
             self.phase = Phase::Carry { from, to: self.cursor, drag: false, picked: true, copy: false };
@@ -1478,7 +1513,9 @@ impl Tools {
         let drawn = laid.into_iter().flat_map(|l| &l.1).map(move |i| Item { id: 0, shape: shifted(&i.shape, d), color: (i.color & !0xff) | 0xb0, ..*i });
         drawn.chain(items.filter(move |_| laid.is_none()).map(move |i| {
             let color = if self.twist.is_some_and(|t| t.over) { *self.far.get(&i.layer).unwrap_or(&i.color) } else { i.color };
-            Item { id: 0, shape: self.twisted_shape(&i.shape, d), color: (color & !0xff) | 0xb0, ..*i }
+            let own = self.spread_by(i.id);
+            let shape = if own == [0.; 2] { self.twisted_shape(&i.shape, d) } else { self.twisted_shape(&shifted(&i.shape, own), d) };
+            Item { id: 0, shape, color: (color & !0xff) | 0xb0, ..*i }
         }))
     }
     /// A shape as it is held, `d` from where it was.
@@ -1571,7 +1608,8 @@ impl Tools {
             self.step_back();
             return vec![];
         }
-        if self.widen_pads(doc) || !self.ensure_selection(doc) {
+        // What is under a new part that is being placed is not meant.
+        if self.places() && self.selection.is_empty() || self.widen_pads(doc) || !self.ensure_selection(doc) {
             return vec![];
         }
         let ids = self.ids();
@@ -2568,6 +2606,7 @@ impl Tools {
         let Phase::Carry { from, drag, copy, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return vec![];
         };
+        let spread = std::mem::take(&mut self.spread);
         let (held, dragged, twist) = (self.held.take().flatten(), self.dragged.take(), self.twist.take());
         let pulled = self.pulled.take();
         if held.is_some_and(|h| h.block().is_none()) && !copy {
@@ -2589,6 +2628,11 @@ impl Tools {
         });
         let first = match (copy, drag) {
             (true, _) => Some(Edit::Duplicate { ids, delta, numbers: None }),
+            _ if !spread.is_empty() => {
+                let goes = |id: &u64| spread.get(id).map_or(delta, |s| [s[0] + delta[0], s[1] + delta[1]]);
+                let moves = ids.iter().map(|id| (*id, Place { delta: goes(id), degrees: 0., about: None })).collect();
+                Some(Edit::Arrange { moves, copies: vec![], renumber: false })
+            }
             _ if turned.is_some() => turned.map(|t| Edit::DragTurned { ids, delta, about: t.about, over: t.over, turn: t.turn }),
             _ if same(delta, [0.; 2]) => None,
             (_, true) => Some(Edit::Drag { ids, delta }),
@@ -2812,12 +2856,14 @@ impl Tools {
         if self.selection.is_empty() || scene.tethers.is_empty() {
             return vec![];
         }
-        let goes = |p: XY| match &self.phase {
+        let goes = |id: u64, p: XY| match &self.phase {
             Phase::Carry { from, .. } if self.has_hold().is_some() => {
                 let d = self.dragged.as_ref().map_or([0.; 2], |lead| sub(lead.to, *from));
                 [p[0] + d[0], p[1] + d[1]]
             }
             Phase::Carry { from, to, .. } => {
+                let own = self.spread_by(id);
+                let p = [p[0] + own[0], p[1] + own[1]];
                 let (p, d) = (self.twist.map_or(p, |t| t.point(p)), sub(*to, *from));
                 [p[0] + d[0], p[1] + d[1]]
             }
@@ -2831,7 +2877,7 @@ impl Tools {
             if !held.has(i, item) || !scene.shows(i) {
                 return None;
             }
-            let ends = [goes(t.text), if self.selection.contains(&item.id) { goes(t.home) } else { t.home }];
+            let ends = [goes(item.id, t.text), if self.selection.contains(&item.id) { goes(item.id, t.home) } else { t.home }];
             (ends[0] != ends[1]).then(|| Item { id: 0, layer: i32::MAX, color: TETHER, shape: Shape::Line(ends[0], ends[1], 1. / px_per_mm.max(1e-6)) })
         }).collect()
     }

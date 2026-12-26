@@ -146,6 +146,13 @@ pub enum Command {
     AutoplaceFields,
     GrabUnconnected,
     MoveEach,
+    /// The selection by a point of it that is clicked first.
+    MoveByPoint,
+    CopyByPoint,
+    /// A footprint by its reference.
+    FindToMove,
+    /// The selected footprints side by side.
+    PackToMove,
     Skip,
     LayerToggle,
     BlindVia,
@@ -339,6 +346,8 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, true, "s") if kind == Schematic => SwapPlaces,
         (false, true, false, "o") if kind == Pcb => GrabUnconnected,
         (true, false, false, "m") if kind == Pcb => MoveEach,
+        (false, false, false, "t") if kind == Pcb => FindToMove,
+        (false, false, false, "p") if kind == Pcb => PackToMove,
         (false, true, false, "m") if kind == Pcb => MoveExactly,
         (false, true, false, "p") if kind == Pcb => PositionRelative,
         (true, false, false, "t") if kind == Pcb => CreateArray,

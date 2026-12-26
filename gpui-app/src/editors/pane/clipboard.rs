@@ -23,6 +23,10 @@ impl Rules {
 impl KicadBloodPane {
     /// The selection, or what is under the cursor, onto the clipboard.
     pub(super) fn copy(&mut self, cut: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.copy_by(cut, None, cx)
+    }
+    /// The same, held by this point.
+    pub(super) fn copy_by(&mut self, cut: bool, by: Option<XY>, cx: &mut Context<Self>) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
         let spared = cut && !filter.is_enabled(ui::FilterCategory::LockedItems);
         let _turn = sheet.doc.turn()?;
@@ -44,7 +48,7 @@ impl KicadBloodPane {
         let area = sheet.bounds_of(&ids).unwrap_or_default();
         let inside = |p: &XY| p[0] >= area[0] && p[0] <= area[2] && p[1] >= area[1] && p[1] <= area[3];
         let middle = [(area[0] + area[2]) / 2., (area[1] + area[3]) / 2.];
-        let from = sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle));
+        let from = by.unwrap_or_else(|| sheet.view.snap(sheet.view.cursor.filter(inside).unwrap_or(middle)));
         let text = sheet.doc.copy_out(&ids, from)?;
         // As in KiCad a pad is copied and stays in its footprint.
         let (pads, others): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| is_pad(**id));

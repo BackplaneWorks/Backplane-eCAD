@@ -109,6 +109,8 @@ mod whole;
 mod zones;
 #[path = "pane/origins.rs"]
 mod origins;
+mod by_reference;
+mod pack;
 #[path = "pane/cross_probe.rs"]
 mod cross_probe;
 mod find;
@@ -1011,7 +1013,8 @@ impl Sheet {
                 self.carried = Some((revision, ids, loose));
             }
             for l in self.carried.iter().flat_map(|c| &c.2) {
-                let here = l.here.iter().map(|p| self.tools.lands(*p));
+                // Which part a point belongs to is not known here, so there is no line while parts lie differently.
+                let here = l.here.iter().filter(|_| !self.tools.is_spread()).map(|p| self.tools.lands(*p));
                 let nearest = here.flat_map(|a| l.there.iter().map(move |&b| (far(a, b), [a, b]))).min_by(|a, b| a.0.total_cmp(&b.0));
                 self.scene.guides.extend(nearest.map(|n| n.1));
             }
@@ -1072,6 +1075,8 @@ enum Ask {
     SheetFile { name: String },
     /// The labels inside the sheet that have no pin yet, with their shapes.
     SheetPin { inside: Vec<(String, String)> },
+    /// The footprint to carry, out of all on the board as the list shows them.
+    PartToMove { parts: Vec<String> },
     /// The pattern of nets that get a class, out of all of these.
     ClassNets { nets: Vec<String> },
     ClassName { pattern: String },
@@ -1858,7 +1863,7 @@ pub struct KicadBloodPane {
     spice_run_seq: u64,
     page_settings: Option<page_settings::Page>,
     /// The next click puts this origin.
-    placing: Option<origins::Origin>,
+    placing: Option<origins::Waits>,
     bulk: Option<bulk::Form>,
     board_setup: BoardSetup,
 }
@@ -4859,6 +4864,7 @@ impl KicadBloodPane {
             Ask::Label(LabelKind::Flag) => self.class_names(),
             Ask::SheetFile { .. } => self.sheet_files(),
             Ask::Unfold { nets, .. } => nets.clone(),
+            Ask::PartToMove { parts } => parts.clone(),
             Ask::SwapPin { with, .. } => with.iter().map(|w| w.0.clone()).collect(),
             Ask::ClassName { .. } => self.class_names().into_iter().chain(["Default".to_owned()]).collect(),
             Ask::SheetPin { inside } => inside.iter().map(|l| l.0.clone()).collect(),
@@ -4945,6 +4951,10 @@ impl KicadBloodPane {
                 return self.say(result);
             }
             Ask::ClassNets { .. } => return self.ask_class_name(value),
+            Ask::PartToMove { .. } => {
+                let result = self.carry_part(&value);
+                return self.say(result);
+            }
             Ask::ClassName { pattern } => {
                 let result = self.assign_class(&pattern, &value);
                 if result.is_ok() {
@@ -5607,6 +5617,10 @@ impl KicadBloodPane {
             AutoplaceFields => self.autoplace_fields()?,
             GrabUnconnected => self.grab_unconnected()?,
             MoveEach => self.move_each()?,
+            MoveByPoint => self.take_reference(false)?,
+            CopyByPoint => self.take_reference(true)?,
+            FindToMove => self.ask_part_to_move()?,
+            PackToMove => self.pack_to_move()?,
             UnfillAll => self.unfill(true)?,
             MergeZones => self.merge_zones()?,
             CutZone | SimilarZone => self.zone_from(command == CutZone)?,
@@ -5821,7 +5835,10 @@ impl KicadBloodPane {
                 if command == StepBack && self.unroute_segment()? {
                     return Ok(());
                 }
-                if matches!(command, Delete | Move | Drag | DragFree | Rotate | RotateBack | RotateFreely | Flip | FlipVertical | MirrorAcross | MirrorDown) {
+                let turns = matches!(command, Rotate | RotateBack | RotateFreely | Flip | FlipVertical);
+                // A new part that is being placed is turned itself, whatever lies under it.
+                let taken = turns && !self.sheet()?.tools.places() || matches!(command, Delete | Move | Drag | DragFree | MirrorAcross | MirrorDown);
+                if taken {
                     self.leave_locked()?;
                 }
                 let edits = self.tool_command(command, window)?;
@@ -6352,7 +6369,7 @@ impl KicadBloodPane {
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let mods = Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() };
         sheet.children.clear();
-        if self.aim_origin(raw, mods, true) {
+        if self.aim_origin(raw, mods, true, cx) {
             return self.sync();
         }
         if self.click_plan(raw, at, mods.shift, e.click_count) {
@@ -6410,7 +6427,7 @@ impl KicadBloodPane {
         let raw = sheet.view.pointer(e.position);
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let threshold = 4. / sheet.view.px_per_mm();
-        if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false) {
+        if self.aim_origin(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, false, cx) {
             self.sync();
             return cx.notify();
         }
@@ -7326,6 +7343,10 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.autoplace" => Command::AutoplaceFields,
         "select.grab" => Command::GrabUnconnected,
         "tool.move_each" => Command::MoveEach,
+        "tool.move_by_point" => Command::MoveByPoint,
+        "edit.copy_by_point" => Command::CopyByPoint,
+        "tool.find_to_move" => Command::FindToMove,
+        "tool.pack_to_move" => Command::PackToMove,
         "layer.toggle" => Command::LayerToggle,
         "via.blind" => Command::BlindVia,
         "via.micro" => Command::MicroVia,
@@ -8116,6 +8137,7 @@ impl KicadBloodPane {
                 Ask::ClassNets { .. } => format!("Nets for a net class · {} match", prompt.choices.len()),
                 Ask::ClassName { pattern } => format!("Net class for {pattern}"),
                 Ask::Unfold { .. } => "Net to lead out of the bus".to_string(),
+                Ask::PartToMove { .. } => "Footprint to move".to_string(),
                 Ask::SwapPin { from, labels: true, .. } => format!("Swap the label of {} pin {} with that of", from.reference, from.number),
                 Ask::SwapPin { from, .. } => format!("Swap pin {} of {} with", from.number, from.reference),
                 Ask::Text => "Text".to_string(),
