@@ -528,7 +528,12 @@ priv fn board_job(kind: str, settings: std.json.Value, p: Place, board: str) -> 
             let word = j_str(settings, x.0)
             if !word.is_empty() { push_two(mut argv, x.1, word) }
         }
-        if settings.get_view("variant_names") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(v) { push_two(mut argv, "--variant", v.as_str() ?? "") } } }
+        if settings.get_view("variant_names") is .Some(all) {
+            for i in 0..all.len() { if all.at_view(i) is .Some(v) { push_two(mut argv, "--variant", v.as_str() ?? "") } }
+        } else {
+            let legacy = j_str(settings, "variant")
+            if !legacy.is_empty() { push_two(mut argv, "--variant", legacy) }
+        }
         if !j_bool(settings, "board_metadata", true) { push_two(mut argv, "--board-metadata", "no") }
         if settings.get_view("layers") is .Some(all) && all.len() > 0 {
             let lines: Vec<str> = []
