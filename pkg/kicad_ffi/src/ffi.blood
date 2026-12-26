@@ -308,13 +308,16 @@ pub fn c_mark_saved_at(doc: u64, revision: u64) -> i32 {
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
-    let good = revision >= s.saved && revision <= kicad_doc.sequence(s.source.doc)
+    let now = kicad_doc.sequence(s.source.doc)
+    // A document that was replaced as a whole is saved at a number that it never reaches.
+    let good = revision <= now && (revision >= s.saved || s.saved > now)
     if good { s.saved = revision }
     std.hot.box_restore(move lease, move s)
     if good { OK } else { E_INVALID }
 }
 
-/// The revision that is on disk, whoever wrote it: the host or an agent. The largest number when none is.
+/// The revision that is on disk, whoever wrote it: the host or an agent. Beyond the current one when
+/// none is, and another number each time the whole document was replaced.
 @export("kb_doc_saved_revision")
 pub fn c_saved_revision(doc: u64, mut out: u64) -> i32 {
     let held = match std.hot.try_box_lease<Session>(doc, KEY) {

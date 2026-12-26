@@ -348,3 +348,42 @@ fn what_an_agent_takes_back_after_its_save_is_unsaved() {
     assert!(std::fs::read_to_string(&file).unwrap().contains("two") && !doc.unsaved_now());
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
+
+/// An agent changes the layers of a board, which puts another document in its place with revisions from 0.
+#[test]
+#[ignore = "isolated process with the real Blood library"]
+fn a_board_replaced_during_a_save_is_not_taken_for_the_saved_one() {
+    use agents::{Answer, answer, field, part};
+    let file = sheet("replaced").canonicalize().unwrap().with_file_name("b.kicad_pcb");
+    std::fs::write(&file, r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6) (legacy_teardrops no)) (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (1 "F.Mask" user) (3 "B.Mask" user) (25 "Edge.Cuts" user)) (setup) (net 0 "") (embedded_fonts no))"#).unwrap();
+    let mut doc = Document::open_shared(&file).unwrap();
+    let document = [vec![8, 3], field(4, file.file_name().unwrap().to_str().unwrap().as_bytes())].concat();
+    let ask = |kind: &str, body: Vec<u8>| {
+        let any = [field(1, format!("type.googleapis.com/kiapi.{kind}").as_bytes()), field(2, &body)].concat();
+        let request = [field(1, &field(2, b"agent:test")), field(2, &any)].concat();
+        let Answer::Reply(r) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("{kind} waits") };
+        assert!(part(&r, 2).unwrap().starts_with(&[8, 1]), "{kind}: {}", String::from_utf8_lossy(&r));
+    };
+    let layers = |copper: u8| ask("board.commands.SetBoardEnabledLayers", [field(1, &document), vec![16, copper]].concat());
+    ask("common.commands.GetOpenDocuments", vec![8, 3]);
+    let disk = || std::fs::read_to_string(&file).unwrap();
+    let was = disk();
+    layers(4);
+    assert!(doc.unsaved_now());
+    // Replaced again while the first one is written.
+    let mut saving = doc.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    layers(6);
+    assert!(doc.finish_save(saving).is_err() && disk() == was && doc.unsaved_now());
+    let mut saving = doc.begin_save().unwrap().unwrap();
+    saving.write().unwrap();
+    doc.finish_save(saving).unwrap();
+    assert!(disk().contains("In4.Cu") && !doc.unsaved_now());
+    // And from what is saved.
+    layers(8);
+    assert!(doc.unsaved_now());
+    doc.save_changed().unwrap();
+    assert!(disk().contains("In6.Cu") && !doc.unsaved_now());
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}

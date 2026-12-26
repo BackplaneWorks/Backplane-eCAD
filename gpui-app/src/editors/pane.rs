@@ -112,6 +112,8 @@ mod find;
 mod show_frame;
 #[path = "pane/live_probe.rs"]
 pub mod live_probe;
+#[path = "pane/saving.rs"]
+mod saving;
 #[path = "pane/tabs.rs"]
 pub mod tabs;
 mod replace;
@@ -1475,6 +1477,8 @@ pub struct KicadBloodPane {
     asked: Option<(EntityId, PathBuf, bool, Option<EntityId>)>,
     /// The state of the open files that the other panes know of.
     told: Vec<(PathBuf, (u64, u64))>,
+    /// Files being written by a save.
+    saving: Option<saving::Run>,
     seen_tree: u64,
     hover: Option<u64>,
     /// Where the pointer went since the last picture, to be looked up once for the next.
@@ -1832,6 +1836,7 @@ impl KicadBloodPane {
             asked: None,
             told: vec![],
             seen_tree: 0,
+            saving: None,
             hover: None,
             hover_at: None,
             probed: Default::default(),
@@ -1977,6 +1982,8 @@ impl KicadBloodPane {
         self.group.all_guests().iter().try_for_each(|g| if g.unsaved(cx) { g.save(cx) } else { Ok(()) })
     }
     fn unsaved_sheets(&mut self) -> Vec<PathBuf> {
+        let saved = self.settle_saves();
+        self.say(saved);
         self
             .sheets
             .values_mut()
@@ -1992,12 +1999,10 @@ impl KicadBloodPane {
         self.unsaved_sheets().into_iter().chain(self.unsaved_apart()).chain(libraries).collect()
     }
     fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.settle_saves()?;
         self.make_sheets()?;
-        self.sheets
-            .values_mut()
-            .chain(self.parked_schematics.values_mut())
-            .try_for_each(|s| if s.doc.unsaved_now() { s.doc.save() } else { Ok(()) })?;
-        self.save_apart(true)?;
+        Document::save_each(self.sheets.values_mut().chain(self.parked_schematics.values_mut()).map(|s| &mut s.doc))?;
+        self.save_apart(&self.apart_everywhere())?;
         self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
@@ -2011,22 +2016,9 @@ impl KicadBloodPane {
             _ => self.sheets.get_mut(&mode).is_some_and(|s| s.doc.dirty()),
         }
     }
-    fn save(&mut self) -> Result<(), String> {
-        self.sheet()?;
-        if self.mode() != EditorMode::Schematic {
-            return self.sheet()?.doc.save_changed();
-        }
-        // With what an agent has just changed, which can be the sheets it has.
-        self.sheet()?.doc.unsaved_now();
-        self.follow_sheets();
-        // All sheets of the schematic on screen, as in KiCad. Another one in a tab here is left as it is.
-        let shown: Vec<PathBuf> = self.hierarchy.tree.iter().flat_map(|t| t.nodes.iter().map(|n| n.file.clone()).chain([t.root_file.clone()])).collect();
-        self.make_sheets_on(Some(&shown))?;
-        let ours = self.shown_files();
-        Document::save_each(self.open_schematics().map(|s| &mut s.doc).filter(|d| ours.iter().any(|f| f == d.path())))?;
-        self.save_apart(false)
-    }
     fn unsaved_in(&mut self, mode: EditorMode) -> bool {
+        let saved = self.settle_saves();
+        self.say(saved);
         self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.unsaved_now())
     }
 
@@ -2881,7 +2873,7 @@ impl KicadBloodPane {
         }
         if mode == EditorMode::Schematic {
             self.follow_sheets();
-            self.see_apart();
+            let _ = self.see_apart();
         }
         self.foresee();
         let place = self.hierarchy.tree.as_ref().and_then(|t| sheet_pages::place(t, &self.hierarchy.active_path));
@@ -4513,6 +4505,7 @@ impl KicadBloodPane {
         self.save_as(self.mode(), path)
     }
     fn save_as(&mut self, mode: EditorMode, path: PathBuf) -> Result<(), String> {
+        self.settle_saves()?;
         let sheet = self.sheets.get_mut(&mode).ok_or("That document is not open")?;
         // By the name it has now, which another view may have changed.
         let _turn = sheet.doc.turn()?;
@@ -4957,7 +4950,7 @@ impl KicadBloodPane {
             Undo => self.history(false)?,
             Redo => self.history(true)?,
             Open => self.project.update(cx, |p, cx| p.ask_file(cx)),
-            Save => self.save()?,
+            Save => self.save_behind(cx)?,
             SaveAs => self.ask_save_as(cx)?,
             Cut | Copy => {
                 self.copy(command == Cut, cx)?;

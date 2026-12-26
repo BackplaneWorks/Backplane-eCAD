@@ -353,9 +353,16 @@ pub struct Saving {
     /// The file it takes the place of.
     expected: Stamp,
     revision: u64,
+    /// The revision on disk when it was begun. Another one means a later save, or another document in its place,
+    /// whose revisions start anew.
+    based: Option<u64>,
     staged: Option<Staged>,
 }
 impl Saving {
+    /// Whether it is a save of this open document.
+    pub fn is_of(&self, doc: &Document) -> bool {
+        self.doc == doc.engine.handle()
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1183,7 +1190,10 @@ impl Document {
         }
         let revision = self.engine.revision();
         self.saved = SavePoint::at(revision);
-        if self.engine.unsaved()? {
+        if saved > revision {
+            // None of its revisions is on disk.
+            self.saved.unreachable = true;
+        } else if self.engine.unsaved()? {
             let changes = self.engine.since(saved)?;
             self.saved = SavePoint::at(saved);
             for c in &changes {
@@ -1486,7 +1496,7 @@ impl Document {
         // An agent may hold a chart. That must not keep the rest from being saved.
         let _ = self.mutate(Actor::Person, Step::Edit, |engine, id| engine.write_charts(id));
         let text = self.text()?;
-        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), staged: None }))
+        Ok(Some(Saving { doc: self.engine.handle(), path: self.path.clone(), text, expected, revision: self.engine.revision(), based: self.engine.saved_revision()?, staged: None }))
     }
     /// Puts the written file in place. What was edited meanwhile stays unsaved.
     pub fn finish_save(&mut self, mut saving: Saving) -> Result<(), String> {
@@ -1494,9 +1504,9 @@ impl Document {
         if saving.doc != self.engine.handle() || saving.path != self.path {
             return Err(format!("{} was not saved: another file is open in its place", saving.path.display()));
         }
-        if self.saved_stamp() != Some(saving.expected) {
-            // Saved again meanwhile, by an agent or on the way to closing it.
-            return if self.dirty() { Err(format!("{} was saved again meanwhile. Save once more for the last changes", saving.path.display())) } else { Ok(()) };
+        if self.saved_stamp() != Some(saving.expected) || self.engine.saved_revision()? != saving.based {
+            // Saved again or replaced as a whole meanwhile, by an agent or on the way to closing it.
+            return if self.dirty() { Err(format!("{} was saved again or replaced meanwhile. Save once more for the last changes", saving.path.display())) } else { Ok(()) };
         }
         let staged = saving.staged.take().ok_or("The file was not written")?;
         let stamp = staged.place(&saving.path, Some(saving.expected)).map_err(|e| format!("Saving {}: {e}", saving.path.display()))?;
