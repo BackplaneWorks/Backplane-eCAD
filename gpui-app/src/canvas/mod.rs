@@ -148,6 +148,8 @@ pub mod class {
     pub const MARKERS: u16 = 1 << 10;
     pub const GRID: u16 = 1 << 11;
     pub const IMAGES: u16 = 1 << 12;
+    /// On a sheet, which has no tracks: the marks of pins with alternates.
+    pub const PIN_ICONS: u16 = TRACKS;
     /// On a sheet: its directive labels, and the rule areas that are there for them alone.
     pub const DIRECTIVES: u16 = 1 << 13;
     /// See `Scene::unseen`.
@@ -305,7 +307,7 @@ pub struct Scene {
     pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
-    /// The hidden pins and fields of a sheet, while they are to be shown.
+    /// The hidden pins and fields of a sheet and the marks of its pins with alternates, while they are to be shown.
     pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,

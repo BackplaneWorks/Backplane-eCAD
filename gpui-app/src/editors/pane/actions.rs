@@ -197,6 +197,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.lineModeOrthonal", Run(LineMode(Some(Lines::Right)))),
         ("EditorControl.lineMode45", Run(LineMode(Some(Lines::Eighth)))),
         ("EditorControl.lineModeNext", Run(LineMode(None))),
+        ("EditorControl.togglePinAltIcons", Object("Alternate pin icons")),
         ("EditorControl.showHiddenPins", Object("Hidden pins")),
         ("EditorControl.showNetNavigator", Run(NetNavigator)),
         ("InteractiveEdit.findNetInInspector", Run(FindNet)),

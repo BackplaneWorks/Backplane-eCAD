@@ -245,6 +245,7 @@ pub fn objects(board: bool, veiled: u16) -> Vec<ObjectVisibility> {
     let of_sheet = [
         ("ERC markers", class::MARKERS),
         ("Directive labels", class::DIRECTIVES),
+        ("Alternate pin icons", class::PIN_ICONS),
         ("Hidden pins", class::HIDDEN_PINS),
         ("Hidden fields", class::HIDDEN_FIELDS),
     ];

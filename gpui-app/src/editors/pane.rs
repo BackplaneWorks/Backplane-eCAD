@@ -7819,6 +7819,7 @@ fn palette(id: &str) -> Option<Entry> {
         "view.sketch_text" => Command::TextOutlines,
         "view.layer_alpha_inc" => Command::LayerAlphaInc,
         "view.layer_alpha_dec" => Command::LayerAlphaDec,
+        "view.pin_icons" => return Some(Act(UiAction::ToggleObjectVisibility("Alternate pin icons".into()))),
         "view.hidden_pins" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden pins".into()))),
         "view.hidden_fields" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden fields".into()))),
         "view.directive_labels" => return Some(Act(UiAction::ToggleObjectVisibility("Directive labels".into()))),

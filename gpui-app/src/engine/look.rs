@@ -79,6 +79,8 @@ pub(super) struct Looks {
     pub(super) sheets: u64,
     /// The function chosen for a pin that has several, by the pin.
     alternates: HashMap<(u64, u64), String>,
+    /// The pins that have several, see `pin_icons`.
+    pub(super) several: HashMap<(u64, u64), bool>,
     /// The words of sheet pins, and of labels on a bus, that have a colour of their own.
     words: HashMap<(u64, u64), Option<u32>>,
     /// The revision and the copy of the sheet that `nets` was read for.
@@ -655,6 +657,7 @@ impl Doc {
         let unfitted = tree.items().iter().filter(|n| matches!(n.key(), "symbol" | "sheet") && n.get("dnp").is_some_and(|d| d.arg(0) == "yes"));
         let pins = tree.items().iter().filter(|n| n.key() == "symbol").flat_map(|n| n.all("pin"));
         self.looks.alternates = pins.filter_map(|n| Some((uuid_words(&n.get("uuid")?.arg(0))?, n.get("alternate")?.arg(0)))).collect();
+        self.looks.several = pin_icons::read(&tree);
         self.looks.tables = tree.all("table").filter_map(|table| {
             Some((uuid_words(&table.get("uuid")?.arg(0))?, TableStyle::read(table)?))
         }).collect();

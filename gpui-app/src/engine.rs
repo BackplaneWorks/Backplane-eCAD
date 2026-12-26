@@ -551,6 +551,7 @@ trait Session {
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
     fn special_clip(&mut self, clip: &str, how: References, no_nets: bool) -> Result<String, String>;
     fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String>;
+    fn pin_icons(&self) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String>;
@@ -1178,6 +1179,11 @@ impl Document {
     pub fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String> {
         let _turn = agents::person();
         self.engine.unseen(pins, fields)
+    }
+    /// The marks beside the names of pins that have alternates, on a sheet.
+    pub fn pin_icons(&self) -> Result<Vec<Item>, String> {
+        let _turn = agents::person();
+        self.engine.pin_icons()
     }
     /// Which unit of which part a symbol is.
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {

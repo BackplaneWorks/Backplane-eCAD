@@ -160,6 +160,8 @@ pub mod units;
 mod unseen;
 #[path = "paste_special.rs"]
 pub mod paste_special;
+#[path = "pin_icons.rs"]
+mod pin_icons;
 #[path = "net_tree.rs"]
 pub mod net_tree;
 #[path = "sheet_fields.rs"]
@@ -1052,6 +1054,10 @@ impl Doc {
             scene.nets = self.owners.iter().map(|&i| keys[i as usize]).collect();
             self.keep = (plain && self.drills.is_empty()).then(|| recycle::Keep::new(info.revision, ends, keys, spelled));
         }
+        if info.kind == KB_DOC_SCHEMATIC {
+            // For `pin_icons`. Those of a board are many, and nobody asks for them.
+            (self.prims, self.points) = (prims, pts);
+        }
         profile.mark("scene_bounds");
         self.finish(scene)
     }
@@ -1548,6 +1554,9 @@ impl Session for Doc {
         let pins = std::sync::Arc::new(Doc::swappable(self)?);
         self.known_pins = Some((now, pins.clone()));
         Ok(pins)
+    }
+    fn pin_icons(&self) -> R<Vec<Item>> {
+        Doc::pin_icons(self)
     }
     fn sheet_pin_spots(&mut self) -> R<Vec<(u64, on_pins::PinSpot)>> {
         Doc::sheet_pin_spots(self)
