@@ -446,7 +446,7 @@ fn OraWiring.mark(mut w: OraWiring) {
 }
 
 /// The label of a port or an off-page connector.
-struct OraFar { at: kicad_plot.P, text: str, kind: str, shape: str, turn: i64, look: str, wires: Vec<(kicad_plot.P, kicad_plot.P)>, trouble: str }
+struct OraFar { at: kicad_plot.P, text: str, kind: str, shape: str, turn: i64, look: str, wires: Vec<(kicad_plot.P, kicad_plot.P)>, trouble: str, nowhere: bool = false }
 
 fn ora_on(a: kicad_plot.P, b: kicad_plot.P) -> bool { a.x == b.x && a.y == b.y }
 fn ora_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
@@ -1141,7 +1141,7 @@ fn SchDesign.ora_lay_sheet(d: SchDesign, w: OraWiring, source: str) -> OraLaid f
         }
     }
     let far: Vec<kicad_plot.P> = []
-    for f in w.far { far.push(g.place(f.at, f.wires) ?? fail broken(f.trouble)) }
+    for f in w.far { if f.nowhere { fail broken(f.trouble) }; far.push(g.place(f.at, f.wires) ?? fail broken(f.trouble)) }
     OraLaid { w: w.clone(), g, pieces, tags: [], first_far: far.clone(), far }
 }
 
@@ -1297,8 +1297,13 @@ fn OraNets.far_labels(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, Ora
             let trouble = "Page '${page.name}': cannot place $what '$net' at (${p.x}, ${p.y}) without a wire intersection."
             let bus = eeschema.erc.is_bus_name(net)
             let words: [str; 2] = [c.logical_name.clone(), if l == 0 { plain } else { net.clone() }]
-            let nets = page.source_net(p, words, bus) ?? fail broken(trouble)
-            if !bus && nets.is_empty() { bus = true; nets = page.source_net(p, words, true) ?? fail broken(trouble) }
+            // One without a net to be on fails when the sheets before it have had their turn.
+            let found = page.source_net(p, words, bus)
+            if !bus && found is .Some(l) { if l.is_empty() { bus = true; found = page.source_net(p, words, true) } }
+            let .Some(nets) = move found else {
+                out.push(OraFar { at: pt(ora_units(p.x), ora_units(p.y)), text: net.clone(), kind: "global_label", shape: "", turn: 0, look: "", wires: [], trouble, nowhere: true })
+                return out
+            }
             let wires: Vec<(kicad_plot.P, kicad_plot.P)> = []
             for w in page.wires { if w.is_bus == bus && nets.contains(w.id) && w.covers(p.x, p.y) { wires.push((pt(ora_units(w.x1), ora_units(w.y1)), pt(ora_units(w.x2), ora_units(w.y2)))) } }
             let turn: i64 = 0

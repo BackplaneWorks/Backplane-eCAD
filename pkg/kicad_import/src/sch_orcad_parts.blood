@@ -765,7 +765,7 @@ fn OraShelves.put_repairs(mut o: OraShelves, repairs: [(u64, str, kicad_plot.P, 
 
 /// Where a sheet has different looks of one library symbol, the library keeps that of the symbol KiCad comes to first. It
 /// goes by the tree of the sheet's items, so by the order they were put there and taken off again.
-fn OraShelves.order_symbols(o: OraShelves, mut d: SchDesign, passing: OraPassing) {
+fn OraShelves.order_symbols(mut o: OraShelves, mut d: SchDesign, passing: OraPassing) {
     for row in 0..o.trees.len() {
         let s = passing.laid[row].w.sheet
         let met: Map<str, str> = Map.new()
@@ -780,8 +780,11 @@ fn OraShelves.order_symbols(o: OraShelves, mut d: SchDesign, passing: OraPassing
             met.insert(move id, move key)
         }
         if !mixed { continue }
+        // It takes each symbol off and puts it back before it comes to the library.
+        o.k.o = std.mem.replace(mut o.trees[row], kicad_plot.ItemOrder.new())
+        for i in o.k.o.items() { if number.contains(i) { let _ = o.k.o.remove(i); o.k.symbol(d, d.sheets[s].items[i], i) } }
         let out: Vec<u64> = []
-        for i in o.trees[row].items() { if number.lookup(i) is .Some(n) { out.push(n) } }
+        for i in o.k.o.items() { if number.lookup(i) is .Some(n) { out.push(n) } }
         d.sheets[s].library_order = move out
     }
 }

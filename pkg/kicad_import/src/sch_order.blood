@@ -60,3 +60,12 @@ fn SchMeasure.arrange(mut m: SchMeasure, mut s: SchSheet, looks: Map<str, kicad_
     let had = s.items.clone()
     for k in 0..slots.len() { s.items[slots[k]] = had[first[k]].clone() }
 }
+
+test "sch order: each kind of item has KiCad's number and room" {
+    let m = SchMeasure.new()
+    let none: kicad_sexpr.Tree = .List([])
+    let (kind, e) = m.leaf(tree_of("(bus_entry (at 10 10) (size 2.54 2.54) (stroke (width 0) (type default)))"), none, "")
+    assert kind == 9 && e.x0 == 100000 - 2287 && e.x1 == 125400 + 2287
+    let (kind, e) = m.leaf(tree_of("(no_connect (at 10 10))"), none, "")
+    assert kind == 8 && e.x1 - e.x0 == 1524 + 12192 + 2 * 1524
+}
