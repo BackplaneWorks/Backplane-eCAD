@@ -2743,8 +2743,17 @@ impl KicadBloodPane {
         (self.ui.toolbar.can_undo, self.ui.toolbar.can_redo) = sheet_steps.unwrap_or_else(|| sheet.doc.steps());
         let check = &mut self.ui.erc_drc;
         if check_kind(mode) == Some(check.kind) {
+            // An agent's change to a sheet nobody has open rings the bell.
+            let bell = crate::engine::agents::bell();
+            if turn.is_some() && check.checked.is_some() && check.apart_at != Some(bell)
+                && let Some(apart) = crate::engine::Document::changed_apart(&check.checked_deps, false)
+            {
+                (check.apart, check.apart_at) = (apart, Some(bell));
+            }
             check.outdated = check.checked.is_some_and(|r| {
-                sheet.doc.changed_since(r) || crate::engine::Document::deps_outdated(&check.checked_deps)
+                sheet.doc.changed_since(r)
+                    || crate::engine::Document::deps_outdated(&check.checked_deps)
+                    || check.apart
             });
         }
         if let Err(e) = caught {
@@ -3230,6 +3239,7 @@ impl KicadBloodPane {
         self.ui.erc_drc.checked = Some(report.revision);
         self.ui.erc_drc.checked_deps = report.consumed_deps.clone();
         self.ui.erc_drc.outdated = outdated;
+        (self.ui.erc_drc.apart, self.ui.erc_drc.apart_at) = (outdated, None);
         self.ui.erc_drc.selected_id = None;
         self.ui.erc_drc.violations = found
             .into_iter()

@@ -539,15 +539,15 @@ fn consumed_sheet_stamps(
 /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new handle,
 /// or (if previously disk-only) changed on disk or been opened and edited since the check began.
 pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
-    if deps.is_empty() {
-        return false;
-    }
     let mut open_now: HashMap<PathBuf, (u64, u64)> = HashMap::new();
-    for o in super::lock_opened().iter().rev() {
-        let Some(orig) = o.origin.upgrade() else { continue };
-        let Ok(rev) = orig.revision() else { continue };
-        let key = normalize_sheet_path(&o.place.path());
-        open_now.entry(key).or_insert((orig.handle(), rev));
+    // The project's settings are only ever read from disk.
+    if deps.iter().any(|d| d.0.extension().is_some_and(|e| e == "kicad_sch")) {
+        // The last hold on a document waits for the turn when it goes, so none may go while the list is locked.
+        let open: Vec<_> = super::lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
+        for (path, origin) in open {
+            let Ok(rev) = origin.revision() else { continue };
+            open_now.entry(normalize_sheet_path(&path)).or_insert((origin.handle(), rev));
+        }
     }
     deps.iter().any(|(path, open_was, disk_was)| match (open_was, open_now.get(path)) {
         (Some(was), Some(cur)) => cur != was,
@@ -916,29 +916,39 @@ impl Report {
 
 impl Document {
     pub fn start_check(&mut self) -> Result<Check, String> {
-        let mut open_sheets = HashMap::new();
-        let mut open_stamps = HashMap::new();
-        for sheet in super::sheets_beside(self.path()) {
-            let key = normalize_sheet_path(&sheet.path);
-            if let Ok(text) = super::text_of(&sheet.path) {
-                open_sheets.insert(key.clone(), text);
-                open_stamps.insert(key, (sheet.origin.handle(), sheet.revision));
-            }
-        }
-        Ok(Check {
+        let mut check = Check {
             text: self.text()?,
             path: self.path().to_owned(),
             revision: self.engine.revision(),
             shown: self.shown_copy(),
             project_dir: self.engine.shown_project_dir().map(Path::to_owned),
             parity: false,
-            open_sheets,
-            open_stamps,
-        })
+            open_sheets: HashMap::new(),
+            open_stamps: HashMap::new(),
+        };
+        // A board by itself needs none of them.
+        if check.path.extension().is_some_and(|e| e == "kicad_sch") {
+            check.take_open_sheets()?;
+        }
+        Ok(check)
     }
-    /// Whether the document or any consumed schematic sheet has changed since the check began.
+    /// Whether the document or any consumed schematic sheet has changed since the check began, or may have when
+    /// the engine cannot tell.
     pub fn outdates(&self, report: &Report) -> bool {
-        self.changed_since(report.revision) || Self::deps_outdated(&report.consumed_deps)
+        self.changed_since(report.revision)
+            || Self::deps_outdated(&report.consumed_deps)
+            || Self::changed_apart(&report.consumed_deps, true) != Some(false)
+    }
+    /// Whether an agent has changed one of the sheets read from disk while nobody has it open. `None` when the
+    /// engine cannot tell, or without `wait` when an agent is at work.
+    pub(crate) fn changed_apart(deps: &[SheetStamp], wait: bool) -> Option<bool> {
+        let from_disk: Vec<_> = deps.iter().filter(|d| d.1.is_none() && d.0.extension().is_some_and(|e| e == "kicad_sch")).map(|d| &d.0).collect();
+        if from_disk.is_empty() {
+            return Some(false);
+        }
+        let _turn = if wait { agents::person() } else { agents::person_now()? };
+        let apart = super::unsaved_apart().ok()?;
+        Some(apart.iter().any(|f| from_disk.contains(&&normalize_sheet_path(f))))
     }
     /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new
     /// handle, or (if previously disk-only) changed on disk or been opened and edited since the check began.
@@ -958,11 +968,23 @@ impl Document {
 }
 
 impl Check {
+    /// The other open schematics as they stand. An error when what an agent has in one cannot be read now.
+    fn take_open_sheets(&mut self) -> Result<(), String> {
+        let _turn = agents::person();
+        for sheet in super::sheets_beside(&self.path) {
+            let key = normalize_sheet_path(&sheet.path);
+            self.open_sheets.insert(key.clone(), super::text_of(&sheet.path)?);
+            // Reading can take over what an agent has, which is a newer revision.
+            self.open_stamps.insert(key, (sheet.origin.handle(), sheet.origin.revision()?));
+        }
+        Ok(())
+    }
     /// Compared with the schematic too. That is read as it is open or on disk, so it is refused while an agent has
     /// changed a sheet that nobody has open.
     pub fn with_parity(mut self, parity: bool) -> Result<Self, String> {
         if parity {
             super::blood::sheets_ready(&self.path)?;
+            self.take_open_sheets()?;
         }
         self.parity = parity;
         Ok(self)

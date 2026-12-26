@@ -91,6 +91,9 @@ pub struct ErcDrcPanelState {
     pub checked: Option<u64>,
     /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
     pub(crate) checked_deps: Vec<(std::path::PathBuf, Option<(u64, u64)>, Option<crate::engine::Stamp>)>,
+    /// An agent has changed one of them that nobody has open, as found when the bell stood at `apart_at`.
+    pub(crate) apart: bool,
+    pub(crate) apart_at: Option<u64>,
     /// The document has changed since then.
     pub outdated: bool,
 }
@@ -502,6 +505,8 @@ mod tests {
             selected_id: None,
             checked: Some(1),
             checked_deps: vec![],
+            apart: false,
+            apart_at: None,
             outdated: false,
             violations: vec![
                 ViolationEntry {
@@ -549,6 +554,8 @@ mod tests {
             selected_id: None,
             checked: Some(1),
             checked_deps: vec![],
+            apart: false,
+            apart_at: None,
             outdated: false,
             violations: vec![ViolationEntry {
                 id: 1,

@@ -325,9 +325,14 @@ fn a_sheet_only_an_agent_has_changed_is_named() {
     assert_eq!(plan_back_annotation(&root, &text, BackOptions::default()).err().as_deref(), Some(named));
     let mut check = |parity| board.start_check().and_then(|c| c.with_parity(parity)).err();
     assert_eq!((check(false), check(true).as_deref()), (None, Some(named)));
+    // A report that read the sheet from disk before the agent changed it.
+    let read = [(child.canonicalize().unwrap(), None, Stamp::of(&child))];
+    assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true), Document::changed_apart(&read, false)), (false, Some(true), Some(true)));
+    assert_eq!(Document::changed_apart(&[(root.canonicalize().unwrap(), None, Stamp::of(&root))], true), Some(false));
 
     save_apart(&unsaved_apart().unwrap()).unwrap();
     assert!(gone());
+    assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true)), (true, Some(false)));
     assert!(board.start_check().and_then(|c| c.with_parity(true)).is_ok());
     assert_ne!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, before.sheets);
 }
