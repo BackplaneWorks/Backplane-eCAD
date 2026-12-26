@@ -159,6 +159,8 @@ pub struct RawEdit {
 
 priv fn net_name(names: Vec<Names>, net: i64) -> Option<str> {
     for n in names {
+        // No net is only taken from a caller that lists it.
+        if n.net == net && net == 0 && n.name.is_empty() { return .Some("") }
         if n.net == net && net > 0 && !n.name.is_empty() {
             for c in n.name.chars() {
                 if c < 32 { return .None }
@@ -212,7 +214,8 @@ pub fn additions(path: Vec<Segment>, ids: Vec<str>, names: Vec<Names>, layers: V
             }
             if body.is_empty() { return .None }
         }
-        body.push(" (net \"$net\") (uuid \"${ids[i]}\"))")
+        if !net.is_empty() { body.push(" (net \"$net\")") }
+        body.push(" (uuid \"${ids[i]}\"))")
         edits.push(RawEdit { id: ids[i].clone(), sexpr: move body })
     }
     .Some(move edits)

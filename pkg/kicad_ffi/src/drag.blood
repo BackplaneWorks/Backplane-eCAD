@@ -105,6 +105,8 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
     if !lines.changed.is_empty() && s.scene.version < 20200922 { return E_INVALID }
     let reply = DragReply { removed: lines.removed.clone() }
     let board = pcbnew.router.board_view(s.routing[0].snapshot)
+    // The commit cannot put new tracks in a group, so the preview refuses too.
+    for id in lines.removed { if board.group_of.contains(id) || board.protected_members.contains(id) { return E_INVALID } }
     // Shoves can reroute several nets. Resolve each trace independently,
     // including when the source file stores numeric net codes.
     for leg in lines.changed {
@@ -199,12 +201,14 @@ priv fn inherit_drag_nets(doc: kicad_doc.Document, mut delta: pcbnew.coedit.Oper
         let .Some(old) = kicad_doc.item(doc,e.uuid) else { return false }
         let text = old.fields.lookup("sexpr") ?? ""
         let nodes = kicad_sexpr.parse(text) ?? return false
+        // Without a number the new track has no net, as the old one.
+        if e.net_id == 0 { continue }
         let .Some(i) = kicad_sexpr.child(text,nodes,0,"net") else { return false }
         nets.insert(e.net_id,text[nodes[i].start..nodes[i].end].clone())
     }
     for j in 0..delta.deltas.len() {
         let e = delta.deltas[j]
-        if e.op == .Delete || e.kind != "segment" { continue }
+        if e.op == .Delete || e.kind != "segment" || e.net_id == 0 { continue }
         let .Some(net) = nets.lookup(e.net_id) else { return false }
         let ns = kicad_sexpr.parse(e.sexpr) ?? return false
         let .Some(i) = kicad_sexpr.child(e.sexpr,ns,0,"net") else { return false }
@@ -325,4 +329,46 @@ test "route.drag shove of a track pushes a via with its leads, one undo step" {
     assert c_serialize(doc,mut buf,mut size) == OK
     assert utf8(buf[0..size]) == .Some(board.clone())
     assert c_close(doc) == OK
+}
+
+test "route.drag shove previews only what it can commit" {
+    let own = "10000000-0000-4000-8000-000000000001"
+    let other = "10000000-0000-4000-8000-000000000002"
+    // The pushed track: of a net, without one, in a group, in a group without a net.
+    // A track without a net again in files of KiCad 9, with numbers for nets.
+    for mode in 0..6 {
+        let net = if mode == 5 { "(net 0)" } else if mode == 1 || mode == 4 || mode == 3 { "" } else { r#"(net "B")"# }
+        let group = if mode == 2 || mode == 3 { "(group \"g\" (uuid \"10000000-0000-4000-8000-000000000009\") (members \"$other\"))" } else { "" }
+        let board = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+        (segment (start 2 5) (end 6 5) (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"$own\"))
+        (segment (start 1 6) (end 7 6) (width 0.25) (layer \"F.Cu\") $net (uuid \"$other\"))$group)"
+        if mode >= 4 { board = board.replace("(version 20261031)",r#"(version 20241229) (net 0 "") (net 7 "A")"#).replace(r#"(net "A")"#,"(net 7)") }
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 8192]
+        assert c_open_bytes(board,mut doc) == OK
+        let actor: [u8] = "person"
+        let label: [u8] = "Drag"
+        let preview: [u8] = "route.drag.preview"
+        let apply: [u8] = "route.drag.commit"
+        assert c_begin(doc,actor,label,mut tx) == OK
+        let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"$own\",\"shove\":true,\"x\":4000000,\"y\":6000000}"
+        let seen = c_doc_engine_dispatch(doc,preview,request,mut buf,mut size)
+        let shown = if seen == OK { utf8(buf[0..size]) ?? "" } else { "" }
+        assert seen == (if mode != 2 && mode != 3 { OK } else { E_INVALID })
+        assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == seen
+        if seen == OK {
+            assert shown.contains(other)
+            assert c_serialize(doc,mut buf,mut size) == OK
+            let after = utf8(buf[0..size]) ?? ""
+            assert !after.contains(other) && after.contains(r#"(net "B")"#) == (mode == 0)
+            // As many tracks name no net as before, and none an empty one.
+            assert after.split(r#"(net "")"#).len() == board.split(r#"(net "")"#).len()
+            assert c_undo(doc,actor) == OK
+        }
+        assert c_serialize(doc,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(board.clone())
+        assert c_close(doc) == OK
+    }
 }

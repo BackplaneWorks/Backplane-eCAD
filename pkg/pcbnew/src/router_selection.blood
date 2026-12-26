@@ -732,7 +732,8 @@ pub fn selection_delta(b: pcbnew.board.Board,changes: LineChanges,actor: str,seq
         layers.push(Layer { mask:pcbnew.board.bit(layer),name:pcbnew.board.layer_name(layer) })
     }
     let names: Vec<Names> = []
-    for i in 1..b.nets.len() { names.push(Names { net:i.to_i64(),name:b.nets[i].name.clone() }) }
+    // A shove can push tracks without a net.
+    for i in 0..b.nets.len() { names.push(Names { net:i.to_i64(),name:b.nets[i].name.clone() }) }
     let .Some(raw) = additions(changes.changed,ids,names,layers,0) else { return .None }
     let d = pcbnew.coedit.OperationDelta.new(actor,seq,"Optimize tracks")
     for i in 0..changes.removed.len() { d.push_item(item_delta(changes.original[i],changes.removed[i],"")) }
