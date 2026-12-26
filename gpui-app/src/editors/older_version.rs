@@ -615,10 +615,10 @@ impl gpui::EntityInputHandler for OlderVersion {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: gpui::Bounds<gpui::Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<gpui::Bounds<gpui::Pixels>> {
-        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -656,6 +656,7 @@ impl Render for OlderVersion {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     gpui::ElementInputHandler::new(bounds, ime_entity.clone()),

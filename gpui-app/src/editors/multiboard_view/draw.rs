@@ -47,7 +47,13 @@ pub(in crate::editors) fn typed(text: &TextBox, t: &Theme) -> Div {
         let (a, b) = text.text.split_at(text.caret);
         format!("{a}│{b}")
     };
-    div().w_full().overflow_hidden().whitespace_nowrap().text_color(t.text()).when(whole, |d| d.bg(t.active())).child(SharedString::from(shown))
+    div()
+        .w_full()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_color(t.text())
+        .when(whole, |d| d.bg(t.active()))
+        .child(crate::ui::caret::text(shown, text.caret))
 }
 
 impl MultiBoardView {
@@ -595,6 +601,7 @@ impl Render for MultiBoardView {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     gpui::ElementInputHandler::new(bounds, ime_entity.clone()),

@@ -823,8 +823,8 @@ impl gpui::EntityInputHandler for ImportProject {
         self.ime_marked_utf16 = if self.typing() { text.encode_utf16().count() } else { 0 };
         cx.notify();
     }
-    fn bounds_for_range(&mut self, _: std::ops::Range<usize>, bounds: gpui::Bounds<gpui::Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<gpui::Bounds<gpui::Pixels>> {
-        Some(gpui::Bounds::new(bounds.origin, gpui::size(px(1.), px(18.))))
+    fn bounds_for_range(&mut self, _: std::ops::Range<usize>, bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(crate::ui::caret::within(window, bounds))
     }
     fn character_index_for_point(&mut self, _: gpui::Point<gpui::Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         None
@@ -860,7 +860,10 @@ impl Render for ImportProject {
             .when(looking && !self.busy(), |d| d.child(self.button("import-back", Icon::ChevronLeft, "Back", false, true).on_click(cx.listener(|this, _, _, cx| this.back(cx)))))
             .child(self.button("import-go", next.1, next.0, true, able && !self.busy()).on_click(cx.listener(|this, _, _, cx| this.go(cx))));
         let (ime_focus, ime_entity) = (self.focus.clone(), cx.entity());
-        let ime_hook = gpui::canvas(|_, _, _| {}, move |bounds, _, window, cx| window.handle_input(&ime_focus, gpui::ElementInputHandler::new(bounds, ime_entity.clone()), cx)).absolute().size_full();
+        let ime_hook = gpui::canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+            crate::ui::caret::begin(window, bounds);
+            window.handle_input(&ime_focus, gpui::ElementInputHandler::new(bounds, ime_entity.clone()), cx);
+        }).absolute().size_full();
         div().absolute().inset_0().p(px(24.)).flex().items_center().justify_center().occlude().bg(t.overlay_backdrop())
             .track_focus(&self.focus)
             .child(ime_hook)

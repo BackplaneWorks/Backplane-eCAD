@@ -599,10 +599,10 @@ impl EntityInputHandler for Manager {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -780,11 +780,11 @@ impl Render for Manager {
                                             self.editing.as_ref().filter(|e| e.0 == i),
                                             |d, (_, text)| {
                                                 d.border_color(t.accent())
-                                                    .child(typed(text, &t))
                                                     .child(
                                                         gpui::canvas(
                                                             |_, _, _| {},
                                                             move |bounds, _, window, cx| {
+                                                                crate::ui::caret::begin(window, bounds);
                                                                 window.handle_input(
                                                                     &ime_focus,
                                                                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -795,6 +795,7 @@ impl Render for Manager {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                    .child(typed(text, &t))
                                             },
                                         )
                                         .when(self.editing.as_ref().is_none_or(|e| e.0 != i), |d| {
