@@ -3083,12 +3083,11 @@ impl KicadBloodPane {
                 sheet.doc.path().to_owned()
             };
             if mode == EditorMode::Schematic {
-                let target_set = sheets_now_in(&path, None, &hierarchy_files);
+                readable(&path)?;
+                let (target_set, has_subsheets) = sheets_now_in(&path, None, &hierarchy_files);
                 if let Some(names) = unsaved_names(&target_set) {
                     return Err(format!("Save all open schematic sheets before exporting. Unsaved: {names}"));
                 }
-                let has_subsheets = target_set.len() > 1
-                    || std::fs::read_to_string(&path).is_ok_and(|t| has_sheets(&t));
                 if !matches!(format, Dxf | SchNetlist) && has_subsheets {
                     return Err("Open the board too: the schematic export would leave out the sub-sheets".into());
                 }
@@ -5631,8 +5630,9 @@ fn export_output_target(
 }
 
 /// The files of the project as they are now: on disk, but for the sheet `own` with its live text. The `remembered`
-/// ones count only when a sheet cannot be read, as the tree on screen can be older than the files.
-fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+/// ones count only when a sheet cannot be read, as the tree on screen can be older than the files. And whether there
+/// is more than one sheet, also when the files of the others are not there.
+fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]) -> (std::collections::HashSet<PathBuf>, bool) {
     let mut unread = false;
     let tree = schematic_hierarchy::HierarchyTree::read(root, &mut |file| {
         let text = match own {
@@ -5642,14 +5642,17 @@ fn sheets_now_in(root: &Path, own: Option<(&Path, &str)>, remembered: &[PathBuf]
         super::sexpr::parse(&text).map_err(|e| e.to_string()).inspect_err(|_| unread = true)
     });
     let whole = !unread && tree.as_ref().is_ok_and(|t| t.nodes.iter().all(|n| !n.missing));
+    let several = tree.as_ref().is_ok_and(|t| t.nodes.len() > 1);
     let files = tree.map_or_else(|_| vec![root.to_owned()], |t| t.unique_files());
     let more = if whole { &[] } else { remembered };
-    files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect()
+    (files.into_iter().chain(more.iter().cloned()).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect(), several)
 }
 
-/// Whether there are sheets in a schematic, also when their files are not there. One that cannot be read may have some.
-fn has_sheets(text: &str) -> bool {
-    super::sexpr::parse(text).map_or(true, |t| t.all("sheet").next().is_some())
+/// Why the root of a schematic cannot be read, if it cannot.
+fn readable(root: &Path) -> Result<(), String> {
+    let why = |e: String| format!("Cannot read {}: {e}", root.display());
+    let text = std::fs::read_to_string(root).map_err(|e| why(e.to_string()))?;
+    super::sexpr::parse(&text).map(drop).map_err(|e| why(e.to_string()))
 }
 
 fn those_in(target_set: &std::collections::HashSet<PathBuf>, unsaved: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -6645,7 +6648,7 @@ impl KicadBloodPane {
         let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or("Open the schematic first")?.doc;
         let (own, text) = (doc.path().to_owned(), doc.text()?);
         let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-        let mut others = sheets_now_in(&root, Some((&own, &text)), &files);
+        let mut others = sheets_now_in(&root, Some((&own, &text)), &files).0;
         others.extend(plan.elsewhere(&own).into_iter().map(real));
         others.remove(&real(&own));
         if let Some(names) = unsaved_names(&others) {
@@ -7484,20 +7487,31 @@ mod tests {
         std::fs::write(&other_sch, "(kicad_sch (version 20250114))\n").unwrap();
 
         // What is on disk counts, not what the tree on screen was made from.
-        let targets = sheets_now_in(&root_sch, None, &[]);
+        let targets = sheets_now_in(&root_sch, None, &[]).0;
         assert_eq!(targets.len(), 3);
-        assert_eq!(sheets_now_in(&root_sch, None, &[root_sch.clone()]), targets);
-        assert_eq!(sheets_now_in(&root_sch, None, &[other_sch.clone()]), targets);
-        // Only a real sheet is one, be its file there or not.
-        assert!(!has_sheets(r#"(kicad_sch (text "Sheetfile" (at 0 0 0)) (symbol (property "Sheetfile" "Other.kicad_sch")) (sheet_instances (path "/")))"#));
-        assert!(has_sheets(r#"(kicad_sch (sheet (property "Sheetfile" "gone.kicad_sch")))"#) && has_sheets("(kicad_sch"));
+        assert_eq!(sheets_now_in(&root_sch, None, &[root_sch.clone()]).0, targets);
+        assert_eq!(sheets_now_in(&root_sch, None, &[other_sch.clone()]).0, targets);
+        // Only a real sheet is one more, be its file there or not. So is another top sheet.
+        let several = |text: &str| sheets_now_in(&root_sch, Some((&root_sch, text)), &[]).1;
+        assert!(!several(r#"(kicad_sch (text "Sheetfile" (at 0 0 0)) (symbol (property "Sheetfile" "Other.kicad_sch")) (sheet_instances (path "/")))"#));
+        assert!(several(r#"(kicad_sch (sheet (property "Sheetfile" "gone.kicad_sch")))"#));
+        let project = root_sch.with_extension("kicad_pro");
+        std::fs::write(&project, r#"{"meta": {"version": 3}, "schematic": {"top_level_sheets": [{"filename": "root.kicad_sch", "uuid": "a"}, {"filename": "gone.kicad_sch", "uuid": "b"}]}}"#).unwrap();
+        assert!(several("(kicad_sch)"));
+        std::fs::remove_file(&project).unwrap();
+        // A root that is gone or broken is told by its path.
+        assert!(readable(&root_sch).is_ok());
+        let gone = sch_dir.path().join("gone.kicad_sch");
+        assert!(readable(&gone).unwrap_err().contains("gone.kicad_sch"));
+        std::fs::write(&gone, "(kicad_sch").unwrap();
+        assert!(readable(&gone).unwrap_err().contains("gone.kicad_sch"));
         // The open sheet counts as it is on screen, here without the one inside, or with another.
-        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).len(), 2);
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad_sch)")), &[]).0.len(), 2);
         let with_other = std::fs::read_to_string(&sub_sch).unwrap().replace("leaf.", "other.");
-        let live = sheets_now_in(&root_sch, Some((&sub_sch, &with_other)), &[]);
+        let live = sheets_now_in(&root_sch, Some((&sub_sch, &with_other)), &[]).0;
         assert_eq!(those_in(&live, vec![other_sch.clone(), leaf_sch.clone()]), [other_sch.clone()]);
         // With one that cannot be read, those known before are the best guess.
-        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad")), &[leaf_sch.clone()]).len(), 3);
+        assert_eq!(sheets_now_in(&root_sch, Some((&sub_sch, "(kicad")), &[leaf_sch.clone()]).0.len(), 3);
         assert_eq!(those_in(&targets, vec![other_sch.clone(), sub_sch.clone(), leaf_sch.clone()]), [sub_sch, leaf_sch]);
         assert!(those_in(&targets, vec![other_sch]).is_empty());
 
