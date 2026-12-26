@@ -62,7 +62,18 @@ priv fn join(mut desk: Desk, doc: u64, path: str) -> i32 needs { std.sys.Fs, std
         .Busy => return E_BUSY,
     }
     let (lease, s) = move held
+    let other = kicad_ipc.hands_over(desk.server, path)
     let r = kicad_ipc.attach(mut desk.server, path, mut s.source, mut s.saved)
+    if other && r.is_ok() {
+        // Another document is in its place, whose revisions may have the same numbers.
+        s.fresh = false
+        s.shown = kicad_doc.sequence(s.source.doc) + 1
+        s.routing.clear()
+        s.ready.clear()
+        s.answers.clear()
+        s.checked.clear()
+        s.erc_checked.clear()
+    }
     let code = match move r {
         .Ok(id) => {
             desk.docs.push(Attached { doc, id: move id })

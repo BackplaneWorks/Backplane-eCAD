@@ -226,3 +226,30 @@ fn a_refused_change_is_offered_nowhere() {
         std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
     }
 }
+
+/// A sheet that an agent changed while nobody had it open is drawn with the change from the start.
+#[test]
+#[ignore = "isolated process with the real Blood library"]
+fn a_sheet_changed_before_it_is_opened_is_drawn_with_the_change() {
+    use agents::{Answer, answer, field};
+    let root = sheet("late-root");
+    let child = root.with_file_name("c.kicad_sch");
+    std::fs::copy(&root, &child).unwrap();
+    let text = std::fs::read_to_string(&root).unwrap().replace("(sheet_instances", r#"(sheet (at 100 100) (size 20 20) (uuid "10000000-0000-4000-8000-000000000009") (property "Sheetname" "C" (at 100 99 0)) (property "Sheetfile" "c.kicad_sch" (at 100 121 0)))
+	(sheet_instances"#);
+    std::fs::write(&root, text).unwrap();
+    let _root = Document::open_shared(&root).unwrap();
+    let plain = left(&mut Document::open(&child).unwrap());
+    let document = [vec![8, 1], field(3, &field(2, b"c.kicad_sch"))].concat();
+    let body = [field(1, &field(1, &document)), field(2, &field(1, b"10000000-0000-4000-8000-000000000003"))].concat();
+    let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+    let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+    let Answer::Reply(_) = answer(&request, std::time::Duration::from_secs(5)).unwrap() else { panic!("busy") };
+    let name = child.canonicalize().unwrap();
+    assert_eq!(unsaved_apart().unwrap(), [name]);
+    let mut opened = Document::open_shared(&child).unwrap();
+    let drawn = left(&mut opened);
+    assert!(!opened.text().unwrap().contains("two") && opened.dirty());
+    assert_eq!(drawn.len() + 1, plain.len(), "{plain:?} {drawn:?}");
+    std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+}
