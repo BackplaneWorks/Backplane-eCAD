@@ -292,10 +292,11 @@ fn record_link_dep(
     disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
     link_deps: &mut HashSet<PathBuf>,
 ) {
-    let lex = lexical_path(logical);
-    if lex != actual {
-        disk_stamps.insert(lex.clone(), Stamp::of(&lex));
-        link_deps.insert(lex);
+    // Keep the uncollapsed logical path (do NOT collapse `link/..` lexically) so POSIX symlink
+    // traversal through `..` follows the live symlink target on subsequent Stamp::of checks.
+    if logical != actual {
+        disk_stamps.insert(logical.to_path_buf(), Stamp::of(logical));
+        link_deps.insert(logical.to_path_buf());
     }
 }
 
@@ -2079,5 +2080,27 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         fs::remove_file(&link_sch).unwrap();
         std::os::unix::fs::symlink(&sch_b, &link_sch).unwrap();
         assert!(deps_outdated(&sch_deps));
+
+        // Repointing a directory symlink traversed via `link/../child.kicad_sch` also outdates.
+        let dir_a_sub = proj_a.join("dir_a/sub");
+        let dir_b_sub = proj_a.join("dir_b/sub");
+        fs::create_dir_all(&dir_a_sub).unwrap();
+        fs::create_dir_all(&dir_b_sub).unwrap();
+        fs::write(proj_a.join("dir_a/child.kicad_sch"), "(kicad_sch (from_a))").unwrap();
+        fs::write(proj_a.join("dir_b/child.kicad_sch"), "(kicad_sch (from_b_longer))").unwrap();
+        let dir_link = proj_a.join("dir_link");
+        std::os::unix::fs::symlink(&dir_a_sub, &dir_link).unwrap();
+        let via_parent = dir_link.join("../child.kicad_sch");
+        let mut p_stamps = HashMap::new();
+        let mut p_links = HashSet::new();
+        let p_actual = normalize_sheet_path(&via_parent);
+        record_link_dep(&via_parent, &p_actual, &mut p_stamps, &mut p_links);
+        let mut p_seen = HashSet::from([p_actual]);
+        p_seen.extend(p_links);
+        let p_deps = consumed_sheet_stamps(&root_key, &HashMap::new(), &p_stamps, &p_seen);
+        assert!(!deps_outdated(&p_deps));
+        fs::remove_file(&dir_link).unwrap();
+        std::os::unix::fs::symlink(&dir_b_sub, &dir_link).unwrap();
+        assert!(deps_outdated(&p_deps));
     }
 }
