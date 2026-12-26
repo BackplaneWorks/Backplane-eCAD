@@ -216,6 +216,47 @@ test "hidden pins do not widen a dnp cross, and a sheet that is not fitted has o
     assert lines[2].x0 == 99_923_800 && lines[2].y0 == 99_923_800 && lines[2].x1 == 120_076_200 && lines[2].y1 == 110_076_200
 }
 
+test "dnp cross over sheet with protruding pins and turned sheet names matches KiCad 17.4" {
+    let sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
+  (sheet (at 40 40) (size 5.08 5.08) (dnp yes) (stroke (width 0.1524) (type solid)) (uuid "00000000-0000-4000-8000-000000000110")
+    (property "Sheetname" "S" (at 40 39.2884 0) (effects (font (size 1.27 1.27)) (justify left bottom)))
+    (property "Sheetfile" "sub.kicad_sch" (at 40 45.6646 0) (effects (font (size 1.27 1.27)) (justify left top) (hide yes)))
+    (pin "LEFT_LONG_PIN" input (at 40 42.54 180) (effects (font (size 1.27 1.27)) (justify left)))
+    (pin "RIGHT_LONG_PIN" output (at 45.08 42.54 0) (effects (font (size 1.27 1.27)) (justify right)))
+    (pin "TOP_LONG_PIN" bidirectional (at 42.54 40 90) (effects (font (size 1.27 1.27)) (justify right)))
+    (pin "BOT_LONG_PIN" tri_state (at 42.54 45.08 270) (effects (font (size 1.27 1.27)) (justify left))))
+  (sheet (at 100 40) (size 25.4 15.24) (dnp yes) (stroke (width 0.1524) (type solid)) (uuid "00000000-0000-4000-8000-000000000120")
+    (property "Sheetname" "Only90LongName" (at 98 55.24 90) (effects (font (size 1.27 1.27)) (justify left bottom)))
+    (property "Sheetfile" "sub.kicad_sch" (at 100 56 0) (effects (font (size 1.27 1.27)) (justify left top) (hide yes))))
+  (sheet (at 40 100) (size 25.4 15.24) (dnp yes) (stroke (width 0.1524) (type solid)) (uuid "00000000-0000-4000-8000-000000000130")
+    (property "Sheetname" "S" (at 40 99 0) (effects (font (size 1.27 1.27)) (justify left bottom) (hide yes)))
+    (property "Sheetfile" "sub.kicad_sch" (at 68 100 270) (effects (font (size 1.27 1.27)) (justify left bottom))))
+  (sheet (at 100 100) (size 25.4 15.24) (dnp yes) (stroke (width 0.1524) (type solid)) (uuid "00000000-0000-4000-8000-000000000140")
+    (property "Sheetname" "NameAt180" (at 125.4 99 180) (effects (font (size 1.27 1.27)) (justify left bottom)))
+    (property "Sheetfile" "sub.kicad_sch" (at 100 116 0) (effects (font (size 1.27 1.27)) (justify left top) (hide yes)))))"#
+    let s = build(sch)?
+    let lines: Vec<Prim> = []
+    for p in s.prims { if p.layer == L_NOTES && p.kind == LINE && p.width == 3 * THIN { lines.push(p) } }
+    assert lines.len() == 8
+    // Sheet 0 (protruding pins on all 4 edges): KiCad 17.4 plots (32.7699, 33.8948) -> (52.3101, 51.1852).
+    // Before anchoring at (it.x, it.y), this was off by 1.03 mm; now within 0.16 mm (advance vs ink width).
+    let d0x = if lines[0].x0 > 32_769_900 { lines[0].x0 - 32_769_900 } else { 32_769_900 - lines[0].x0 }
+    let d0y = if lines[0].y0 > 33_894_800 { lines[0].y0 - 33_894_800 } else { 33_894_800 - lines[0].y0 }
+    assert d0x < 200_000 && d0y < 200_000
+    // Sheet 1 (90° Sheetname): KiCad 17.4 plots (97.7217, 39.2194) -> (127.6783, 56.0206).
+    let d1x = if lines[2].x0 > 97_721_700 { lines[2].x0 - 97_721_700 } else { 97_721_700 - lines[2].x0 }
+    let d1y = if lines[2].y0 > 39_219_400 { lines[2].y0 - 39_219_400 } else { 39_219_400 - lines[2].y0 }
+    assert d1x <= 200 && d1y < 200_000
+    // Sheet 2 (270° Sheetfile): KiCad 17.4 plots (37.3617, 99.1552) -> (68.0383, 116.0848).
+    let d2x = if lines[4].x0 > 37_361_700 { lines[4].x0 - 37_361_700 } else { 37_361_700 - lines[4].x0 }
+    let d2y = if lines[4].y0 > 99_155_200 { lines[4].y0 - 99_155_200 } else { 99_155_200 - lines[4].y0 }
+    assert d2x <= 200 && d2y <= 200
+    // Sheet 3 (180° Sheetname): KiCad 17.4 plots (99.5576, 99.1914) -> (125.8424, 116.0486).
+    let d3x = if lines[6].x0 > 99_557_600 { lines[6].x0 - 99_557_600 } else { 99_557_600 - lines[6].x0 }
+    let d3y = if lines[6].y0 > 99_191_400 { lines[6].y0 - 99_191_400 } else { 99_191_400 - lines[6].y0 }
+    assert d3x <= 200 && d3y <= 200
+}
+
 test "schematic text_box wraps long lines inside box margins and honors justification" {
     let sch = r#"(kicad_sch (version 20250114) (generator "eeschema")
   (text_box "VME Front Panel connector.\n\nPLACE THE CONNECTORS FOLLOWING THE REFDES (JFP1...5) ORDER!"
