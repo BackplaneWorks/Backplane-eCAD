@@ -933,10 +933,27 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         }
     }
     if scene.draw_bounding_boxes {
-        for (i, &[l, u, h, v]) in scene.boxes.iter().enumerate() {
-            if !scene.shows(i) {
+        // Match KiCad `pcb_painter.cpp:941-955`: one enclosing box per logical item ID;
+        // red when selected, magenta for footprints, grey otherwise.
+        let mut by_id: std::collections::HashMap<u64, ([f64; 4], bool)> = std::collections::HashMap::new();
+        for (i, (&[l, u, h, v], item)) in scene.boxes.iter().zip(scene.items.iter()).enumerate() {
+            if !scene.shows(i) || item.id == 0 {
                 continue;
             }
+            let cls = scene.classes.get(i).copied().unwrap_or(0);
+            let is_fp = cls & (super::class::FRONT | super::class::BACK) != 0;
+            by_id
+                .entry(item.id)
+                .and_modify(|(b, fp)| {
+                    b[0] = b[0].min(l);
+                    b[1] = b[1].min(u);
+                    b[2] = b[2].max(h);
+                    b[3] = b[3].max(v);
+                    *fp |= is_fp;
+                })
+                .or_insert(([l, u, h, v], is_fp));
+        }
+        for (id, ([l, u, h, v], is_fp)) in by_id {
             let p00 = t.project([l, u]);
             let p10 = t.project([h, u]);
             let p11 = t.project([h, v]);
@@ -948,7 +965,14 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             if bx0 > x + width + 1. || bx1 < x - 1. || by0 > y + height + 1. || by1 < y - 1. {
                 continue;
             }
-            batch.strokes(0x80d8ffaa, [p00, p10, p11, p01, p00].into_iter(), 1.0);
+            let color = if scene.selected.contains(&id) {
+                0xff3030ff
+            } else if is_fp {
+                0xff40ffff
+            } else {
+                0xb0b0b0cc
+            };
+            batch.strokes(color, [p00, p10, p11, p01, p00].into_iter(), 1.0);
         }
     }
     geometry(
@@ -2579,23 +2603,35 @@ fn zone_display_modes_draw_filled_outline_fractured_and_triangulated() {
 
 #[test]
 fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
-    use super::Item;
+    use super::{Item, class};
+    // Footprint id=1 has 3 primitives (2 pads + silk), track id=2 is standalone non-footprint.
     let mut scene = Scene::new(vec![
-        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([10., 10.], [4., 2.], 0., 0.) },
-        Item { id: 2, layer: 2, color: 0x3488c8ff, shape: Shape::Rect([20., 10.], [4., 2.], 0., 0.) },
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([10., 10.], [2., 2.], 0., 0.) },
+        Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Rect([14., 10.], [2., 2.], 0., 0.) },
+        Item { id: 1, layer: 5, color: 0xffffffff, shape: Shape::Line([9., 8.], [15., 8.], 0.15) },
+        Item { id: 2, layer: 2, color: 0x3488c8ff, shape: Shape::Line([20., 10.], [26., 10.], 0.25) },
     ]);
+    scene.classes = [class::FRONT | class::PADS, class::FRONT | class::PADS, class::FRONT, class::TRACKS].into();
     let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
-    let bbox_paths = |s: &Scene| {
+    let colors_drawn = |s: &Scene| {
         let mut b = Batch::default();
         overlays(&mut b, s, t, [0., 0., 50., 50.], false, false);
         b.flush();
-        if b.paths.iter().any(|(_, c)| *c == 0x80d8ffaa) { b.vertices() } else { 0 }
+        b.paths.iter().map(|(_, c)| *c).collect::<Vec<_>>()
     };
-    assert_eq!(bbox_paths(&scene), 0);
+    assert!(colors_drawn(&scene).is_empty());
     scene.draw_bounding_boxes = true;
-    let both = bbox_paths(&scene);
-    assert!(both > 0);
+    let both = colors_drawn(&scene);
+    // Exactly 1 magenta enclosing box for the 3-primitive footprint + 1 grey box for the track.
+    assert!(both.contains(&0xff40ffff), "footprint must draw magenta bbox: {both:x?}");
+    assert!(both.contains(&0xb0b0b0cc), "track must draw grey bbox: {both:x?}");
+    assert_eq!(both.iter().filter(|&&c| c == 0xff40ffff).count(), 1);
+    // Hiding layer 2 removes the track box while keeping the footprint box.
     scene.hidden.insert(2);
-    let one = bbox_paths(&scene);
-    assert!(one > 0 && one < both, "hidden layer item must not draw bounding box: one={one}, both={both}");
+    let one = colors_drawn(&scene);
+    assert!(one.contains(&0xff40ffff) && !one.contains(&0xb0b0b0cc));
+    // Selecting footprint id=1 turns its enclosing box red.
+    scene.selected.insert(1);
+    let sel = colors_drawn(&scene);
+    assert!(sel.contains(&0xff3030ff) && !sel.contains(&0xff40ffff));
 }

@@ -316,14 +316,28 @@ impl Viewport {
         true
     }
     /// Step the canvas cursor by 1x or 10x `active_grid_mm()` (`common.Control.cursor{Up,Down,Left,Right}{,Fast}`,
-    /// matching KiCad `COMMON_TOOLS::CursorControl`), inverting horizontal world direction when `self.flipped`.
+    /// matching KiCad `COMMON_TOOLS::CursorControl`), inverting horizontal world direction when `self.flipped`
+    /// and recentering the viewport if the destination crosses outside the measured canvas (`wx_view_controls.cpp:999-1060`).
     pub fn step_cursor(&mut self, dx: i8, dy: i8, fast: bool) -> XY {
-        let base = self.active_grid_mm();
-        let step = if base.is_finite() && base > 0. { base } else { 0.5 } * if fast { 10. } else { 1. };
+        self.step_cursor_by(dx, dy, fast, self.active_grid_mm())
+    }
+    /// Step the canvas cursor using an explicit grid size in mm (e.g. selection-override grid).
+    pub fn step_cursor_by(&mut self, dx: i8, dy: i8, fast: bool, grid_mm: f64) -> XY {
+        let step = if grid_mm.is_finite() && grid_mm > 0. { grid_mm } else { 0.5 } * if fast { 10. } else { 1. };
         let [x, y] = self.cursor.unwrap_or_else(|| self.camera().0);
         let sx = if self.flipped { -f64::from(dx) } else { f64::from(dx) };
         let next = [x + sx * step, y + f64::from(dy) * step];
         self.cursor = Some(next);
+        if let Some([w, h]) = self.size_px() {
+            let (center, scale) = self.camera();
+            let px_x = (next[0] - center[0]) * if self.flipped { -scale } else { scale } + w * 0.5;
+            let px_y = (next[1] - center[1]) * scale + h * 0.5;
+            if px_x < 0. || px_x > w || px_y < 0. || px_y > h {
+                self.auto_fit = None;
+                self.center = next;
+                self.scale = scale;
+            }
+        }
         next
     }
     /// Return to the previous camera in the zoom history (`common.Control.undoZoom`).
@@ -634,4 +648,11 @@ fn step_cursor_honors_grid_fast_and_flipped_x() {
     v.flipped = true;
     assert_eq!(v.step_cursor(1, 0, false), [9.5, 15.]);
     assert_eq!(v.step_cursor(-1, 0, true), [14.5, 15.]);
+    // Stepping across the measured canvas edge recenters on the destination (`wx_view_controls.cpp:999-1060`).
+    v.flipped = false;
+    v.measure([0., 0., 100., 100.]);
+    assert!(v.set_camera([0., 0.], 10.0)); // visible world span is [-5, 5] x [-5, 5]
+    v.cursor = Some([3., 0.]);
+    assert_eq!(v.step_cursor(1, 0, true), [8., 0.]); // crosses x = 5 edge
+    assert_eq!(v.camera().0, [8., 0.]);
 }
