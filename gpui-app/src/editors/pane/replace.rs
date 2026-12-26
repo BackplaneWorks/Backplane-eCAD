@@ -11,7 +11,7 @@ pub(super) struct Line {
     pub rest: String,
     /// It names a net or a bus.
     pub net: bool,
-    /// Alias definitions belong to the sheet that contains the bus label.
+    /// The nets in it, if it is a bus.
     members: Vec<String>,
 }
 impl Line {
@@ -80,6 +80,18 @@ fn bus_aliases(sheet: &Sexpr) -> HashMap<String, Vec<String>> {
             .map(|member| shown(&member.text(), true)).collect();
         Some((alias.arg(0), members))
     }).collect()
+}
+
+/// The aliases that count on a sheet: the project's list, or else its own and then those of the other `sheets`.
+fn aliases_on(own: &Sexpr, sheets: &[(PathBuf, Sexpr)], project: &Option<Vec<(String, Vec<String>)>>) -> HashMap<String, Vec<String>> {
+    if let Some(all) = project {
+        return all.iter().map(|(name, members)| (name.clone(), members.iter().map(|m| shown(m, true)).collect())).collect();
+    }
+    let mut out = bus_aliases(own);
+    for (name, members) in sheets.iter().flat_map(|s| bus_aliases(&s.1)) {
+        out.entry(name).or_insert(members);
+    }
+    out
 }
 
 /// A net's name as it is read. In the file a slash in it is `{slash}`.
@@ -165,11 +177,15 @@ impl KicadBloodPane {
     }
     fn lines(&mut self) -> Result<Vec<Line>, String> {
         let mut out = vec![];
-        for (file, mut sheet) in self.sheets_now()? {
-            let nodes = self.hierarchy.tree.as_ref().map(|t| t.find_by_file(&file)).unwrap_or_default();
+        let sheets = self.sheets_now()?;
+        let settings = self.hierarchy.tree.as_ref().and_then(|t| std::fs::read(t.root_file.with_extension("kicad_pro")).ok());
+        let project = settings.and_then(|b| crate::engine::project_aliases(&serde_json::from_slice(&b).ok()?));
+        for (file, sheet) in &sheets {
+            let mut sheet = sheet.clone();
+            let nodes = self.hierarchy.tree.as_ref().map(|t| t.find_by_file(file)).unwrap_or_default();
             let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
             let on = names.join(", ");
-            let aliases = bus_aliases(&sheet);
+            let aliases = aliases_on(&sheet, &sheets, &project);
             for item in sheet.items_mut() {
                 texts(item, &mut |what, net, atom| {
                     let text = shown(&atom.text(), net);
@@ -231,7 +247,7 @@ impl KicadBloodPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Line, bus_aliases, left_behind, replaced, sexpr};
+    use super::{HashMap, Line, aliases_on, bus_aliases, left_behind, replaced, sexpr};
 
     #[test]
     fn labels_pins_and_fields_change_and_references_do_not() {
@@ -274,6 +290,22 @@ mod tests {
         };
         check(&aliases);
         check(&HashMap::new());
+    }
+
+    #[test]
+    fn a_bus_has_the_aliases_of_the_project() {
+        let sheet = |text: &str| sexpr::parse(&format!("(kicad_sch {text})")).unwrap();
+        let sheets = [("a", ""), ("b", r#"(bus_alias "DATA" (members "D0" "A{slash}B"))"#)].map(|(f, t)| (f.into(), sheet(t)));
+        let told = |project| {
+            let aliases = aliases_on(&sheets[0].1, &sheets, &project);
+            let lines = ["{DATA}", "D0", "A/B", "E0"].map(|name| Line::new(name.into(), String::new(), true, &aliases));
+            ["D0", "A/B", "E0"].map(|n| left_behind(&lines, n).is_some())
+        };
+        assert_eq!(told(None), [true, true, false]);
+        assert_eq!(told(Some(vec![])), [false; 3]);
+        assert_eq!(told(Some(vec![("DATA".into(), vec!["E0".into()])])), [false, false, true]);
+        let own = sheet(r#"(bus_alias "DATA" (members "OWN"))"#);
+        assert_eq!(aliases_on(&own, &sheets, &None)["DATA"], ["OWN"]);
     }
 
     #[test]

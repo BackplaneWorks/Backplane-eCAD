@@ -91,16 +91,46 @@ fn below(text: &str) -> Vec<String> {
     ["(sheet ", "(sheet\n", "(sheet\r", "(sheet\t", "(sheet("].iter().flat_map(|s| all_in(text, s)).filter_map(|s| file_of(&s)).collect()
 }
 
-/// KiCad knows a bus alias on every sheet of a project, whichever sheet it is in or in the project's own list.
+/// The bus aliases in the settings of a project, by name. With a list of its own, the project has none of those in
+/// its sheets. Older KiCad wrote an empty one without looking at the sheets, which counts from version 4 on (as in
+/// `eeschema.schematic.has_bus_table`).
+pub(crate) fn project_aliases(settings: &Value) -> Option<Vec<(String, Vec<String>)>> {
+    let rows = settings["schematic"]["bus_aliases"].as_object()?;
+    if rows.is_empty() && settings["meta"]["version"].as_i64().is_some_and(|v| (1..4).contains(&v)) {
+        return None;
+    }
+    let mut rows: Vec<_> = rows.iter().filter_map(|(name, members)| Some((name, members.as_array()?))).collect();
+    rows.sort_by_key(|r| r.0);
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    for (name, members) in rows {
+        let name = name.trim();
+        // Of two that differ in the space around them, the first.
+        if !name.is_empty() && !out.iter().any(|a| a.0 == name) {
+            let members = members.iter().filter_map(Value::as_str).map(str::trim).filter(|m| !m.is_empty());
+            out.push((name.to_owned(), members.map(str::to_owned).collect()));
+        }
+    }
+    Some(out)
+}
+
+/// KiCad knows a bus alias on every sheet of a project: those in the project's own list, or else those in its sheets.
 /// `tree` is the sheet `file`, whose own come first. Other open sheets have those that they have now. Returns the
 /// files that this depends on, as they were before.
 fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenSheet]) -> Vec<(PathBuf, Option<Stamp>)> {
-    let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0)).collect();
     let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
     let folder = root.parent().unwrap_or(Path::new(""));
     let project = root.with_extension("kicad_pro");
     let mut sources = vec![(project.clone(), Stamp::of(&project))];
     let settings: Value = fs::read(&project).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(listed) = project_aliases(&settings) {
+        tree.items_mut().retain(|n| n.key() != "bus_alias");
+        tree.items_mut().extend(listed.iter().filter_map(|(name, members)| {
+            let members: String = members.iter().map(|m| format!(" {}", sexpr::quote(m).compact())).collect();
+            sexpr::parse(&format!("(bus_alias {} (members{members}))", sexpr::quote(name).compact())).ok()
+        }));
+        return sources;
+    }
+    let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0).trim().to_owned()).collect();
     let tops = settings["schematic"]["top_level_sheets"].as_array().into_iter().flatten().filter_map(|t| t["filename"].as_str());
     let mut next: Vec<PathBuf> = std::iter::once(root.to_owned()).chain(tops.filter(|f| !f.is_empty()).map(|f| folder.join(f))).collect();
     next.reverse();
@@ -127,11 +157,6 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
         let from = at.parent().unwrap_or(Path::new(""));
         next.extend(inside.iter().rev().map(|f| from.join(f)));
     }
-    let listed = settings["schematic"]["bus_aliases"].as_object().into_iter().flatten();
-    found.extend(listed.map(|(name, members)| {
-        let members = members.as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| format!(" {}", sexpr::quote(m).compact()));
-        format!("(bus_alias {} (members{}))", sexpr::quote(name).compact(), members.collect::<String>())
-    }).filter_map(|t| sexpr::parse(&t).ok()));
     tree.items_mut().extend(found.into_iter().filter(|alias| known.insert(alias.arg(0).trim().to_owned())));
     sources
 }

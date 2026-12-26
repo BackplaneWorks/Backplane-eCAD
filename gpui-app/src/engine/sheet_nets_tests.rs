@@ -54,7 +54,7 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     // Neither of these is of the project.
     write("other.kicad_sch", sheet(&[], &alias("DATA", "WRONG")));
     write("sub/other.kicad_sch", sheet(&[], &(alias("DATA", "WRONG") + &alias("NONE", "X"))));
-    write("root.kicad_pro", r#"{"schematic": {"top_level_sheets": [{"filename": "root.kicad_sch"}, {"filename": "top.kicad_sch"}], "bus_aliases": {"LISTED": ["A", "B\"C"], "OLD": ["Y"]}}}"#.into());
+    write("root.kicad_pro", r#"{"schematic": {"top_level_sheets": [{"filename": "root.kicad_sch"}, {"filename": "top.kicad_sch"}]}}"#.into());
     let known = |file: &str, own: String, beside: &[OpenSheet]| {
         let mut tree = parse(&own).unwrap();
         let sources = borrow_aliases(&mut tree, &at(file), &at("root.kicad_sch"), beside);
@@ -63,7 +63,7 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
         (all.join(" "), sources.into_iter().map(|s| s.0).collect::<Vec<_>>())
     };
     let (deep, sources) = known("sub/deep.kicad_sch", "(kicad_sch)".into(), &[]);
-    assert_eq!(deep, "DATA=ROOT LISTED=A,B\"C OLD=X TOP=X");
+    assert_eq!(deep, "DATA=ROOT OLD=X TOP=X");
     assert_eq!(sources, ["root.kicad_pro", "root.kicad_sch", "sub/child.kicad_sch", "top.kicad_sch"].map(at));
     // Its own come first, and from the root it is found though it is in another folder.
     assert!(known("sub/deep.kicad_sch", sheet(&[], &alias("DATA", "OWN")), &[]).0.starts_with("DATA=OWN "));
@@ -71,8 +71,27 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     // What another sheet has now counts, also when an alias was removed or it names other sheets.
     let open = |text: String| [OpenSheet { path: at("sub/child.kicad_sch"), origin: Arc::new(Text(text)), revision: 1 }];
     let root = || sheet(&["sub/child.kicad_sch"], "");
-    assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP LISTED=A,B\"C NEW=X OLD=Y TOP=X");
-    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "LISTED=A,B\"C OLD=Y TOP=X");
+    assert_eq!(known("root.kicad_sch", root(), &open(sheet(&["deep.kicad_sch"], &alias("NEW", "X")))).0, "DATA=DEEP NEW=X TOP=X");
+    assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch)".into())).0, "TOP=X");
+    // A list in the project stands in for all of those, also for the sheet's own. An empty one did not in old projects.
+    let with = |settings: &str| {
+        write("root.kicad_pro", settings.into());
+        known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias("OWN", "X")), &[]).0
+    };
+    assert_eq!(with(r#"{"meta": {"version": 1}, "schematic": {"bus_aliases": {"LISTED": ["A", "B\"C"]}}}"#), "LISTED=A,B\"C");
+    let sheets = "DATA=DEEP OLD=X OWN=X";
+    for (meta, all) in [(r#""meta": {"version": 3},"#, sheets), (r#""meta": {"version": 4},"#, ""), ("", "")] {
+        assert_eq!(with(&format!(r#"{{{meta} "schematic": {{"bus_aliases": {{}}}}}}"#)), all, "{meta}");
+        assert_eq!(with(&format!(r#"{{{meta} "schematic": {{"bus_aliases": null}}}}"#)), sheets, "{meta}");
+    }
+}
+
+#[test]
+fn a_projects_aliases_are_read_as_kicad_reads_them() {
+    let read = |rows: &str| super::project_aliases(&serde_json::from_str(&format!(r#"{{"schematic": {{"bus_aliases": {rows}}}}}"#)).unwrap());
+    let one = |name: &str, of: &[&str]| (name.to_owned(), of.iter().map(|m| m.to_string()).collect::<Vec<_>>());
+    assert_eq!(read(r#"{"B": [" x ", "", 5, "y"], "A ": ["late"], " A": ["first"], " ": ["z"], "C": "no list"}"#), Some(vec![one("A", &["first"]), one("B", &["x", "y"])]));
+    assert_eq!(read("[]"), None);
 }
 
 #[test]
