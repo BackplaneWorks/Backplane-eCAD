@@ -1,12 +1,14 @@
 //! KiCad-parity Schematic Align Items to Grid (`sch_item_alignment.cpp` + `sch_move_tool.cpp`).
 //!
 //! - Wires, buses, and polylines snap each endpoint independently (order-independent).
-//! - Symbols vote by connection-point (`Part::Pin`) shift (tie-break: minimum movement;
-//!   falls back to symbol origin if pinless).
+//! - Symbols vote by connection-point (`Part::Pin`) shift in connection order with strict `>`
+//!   (first shift to reach the winning count wins; pinless symbols stay put).
 //! - Hierarchical sheets snap top-left and bottom-right independently (resizing to at least
 //!   one grid step), shifting properties and clamping/snapping sheet pins to their edges.
-//! - Unselected connected wires, buses, labels, junctions, no-connects, and bus entries
-//!   follow moved endpoints and pins in the same single undoable batch.
+//! - Conflicting targets at a shared connection among selected items (including skipped
+//!   zero-length collapses) refuse the batch cleanly with no partial edit.
+//! - Unselected connected wires, buses, labels (endpoint or interior), junctions, no-connects,
+//!   and bus entries (either end) follow moved endpoints and pins in the same single undoable batch.
 use super::board_edits::{Batch, points, shift};
 use super::sheet_drag::Part;
 use super::*;
@@ -31,6 +33,38 @@ fn snap_xy(p: XY, grid_mm: f64, origin: XY) -> XY {
 
 fn moved_by(a: XY, b: XY) -> bool {
     (a[0] - b[0]).abs() > EPS || (a[1] - b[1]).abs() > EPS
+}
+
+fn on_segment(p: XY, [a, b]: [XY; 2], slack: f64) -> bool {
+    let (v, w) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let long = v[0].hypot(v[1]);
+    let along = v[0] * w[0] + v[1] * w[1];
+    long > 0.0
+        && ((v[0] * w[1] - v[1] * w[0]) / long).abs() < slack
+        && along > -slack * long
+        && along < (long + slack) * long
+}
+
+fn project_onto_segment(p: XY, [a, b]: [XY; 2]) -> XY {
+    let v = [b[0] - a[0], b[1] - a[1]];
+    let len2 = v[0] * v[0] + v[1] * v[1];
+    if len2 <= 0.0 {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * v[0] + (p[1] - a[1]) * v[1]) / len2).clamp(0.0, 1.0);
+    [a[0] + v[0] * t, a[1] + v[1] * t]
+}
+
+fn record_target(targets: &mut HashMap<(i64, i64), XY>, from: XY, to: XY) -> R<()> {
+    let key = nm_key(from);
+    if let Some(&prev) = targets.get(&key) {
+        if moved_by(prev, to) {
+            return Err("Align Items to Grid: conflicting moves at a shared connection".into());
+        }
+    } else {
+        targets.insert(key, to);
+    }
+    Ok(())
 }
 
 fn pts_of(n: &Sexpr) -> Vec<XY> {
@@ -117,7 +151,8 @@ pub(crate) fn plan_schematic_align(
         })
     };
     let mut seen_selected: HashSet<u64> = HashSet::new();
-    let mut moved_points: HashMap<(i64, i64), XY> = HashMap::new();
+    let mut point_targets: HashMap<(i64, i64), XY> = HashMap::new();
+    let mut moved_wires: Vec<([XY; 2], [XY; 2])> = Vec::new();
     let mut put: Vec<Sexpr> = Vec::new();
 
     for &id in selected {
@@ -132,24 +167,29 @@ pub(crate) fn plan_schematic_align(
                 if old_pts.is_empty() {
                     continue;
                 }
+                let is_electrical = matches!(orig.key(), "wire" | "bus");
                 let new_pts: Vec<XY> = old_pts.iter().map(|&p| snap_xy(p, grid_mm, grid_origin)).collect();
-                // Avoid collapsing a 2-point wire/bus into a zero-length segment.
-                if matches!(n.key(), "wire" | "bus")
-                    && new_pts.len() == 2
-                    && !moved_by(new_pts[0], new_pts[1])
-                {
+                // Avoid collapsing a 2-point wire/bus into a zero-length segment; record its
+                // unmoved endpoints so another selected item cannot silently disconnect from it.
+                if is_electrical && new_pts.len() == 2 && !moved_by(new_pts[0], new_pts[1]) {
+                    for &p in &old_pts {
+                        record_target(&mut point_targets, p, p)?;
+                    }
                     continue;
                 }
                 let mut changed = false;
                 for (&from, &to) in old_pts.iter().zip(&new_pts) {
+                    if is_electrical {
+                        record_target(&mut point_targets, from, to)?;
+                    }
                     if moved_by(from, to) {
                         changed = true;
-                        if matches!(n.key(), "wire" | "bus") {
-                            moved_points.entry(nm_key(from)).or_insert(to);
-                        }
                     }
                 }
                 if changed {
+                    if is_electrical && old_pts.len() == 2 {
+                        moved_wires.push(([old_pts[0], old_pts[1]], [new_pts[0], new_pts[1]]));
+                    }
                     n.set(points(&new_pts)?);
                     put.push(n);
                 }
@@ -211,9 +251,9 @@ pub(crate) fn plan_schematic_align(
                         } else {
                             snap_xy(pin_at, grid_mm, grid_origin)
                         };
+                        record_target(&mut point_targets, pin_at, new_pin)?;
                         if moved_by(pin_at, new_pin) {
                             set_xy_pair(child, "at", new_pin);
-                            moved_points.entry(nm_key(pin_at)).or_insert(new_pin);
                             changed = true;
                         }
                     }
@@ -227,25 +267,24 @@ pub(crate) fn plan_schematic_align(
                 let Some(delta) = vote_pin_delta(pins, grid_mm, grid_origin) else {
                     continue;
                 };
+                for &p in pins {
+                    record_target(&mut point_targets, p, [p[0] + delta[0], p[1] + delta[1]])?;
+                }
                 if moved_by([0.0, 0.0], delta) {
                     shift(&mut n, delta);
                     put.push(n);
-                    for &p in pins {
-                        let to = [p[0] + delta[0], p[1] + delta[1]];
-                        moved_points.entry(nm_key(p)).or_insert(to);
-                    }
                 }
             }
             "bus_entry" => {
                 let (Some(at), Some(sz)) = (n.xy("at"), n.xy("size")) else { continue };
                 let to = snap_xy(at, grid_mm, grid_origin);
+                let delta = [to[0] - at[0], to[1] - at[1]];
+                record_target(&mut point_targets, at, to)?;
+                let end = [at[0] + sz[0], at[1] + sz[1]];
+                record_target(&mut point_targets, end, [end[0] + delta[0], end[1] + delta[1]])?;
                 if moved_by(at, to) {
-                    let delta = [to[0] - at[0], to[1] - at[1]];
                     shift(&mut n, delta);
                     put.push(n);
-                    moved_points.entry(nm_key(at)).or_insert(to);
-                    let end = [at[0] + sz[0], at[1] + sz[1]];
-                    moved_points.entry(nm_key(end)).or_insert([end[0] + delta[0], end[1] + delta[1]]);
                 }
             }
             key => {
@@ -253,23 +292,29 @@ pub(crate) fn plan_schematic_align(
                     continue;
                 };
                 let to = snap_xy(at, grid_mm, grid_origin);
+                if matches!(
+                    key,
+                    "label" | "global_label" | "hierarchical_label" | "junction" | "no_connect"
+                ) {
+                    record_target(&mut point_targets, at, to)?;
+                }
                 if moved_by(at, to) {
                     let delta = [to[0] - at[0], to[1] - at[1]];
                     shift(&mut n, delta);
                     put.push(n);
-                    if matches!(
-                        key,
-                        "label" | "global_label" | "hierarchical_label" | "junction" | "no_connect"
-                    ) {
-                        moved_points.entry(nm_key(at)).or_insert(to);
-                    }
                 }
             }
         }
     }
 
-    // Follow unselected connected items at any moved endpoint/pin (KiCad sch_move_tool.cpp:3122-3148).
-    if !moved_points.is_empty() {
+    let moved_points: HashMap<(i64, i64), XY> = point_targets
+        .into_iter()
+        .filter(|((fx, fy), to)| nm_key(*to) != (*fx, *fy))
+        .collect();
+
+    // Follow unselected connected items at any moved endpoint/pin or wire interior
+    // (KiCad sch_move_tool.cpp:3122-3148).
+    if !moved_points.is_empty() || !moved_wires.is_empty() {
         for (other_id, orig) in all_items {
             if selected_set.contains(other_id) {
                 continue;
@@ -300,8 +345,24 @@ pub(crate) fn plan_schematic_align(
                     if orig.get("locked").is_some_and(|l| l.arg(0) != "no") {
                         continue;
                     }
-                    if let Some(at) = orig.xy("at")
-                        && let Some(&to) = moved_points.get(&nm_key(at))
+                    let Some(at) = orig.xy("at") else { continue };
+                    let target = if let Some(&to) = moved_points.get(&nm_key(at)) {
+                        Some(to)
+                    } else {
+                        moved_wires.iter().find_map(|&(old_seg, new_seg)| {
+                            if !on_segment(at, old_seg, 1.3e-4) {
+                                return None;
+                            }
+                            let da = [new_seg[0][0] - old_seg[0][0], new_seg[0][1] - old_seg[0][1]];
+                            let db = [new_seg[1][0] - old_seg[1][0], new_seg[1][1] - old_seg[1][1]];
+                            if !moved_by(da, db) {
+                                Some([at[0] + da[0], at[1] + da[1]])
+                            } else {
+                                Some(project_onto_segment(at, new_seg))
+                            }
+                        })
+                    };
+                    if let Some(to) = target
                         && moved_by(at, to)
                     {
                         let mut n = orig.clone();
@@ -309,7 +370,25 @@ pub(crate) fn plan_schematic_align(
                         put.push(n);
                     }
                 }
-                "junction" | "no_connect" | "bus_entry" => {
+                "bus_entry" => {
+                    let (Some(at), Some(sz)) = (orig.xy("at"), orig.xy("size")) else { continue };
+                    let end = [at[0] + sz[0], at[1] + sz[1]];
+                    let delta = if let Some(&to) = moved_points.get(&nm_key(at)) {
+                        Some([to[0] - at[0], to[1] - at[1]])
+                    } else if let Some(&to) = moved_points.get(&nm_key(end)) {
+                        Some([to[0] - end[0], to[1] - end[1]])
+                    } else {
+                        None
+                    };
+                    if let Some(d) = delta
+                        && moved_by([0.0, 0.0], d)
+                    {
+                        let mut n = orig.clone();
+                        shift(&mut n, d);
+                        put.push(n);
+                    }
+                }
+                "junction" | "no_connect" => {
                     if let Some(at) = orig.xy("at")
                         && let Some(&to) = moved_points.get(&nm_key(at))
                         && moved_by(at, to)
@@ -459,5 +538,49 @@ mod tests {
         )];
         let put = plan_schematic_align(&items, &HashMap::new(), &[40], 1.0, [0.0, 0.0]).unwrap();
         assert!(put.is_empty());
+    }
+
+    #[test]
+    fn interior_label_and_bus_entry_second_end_follow_moved_wire() {
+        // Wire (0.2, 0.2) -> (4.2, 0.2) shifts by (-0.2, -0.2); interior label at (2.2, 0.2) translates to (2.0, 0.0).
+        let items = vec![
+            (1, parse(r#"(wire (pts (xy 0.2 0.2) (xy 4.2 0.2)) (uuid "w1"))"#).unwrap()),
+            (2, parse(r#"(label "SIG" (at 2.2 0.2 0) (uuid "l1"))"#).unwrap()),
+        ];
+        let put = plan_schematic_align(&items, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).unwrap();
+        assert_eq!(put.len(), 2);
+        assert_eq!(pts_of(&put[0]), vec![[0.0, 0.0], [4.0, 0.0]]);
+        assert_eq!(put[1].xy("at"), Some([2.0, 0.0]));
+
+        // Unselected bus_entry at (0, 0) size (1.2, 1.2) connected at its second end (1.2, 1.2) to selected wire.
+        let be_items = vec![
+            (1, parse(r#"(wire (pts (xy 1.2 1.2) (xy 5.0 1.2)) (uuid "w1"))"#).unwrap()),
+            (2, parse(r#"(bus_entry (at 0 0) (size 1.2 1.2) (uuid "be1"))"#).unwrap()),
+        ];
+        let put = plan_schematic_align(&be_items, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).unwrap();
+        assert_eq!(put.len(), 2);
+        let be_at = put[1].xy("at").unwrap();
+        assert!((be_at[0] - (-0.2)).abs() < 1e-6 && (be_at[1] - (-0.2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn conflicting_selected_symbol_wire_and_skipped_collapse_refuse_in_both_orders() {
+        // Symbol pin Xs 1.2, 2.2, 3.4 -> vote -0.2 (third pin -> 3.2), selected wire at (3.4, 0) -> 3.0: conflict!
+        let sym_wire = vec![
+            (10, parse(r#"(symbol (lib_id "Device:U") (at 2 0 0) (uuid "s1"))"#).unwrap()),
+            (20, parse(r#"(wire (pts (xy 3.4 0) (xy 6 0)) (uuid "w1"))"#).unwrap()),
+        ];
+        let mut pins = HashMap::new();
+        pins.insert(10, vec![[1.2, 0.0], [2.2, 0.0], [3.4, 0.0]]);
+        assert!(plan_schematic_align(&sym_wire, &pins, &[10, 20], 1.0, [0.0, 0.0]).is_err());
+        assert!(plan_schematic_align(&sym_wire, &pins, &[20, 10], 1.0, [0.0, 0.0]).is_err());
+
+        // Short wire (0.2, 0.2) -> (0.4, 0.2) skipped to avoid collapse, long wire (0.4, 0.2) -> (0.4, 3.2): conflict!
+        let collapse = vec![
+            (1, parse(r#"(wire (pts (xy 0.2 0.2) (xy 0.4 0.2)) (uuid "w1"))"#).unwrap()),
+            (2, parse(r#"(wire (pts (xy 0.4 0.2) (xy 0.4 3.2)) (uuid "w2"))"#).unwrap()),
+        ];
+        assert!(plan_schematic_align(&collapse, &HashMap::new(), &[1, 2], 1.0, [0.0, 0.0]).is_err());
+        assert!(plan_schematic_align(&collapse, &HashMap::new(), &[2, 1], 1.0, [0.0, 0.0]).is_err());
     }
 }
