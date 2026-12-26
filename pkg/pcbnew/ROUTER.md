@@ -330,7 +330,9 @@ With `"shove":true,"curves":true`, `route.board_hits` may change the
 radius of a rounded corner between two straight tracks of the same
 width and net. The outer endpoints stay fixed. The search samples
 midpoint changes up to 2 mm within the requested margin and checks
-the arc with inner and outer line segments. Locked or grouped corners,
+the arc with inner and outer line segments. If no radius has room, the
+arc is replaced by straight tracks: its UUID is then in `replaced` and
+the new tracks are in `displaced`. This also stops at the margin. Locked or grouped corners,
 branches at the arc and unsupported shapes can prevent the shove.
 
 Apply each `reshaped` entry in place by UUID, in the same transaction
@@ -344,6 +346,36 @@ remains preview-only.
 
 The `router_probe.shove.main pair` fixture exercises a two-sided via move
 and checks byte-exact undo before emitting the routed board.
+
+### Comparison with the running editor
+
+`pkg/router_probe/live_drag.py` starts a separate pcbnew on a virtual
+screen, drags tracks with mouse and keys, saves, and compares the saved
+board with ours. Against KiCad 10.99.0-bp.17.4:
+
+| Drags | Same to the nanometer | The others |
+|---|---|---|
+| On the grid | 349 of 350 | A track dragged along itself: KiCad joins two pieces of one line, the copper is the same |
+| Off the grid, odd angles | 207 of 210 | KiCad snaps the cursor to the axes through the start of the drag, before the router sees it |
+| Other copper in the way | 137 of 140 | No room at the cursor: ours stops short, KiCad goes around |
+| Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
+| Loose ends of single shapes | 6 of 7 | No room at the cursor |
+
+For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
+Ours then made room for the paths that KiCad saved:
+
+| KiCad | Cases | Ours |
+|---|---|---|
+| Left the corner alone | 83 | The same in all |
+| Left it alone with too little clearance, by its own DRC | 41 | Another radius |
+| Replaced the arc by a straight track | 84 | Another radius in 20, straight in 54, refused in 10 |
+| Saved the path across the corner, which shorts the nets | 87 | Another radius in 64, straight in 23 |
+
+KiCad's DRC finds no clearance error or short on our boards. Keeping the
+rounding is deliberate. In the 10 refused cases a loose end of the
+neighbor is itself in the way: KiCad moves that end, ours keeps it.
+The short circuits were seen with a scripted mouse, which moves faster
+than a hand.
 
 ## Open-board obstacle queries
 
@@ -730,14 +762,19 @@ for each preview in a drag. Discard a refused preview.
   leg it contributed. Neither function writes the document.
 - **Drag a straight segment.** Build `board_index(board, limits)` once.
   `drag_segment(mut board, index, seed, cursor)` returns `Option<LineChanges>`.
-  Horizontal, vertical and diagonal segments move between two existing
-  bends or with one or both ends loose. Each loose end moves perpendicular
-  to the seed without a stub, while each connected flank keeps its outer
-  endpoint fixed. Pads, vias and branches touching the swept seed block
-  this simple drag. The replacements take over the mask layer and margin of
-  the track they replace, as via drags and shoves do. A flank that differs
-  in either counts as another track. The sweep stops at the first
-  obstruction and rounds half-grid intersections toward the original line.
+  The line around the segment moves as in KiCad 10.99.0-bp.17.4: the
+  segment shifts sideways to the cursor, its neighbors get longer or
+  shorter, and corners are smoothed near the change. The ends of the
+  line stay where they are, with a 45-degree leg back to them where one
+  is needed. A line ends at a loose end, pad, via, arc, branch, locked
+  track, or a track of another width, mask layer or mask margin. The
+  replacements take over the mask layer and margin of the track they
+  replace, as via drags and shoves do. Tracks that do not change keep
+  their UUIDs, where KiCad writes new ones. The track may jump over
+  other copper if there is room at the cursor. If there is none, it
+  stops short, where KiCad looks for a way around. If a branch ends in
+  the middle of the segment, the drag stops before the branch comes
+  loose. This is deliberate: KiCad leaves it disconnected.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`
   with one fresh UUID per segment in `changes.changed`.
 - **Drag a via.** Create `snapshot(move board)`. Pass the project and custom

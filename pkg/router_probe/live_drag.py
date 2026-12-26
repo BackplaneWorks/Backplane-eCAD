@@ -1,0 +1,388 @@
+"""KiCad's own router, driven by mouse and keys on a virtual screen, against ours.
+
+live_drag.py record KICAD DIR CASES OUT.json [MODE] [SCREEN]   one board with a cell for each case; drags one segment of each and saves
+live_drag.py drags PROBE OUT.json...                            the same drags with ours, compared to the nanometre
+live_drag.py curves PROBE KICAD_CLI OUT.json...                 room made by ours for the paths KiCad saved, and KiCad's DRC on both boards
+
+KICAD is the folder with bin/pcbnew of the version to compare with, PROBE a build of router_probe.live_drag.main. CASES is a
+file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at odd angles too), up to 299 with other copper
+in the way, from 300 on next to a rounded corner (for `curves`). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
+record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
+home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
+"""
+import ctypes as C, json, math, os, random, re, signal, struct, subprocess, sys, tempfile, time, zlib
+from collections import Counter
+
+W, H = 1920, 1200
+KEYS = {'esc': 0xff1b, 'enter': 0xff0d, 'ctrl': 0xffe3, 'shift': 0xffe1, 'home': 0xff50}
+
+
+class XImage(C.Structure):
+    _fields_ = [('width', C.c_int), ('height', C.c_int), ('xoffset', C.c_int), ('format', C.c_int), ('data', C.c_void_p),
+                ('byte_order', C.c_int), ('unit', C.c_int), ('bit_order', C.c_int), ('pad', C.c_int), ('depth', C.c_int),
+                ('stride', C.c_int), ('bpp', C.c_int)]
+
+
+class Screen:
+    def __init__(self, n):
+        self.name = ':%d' % n
+        self.p = subprocess.Popen(['Xvfb', self.name, '-screen', '0', '%dx%dx24' % (W, H), '-nolisten', 'tcp'],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.x, self.t = C.CDLL('libX11.so.6'), C.CDLL('libXtst.so.6')
+        x = self.x
+        x.XOpenDisplay.restype = C.c_void_p
+        for f in ('XDefaultRootWindow', 'XKeysymToKeycode', 'XStringToKeysym'): getattr(x, f).restype = C.c_ulong
+        x.XGetImage.restype = C.POINTER(XImage)
+        for _ in range(100):
+            self.d = x.XOpenDisplay(self.name.encode())
+            if self.d: break
+            time.sleep(0.1)
+        self.d = C.c_void_p(self.d)
+        self.root = C.c_ulong(x.XDefaultRootWindow(self.d))
+        self.quiet = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p)(lambda d, e: 0)
+        x.XSetErrorHandler(self.quiet)
+
+    def sync(self, wait=0.03):
+        self.x.XSync(self.d, 0); time.sleep(wait)
+
+    def move(self, x, y, wait=0.03):
+        self.t.XTestFakeMotionEvent(self.d, -1, int(x), int(y), C.c_ulong(0)); self.sync(wait)
+
+    def button(self, down, n=1):
+        self.t.XTestFakeButtonEvent(self.d, n, down, C.c_ulong(0)); self.sync()
+
+    def click(self, n=1):
+        self.button(1, n); self.button(0, n)
+
+    def key(self, *names, wait=0.05):
+        codes = [self.x.XKeysymToKeycode(self.d, C.c_ulong(KEYS.get(k) or ord(k))) for k in names]
+        for c in codes: self.t.XTestFakeKeyEvent(self.d, c, 1, C.c_ulong(0))
+        for c in reversed(codes): self.t.XTestFakeKeyEvent(self.d, c, 0, C.c_ulong(0))
+        self.sync(wait)
+
+    def windows(self):
+        """[(id, title, x, y, w, h)] of the mapped top windows, lowest first"""
+        r, p, kids, n = C.c_ulong(), C.c_ulong(), C.POINTER(C.c_ulong)(), C.c_uint()
+        self.x.XQueryTree(self.d, self.root, C.byref(r), C.byref(p), C.byref(kids), C.byref(n))
+        out = []
+        for i in range(n.value):
+            w = C.c_ulong(kids[i])
+            a = (C.c_long * 40)()
+            self.x.XGetWindowAttributes(self.d, w, a)
+            ints = C.cast(a, C.POINTER(C.c_int))
+            name = C.c_char_p()
+            self.x.XFetchName(self.d, w, C.byref(name))
+            if ints[23] == 2 and ints[2] > 20: out.append((kids[i], (name.value or b'').decode('utf-8', 'replace'), *ints[0:4]))
+        return out
+
+    def focus(self, w):
+        self.x.XSetInputFocus(self.d, C.c_ulong(w), 1, C.c_ulong(0)); self.sync()
+
+    def place(self, w, x, y, wd, h):
+        self.x.XMoveResizeWindow(self.d, C.c_ulong(w), x, y, wd, h); self.sync(0.5)
+
+    def grab(self):
+        """rows of BGRX bytes"""
+        im = self.x.XGetImage(self.d, self.root, 0, 0, W, H, C.c_ulong(0xffffffff), 2)
+        s = im.contents.stride
+        raw = C.string_at(im.contents.data, s * H)
+        return [raw[i * s:i * s + 4 * W] for i in range(H)]
+
+    def png(self, path):
+        rows = b''
+        out = bytearray()
+        for r in self.grab():
+            line = bytearray(3 * W)
+            line[0::3], line[1::3], line[2::3] = r[2::4], r[1::4], r[0::4]
+            out += b'\0' + line
+        def part(t, b): return struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+        open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+                               + part(b'IDAT', zlib.compress(bytes(out), 1)) + part(b'IEND', b''))
+
+    def close(self):
+        self.p.terminate(); self.p.wait()
+
+
+def config(d, router, grid='0.5 mm'):
+    c = d + '/config/10.99'
+    os.makedirs(c, exist_ok=True)
+    json.dump({'do_not_show_again': {k: True for k in ('zone_fill_warning', 'env_var_overwrite_warning', 'scaled_3d_models_warning',
+               'data_collection_prompt', 'update_check_prompt', 'migrate_wrl_prompt')}, 'system': {'local_history_debounce': 0},
+               'graphics': {'canvas_type': 2}, 'input': {'warp_mouse_on_move': False, 'center_on_zoom': False}, 'api': {'enable_server': False}},
+              open(c + '/kicad_common.json', 'w'))
+    json.dump({'window': {'grid': {'last_size_idx': 0, 'sizes': [{'name': '', 'x': grid, 'y': grid}], 'show': False}},
+               'editing': {'magnetic_graphics': False, 'magnetic_pads': 0, 'magnetic_tracks': 0}, 'magnetic_items': {}, 'tools': {'pns': router}},
+              open(c + '/pcbnew.json', 'w'))
+    json.dump({}, open(c + '/kicad.json', 'w'))
+
+
+def start(kicad, d, board, screen):
+    env = dict(os.environ, DISPLAY=screen.name, GDK_BACKEND='x11', KICAD_CONFIG_HOME=d + '/config', HOME=d + '/home', XDG_RUNTIME_DIR=d + '/run',
+               DBUS_SESSION_BUS_ADDRESS='disabled:', LIBGL_ALWAYS_SOFTWARE='1', NO_AT_BRIDGE='1', LC_ALL='C.UTF-8')
+    for k in ('WAYLAND_DISPLAY', 'XAUTHORITY'): env.pop(k, None)
+    os.makedirs(d + '/home', exist_ok=True); os.makedirs(d + '/run', mode=0o700, exist_ok=True)
+    return subprocess.Popen([kicad + '/bin/pcbnew', board], env=env, stdout=open(d + '/kicad.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def stop(p):
+    try: os.killpg(p.pid, signal.SIGTERM); p.wait(5)
+    except Exception:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+
+
+CW, CH, COLS, ROWS = 12, 10, 10, 7
+
+
+def uid(case, n): return '%08x-0000-4000-8000-%012x' % (case + 1, n)
+def place(i, p): return (round(i % COLS * CW + p[0], 6), round(i // COLS * CH + p[1], 6))
+
+
+def board(cases):
+    o = ['(kicad_pcb (version 20250216) (generator "pcbnew") (generator_version "9.99") (general (thickness 1.6)) (paper "A2")',
+         '(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user)) (setup) (net 0 "")']
+    o += ['(net %d "n%d")' % (i + 1, i) for i in range(len(cases))]
+    o += ['(net %d "b%d")' % (len(cases) + i + 1, i) for i in range(len(cases))]
+    o.append('(gr_rect (start -1 -1) (end %d %d) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "%s"))' % (COLS * CW + 1, ROWS * CH + 1, uid(9999, 0)))
+    for i, c in enumerate(cases):
+        for k, (a, b) in enumerate(zip(c['pts'], c['pts'][1:])):
+            a, b = place(i, a), place(i, b)
+            o.append('(segment (start %g %g) (end %g %g) (width %g) (layer "F.Cu") (net %d) (uuid "%s"))' % (*a, *b, c.get('w', 0.25), i + 1, uid(i, k)))
+        for k, t in enumerate(c.get('extra', [])):
+            t = re.sub(r'%([-\d.]+),([-\d.]+)%', lambda m: '%g %g' % place(i, (float(m[1]), float(m[2]))), t)
+            o.append(t.replace('OTHER', str(len(cases) + i + 1)).replace('NET', str(i + 1)).replace('UUID', uid(i, 100 + k)))
+    return '\n'.join(o) + ')\n'
+
+
+def find(s):
+    """the outline on the screen: origin and pixels per mm"""
+    rows = s.grab()
+    want = rows[H // 2][4 * (W // 2 - 100):4 * (W // 2 - 100) + 3]
+    def inside(y, x): return rows[y][4 * x:4 * x + 3] == back
+    # the board's own background is the colour most pixels of the canvas have
+    back = Counter(rows[y][4 * x:4 * x + 3] for y in range(200, H - 100, 7) for x in range(400, 1400, 7)).most_common(1)[0][0]
+    xs = [x for y in range(150, H - 60, 5) for x in range(345, W - 260) if inside(y, x)]
+    ys = [y for y in range(120, H - 60) if sum(inside(y, x) for x in range(400, 1500, 11)) > 20]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    k = ((x1 - x0 + 2) / (COLS * CW + 2) + (y1 - y0 + 2) / (ROWS * CH + 2)) / 2
+    return x0 - 0.5 + k, y0 - 0.5 + k, k
+
+
+def run(kicad, d, cases, router, screen):
+    os.makedirs(d)
+    f = d + '/t.kicad_pcb'
+    open(f, 'w').write(board(cases)); before = os.stat(f).st_mtime_ns
+    config(d, router)
+    s = Screen(screen); p = start(kicad, d, f, s)
+    try:
+        for i in range(60):
+            time.sleep(0.25)
+            w = [x for x in s.windows() if x[4] > 600]
+            if w: break
+        time.sleep(1.5)
+        s.place(w[-1][0], 0, 0, W, H); s.focus(w[-1][0]); time.sleep(1)
+        s.move(900, 700); s.key('home', wait=1)
+        ox, oy, k = find(s)
+        at = lambda p: (ox + p[0] * k, oy + p[1] * k)
+        for i, c in enumerate(cases):
+            a, b = (place(i, q) for q in (c['pts'][c['seg']], c['pts'][c['seg'] + 1]))
+            m = c.get('grab') and place(i, c['grab']) or ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+            e = place(i, c['to']) if 'to' in c else (m[0] + c['by'][0], m[1] + c['by'][1])
+            s.key('esc'); s.move(*at(m), wait=0.12); s.key('d', wait=0.12)
+            for t in (0.3, 0.7, 1, 1): s.move(*at((m[0] + (e[0] - m[0]) * t, m[1] + (e[1] - m[1]) * t)), wait=0.05)
+            s.click(); time.sleep(0.1)
+        s.move(900, 700); s.key('esc'); s.png(d + '/end.png')
+        s.key('ctrl', 's', wait=1)
+        for _ in range(40):
+            if os.stat(f).st_mtime_ns != before: break
+            time.sleep(0.25)
+        else: raise SystemExit('not saved, see %s/end.png and kicad.log' % d)
+        time.sleep(0.5)
+    finally: stop(p); s.close()
+    return open(f).read()
+
+
+def tracks(text):
+    """{net: sorted [(x1 y1 x2 y2 width uuid)]} in nm"""
+    out = {}
+    for m in re.finditer(r'\((segment|arc)\s(.*?)\(uuid "([^"]*)"\)', text, re.S):
+        v = {k: [round(float(t) * 1e6) for t in z.split()] for k, z in re.findall(r'\((start|mid|end|width) ([-\d. ]+)\)', m[2])}
+        net = re.search(r'\(net "?n?([^")]*)"?\)', m[2])[1]
+        out.setdefault(net, []).append((*sorted([tuple(v['start']), tuple(v['end'])]), tuple(v.get('mid', ())), v['width'][0], m[3]))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def make(seed, n=70):
+    r = random.Random(seed); D = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]; out = []
+    while len(out) < n:
+        x, y, h = r.randint(4, 20) / 2, r.randint(4, 16) / 2, r.randrange(8)
+        pts = [[x, y]]
+        for _ in range(r.choice([1, 1, 2, 2, 3, 3, 4, 5])):
+            k = r.randint(2, 8) / 2
+            pts.append([pts[-1][0] + D[h][0] * k, pts[-1][1] + D[h][1] * k]); h = (h + r.choice([1, -1, 1, -1, 1, -1, 2, -2, 0])) % 8
+        if not all(1.5 <= p[0] <= 10.5 and 1.5 <= p[1] <= 8.5 for p in pts) or len({tuple(p) for p in pts}) < len(pts): continue
+        if crosses(pts): continue
+        i = r.randrange(len(pts) - 1)
+        m = [(pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2]
+        to = [round(2 * m[0] + r.randint(-5, 5)) / 2, round(2 * m[1] + r.randint(-5, 5)) / 2]
+        if not (1 <= to[0] <= 11 and 1 <= to[1] <= 9) or to == m: continue
+        c = {'pts': pts, 'seg': i, 'to': to, 'extra': []}
+        for e in (0, -1):
+            k = r.random()
+            if k < 0.25: c['extra'].append('(via (at %%%g,%g%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net NET) (uuid "UUID"))' % tuple(pts[e]))
+        out.append(c)
+    return out
+
+
+def odd(seed):
+    """tracks at any angle and off the grid, some of other widths"""
+    r = random.Random(seed); out = []
+    for c in make(seed + 1000, 140):
+        if len(out) == 70: break
+        k = seed % 2
+        c['pts'] = [[round(v + (r.uniform(-0.3, 0.3) if k else 0.0), 6) for v in p] for p in c['pts']]
+        if not k:
+            d = round(r.uniform(-0.2, 0.2), 6); e = round(r.uniform(-0.2, 0.2), 6); c['pts'] = [[round(p[0] + d, 6), round(p[1] + e, 6)] for p in c['pts']]
+        c['extra'] = []; c['w'] = r.choice([0.15, 0.25, 0.4])
+        if not crosses(c['pts']): out.append(c)
+    return out
+
+
+def blocked(seed):
+    """the same with other copper in the way"""
+    r = random.Random(seed); out = []
+    for c in make(seed + 2000, 110):
+        if len(out) == 70: break
+        obs = []
+        for _ in range(60):
+            if len(obs) == 1 + seed % 3: break
+            a = (r.randint(2, 22) / 2, r.randint(2, 18) / 2); k = r.randrange(3)
+            b = a if k == 0 else (a[0] + r.randint(-4, 4) / 2, a[1]) if k == 1 else (a[0], a[1] + r.randint(-4, 4) / 2)
+            if k and a == b or not (1 <= b[0] <= 11 and 1 <= b[1] <= 9): continue
+            if min(gap(a, b, p, q) for p, q in zip(c['pts'], c['pts'][1:])) < 0.75: continue
+            obs.append('(via (at %%%g,%g%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0) (uuid "UUID"))' % a if k == 0 else
+                       '(segment (start %%%g,%g%%) (end %%%g,%g%%) (width 0.25) (layer "F.Cu") (net 0) (uuid "UUID"))' % (*a, *b))
+        if obs: c['extra'] += obs; out.append(c)
+    return out
+
+
+def gap(a, b, c, d):
+    def pt(p, a, b):
+        x, y = b[0] - a[0], b[1] - a[1]; l = x * x + y * y; t = 0 if l == 0 else max(0, min(1, ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / l))
+        return math.hypot(p[0] - a[0] - t * x, p[1] - a[1] - t * y)
+    def side(a, b, c): return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0: return 0
+    return min(pt(a, c, d), pt(b, c, d), pt(c, a, b), pt(d, a, b))
+
+
+def crosses(p):
+    def side(a, b, c): return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    def on(a, b, c): return side(a, b, c) == 0 and min(a[0], b[0]) <= c[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= c[1] <= max(a[1], b[1])
+    for i in range(len(p) - 1):
+        for j in range(i + 2, len(p) - 1):
+            a, b, c, d = p[i], p[i + 1], p[j], p[j + 1]
+            if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0 or on(a, b, c) or on(a, b, d) or on(c, d, a) or on(c, d, b): return True
+    return False
+
+
+def corners(seed):
+    """paths dragged beside a rounded corner of another net"""
+    r = random.Random(seed); out = []
+    for _ in range(70):
+        w = r.choice([0.2, 0.25, 0.4]); R = round(r.uniform(0.7, 2.5), 2); k = R * (1 - math.sqrt(.5)); d = r.choice([0.5, 0.45, 0.55]); s = r.choice(['inside', 'inside', 'outside'])
+        track = lambda a, b: '(segment (start %%%g,%g%%) (end %%%g,%g%%) (width %g) (layer "F.Cu") (net OTHER) (uuid "UUID"))' % (*a, *b, w)
+        via = lambda a: '(via (at %%%g,%g%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net OTHER) (uuid "UUID"))' % a
+        extra = [track((0.5, 5), (6 - R, 5)), '(arc (start %%%g,5%%) (mid %%%.6f,%.6f%%) (end %%6,%g%%) (width %g) (layer "F.Cu") (net OTHER) (uuid "UUID"))' % (6 - R, 6 - k, 5 + k, 5 + R, w),
+                 track((6, 5 + R), (6, 9.6)), via((0.5, 5)), via((6, 9.6))]
+        if s == 'inside': pts = [[2.5, 5 + d], [6 - d, 8.5]]; to = r.choice([[5, 6], [5.5, 5.5], [6, 5], [4.5, 6.5]])
+        else: pts = [[5, 2], [9, 6]]; to = r.choice([[5, 6], [5.5, 5.5], [6, 5]])
+        out.append(dict(name=f'{s} r{R} w{w} d{d}', pts=pts, seg=0, to=to, extra=extra))
+    return out
+
+
+def drags(probe, files):
+    for f in files:
+        d = json.load(open(f)); cases = d['cases']; text = board(cases)
+        was = tracks(text); ok = 0; bad = []
+        with tempfile.TemporaryDirectory() as t:
+            open(t + '/b.kicad_pcb', 'w').write(text)
+            mv = []
+            for i, c in enumerate(cases):
+                e = place(i, c['to']); mv.append({'seed': uid(i, c['seg']), 'x': round(e[0] * 1e6), 'y': round(e[1] * 1e6)})
+            json.dump(mv, open(t + '/m.json', 'w'))
+            r = subprocess.run([probe, t + '/b.kicad_pcb', t + '/m.json'], capture_output=True, text=True)
+        if r.returncode: print(f, 'exit', r.returncode, r.stderr[-500:]); continue
+        out = {}
+        for l in r.stdout.splitlines(): k, *w = l.split(); out.setdefault(int(k), []).append(w)
+        # by index in the saved file a net without its name is by number
+        key = lambda k: str(k) if str(k) in d['after'] else str(k + 1)
+        for i, c in enumerate(cases):
+            mine = [(tuple(a), tuple(b), tuple(m), w, u) for a, b, m, w, u in was[str(i + 1)]]
+            for w in out.get(i, []):
+                if w[0] == '-': mine = [x for x in mine if x[4] != w[1]]
+                if w[0] == '+': n = list(map(int, w[1:])); mine.append((*sorted([(n[0], n[1]), (n[2], n[3])]), (), n[4], ''))
+            S = lambda v: sorted((tuple(x[0]), tuple(x[1]), x[3]) for x in v)
+            a, b = S(mine), S(d['after'].get(str(i), []))
+            if a == b: ok += 1
+            else: bad.append((i, c, a, b, out.get(i, [['?']])[0][0]))
+        print(f, ok, 'of', len(cases))
+        for i, c, a, b, how in bad[:int(os.environ.get('MAX', 8))]:
+            ox, oy = place(i, (0, 0)); sh = lambda s: ' '.join('(%g,%g)-(%g,%g)' % (p[0] / 1e6 - ox, p[1] / 1e6 - oy, q[0] / 1e6 - ox, q[1] / 1e6 - oy) for p, q, w in s)
+            print('  ', i, c.get('name', ''), c['pts'], 'seg', c['seg'], 'to', c['to'], how, len(c.get('extra', [])), '\n      kicad', sh(b), '\n      ours ', sh(a))
+
+
+def item(t, i, net):
+    o = place(i, (0, 0)); p = lambda q: '%%%.6f,%.6f%%' % (q[0] / 1e6 - o[0], q[1] / 1e6 - o[1])
+    return '(%s (start %s)%s (end %s) (width %g) (layer "F.Cu") (net %s) (uuid "UUID"))' % ('arc' if t[2] else 'segment', p(t[0]), ' (mid %s)' % p(t[2]) if t[2] else '', p(t[1]), t[3] / 1e6, net)
+
+def drc(cli, text, t, name):
+    """the cells with a clearance error or a short, by KiCad"""
+    b = '%s/%s.kicad_pcb' % (t, name); open(b, 'w').write(text)
+    subprocess.run([cli, 'pcb', 'drc', '--severity-all', '--format', 'json', '-o', b + '.json', b], capture_output=True)
+    v = json.load(open(b + '.json'))['violations']; bad = {}
+    for x in v:
+        if x['type'] in ('clearance', 'shorting_items', 'tracks_crossing', 'hole_clearance'):
+            p = x['items'][0]['pos']; m = re.search(r'actual ([\d.]+)', x['description']); i = int(p['x'] // CW + COLS * (p['y'] // CH))
+            bad[i] = min(bad.get(i, 9), float(m[1]) if m and x['type'] == 'clearance' else 0)
+    return bad, Counter(x['type'] for x in v)
+
+
+def curves(probe, cli, files):
+    for f in files:
+        d = json.load(open(f)); cases = d['cases']; n = len(cases); shorts = [i for i in range(n) if str(i) not in d['after']]; qs = []; idx = []
+        for i, c in enumerate(cases):
+            segs = [(tuple(a), tuple(b)) for a, b, m, w, u in (d['after'].get(str(i)) or [x for x in d['after']['b%d' % i] if x[4][:8] not in (uid(i, 0)[:8],)])]
+            at = tuple(round(v * 1e6) for v in place(i, c['pts'][0])); path = []
+            while segs:
+                s = next(s for s in segs if at in s); segs.remove(s); b = s[1] if s[0] == at else s[0]
+                path.append({'a': {'x': at[0], 'y': at[1]}, 'b': {'x': b[0], 'y': b[1]}, 'trace': {'net': 0, 'width': 250000, 'layers': 1}}); at = b
+            qs.append(json.dumps({'net': 'n%d' % i, 'shove': True, 'curves': True, 'copper': 200000, 'margin': 4000000, 'budget': 512, 'edge': 200000, 'hole': 200000, 'path': path, 'ids': ['IDS']}))
+        text = board([dict(c, pts=[], extra=c['extra'] + ['(segment (start %0.5,0.5%) (end %1.5,0.5%) (width 0.25) (layer "F.Cu") (net NET) (uuid "UUID"))']) for c in cases])
+        with tempfile.TemporaryDirectory() as t:
+            open(t + '/b.kicad_pcb', 'w').write(text); json.dump(qs, open(t + '/q.json', 'w'))
+            r = subprocess.run([probe, 'push', t + '/b.kicad_pcb', t + '/q.json'], capture_output=True, text=True)
+            if r.returncode: print('exit', r.returncode, r.stderr[-300:]); continue
+            ours, kinds = drc(cli, r.stdout, t, 'o')
+            theirs, _ = drc(cli, board([dict(c, pts=[], extra=[e for e in c['extra'] if e.startswith('(via')] + [item(x, i, 'NET') for x in d['after'].get(str(i), [])] + [item(x, i, 'OTHER') for x in d['after']['b%d' % i]]) for i, c in enumerate(cases)]), t, 'k')
+        how = dict((int(l.split()[0]), l.split(maxsplit=1)[1]) for l in r.stderr.splitlines()); seen = Counter()
+        for i, c in enumerate(cases):
+            k = 'moved' if not any(x[2] for x in d['after']['b%d' % i]) else 'left'; o = how.get(i, '?')
+            mine = 'refused' if 'refused' in o else 'left' if o == 'reshaped 0 replaced 0' else 'another radius' if 'replaced 0' in o else 'straight'
+            k = 'shorted' if i in shorts else k + (', too close' if i in theirs else '')
+            seen['KiCad: %s | ours: %s%s' % (k, mine, ', too close' if i in ours else '')] += 1
+            if mine == 'refused' or i in ours: print('  ', i, c['name'], 'to', c['to'], '|', k, theirs.get(i, ''), '|', mine, ours.get(i, ''))
+        print(f, n, 'cases; DRC on ours', dict(kinds))
+        for k, v in sorted(seen.items()): print('  %4d %s' % (v, k))
+
+
+if __name__ == '__main__':
+    what, *a = sys.argv[1:] or ['']
+    if what == 'record' and len(a) > 3:
+        n = int(a[2]) if a[2].isdigit() else -1
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners)(n)
+        text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
+        json.dump({'cases': cases, 'after': tracks(text)}, open(a[3], 'w'))
+    elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])
+    elif what == 'curves' and len(a) > 2: curves(a[0], a[1], a[2:])
+    else: raise SystemExit(__doc__)

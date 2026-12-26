@@ -378,7 +378,10 @@ priv fn shove_fanout(mut b: pcbnew.board.Board,idx: BoardIndex,q: BoardQuery,
     let wide: Set<u64> = Set.new()
     let stiff: Set<u64> = Set.new()
     for _ in 0..q.budget {
-        let .Some(change) = displaced(r) else { return .None }
+        let .Some(change) = displaced(r) else {
+            if r.curves.is_empty() || !straighten(mut r) { return .None }
+            continue
+        }
         let proposed = r.path.clone()
         for s in change.added { proposed.push(s) }
         let added = false

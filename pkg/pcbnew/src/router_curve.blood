@@ -266,3 +266,39 @@ priv fn add_curve(mut r: Request,b: pcbnew.board.Board,idx: BoardIndex,i: u64,ga
     r.curves.push(c)
     true
 }
+
+// Where no radius has room every curve becomes a plain track from end to
+// end, which moves as the tracks beside it do. The rounding is lost. False
+// when a middle would move by more than the margin.
+priv fn straighten(mut r: Request) -> bool {
+    for c in r.curves {
+        let half = Point { x:c.a.x+(c.b.x-c.a.x)/2,y:c.a.y+(c.b.y-c.a.y)/2 }
+        if sketch_distance(half,c.mid) > r.margin.to_f64() { return false }
+    }
+    let world: Vec<Segment> = []
+    let ids: Vec<str> = []
+    // Where each entry of the world goes.
+    let place: Vec<u64> = []
+    for i in 0..r.world.len() {
+        place.push(world.len())
+        let s = r.world[i]
+        if curve_at(r.curves,i) is .Some(k) {
+            let c = r.curves[k]
+            if i != c.first { continue }
+            s.a = c.a
+            s.b = c.b
+            for at in [c.a,c.b] {
+                let joint = Joint { at,net:s.trace.net,layers:s.trace.layers }
+                if !r.joints.contains(joint) { r.joints.push(joint) }
+            }
+        }
+        world.push(s)
+        ids.push(r.world_ids[i].clone())
+    }
+    for c in r.curves { r.flat.push(c) }
+    for k in 0..r.flat.len() { r.flat[k].first = place[r.flat[k].first] }
+    r.world = move world
+    r.world_ids = move ids
+    r.curves = []
+    true
+}

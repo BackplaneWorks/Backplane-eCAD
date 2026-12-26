@@ -681,6 +681,37 @@ test "what a curve's tracks end on stays joined" {
     assert plan.reshaped[1].a == pt(10000000,14600000) && plan.reshaped[2].a == pt(25400000,35000000)
 }
 
+test "where no radius has room a curve is cut straight" {
+    let source = nested_fixture("B","").replace(" (layers (0 \"F.Cu\"",
+        " (via (at 40 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"60000007-0000-4000-8000-000000000000\")) (layers (0 \"F.Cu\"")
+    let q = std.json.decode<BoardQuery>(crossing_query())?
+    q.copper = 200000
+    q.curves = true
+    q.net = "A"
+    q.margin = 4000000
+    // Past the corner on the outside, as KiCad 10.99 has it.
+    let t = Trace { net:1,width:200000,layers:1 }
+    let at = pt(20500000,19500000)
+    q.path = [Segment { a:pt(20500000,5000000),b:at,trace:t },Segment { a:at,b:pt(38000000,19500000),trace:t }]
+    let snap = snapshot(pcbnew.board.parse(source)?)
+    let plan = std.json.decode<BoardShove>(snapshot_preview(mut snap,false,std.json.encode(q))? ?? "")?
+    assert plan.reshaped.is_empty() && plan.replaced.contains("60000001-0000-4000-8000-000000000001")
+    assert highlight(q.path,plan.displaced).is_empty()
+    let ends: Vec<Point> = []
+    for s in plan.displaced { ends.push(s.a); ends.push(s.b) }
+    assert plan.replaced.len() == 1 && ends.contains(pt(20000000,14600000)) && ends.contains(pt(25400000,20000000))
+    for i in 0..plan.ids_required { q.ids.push("00000000-0000-4000-8000-0000000001${10 + i}") }
+    let .Some(delta) = plan_board_shove(mut snap,"flat",0,std.json.encode(q),pcbnew.coedit.LeaseRegistry.new()) else { assert false; return }
+    let doc = kicad_doc.open(source)?
+    assert commit_route(mut doc.doc,[],delta,1) == "OK"
+    assert !(kicad_doc.render(doc)?.contains("(arc"))
+    assert kicad_doc.undo(mut doc.doc,"flat")
+    assert kicad_doc.render(doc)? == source
+    // Nor may a caller name such a track itself.
+    let c = Curve { first:0,len:1,a:at,mid:at,b:at,width:200000,before:1,after:2 }
+    assert dispatch(std.json.encode(Request { op:"shove",world:[],flat:[c] })) == "null"
+}
+
 test "only board previews supply curve indices" {
     let p = pt(0,0)
     let c = Curve { first:0,len:1,a:p,mid:p,b:p,width:200000,before:1,after:2 }
