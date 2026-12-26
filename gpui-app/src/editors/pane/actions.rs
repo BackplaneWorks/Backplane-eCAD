@@ -444,6 +444,7 @@ const BOARD: &[(&str, Does)] = {
         ("PadTool.PushPadSettings", Id("edit.push_pad_settings")),
         ("InteractiveEdit.mirrorHoriontally", Run(MirrorAcross)),
         ("InteractiveEdit.mirrorVertically", Run(MirrorDown)),
+        ("InteractiveEdit.mirrorInteractive", Run(MirrorAbout)),
         ("InteractiveEdit.moveExact", Run(MoveExactly)),
         ("InteractiveEdit.properties", Run(Properties)),
         ("InteractiveEdit.rotateCcw", Run(Rotate)),
@@ -877,7 +878,7 @@ mod tests {
         assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
         assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveRouter.SelectLayerPair", 3, BOTH).0, 3);
-        assert_eq!(refused("pcbnew.InteractiveEdit.mirrorInteractive", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.InteractiveEdit.cycleArcEditMode", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));
         for (action, open) in [(undo, none), ("pcbnew.No.such", BOTH), ("", BOTH), (erc, |m| m == EditorMode::Pcb)] {

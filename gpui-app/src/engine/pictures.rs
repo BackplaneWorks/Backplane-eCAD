@@ -249,13 +249,17 @@ pub(super) fn mirror(n: &mut Sexpr, how: Mirror) -> R<()> {
     put(n, "rotate", angle, 0.);
     Ok(())
 }
+/// The same about a line at this angle, once its centre has been moved.
+pub(super) fn mirror_about(n: &mut Sexpr, axis: f64) -> R<()> {
+    mirror(n, Mirror::Vertical)?;
+    let angle = whole_turn(setting(n, "rotate", 0.) + 2. * axis);
+    put(n, "rotate", angle, 0.);
+    Ok(())
+}
 /// The footprint already moved the centre and swapped the layer. Keep KiCad's
 /// pixel order and stored angle, even for a footprint that was already turned.
 pub(super) fn flip_in_footprint(n: &mut Sexpr) -> R<()> {
-    mirror(n, Mirror::Vertical)?;
-    let angle = whole_turn(setting(n, "rotate", 0.) + 180.);
-    put(n, "rotate", angle, 0.);
-    Ok(())
+    mirror_about(n, 90.)
 }
 /// A clipboard with a picture from a file, for a board's `layers` or for a sheet.
 pub fn clipping(bytes: &[u8], board: Option<(&Sexpr, &str)>) -> R<String> {

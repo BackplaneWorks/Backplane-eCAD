@@ -40,6 +40,8 @@ pub enum Command {
     /// On the side they are on, which X and Y do on sheets.
     MirrorAcross,
     MirrorDown,
+    /// About a line that two clicks draw.
+    MirrorAbout,
     Properties,
     Place,
     Wire,

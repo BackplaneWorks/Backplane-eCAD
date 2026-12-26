@@ -249,6 +249,8 @@ pub enum Edit {
     },
     /// Mirrored on the layers they have. Boards only.
     Mirrored { ids: Vec<u64>, center: XY, #[serde(default)] mirror: Mirror },
+    /// The same about the line through two points.
+    MirroredAbout { ids: Vec<u64>, from: XY, to: XY },
     Delete { ids: Vec<u64> },
     Duplicate {
         ids: Vec<u64>,

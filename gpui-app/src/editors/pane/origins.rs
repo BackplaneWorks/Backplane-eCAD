@@ -28,6 +28,8 @@ pub enum Waits {
     Origin(Origin),
     /// By which point the selection is moved or copied.
     Reference(by_reference::Held),
+    /// The points of a line to mirror the selection about.
+    Axis(mirror_axis::Axis),
 }
 
 /// `setup` with this origin where KiCad writes it. None when it is there already.
@@ -125,10 +127,14 @@ impl KicadBloodPane {
         }
         let at = sheet.aimed(raw, mods);
         sheet.view.magnet = Some(at);
-        if click {
+        if let Waits::Axis(axis) = waits {
+            let done = self.aim_axis(axis, raw, at, mods, click);
+            self.say(done);
+        } else if click {
             let done = match waits {
                 Waits::Origin(origin) => self.put_origin(origin, at),
                 Waits::Reference(held) => self.hold_by(held, at, cx),
+                Waits::Axis(_) => Ok(()),
             };
             self.say(done);
         }
@@ -138,8 +144,8 @@ impl KicadBloodPane {
     pub(super) fn drop_origin(&mut self) -> bool {
         let Some(waited) = self.placing.take() else { return false };
         if let Some(sheet) = self.sheets.get_mut(&EditorMode::Pcb) {
-            sheet.view.magnet = None;
-            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. })) {
+            (sheet.view.magnet, sheet.axis) = (None, None);
+            if matches!(waited, Waits::Reference(by_reference::Held { pointed: true, .. })) || matches!(waited, Waits::Axis(axis) if axis.pointed()) {
                 sheet.tools.selection.clear();
             }
         }

@@ -1356,7 +1356,7 @@ fn op_label(edit: &Edit) -> &'static str {
     match edit {
         Edit::DragTrack { .. } => "Drag",
         Edit::Flip { .. } => "Flip",
-        Edit::Mirrored { .. } => "Mirror",
+        Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "Mirror",
         Edit::Duplicate { .. } => "Duplicate",
         Edit::Drag { .. } | Edit::DragTurned { .. } => "Drag",
         Edit::Zone { .. } => "Add zone",
@@ -1573,8 +1573,8 @@ impl Session for Doc {
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
     }
-    fn mirrorable(&self, ids: &[u64]) -> R<(Vec<u64>, super::Skipped)> {
-        Doc::mirrorable(self, ids)
+    fn mirrorable(&self, ids: &[u64], slanted: bool) -> R<(Vec<u64>, super::Skipped)> {
+        Doc::mirrorable(self, ids, slanted)
     }
     fn out_of_sheet(&self, at: XY) -> R<Option<f64>> {
         Doc::out_of_sheet(self, at)

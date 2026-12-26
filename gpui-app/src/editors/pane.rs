@@ -111,6 +111,8 @@ mod whole;
 mod zones;
 #[path = "pane/origins.rs"]
 mod origins;
+#[path = "pane/mirror_axis.rs"]
+mod mirror_axis;
 mod by_reference;
 mod increment;
 #[cfg(all(test, target_os = "linux"))]
@@ -182,6 +184,8 @@ struct Sheet {
     /// The revision on the canvas.
     shown: u64,
     field_sources: Option<sheet_pages::FieldSources>,
+    /// The line that the selection is to be mirrored about, while it is drawn.
+    axis: Option<[XY; 2]>,
     /// Blood's copies of the regions in `shared`, by lease: the token and when, and what was claimed.
     mirrored: HashMap<u64, ((u64, Instant), Region)>,
     /// What KiCad API agents hold, and where that is.
@@ -511,15 +515,13 @@ impl Picker for Pick<'_> {
         keep_first_error(&mut self.error, || why.into());
     }
     fn mirrorable(&mut self, ids: Vec<u64>) -> (Vec<u64>, Option<String>) {
-        let found = self.doc.mirrorable(&ids);
+        let found = self.doc.mirrorable(&ids, false);
         let (ids, left) = self.ok(found);
-        let why = match left {
-            _ if left.footprints > 0 => "Footprints cannot be mirrored. Flip (F) moves them to the other side of the board",
-            _ if left.groups > 0 => "Groups with footprints or other items that cannot be mirrored were left alone",
-            _ if left.others > 0 && ids.is_empty() => "This cannot be mirrored",
-            _ => return (ids, None),
+        let why = match mirror_axis::left_alone(left, false) {
+            None if left.others > 0 && ids.is_empty() => Some("This cannot be mirrored"),
+            why => why,
         };
-        (ids, Some(why.into()))
+        (ids, why.map(str::to_owned))
     }
     fn out_of_sheet(&mut self, at: XY) -> Option<f64> {
         let way = self.doc.out_of_sheet(at);
@@ -683,7 +685,7 @@ impl Sheet {
         if let Some(picture) = picture {
             view.adopt(picture);
         }
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, held: Default::default(), stale: true, look: true, shown, axis: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None };
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -1098,6 +1100,7 @@ impl Sheet {
             let outline = canvas::Shape::Polygon([[x, y], [r, y], [r, b], [x, b]].into(), gap);
             canvas::Item { id: 0, layer: 0, color: CHILD, shape: outline }
         }));
+        self.scene.overlay.extend(self.axis_line());
         self.show_guides()
     }
 }
@@ -1972,7 +1975,7 @@ fn op_name(edit: &Edit) -> &'static str {
         Edit::DragTrack { .. } => "drag_track",
         Edit::Rotate { .. } => "rotate",
         Edit::Flip { .. } => "flip",
-        Edit::Mirrored { .. } => "mirror",
+        Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => "mirror",
         Edit::Delete { .. } => "delete",
         Edit::Duplicate { .. } => "duplicate",
         Edit::Paste { .. } => "paste",
@@ -5575,7 +5578,7 @@ impl KicadBloodPane {
         let drawing = matches!(self.mode(), EditorMode::Schematic | EditorMode::Pcb);
         let command = keymap::command(kind, &k.key, cmd, m.shift, m.alt);
         // Esc first ends what the person is doing, then the review.
-        if command == Some(Command::Cancel) && drawing && self.drop_origin() {
+        if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.drop_origin()) {
             return cx.notify();
         }
         if command == Some(Command::Cancel) && drawing && self.review_is_last() {
@@ -5850,6 +5853,7 @@ impl KicadBloodPane {
             MoveEach => self.move_each()?,
             MoveByPoint => self.take_reference(false)?,
             CopyByPoint => self.take_reference(true)?,
+            MirrorAbout => self.take_axis()?,
             FindToMove => self.ask_part_to_move()?,
             PackToMove => self.pack_to_move()?,
             UnfillAll => self.unfill(true)?,
@@ -6860,8 +6864,13 @@ impl KicadBloodPane {
             return cx.notify();
         }
         let _turn = self.my_turn();
-        let Ok((sheet, filter)) = self.picked() else { return };
+        let Ok(sheet) = self.sheet() else { return };
         let raw = sheet.view.pointer(e.position);
+        if self.drop_axis(raw) {
+            self.sync();
+            return cx.notify();
+        }
+        let Ok((sheet, filter)) = self.picked() else { return };
         let at = sheet.meant(raw, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() });
         let (tools, mut pick) = sheet.picking(filter);
         tools.set_zoom_end(raw);
@@ -8011,6 +8020,7 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.mirror_vertical" => Command::FlipVertical,
         "edit.mirror_across" => Command::MirrorAcross,
         "edit.mirror_down" => Command::MirrorDown,
+        "edit.mirror_about" => Command::MirrorAbout,
         "tool.posture" => Command::Posture,
         "tool.lines_next" => Command::LineMode(None),
         "tool.lines_free" => Command::LineMode(Some(Lines::Free)),

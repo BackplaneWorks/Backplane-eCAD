@@ -818,8 +818,13 @@ impl Doc {
             } else { id }
         };
         match edit {
-            Edit::Mirrored { ids, center, mirror } => {
-                batch.put = self.mirrored(ids, *center, *mirror)?;
+            Edit::Mirrored { .. } | Edit::MirroredAbout { .. } => {
+                let (ids, axis) = match edit {
+                    Edit::Mirrored { ids, center, mirror } => (ids, mirrored::Axis::through(*center, *mirror)),
+                    Edit::MirroredAbout { ids, from, to } => (ids, mirrored::Axis::between(*from, *to)?),
+                    _ => unreachable!(),
+                };
+                batch.put = self.mirrored(ids, axis)?;
                 batch.made = (0..batch.put.len()).collect();
             }
             Edit::Flip { ids, .. } if self.are_sheet_pins(ids) => batch.put = self.staged_pieces(ids, edit)?,
