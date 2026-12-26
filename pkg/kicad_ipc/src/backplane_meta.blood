@@ -813,71 +813,149 @@ priv fn rf_stack_to_json(sid: str, z: RfZone) -> std.json.Value {
     so.finish()
 }
 
-priv fn save_rf_structure(bpath: str, mut comp: CompanionDoc, st: RfState) -> Result<(), str> needs { std.sys.Fs } {
+priv fn save_rf_bends_only(bpath: str, mut comp: CompanionDoc, bends: [RfBend]) -> Result<(), str> needs { std.sys.Fs } {
     let base = if comp.board_structure.is_empty() {
         std.json.Value.parse(default_structure_json()) catch { _ => std.json.object().finish() }
     } else {
         std.json.Value.parse(comp.board_structure) catch { _ => std.json.object().finish() }
     }
-    let existing_stacks: Map<str, std.json.Value> = Map.new()
+    let bend_arr: Vec<std.json.Value> = []
+    for b in bends { bend_arr.push(rf_bend_to_json(b)) }
+    let out = std.json.object()
+    let has_sv = false
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "bends" || k == "disabled_structure" { continue }
+            if k == "schema_version" { has_sv = true }
+            out.push(k, values[i].clone())
+        }
+    }
+    if !has_sv { out.push("schema_version", std.json.Value.from_i64(1)) }
+    out.push("bends", std.json.Value.List { items: move bend_arr.items })
+    comp.board_structure = std.json.encode(out.finish())
+    write_companion(bpath, comp)
+}
+
+priv fn rf_existing_by_id(base: std.json.Value, key: str) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
     if base.is_object() {
-        if base.get_view("stacks") is .Some(sarr) && sarr.is_array() {
-            for i in 0..sarr.len() {
-                if sarr.at_view(i) is .Some(so) && so.is_object() {
-                    let sid = js(so, "id")
-                    if !sid.is_empty() { existing_stacks.insert(sid, so.to_owned()) }
+        if base.get_view(key) is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(el) && el.is_object() {
+                    let id = js(el, "id")
+                    if !id.is_empty() { m.insert(id, el.to_owned()) }
                 }
             }
         }
     }
+    m
+}
+
+priv fn rf_existing_holes(existing: Option<std.json.Value>, shape_key: str) -> std.json.Value {
+    if existing is .Some(eo) {
+        if eo.get_view(shape_key) is .Some(sh) {
+            if sh.get_view("holes") is .Some(h) && h.is_array() { return h.to_owned() }
+        }
+    }
+    jempty()
+}
+
+priv fn rf_merge_extra(mut dst: std.json.ObjectBuilder, existing: Option<std.json.Value>, skip: [str]) {
+    if existing is .Some(eo) {
+        if eo is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let dropped = false
+                for s in skip { if s == k { dropped = true; break } }
+                if !dropped { dst.push(k, values[i].clone()) }
+            }
+        }
+    }
+}
+
+priv fn save_rf_structure(bpath: str, mut comp: CompanionDoc, st: RfState, touched_zone_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let base = if comp.board_structure.is_empty() {
+        std.json.Value.parse(default_structure_json()) catch { _ => std.json.object().finish() }
+    } else {
+        std.json.Value.parse(comp.board_structure) catch { _ => std.json.object().finish() }
+    }
+    let existing_stacks = rf_existing_by_id(base, "stacks")
+    let existing_regions = rf_existing_by_id(base, "regions")
+    let existing_stiffs = rf_existing_by_id(base, "stiffeners")
+    let existing_covs = rf_existing_by_id(base, "coverlays")
+
     let regs: Vec<std.json.Value> = []
     let stiffs: Vec<std.json.Value> = []
     let covs: Vec<std.json.Value> = []
     let stacks: Vec<std.json.Value> = []
     let emitted_stacks: Set<str> = Set.new()
     for z in st.zones {
+        let touched = touched_zone_id.is_empty() || z.id == touched_zone_id
         if z.kind == "stiffener" {
-            let so = std.json.object()
-            so.push("id", std.json.Value.Str(z.id.clone()))
-            if !z.name.is_empty() { so.push("name", std.json.Value.Str(z.name.clone())) }
-            so.push("region_id", std.json.Value.Str(z.region_id.clone()))
-            so.push("top", std.json.Value.Bool(z.top))
-            so.push("material", std.json.Value.Str(z.material.clone()))
-            so.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
-            let sh = std.json.object()
-            sh.push("outline", rf_outline_to_json(z.outline.view_of()))
-            sh.push("holes", jempty())
-            so.push("shape", sh.finish())
-            stiffs.push(so.finish())
+            if !touched && existing_stiffs.lookup(z.id) is .Some(orig) {
+                stiffs.push(orig)
+            } else {
+                let orig = existing_stiffs.lookup(z.id)
+                let so = std.json.object()
+                so.push("id", std.json.Value.Str(z.id.clone()))
+                if !z.name.is_empty() { so.push("name", std.json.Value.Str(z.name.clone())) }
+                so.push("region_id", std.json.Value.Str(z.region_id.clone()))
+                so.push("top", std.json.Value.Bool(z.top))
+                so.push("material", std.json.Value.Str(z.material.clone()))
+                so.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "shape"))
+                so.push("shape", sh.finish())
+                rf_merge_extra(mut so, orig, ["id", "name", "region_id", "top", "material", "thickness_nm", "shape"])
+                stiffs.push(so.finish())
+            }
         } else if z.kind == "coverlay" {
-            let co = std.json.object()
-            co.push("id", std.json.Value.Str(z.id.clone()))
-            if !z.name.is_empty() { co.push("name", std.json.Value.Str(z.name.clone())) }
-            co.push("region_id", std.json.Value.Str(z.region_id.clone()))
-            co.push("top", std.json.Value.Bool(z.top))
-            co.push("material", std.json.Value.Str(z.material.clone()))
-            co.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
-            let sh = std.json.object()
-            sh.push("outline", rf_outline_to_json(z.outline.view_of()))
-            sh.push("holes", jempty())
-            co.push("coverage", sh.finish())
-            covs.push(co.finish())
+            if !touched && existing_covs.lookup(z.id) is .Some(orig) {
+                covs.push(orig)
+            } else {
+                let orig = existing_covs.lookup(z.id)
+                let co = std.json.object()
+                co.push("id", std.json.Value.Str(z.id.clone()))
+                if !z.name.is_empty() { co.push("name", std.json.Value.Str(z.name.clone())) }
+                co.push("region_id", std.json.Value.Str(z.region_id.clone()))
+                co.push("top", std.json.Value.Bool(z.top))
+                co.push("material", std.json.Value.Str(z.material.clone()))
+                co.push("thickness_nm", std.json.Value.from_i64(mm_to_nm(z.thickness_mm)))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "coverage"))
+                co.push("coverage", sh.finish())
+                rf_merge_extra(mut co, orig, ["id", "name", "region_id", "top", "material", "thickness_nm", "coverage"])
+                covs.push(co.finish())
+            }
         } else {
             let sid = if !z.stack_id.is_empty() { z.stack_id.clone() } else { "zone:${z.id}" }
-            let ro = std.json.object()
-            ro.push("id", std.json.Value.Str(z.id.clone()))
-            ro.push("name", std.json.Value.Str(z.name.clone()))
-            ro.push("stack_id", std.json.Value.Str(sid.clone()))
-            let sh = std.json.object()
-            sh.push("outline", rf_outline_to_json(z.outline.view_of()))
-            sh.push("holes", jempty())
-            ro.push("shape", sh.finish())
-            regs.push(ro.finish())
-            if emitted_stacks.insert(sid.clone()) {
-                if !z.stack_id.is_empty() && existing_stacks.lookup(sid) is .Some(es) {
-                    stacks.push(es)
-                } else {
-                    stacks.push(rf_stack_to_json(sid, z))
+            if !touched && existing_regions.lookup(z.id) is .Some(orig) {
+                regs.push(orig)
+                if emitted_stacks.insert(sid.clone()) {
+                    if existing_stacks.lookup(sid) is .Some(es) { stacks.push(es) }
+                    else { stacks.push(rf_stack_to_json(sid, z)) }
+                }
+            } else {
+                let orig = existing_regions.lookup(z.id)
+                let ro = std.json.object()
+                ro.push("id", std.json.Value.Str(z.id.clone()))
+                ro.push("name", std.json.Value.Str(z.name.clone()))
+                ro.push("stack_id", std.json.Value.Str(sid.clone()))
+                let sh = std.json.object()
+                sh.push("outline", rf_outline_to_json(z.outline.view_of()))
+                sh.push("holes", rf_existing_holes(orig, "shape"))
+                ro.push("shape", sh.finish())
+                rf_merge_extra(mut ro, orig, ["id", "name", "stack_id", "shape"])
+                regs.push(ro.finish())
+                if emitted_stacks.insert(sid.clone()) {
+                    if !z.stack_id.is_empty() && existing_stacks.lookup(sid) is .Some(es) {
+                        stacks.push(es)
+                    } else {
+                        stacks.push(rf_stack_to_json(sid, z))
+                    }
                 }
             }
         }
@@ -997,15 +1075,30 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                 if !root.board_structure.is_empty() {
                     let parsed = std.json.Value.parse(root.board_structure) catch { _ => std.json.Value.Null }
                     if parsed.is_object() {
-                        if parsed.get_view("disabled_structure") is .Some(saved) {
-                            root.board_structure = std.json.encode(saved.to_owned())
+                        let saved_opt: Option<std.json.Value> = if parsed.get_view("disabled_structure") is .Some(sv) { .Some(sv.to_owned()) } else { .None }
+                        if saved_opt is .Some(saved) {
+                            let without_dis = std.json.object()
+                            if parsed is .Object { keys, values } {
+                                for i in 0..keys.len() {
+                                    if keys[i] != "disabled_structure" { without_dis.push(keys[i], values[i].clone()) }
+                                }
+                            }
+                            let tmp_st = pcbnew.structure.parse(without_dis.finish()) catch {
+                                _ => return refuse(BAD, "New construction conflicts with disabled data")
+                            }
+                            let def_limits = pcbnew.structure.Limits {}
+                            if !pcbnew.structure.is_empty(tmp_st) || tmp_st.limits != def_limits {
+                                return refuse(BAD, "New construction conflicts with disabled data")
+                            }
+                            root.board_structure = std.json.encode(saved)
                             if write_companion(bpath, root) is .Err(why) { return refuse(INTERNAL, why) }
                             return encode_rf_reply(rf_state_from_companion(root), [])
                         }
                     }
                 }
+                if st.enabled { return encode_rf_reply(st, []) }
                 st.enabled = true
-                if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+                if save_rf_structure(bpath, mut root, st, "") is .Err(why) { return refuse(INTERNAL, why) }
                 encode_rf_reply(rf_state_from_companion(root), [])
             } else {
                 if !root.board_structure.is_empty() && !structure_is_disabled(root) {
@@ -1030,29 +1123,31 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let z = decode_rf_zone(part(body, 2))
             if z.id.is_empty() { z.id = "zone-${st.zones.len() + 1}" }
+            let zid = z.id.clone()
             st.zones.retain { x => x.id != z.id }
             st.zones.push(z)
             st.enabled = true
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_structure(bpath, mut root, st, zid) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.UpdateStackupZone" => {
             if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let z = decode_rf_zone(part(body, 2))
             if z.id.is_empty() { return refuse(BAD, "zone.id is required") }
+            let zid = z.id.clone()
             let found = false
             for i in 0..st.zones.len() {
                 if st.zones[i].id == z.id { st.zones[i] = z.clone(); found = true }
             }
             if !found { return refuse(BAD, "stackup zone '${z.id}' not found") }
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_structure(bpath, mut root, st, zid) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.DeleteStackupZone" => {
             if structure_is_disabled(root) { return refuse(BAD, "Enable rigid-flex before editing") }
             let id = text(body, 2)
             st.zones.retain { x => x.id != id }
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_structure(bpath, mut root, st, id) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.CreateBendLine" => {
@@ -1066,7 +1161,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             st.bends.retain { x => x.id != b.id }
             st.bends.push(b)
             st.enabled = true
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of()) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.UpdateBendLine" => {
@@ -1078,7 +1173,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
                 if st.bends[i].id == b.id { st.bends[i] = b.clone(); found = true }
             }
             if !found { return refuse(BAD, "bend line '${b.id}' not found") }
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of()) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.DeleteBendLine" => {
@@ -1087,7 +1182,7 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             let before_len = st.bends.len()
             st.bends.retain { x => x.id != id }
             if st.bends.len() == before_len { return refuse(BAD, "Unknown bend") }
-            if save_rf_structure(bpath, mut root, st) is .Err(why) { return refuse(INTERNAL, why) }
+            if save_rf_bends_only(bpath, mut root, st.bends.view_of()) is .Err(why) { return refuse(INTERNAL, why) }
             encode_rf_reply(rf_state_from_companion(root), [])
         }
         "kiapi.backplane.rigid_flex.SetFoldPreview" => {
@@ -2305,5 +2400,22 @@ test "rigid_flex derives from board_structure and writes mutations back to board
         put_bool(mut req_en, 2, true)
         let r_en = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
         assert r_en.code == OK && uint(r_en.body.view_of(), 1) == 1 && every(r_en.body.view_of(), 3).len() == 2
+
+        // 4. Preserve region holes and stiffener metadata across bend edit & SetRigidFlexEnabled(true)
+        let rich = r#"{"format":"backplane-kicad-metadata","version":1,"items":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"flex","name":"flex","kind":"flex","copper_layers":[0,2],"materials":[{"id":"m0","category":"dielectric","material":"Polyimide","thickness_nm":200000}],"layers":[{"material_id":"m0","global_copper_layer":-1,"offset_nm":0}]}],"regions":[{"id":"flex","name":"Flex","stack_id":"flex","shape":{"outline":[[0,0],[40000000,0],[40000000,20000000],[0,20000000]],"holes":[[[5000000,5000000],[10000000,5000000],[10000000,10000000],[5000000,10000000]]]}}],"bends":[{"id":"b1","region_id":"flex","start":[20000000,0],"end":[20000000,20000000],"angle_degrees":90.0,"inner_radius_mm":2.0,"moving_side_left":true,"neutral_axis_offset_mm":-1.0,"sequence":0}],"stiffeners":[{"id":"st1","region_id":"flex","top":true,"material":"FR4","thickness_nm":800000,"adhesive":"3M467","adhesive_thickness_nm":50000,"role":"connector_support","support_targets":["J1"],"shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", rich)?
+        let r_en2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
+        assert r_en2.code == OK
+        let r_cb2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.CreateBendLine", client: "c", actor: "a", arrived: 0, now: 0 }, req_cb.view_of())
+        assert r_cb2.code == OK
+        let after_rich = std.sys.Fs.read_text("${bpath}.backplane.json")?
+        assert after_rich.contains("5000000") && after_rich.contains("3M467") && after_rich.contains("connector_support") && after_rich.contains("support_targets")
+
+        // 5. SetRigidFlexEnabled(true) refuses when new construction or non-default rules coexist with disabled_structure
+        let conflict = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"new_s","name":"new_s","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[],"disabled_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", conflict)?
+        let r_conf = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.SetRigidFlexEnabled", client: "c", actor: "a", arrived: 0, now: 0 }, req_en.view_of())
+        assert r_conf.code == BAD && r_conf.words.contains("conflicts with disabled data")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == conflict
     }
 }
