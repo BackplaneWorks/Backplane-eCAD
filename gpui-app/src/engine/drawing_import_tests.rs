@@ -282,6 +282,49 @@ fn unpictured_dimension_honors_override_and_checks_bar_position() {
     assert!(result.unwrap_err().contains("1 m"));
 }
 
+const RADIUS: &str = "0 DIMENSION 70 164 10 1 20 2 15 4 25 6 11 10 21 10 40 5";
+const DIAMETER: &str = "0 DIMENSION 70 35 10 -3 20 -4 15 3 25 4";
+
+#[test]
+fn radial_measurement_scales_leader_label_and_radius() {
+    let d = dxf_of(RADIUS);
+    let out = d.items(&Manner { board: true, scale: 2., origin: [1., -2.], width: 0.2, layer: &|_| Some("F.Fab".into()), gap: 0., group: None }).unwrap();
+    let mut dim = crate::engine::Dimension::read(&out.items[0]).unwrap();
+    assert_eq!(dim.kind, super::dimensions::Kind::Radial);
+    near(dim.start, [0., 0.]);
+    near(dim.end, [6., -8.]);
+    near(dim.knee(), [12., -16.]);
+    near(dim.words.at, [18., -16.]);
+    assert_eq!(dim.words.text, "R 10");
+    dim.end = [0., -8.];
+    dim.settle();
+    assert_eq!(dim.words.text, "R 8");
+    let flipped = dxf_of(&format!("{RADIUS} 230 -1 1 REF"));
+    let dim = crate::engine::Dimension::read(&made(&flipped, true, 0.).items[0]).unwrap();
+    near(dim.words.at, [-10., -10.]);
+    near(dim.end, [4., -6.]);
+    assert_eq!(dim.words.text, "REF");
+}
+
+#[test]
+fn diametric_measurement_uses_both_rims_and_keeps_custom_prefix() {
+    let d = dxf_of(DIAMETER);
+    let mut dim = crate::engine::Dimension::read(&made(&d, true, 0.).items[0]).unwrap();
+    assert_eq!(dim.kind, super::dimensions::Kind::Aligned);
+    assert_eq!(dim.bar(), (dim.start, dim.end));
+    assert_eq!(dim.words.text, "⌀10");
+    dim.end = [0., 0.];
+    dim.settle();
+    assert_eq!(dim.words.text, "⌀5");
+    let custom = dxf_of(&format!("{DIAMETER} 1 %%c<>mm"));
+    let sheet = made(&custom, false, 0.);
+    assert!(sheet.items.iter().any(|n| n.key() == "text" && n.arg(0) == "⌀10mm"));
+    for code in [35, 36, 37] {
+        let missing = dxf_of(&format!("0 DIMENSION 70 {code} 10 1 20 2"));
+        assert_eq!(missing.left_out["dimensions without graphics"], 1);
+    }
+}
+
 #[test]
 fn missing_dimension_picture_is_reported() {
     let d = dxf_of("0 DIMENSION 2 *D2 10 12 20 7");
@@ -429,9 +472,11 @@ fn opposite_handle_offsets_do_not_turn_a_distorted_svg_loop_into_a_circle() {
 #[ignore = "requires the real Blood library"]
 fn recovered_dxf_dimension_reaches_board_preview() {
     use crate::editors::sexpr::{atom, list, quote};
-    let items = made(&dxf_of(ALIGNED), true, 0.).items;
-    let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
-    let text = list("kicad_pcb", [layers].into_iter().chain(items)).to_file();
-    let preview = crate::engine::glimpse(&text, true).unwrap();
-    assert!(!preview.shapes.is_empty());
+    for source in [ALIGNED, RADIUS, DIAMETER] {
+        let items = made(&dxf_of(source), true, 0.).items;
+        let layers = list("layers", [list("44", [quote("Edge.Cuts"), atom("user")])]);
+        let text = list("kicad_pcb", [layers].into_iter().chain(items)).to_file();
+        let preview = crate::engine::glimpse(&text, true).unwrap();
+        assert!(!preview.shapes.is_empty());
+    }
 }

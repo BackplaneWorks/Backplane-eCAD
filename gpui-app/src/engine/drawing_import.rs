@@ -274,6 +274,9 @@ impl Drawing {
                     add(d.start);
                     add(d.end);
                     add(d.words.at);
+                    if d.kind == dimensions::Kind::Radial {
+                        add(d.knee());
+                    }
                     points.extend(d.art().lines.into_iter().flatten());
                 }
                 Shape::Text(w) => add(w.at),
@@ -298,9 +301,11 @@ impl Drawing {
                     d.start = scaled(d.start);
                     d.end = scaled(d.end);
                     d.height *= how.scale;
+                    d.leader *= how.scale;
+                    d.words.at = scaled(d.words.at);
                     d.words.mirror = how.board && layer.starts_with("B.");
                     d.settle();
-                    let (a, b) = d.bar();
+                    let (a, b) = if d.kind == dimensions::Kind::Radial { (d.end, d.knee()) } else { d.bar() };
                     if ![d.start, d.end, a, b, d.words.at].into_iter().flatten().all(|v| v.abs() < 1000.) {
                         return Err("At this scale it goes further than 1 m".into());
                     }

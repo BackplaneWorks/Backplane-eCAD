@@ -441,28 +441,48 @@ impl Making<'_, '_> {
     }
 }
 
-/// Without a picture, groups 13 and 14 are extension origins and 10 is
-/// on the measurement bar. All three points use world coordinates.
+/// Recover measured geometry from world coordinates when the picture is missing.
+/// The optional text midpoint is in the entity's own coordinate system.
 fn measurement(d: &[Pair], map: &Map) -> Option<dimensions::Dimension> {
     use dimensions::{Kind, Style};
-    let kind = match number(d, 70)? as i32 & 15 {
+    let code = number(d, 70)? as i32 & 15;
+    let kind = match code {
         0 => Kind::Orthogonal,
-        1 => Kind::Aligned,
+        1 | 3 => Kind::Aligned,
+        4 => Kind::Radial,
         _ => return None,
     };
     // A tilted plane, oblique extension lines or a sheared block would
     // change the measured direction. Leave these in the import report.
-    map.even()?;
+    let scale = map.even()?;
     if [210, 220, 52].iter().any(|&k| number(d, k).unwrap_or(0.) != 0.) {
         return None;
     }
     let point = |k| Some(map.at([number(d, k)?, number(d, k + 10)?]));
-    let (a, b, bar) = (point(13)?, point(14)?, point(10)?);
+    // For radius and diameter, 15 is on the rim and 10 is the centre
+    // or the opposite rim respectively. Linear dimensions use 13 and 14.
+    let (a, b) = if code >= 3 { (point(10)?, point(15)?) } else { (point(13)?, point(14)?) };
     let mut dim = Style::default().start(kind, "", a);
     dim.end = b;
-    if kind == Kind::Aligned {
-        dim.reach(bar);
+    if code >= 3 {
+        if kind == Kind::Radial {
+            if let Some(length) = number(d, 40).filter(|v| *v >= 0.) {
+                dim.leader = length * scale;
+            }
+            dim = dim.drawn(b, None);
+        } else {
+            // A zero-height aligned dimension measures the entire diameter.
+            dim.prefix = "⌀".into();
+            dim.place = dimensions::INLINE;
+        }
+        if let (Some(x), Some(y)) = (number(d, 11), number(d, 21)) {
+            dim.place = dimensions::MANUAL;
+            dim.words.at = map.after(plane(d)).at([x, y]);
+        }
+    } else if kind == Kind::Aligned {
+        dim.reach(point(10)?);
     } else {
+        let bar = point(10)?;
         let (sin, cos) = number(d, 50).unwrap_or(0.).to_radians().sin_cos();
         let [xx, xy, yx, yy, ..] = map.0;
         let (dx, dy) = (xx * cos + yx * sin, xy * cos + yy * sin);
@@ -481,6 +501,7 @@ fn measurement(d: &[Pair], map: &Map) -> Option<dimensions::Dimension> {
     let label = word(d, 1);
     if !label.is_empty() && label != "<>" {
         dim.unit_style = 0;
+        dim.prefix.clear();
         if let Some((pre, post)) = label.split_once("<>") {
             dim.prefix = letters(pre, false);
             dim.suffix = letters(post, false);
