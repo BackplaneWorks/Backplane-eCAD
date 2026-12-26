@@ -72,8 +72,15 @@ fn good(reply: &[u8]) -> bool {
 /// `engine` answers a request, or nothing when the program ends.
 pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient, engine: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>) -> io::Result<Option<Vec<u8>>> {
     let Some(list) = plan::documents(&probe) else { return Ok(Some(probe)) };
-    // One that is not open is refused by the engine.
-    let (request, board) = settled(request, list).unwrap_or_else(|| (request.to_vec(), String::new()));
+    let (request, board) = match settled(request, list) {
+        Some(found) => found,
+        None if kind(request) == Some(SHOW) => (request.to_vec(), String::new()),
+        // The engine says what is wrong with it, and no window is asked.
+        None => {
+            let reply = engine(&renamed(request, GET))?;
+            return Ok(reply.map(|r| if good(&r) { action::refusal(&probe, 3, "The board is not open") } else { r }));
+        }
+    };
     let request = request.as_slice();
     let ask = |cmd: &str| client.call_with(IpcCommand::Raw { cmd: cmd.into(), params: json!({"board": board}) }, IpcContext::default(), Duration::from_secs(10));
     let refused = |why: String| Ok(Some(action::refusal(&probe, if why.starts_with("KiCad is busy") { 7 } else { 3 }, &why)));
@@ -144,8 +151,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         bridge.set_waker(std::sync::Arc::new(move || tx.send(()).unwrap()));
         let ok = [field(1, b"token"), field(2, &[8, 1])].concat();
-        let probe = plan::response(&ok, "kiapi.backplane.v2.ListDocumentsResponse", &field(1, b"{\"documents\":[]}"));
+        let probe = plan::response(&ok, "kiapi.backplane.v2.ListDocumentsResponse", &field(1, br#"{"documents":[{"kind":"pcb","doc_id":"/a/main.kicad_pcb"}]}"#));
         let bad = action::refusal(&probe, 3, "no such board");
+        let named = |name: &str, file: &str| request(name, &field(1, &[&[8, 3][..], &field(4, file.as_bytes())].concat()));
+        let (open, set) = (named(OPEN, "/a/main.kicad_pcb"), named(SET, "/a/main.kicad_pcb"));
         std::thread::scope(|scope| {
             // What the window is asked, what it says, what the engine says, and what comes back.
             let run = |request: Vec<u8>, window: &[(&str, Result<Value, &str>)], engine: Vec<u8>| {
@@ -167,14 +176,17 @@ mod tests {
                 (reply, asked.into_inner())
             };
             let frame = json!({"kind": 9, "document": "", "title": "EM", "modified": false, "shown": true});
-            let (reply, asked) = run(request(OPEN, b"\x0a\x02hi"), &[("em.show", Ok(frame.clone()))], ok.clone());
+            let (reply, asked) = run(open, &[("em.show", Ok(frame.clone()))], ok.clone());
             assert_eq!((reply, asked), (ok.clone(), vec![(GET.to_owned(), true)]));
             // Another board opens nothing.
-            assert_eq!(run(request(OPEN, b""), &[], bad.clone()).0, bad);
-            let (reply, asked) = run(request(SET, b""), &[("em.idle", Err("busy"))], ok.clone());
+            for name in [OPEN, SET] {
+                let (reply, asked) = run(named(name, "other.kicad_pcb"), &[], bad.clone());
+                assert_eq!((reply, asked), (bad.clone(), vec![(GET.to_owned(), true)]));
+            }
+            let (reply, asked) = run(set.clone(), &[("em.idle", Err("busy"))], ok.clone());
             assert_eq!((reply, asked), (action::refusal(&probe, 3, "busy"), vec![]));
-            assert_eq!(run(request(SET, b""), &[("em.idle", Ok(json!({}))), ("em.changed", Ok(json!({})))], ok.clone()).0, ok);
-            assert_eq!(run(request(SET, b""), &[("em.idle", Ok(json!({})))], bad.clone()).0, bad);
+            assert_eq!(run(set.clone(), &[("em.idle", Ok(json!({}))), ("em.changed", Ok(json!({})))], ok.clone()).0, ok);
+            assert_eq!(run(set.clone(), &[("em.idle", Ok(json!({})))], bad.clone()).0, bad);
             let (reply, asked) = run(request(SHOW, &[8, 9]), &[("em.show", Ok(frame))], ok.clone());
             let frame = events::Frame { kind: 9, title: "EM".into(), shown: true, ..Default::default() };
             assert_eq!((plan::payload(&reply, "kiapi.backplane.embed.ShowFrameResponse").unwrap(), asked.len()), (&field(1, &frame.encode())[..], 0));
