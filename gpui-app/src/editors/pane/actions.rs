@@ -32,7 +32,9 @@ enum Does {
     Mils(bool),
     /// Closer or further about the middle of the window.
     Zoom(bool),
-    /// Pan the viewport in screen pixels.
+    /// Center on contents (`false`) or selection (`true`), preserving current zoom scale.
+    Center(bool),
+    /// Pan the camera by 10 grid steps in world coordinates (`dx`, `dy` in -1..=1).
     Pan(i8, i8),
     Redraw,
     /// To another sheet.
@@ -124,12 +126,12 @@ const COMMON: &[(&str, Does)] = {
         ("Checker.prevMarker", Finding(false)),
         ("Control.showFootprintBrowser", Run(Page(EditorMode::Footprint))),
         ("Control.showSymbolBrowser", Run(Page(EditorMode::Symbol))),
-        ("Control.centerContents", Run(Fit)),
-        ("Control.centerSelection", Run(FitSelection)),
-        ("Control.panLeft", Pan(1, 0)),
-        ("Control.panRight", Pan(-1, 0)),
-        ("Control.panUp", Pan(0, 1)),
-        ("Control.panDown", Pan(0, -1)),
+        ("Control.centerContents", Center(false)),
+        ("Control.centerSelection", Center(true)),
+        ("Control.panLeft", Pan(-1, 0)),
+        ("Control.panRight", Pan(1, 0)),
+        ("Control.panUp", Pan(0, -1)),
+        ("Control.panDown", Pan(0, 1)),
         ("Interactive.findNextMarker", Finding(true)),
         ("SuiteControl.openPreferences", Id("file.editing_options")),
     ]
@@ -421,11 +423,8 @@ const BOARD: &[(&str, Does)] = {
         ("DRETool.drcRuleEditor", Id("file.board_setup")),
         ("InteractiveDrawing.ddImportGraphics", Run(ImportGraphics)),
         ("InteractiveEdit.filletTracks", Id("shape.fillet")),
-        ("InteractiveEdit.changeTrackWidth", Id("edit.tracks_vias")),
         ("InteractiveEdit.packAndMoveFootprints", Run(MoveEach)),
         ("InteractiveRouter.SelectLayerPair", Run(LayerToggle)),
-        ("Control.changeTrackLayerNext", Run(LayerNext)),
-        ("Control.changeTrackLayerPrev", Run(LayerPrevious)),
         ("Control.zoneDisplayToggle", Object("Zones")),
     ]
 };
@@ -565,9 +564,25 @@ impl KicadBloodPane {
                 }
             }
             Does::Redraw => cx.notify(),
+            Does::Center(selection_only) => {
+                if let Ok(sheet) = self.sheet() {
+                    let bounds = if selection_only {
+                        sheet.scene.selection_bounds()
+                    } else {
+                        Some(sheet.scene.bounds())
+                    };
+                    if let Some([min_x, min_y, max_x, max_y]) = bounds.filter(|b| b[0] <= b[2] && b[1] <= b[3]) {
+                        let (_, scale) = sheet.view.camera();
+                        sheet.view.set_camera([(min_x + max_x) * 0.5, (min_y + max_y) * 0.5], scale);
+                    }
+                }
+                cx.notify();
+            }
             Does::Pan(dx, dy) => {
                 if let Ok(sheet) = self.sheet() {
-                    sheet.view.pan([f64::from(dx) * 120., f64::from(dy) * 120.]);
+                    let step = sheet.view.grid_mm.max(0.001) * 10.;
+                    let ([x, y], scale) = sheet.view.camera();
+                    sheet.view.set_camera([x + f64::from(dx) * step, y + f64::from(dy) * step], scale);
                 }
                 cx.notify();
             }
@@ -702,6 +717,9 @@ mod tests {
         assert_eq!(refused("common.Interactive.deleteTool", 0, BOTH).0, 5);
         assert_eq!(refused("common.Interactive.selectSetRect", 3, BOTH).0, 3);
         assert_eq!(refused("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.InteractiveEdit.changeTrackWidth", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.Control.changeTrackLayerNext", 3, BOTH).0, 3);
+        assert_eq!(refused("pcbnew.Control.changeTrackLayerPrev", 3, BOTH).0, 3);
         let erc = "eeschema.InspectionTool.runERC";
         assert_eq!(refused(erc, 3, BOTH), (3, format!("RunAction: FT_PCB_EDITOR has no action {erc}")));
         for (action, open) in [(undo, none), ("pcbnew.No.such", BOTH), ("", BOTH), (erc, |m| m == EditorMode::Pcb)] {
