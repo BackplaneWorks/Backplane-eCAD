@@ -693,6 +693,9 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
     let docs = agents::snapshot_engine_docs()?;
     // By the engine's own copies, changed or not: a file can be newer, or not there yet.
     let held: HashMap<String, (&Path, bool)> = docs.modified_docs().iter().filter(|d| d.kind == "sch").map(|d| (agents::exact_doc_key(&d.path), (d.path.as_path(), d.modified))).collect();
+    if held.len() < docs.modified_docs().iter().filter(|d| d.kind == "sch").count() {
+        return Err("Nothing was saved. The file names of two sheets differ only in / and \\".into());
+    }
     let chosen: Vec<String> = chosen.iter().map(|f| agents::exact_doc_key(f)).collect();
     let mut along = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -723,7 +726,9 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
         let dir = file.parent().unwrap_or(Path::new(""));
         // An older engine takes the last of several file names, and one with spaces around it as it is.
         let names = sheet.all("sheet").flat_map(|s| s.all("property")).filter(|p| crate::editors::sexpr::is_sheet_file(&p.arg(0)));
-        left.extend(names.flat_map(|p| sheet_files(dir, &p.arg(1))));
+        for name in names {
+            left.extend(sheet_files(dir, &name.arg(1))?);
+        }
     }
     if along.is_empty() {
         return Ok(());
@@ -731,11 +736,15 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
     Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
 }
 /// What a sheet's file name can mean in this folder: as it is written, and without the spaces around it.
-fn sheet_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+fn sheet_files(dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    // Outside Windows an older engine takes a backslash for a letter of the name.
+    if cfg!(unix) && name.contains('\\') && dir.join(name).exists() {
+        return Err(format!("Nothing was saved. The file name {name} has a backslash"));
+    }
     let name = name.replace('\\', "/");
     let mut names = vec![name.as_str(), name.trim()];
     names.dedup();
-    names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect()
+    Ok(names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect())
 }
 /// The top sheets that projects in this sheet's folder list: an older engine's save of any sheet goes through them all.
 fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
@@ -748,7 +757,9 @@ fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
             // The engine takes one it cannot read for a project without any.
             let project = jsonc::parse(&bytes).unwrap_or_default();
             let tops = project["schematic"]["top_level_sheets"].as_array().into_iter().flatten();
-            out.extend(tops.filter_map(|t| t["filename"].as_str()).flat_map(|f| sheet_files(dir, f)));
+            for name in tops.filter_map(|t| t["filename"].as_str()) {
+                out.extend(sheet_files(dir, name)?);
+            }
         }
     }
     Ok(out)
@@ -1894,6 +1905,19 @@ fn live_snapshot_preserves_utf8_and_line_endings() {
     assert_eq!(decode_snapshot(input.as_bytes().to_vec()).unwrap(), input);
     assert!(decode_snapshot(vec![]).is_err());
     assert!(decode_snapshot(vec![0xff]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sheet_name_is_followed_as_older_engines_read_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let names = |name: &str| sheet_files(dir, name).map(|f| f.iter().map(|f| f.strip_prefix(dir).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>());
+    assert_eq!(names(" a b.kicad_sch ").unwrap(), [" a b.kicad_sch ", "a b.kicad_sch"]);
+    assert_eq!(names("sub\\a.kicad_sch").unwrap(), ["sub/a.kicad_sch"]);
+    assert!(names(" ").unwrap().len() == 1 && names("").unwrap().is_empty());
+    fs::write(dir.join("sub\\a.kicad_sch"), "").unwrap();
+    assert!(names("sub\\a.kicad_sch").unwrap_err().contains("backslash"));
 }
 
 #[cfg(test)]
