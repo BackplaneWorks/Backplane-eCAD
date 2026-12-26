@@ -1,6 +1,6 @@
-use super::{Project, members, only_this_copy};
-use crate::{editors::{schematic_hierarchy::HierarchyTree, sexpr::parse}, engine::Document};
-use std::{collections::HashMap, path::PathBuf};
+use super::{Project, borrow_aliases, members, only_this_copy};
+use crate::{editors::{schematic_hierarchy::HierarchyTree, sexpr::parse}, engine::{Document, OpenSheet, Origin, Session}};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[test]
 fn a_symbol_is_left_with_its_reference_in_one_copy() {
@@ -24,6 +24,36 @@ fn a_label_that_leads_to_no_part_has_the_projects_name() {
     assert_eq!(meant("/root/aa", "CK").as_deref(), Some("/Power/CK"));
     assert_eq!(meant("/root/aa", "GND").as_deref(), Some("GND"));
     assert_eq!(meant("/root", "USB{D_P D_N}"), None);
+}
+
+/// An open sheet that has this text.
+struct Text(&'static str);
+impl Origin for Text {
+    fn view(self: Arc<Self>) -> Result<Box<dyn Session + Send>, String> { unreachable!() }
+    fn text(&self) -> Result<Vec<u8>, String> { Ok(self.0.into()) }
+    fn unsaved(&self) -> Result<bool, String> { Ok(true) }
+    fn handle(&self) -> u64 { 7 }
+    fn revision(&self) -> Result<u64, String> { Ok(1) }
+    fn ask(&self, _: &str, _: &serde_json::Value) -> Result<serde_json::Value, String> { unreachable!() }
+}
+
+#[test]
+fn a_bus_alias_is_the_one_in_the_editor() {
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| crate::engine::agents::canonical_path(folder.path()).unwrap().join(name);
+    for (name, alias) in [("a", "MINE"), ("b", "OLD"), ("c", "SAVED")] {
+        std::fs::write(at(&format!("{name}.kicad_sch")), format!(r#"(kicad_sch (bus_alias "{alias}" (members "X")))"#)).unwrap();
+    }
+    let known = |beside: &[OpenSheet]| {
+        // `a` is the sheet itself, where the alias was removed.
+        let mut tree = parse("(kicad_sch)").unwrap();
+        borrow_aliases(&mut tree, folder.path(), &at("a.kicad_sch"), beside);
+        tree.all("bus_alias").map(|a| a.arg(0)).collect::<Vec<_>>()
+    };
+    let open = |text| [OpenSheet { path: at("b.kicad_sch"), origin: Arc::new(Text(text)), revision: 1 }];
+    assert_eq!(known(&[]), ["OLD", "SAVED"]);
+    assert_eq!(known(&open(r#"(kicad_sch (bus_alias "NEW" (members "X")))"#)), ["NEW", "SAVED"]);
+    assert_eq!(known(&open("(kicad_sch)")), ["SAVED"]);
 }
 
 #[test]

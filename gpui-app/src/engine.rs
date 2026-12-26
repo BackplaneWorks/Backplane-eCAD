@@ -291,6 +291,7 @@ trait Origin: Send + Sync {
     fn text(&self) -> Result<Vec<u8>, String>;
     fn unsaved(&self) -> Result<bool, String>;
     fn handle(&self) -> u64;
+    fn revision(&self) -> Result<u64, String>;
     /// An engine request about it as it stands.
     fn ask(&self, op: &str, input: &Value) -> Result<Value, String>;
 }
@@ -625,6 +626,28 @@ fn ask_open(files: &[PathBuf], op: &str, mut input: Value) -> Result<Option<Valu
     input["path"] = first.as_ref().into();
     input["docs"] = open.iter().map(|(file, o)| (file.to_string(), Value::from(o.handle().to_string()))).collect::<serde_json::Map<_, _>>().into();
     origin.ask(op, &input).map(Some)
+}
+/// Another schematic that is open. What is unsaved in it counts for the nets of the project.
+struct OpenSheet {
+    path: PathBuf,
+    origin: Arc<dyn Origin>,
+    revision: u64,
+}
+/// The open schematics but the one at `path`, in the view found last where there are several.
+fn sheets_beside(path: &Path) -> Vec<OpenSheet> {
+    let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
+    let open: Vec<_> = lock_opened().iter().rev().filter_map(|o| Some((o.place.path().clone(), o.origin.upgrade()?))).collect();
+    let mut seen = vec![real(path)];
+    let mut out: Vec<OpenSheet> = vec![];
+    for (path, origin) in open {
+        let path = real(&path);
+        if path.extension().is_some_and(|e| e == "kicad_sch") && !seen.contains(&path) {
+            seen.push(path.clone());
+            out.extend(origin.revision().ok().map(|revision| OpenSheet { path, origin, revision }));
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 /// The text of a file as it stands: with what is unsaved, when it is open somewhere.
 pub(crate) fn text_of(path: &Path) -> Result<String, String> {

@@ -6,10 +6,13 @@ use std::collections::HashSet;
 #[path = "sheet_buses.rs"]
 mod sheet_buses;
 
+/// The revision and the copy that nets were read for, the sheets of the project as they were on disk, and the
+/// other open ones: a document opened anew can be at the same revision as one before.
+type Key = (u64, Option<(String, String)>, Vec<Option<Stamp>>, Vec<(PathBuf, u64, u64)>);
+
 #[derive(Default)]
 pub(super) struct SheetNets {
-    /// The revision and the copy these were read for, and the sheets of the project as they were.
-    key: Option<(u64, Option<(String, String)>, Vec<Option<Stamp>>)>,
+    key: Option<Key>,
     of: HashMap<u64, String>,
     items: BTreeMap<String, Vec<u64>>,
     /// How many pins of parts on this sheet each has.
@@ -76,12 +79,18 @@ fn aliases_in(text: &str) -> Vec<Sexpr> {
 }
 
 /// KiCad knows a bus alias on every sheet of a project, whichever sheet it is in.
-fn borrow_aliases(tree: &mut Sexpr, folder: &Path) {
+/// An open sheet has those that it has now, and `file` is the sheet in `tree`.
+fn borrow_aliases(tree: &mut Sexpr, folder: &Path, file: &Path, beside: &[OpenSheet]) {
     let mut known: HashSet<String> = tree.all("bus_alias").map(|a| a.arg(0)).collect();
     let files = folder.read_dir().into_iter().flatten().flatten().map(|f| f.path());
     let mut files: Vec<_> = files.filter(|p| p.extension().is_some_and(|e| e == "kicad_sch")).collect();
     files.sort();
-    for text in files.iter().filter_map(|p| fs::read_to_string(p).ok()) {
+    let real = |p: &PathBuf| agents::canonical_path(p).unwrap_or_else(|_| p.clone());
+    let text = |p: &PathBuf| match beside.iter().find(|s| s.path == real(p)) {
+        Some(open) => String::from_utf8(open.origin.text().ok()?).ok(),
+        None => fs::read_to_string(p).ok(),
+    };
+    for text in files.iter().filter(|p| real(p) != file).filter_map(text) {
         for alias in aliases_in(&text) {
             if known.insert(alias.arg(0)) {
                 tree.items_mut().push(alias);
@@ -333,15 +342,17 @@ impl Doc {
             files.sort();
             files.iter().map(|p| Stamp::of(p)).collect()
         };
-        // Names come through the other sheets, which are read from disk.
+        // Names come through the other sheets, as they are on disk or in an editor.
         let mut around = stamps(Some(&self.folder));
         around.extend(stamps(self.folder.parent()));
-        let key = Some((self.rev, self.here.clone(), around));
+        let beside = sheets_beside(&file);
+        let open = beside.iter().map(|s| (s.path.clone(), s.origin.handle(), s.revision)).collect();
+        let key = Some((self.rev, self.here.clone(), around, open));
         if self.sheet_nets.key != key {
-            let (file, mut tree, netlist) = review::schematic_netlist(self, file)?;
+            let (file, mut tree, netlist) = review::schematic_netlist(self, file, &beside)?;
             let (project, here) = self.copy();
             only_this_copy(&mut tree, project, here);
-            borrow_aliases(&mut tree, &self.folder);
+            borrow_aliases(&mut tree, &self.folder, &file, &beside);
             let known = netlist.as_ref().map(|n| Project::new(n, &tree, here));
             let name = self.project.clone();
             let sheet = SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())?;

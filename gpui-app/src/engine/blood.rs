@@ -376,6 +376,11 @@ impl Origin for Open {
         status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
         Ok(info.dirty != 0)
     }
+    fn revision(&self) -> R<u64> {
+        let mut info = kicad_ffi_Info::default();
+        status("info", unsafe { api().kb_doc_info(self.h, &mut info) })?;
+        Ok(info.revision)
+    }
     fn text(&self) -> R<Vec<u8>> {
         let _turn = agents::person();
         read(0, |p, n, r| unsafe { api().kb_doc_serialize(self.h, p, n, r) })

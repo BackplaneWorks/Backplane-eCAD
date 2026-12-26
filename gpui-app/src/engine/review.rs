@@ -57,13 +57,14 @@ fn pick<'a>(wanted: &[String], names: &[&'a str]) -> (Vec<&'a str>, Vec<String>)
 // The top-level netlist carries the names assigned across sheet pins.
 // Use the live session for the open sheet, even if it has never been saved.
 fn schematic_connectivity(doc: &mut dyn Session, file: PathBuf) -> R<SheetConnectivity> {
-    let (file, tree, netlist) = schematic_netlist(doc, file)?;
+    let beside = sheets_beside(&file);
+    let (file, tree, netlist) = schematic_netlist(doc, file, &beside)?;
     let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     SheetConnectivity::with_netlist(file, name, &tree, netlist.as_ref())
 }
 
 /// The sheet as it stands, and the netlist of the project it is in.
-pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(PathBuf, sexpr::Sexpr, Option<sexpr::Sexpr>)> {
+pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf, beside: &[OpenSheet]) -> R<(PathBuf, sexpr::Sexpr, Option<sexpr::Sexpr>)> {
     use crate::editors::sexpr::parse;
     let text = String::from_utf8(doc.render()?).map_err(|e| e.to_string())?;
     let tree = parse(&text).map_err(|e| e.to_string())?;
@@ -72,7 +73,8 @@ pub(super) fn schematic_netlist(doc: &mut dyn Session, file: PathBuf) -> R<(Path
     let root = super::agents::strip_verbatim_prefix(
         super::checks::root_from_tree(&file, &tree, doc.shown_copy(), doc.shown_project_dir()).unwrap_or_else(|_| file.clone()),
     );
-    let input = serde_json::json!({"path":file, "root":root});
+    let docs: serde_json::Map<_, _> = beside.iter().map(|s| (s.path.to_string_lossy().into_owned(), s.origin.handle().to_string().into())).collect();
+    let input = serde_json::json!({"path":file, "root":root, "docs":docs});
     let netlist = doc.zone_read("SchExportNetlist", &input)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e|e.to_string()))
         .and_then(|v| parse(v["netlist"].as_str().ok_or("No project netlist")?).map_err(|e| e.to_string()));

@@ -247,7 +247,7 @@ fn the_schematic_is_read_as_it_stands() {
     inside.rewrite("Value", &[parse(&part("2k")).unwrap()]).unwrap();
     let one = board.plan_update(&root, UpdateOptions::default()).unwrap();
     assert_ne!(one.sheets, saved.sheets);
-    let _top = Document::open_shared(&root).unwrap();
+    let mut top = Document::open_shared(&root).unwrap();
     let both = board.plan_update(&root, UpdateOptions::default()).unwrap();
     assert_eq!((said(&both), both.sheets), (said(&one), one.sheets));
     // The list stays as it was, the net does not.
@@ -270,5 +270,19 @@ fn the_schematic_is_read_as_it_stands() {
     let text = inside.text().unwrap();
     assert!(text.contains("\"3k\"") && text.contains("\"NEW\""), "{text}");
     assert_eq!([&root, &child].map(|f| fs::read(f).unwrap()), disk, "nothing was saved");
+
+    // The top sheet knows the nets inside as they stand, though it did not change itself.
+    let nets = |top: &mut Document| top.all_nets().unwrap().into_iter().filter(|n| n.starts_with("/C/")).collect::<Vec<_>>();
+    assert_eq!(nets(&mut top), ["/C/B", "/C/NEW"]);
+    inside.rewrite("Net", &[parse(&label(20, "NEWER", 94.92)).unwrap()]).unwrap();
+    assert_eq!(nets(&mut top), ["/C/B", "/C/NEWER"]);
+    drop(inside);
+    assert_eq!(nets(&mut top), ["/C/A", "/C/B"], "nothing was saved");
+    // Two documents after each other, each with one edit.
+    for name in ["ONE", "OTHER"] {
+        let mut inside = Document::open_shared(&child).unwrap();
+        inside.rewrite("Net", &[parse(&label(20, name, 94.92)).unwrap()]).unwrap();
+        assert_eq!(nets(&mut top), ["/C/B".to_owned(), format!("/C/{name}")]);
+    }
     fs::remove_dir_all(&folder).unwrap();
 }
