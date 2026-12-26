@@ -148,7 +148,13 @@ pub struct Words {
     boxed: bool = false, room: kicad_plot.P, margin: i64 = 0, stamp: u64 = 0, locked: bool = false
     /// How far apart its lines are, of what is usual.
     spacing: f64 = 1.0
+    /// How it is drawn as a barcode, if it is one: `wide` and `high` are the size of all of it.
+    bars: Option<Bars> = .None
 }
+
+/// A barcode's kind in KiCad's words, and its margins, for one drawn light on dark.
+/// `own` is its place in the footprint it belongs to.
+pub struct Bars { kind: str, margin: kicad_plot.P, own: kicad_plot.P = pt(0, 0) }
 
 /// A 3D body; `outside` when its file is not kept in the board.
 pub struct Shape3 { file: str, offset: P3, turn: P3, opacity: f64, outside: bool = false, scale: Option<P3> = .None }

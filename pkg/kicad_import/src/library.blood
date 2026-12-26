@@ -90,6 +90,11 @@ fn Drawn.over(d: Drawn) -> Drawn {
 
 fn Words.laid(w: Words, f: Foot, copper: i64) -> Words {
     let out = w.clone()
+    if w.bars is .Some(c) {
+        out.at = mirrored(c.own, f.back)
+        if f.back { out.angle = 180.0; out.layer = other_side(w.layer, copper) }
+        return out
+    }
     out.at = mirrored(f.inside(w.at), f.back)
     out.angle = turned(w.angle - f.angle)
     if f.back {

@@ -302,8 +302,26 @@ fn Pens.words(mut f: Pens, t: TextRecord, layer: i64, names: [(str, str)], known
 fn Board.add_text(mut b: Board, mut f: Pens, t: TextRecord) needs { std.sys.Fs } fails { Broken } {
     let foot: Option<u64> = if t.component == NO_COMPONENT { .None } else { .Some(b.foot(t.component)?) }
     let layers = b.each_layer(t.layer)
-    // Barcodes stay with KiCad.
-    if t.font == 2 && !layers.is_empty() { fail broken("") }
+    if t.font == 2 {
+        for k in layers {
+            let w = plain_words(t.text, k, t.at, t.high, 0)
+            w.wide = t.wide
+            w.knock = t.code_inverted
+            let bars = Bars { kind: if t.code == 1 { "code128" } else { "code39" }, margin: t.code_margin, own: pt(0, 0) }
+            if foot is .Some(i) {
+                // KiCad moves it there from the zero point of the part, and rounds both ends of the way.
+                let f = b.foots[i].clone()
+                bars.own = minus(f.seen_from(minus(t.at, f.at)), f.seen_from(pt(0, 0)))
+                w.at = f.outside(bars.own)
+                w.bars = .Some(bars)
+                b.foots[i].texts.push(w)
+            } else {
+                w.bars = .Some(bars)
+                b.words.push(w)
+            }
+        }
+        return
+    }
     for k in layers {
         let .Some(i) = foot else { b.words.push(f.words(t, k, BOARD_WORDS, [("LAYER", b.layer_name(k))], t.frame && !t.inverted, mut b.pro.text_variables)?); continue }
         let field = t.designator || t.comment

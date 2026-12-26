@@ -1,0 +1,207 @@
+namespace kicad_import
+
+// Cutouts that lie over the edge of an Altium board, which reshape its outline as KiCad has it.
+
+/// Closer than this to a cutout an edge counts as on it.
+const ON_CUTTER: f64 = 5000.0
+
+fn Edge.around(e: Edge) -> kicad_plot.P {
+    let c = kicad_plot.arc_center(kicad_plot.real(e.a), kicad_plot.real(e.m), kicad_plot.real(e.b))
+    pt(nearest(c.x), nearest(c.y))
+}
+
+/// How far an arc turns, less than nothing the other way round.
+fn Edge.turns(e: Edge, c: kicad_plot.P) -> f64 {
+    let (from, mid, to) = (bearing_of(minus(e.a, c)), bearing_of(minus(e.m, c)), bearing_of(minus(e.b, c)))
+    to_half(mid - from) + to_half(to - mid)
+}
+
+/// The share of an edge up to a point on it.
+fn Edge.share(e: Edge, p: kicad_plot.P) -> f64 {
+    if !e.round {
+        let way = minus(e.b, e.a)
+        return dotted(minus(p, e.a), way) / dotted(way, way)
+    }
+    let c = e.around()
+    let sweep = e.turns(c)
+    let at = bearing_of(minus(p, c)) - bearing_of(minus(e.a, c))
+    turned(if sweep < 0.0 { -at } else { at }) / std.f64.abs(sweep)
+}
+
+fn Edge.at(e: Edge, share: f64) -> kicad_plot.P {
+    if share <= 0.0 { return e.a }
+    if share >= 1.0 { return e.b }
+    if !e.round { return pt(e.a.x + nearest((e.b.x - e.a.x).to_f64() * share), e.a.y + nearest((e.b.y - e.a.y).to_f64() * share)) }
+    let c = e.around()
+    kicad_plot.spin_about(e.a, c, -e.turns(c) * share)
+}
+
+fn Edge.piece(e: Edge, from: f64, to: f64) -> Edge {
+    if from <= 0.0 && to >= 1.0 { return e }
+    let (a, b) = (e.at(from), e.at(to))
+    Edge { round: e.round, a, m: if e.round { e.at((from + to) / 2.0) } else { a }, b }
+}
+
+/// The corners of an edge in straight lines.
+fn Edge.corners(e: Edge) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = [e.a]
+    if e.round { kicad_plot.arc_points(mut out, e.a, e.m, e.b) } else { out.push(e.b) }
+    out
+}
+
+fn in_loop(way: [kicad_plot.P], p: kicad_plot.P) -> bool {
+    let one = kicad_plot.PolySet.new()
+    one.add(way)
+    one.inside(p)
+}
+
+/// Whether a point is in an area and in none of its holes.
+fn in_area(s: kicad_plot.PolySet, p: kicad_plot.P) -> bool {
+    for poly in s.polys {
+        if poly.is_empty() || !in_loop(poly[0], p) { continue }
+        let in_hole = false
+        for i in 1..poly.len() { if in_loop(poly[i], p) { in_hole = true } }
+        if !in_hole { return true }
+    }
+    false
+}
+
+/// Whether there is board on one side of the middle of an edge and none on the other.
+fn Edge.bounds(e: Edge, material: kicad_plot.PolySet) -> bool {
+    let p = e.at(0.5)
+    let v = if e.round { minus(p, e.around()) } else { let w = minus(e.b, e.a); pt(-w.y, w.x) }
+    let long = length(v)
+    if long == 0.0 { return false }
+    let to = pt(nearest(v.x.to_f64() / long * 50000.0), nearest(v.y.to_f64() / long * 50000.0))
+    in_area(material, plus(p, to)) != in_area(material, minus(p, to))
+}
+
+fn square_gap(a: kicad_plot.P, b: kicad_plot.P, p: kicad_plot.P) -> f64 {
+    let (way, to) = (minus(b, a), minus(p, a))
+    let e = dotted(to, way)
+    if e <= 0.0 { return dotted(to, to) }
+    let f = dotted(way, way)
+    if e >= f { let back = minus(p, b); return dotted(back, back) }
+    let c = crossed(way, to).to_f64()
+    std.f64.round(c * c / f)
+}
+
+/// Where two lines cross, or for lines along each other the ends of one that lie on the other.
+fn crossings(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_plot.P, mut out: Vec<kicad_plot.P>) {
+    if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) { return }
+    if std.num.max(a.y, b.y) < std.num.min(c.y, d.y) || std.num.max(c.y, d.y) < std.num.min(a.y, b.y) { return }
+    let (one, two, way) = (minus(b, a), minus(d, c), minus(c, a))
+    if size_of(crossed(one, way)) <= 1 && size_of(crossed(one, minus(d, a))) <= 1 {
+        if square_gap(a, b, c) <= 3.0 { out.push(c) }
+        if square_gap(a, b, d) <= 3.0 { out.push(d) }
+        if square_gap(c, d, a) <= 3.0 { out.push(a) }
+        if square_gap(c, d, b) <= 3.0 { out.push(b) }
+        return
+    }
+    let det = crossed(two, one)
+    if det == 0 { return }
+    let (k, j) = (crossed(two, way), crossed(one, way))
+    if det > 0 && (j < 0 || j > det || k < 0 || k > det) || det < 0 && (j > 0 || j < det || k > 0 || k < det) { return }
+    out.push(pt(c.x + kicad_plot.rescale(j, two.x, det), c.y + kicad_plot.rescale(j, two.y, det)))
+}
+
+/// Where a way of straight lines crosses a closed one.
+fn all_crossings(way: [kicad_plot.P], closed: bool, ring: [kicad_plot.P]) -> Vec<kicad_plot.P> {
+    let out: Vec<kicad_plot.P> = []
+    let n = way.len()
+    if n < 2 || ring.len() < 2 { return out }
+    for i in 0..(if closed { n } else { n - 1 }) { for k in 0..ring.len() { crossings(way[i], way[(i + 1) % n], ring[k], ring[(k + 1) % ring.len()], mut out) } }
+    out
+}
+
+/// The parts of the edges inside an area, or outside it. A part on one of the `cutters` stays only where it bounds `material`.
+fn clipped(edges: [Edge], cutters: [Vec<kicad_plot.P>], area: kicad_plot.PolySet, inside: bool, material: Option<kicad_plot.PolySet>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for e in edges {
+        let way = e.corners()
+        let cuts: Vec<f64> = [0.0, 1.0]
+        for c in cutters { for p in all_crossings(way, false, c) { cuts.push(std.f64.max(0.0, std.f64.min(1.0, e.share(p)))) } }
+        cuts.sort_by() { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+        let marks: Vec<f64> = []
+        // Corners that both have come twice.
+        for c in cuts { if marks.is_empty() || !alike(e.at(marks[marks.len() - 1]), e.at(c)) { marks.push(c) } }
+        if marks.len() < 2 { continue }
+        let stays = pieces_kept(e, marks, cutters, area, inside, material)
+        let i: u64 = 0
+        while i < stays.len() {
+            if !stays[i] { i += 1; continue }
+            let j = i
+            while j < stays.len() && stays[j] { j += 1 }
+            out.push(e.piece(marks[i], marks[j]))
+            i = j
+        }
+    }
+    out
+}
+
+/// Which pieces of an edge between its marks stay.
+fn pieces_kept(e: Edge, marks: [f64], cutters: [Vec<kicad_plot.P>], area: kicad_plot.PolySet, inside: bool, material: Option<kicad_plot.PolySet>) -> Vec<bool> {
+    let n = marks.len() - 1
+    let whole: Vec<bool> = []
+    let unsure: Vec<bool> = []
+    for i in 0..n {
+        let mid = e.at((marks[i] + marks[i + 1]) / 2.0)
+        let near = false
+        for c in cutters { for k in 0..c.len() { if square_gap(c[k], c[(k + 1) % c.len()], mid) <= ON_CUTTER * ON_CUTTER { near = true } } }
+        whole.push(if near { if material is .Some(m) { e.piece(marks[i], marks[i + 1]).bounds(m) } else { false } } else { in_area(area, mid) == inside })
+        unsure.push(apart(e.at(marks[i]), e.at(marks[i + 1])) <= ON_CUTTER)
+    }
+    let out = whole.clone()
+    let i: u64 = 0
+    while i < n {
+        if !unsure[i] { i += 1; continue }
+        let j = i
+        while j < n && unsure[j] { j += 1 }
+        // A short run goes with the piece beside it.
+        if (i > 0 || j < n) && apart(e.at(marks[i]), e.at(marks[j])) <= ON_CUTTER {
+            let beside = (i > 0 && out[i - 1]) || (j < n && whole[j])
+            for k in i..j { out[k] = beside }
+        }
+        i = j
+    }
+    out
+}
+
+/// The board's outline with the cutouts over its edge taken off, or nothing when there are none; and the other cutouts.
+fn reshaped(outline: Ring, cutouts: [Ring]) -> (Option<Vec<Edge>>, Vec<Ring>) {
+    let board = outline.points()
+    let edges = edges_of(outline)
+    let area = kicad_plot.PolySet { polys: [[board.clone()]] }
+    let applied: Vec<Vec<kicad_plot.P>> = [board.clone()]
+    let others: Vec<Ring> = []
+    let merged = false
+    for c in cutouts {
+        let ring = c.points()
+        if board.len() < 3 || ring.len() < 3 || all_crossings(board, true, ring).is_empty() { others.push(c.clone()); continue }
+        let cut = kicad_plot.PolySet { polys: [[ring.clone()]] }
+        let left = area.with(.Subtract, cut)
+        let kept = clipped(edges, [ring.clone()], cut, false, .Some(left.clone()))
+        for e in clipped(edges_of(c), applied, area, true, .None) { kept.push(e) }
+        edges = move kept
+        area = move left
+        applied.push(ring)
+        merged = true
+    }
+    (if merged { .Some(edges) } else { .None }, others)
+}
+
+test "a cutout over the edge of a board reshapes its outline" {
+    let board = ring_of([pt(0, 0), pt(10000000, 0), pt(10000000, 10000000), pt(0, 10000000)])
+    let over = ring_of([pt(4000000, -1000000), pt(6000000, -1000000), pt(6000000, 2000000), pt(4000000, 2000000)])
+    let within = ring_of([pt(1000000, 5000000), pt(2000000, 5000000), pt(2000000, 6000000)])
+    let (edges, others) = reshaped(board, [over.clone(), within.clone()])
+    let all = edges ?? []
+    assert others.len() == 1 && all.len() == 8
+    assert alike(all[0].b, pt(4000000, 0)) && alike(all[1].a, pt(6000000, 0))
+    let (none, both) = reshaped(board, [within])
+    assert none is .None && both.len() == 1
+    // One that shares a stretch of the edge takes that away as well.
+    let beside = ring_of([pt(4000000, 0), pt(6000000, 0), pt(6000000, 2000000), pt(4000000, 2000000)])
+    let (same, _) = reshaped(board, [beside])
+    assert (same ?? []).len() == 8
+}

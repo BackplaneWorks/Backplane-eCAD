@@ -74,8 +74,12 @@ fn Board.without_jogs(mut b: Board, mut edges: Vec<Edge>) {
 fn Board.add_outline(mut b: Board, r: Ring) {
     let edges = edges_of(r)
     b.without_jogs(mut edges)
+    b.put_edges(edges)
+}
+
+fn Board.put_edges(mut b: Board, edges: [Edge]) {
     for e in edges {
-        if e.round { b.drawn.push(Drawn { layer: EDGE, form: Form.Arc, a: e.a, m: e.m, b: e.b, width: 50000 }) } else { b.drawn.push(line(e.a, e.b, 50000, EDGE)) }
+        if e.round { let d = Drawn { layer: EDGE, form: Form.Arc, a: e.a, m: e.m, b: e.b, width: 50000 }; d.set_arc(e.a, e.m, e.b); b.drawn.push(d) } else { b.drawn.push(line(e.a, e.b, 50000, EDGE)) }
     }
 }
 
@@ -90,20 +94,10 @@ fn cross_or_touch(a: kicad_plot.P, b: kicad_plot.P, c: kicad_plot.P, d: kicad_pl
     side_of(a, b, c) * side_of(a, b, d) <= 0 && side_of(c, d, a) * side_of(c, d, b) <= 0
 }
 
-fn rings_cross(a: [kicad_plot.P], b: [kicad_plot.P]) -> bool {
-    for i in 0..a.len() { for j in 0..b.len() { if cross_or_touch(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]) { return true } } }
-    false
-}
-
-fn Board.finish_outline(mut b: Board) fails { Broken } {
-    let whole = b.outline.points()
-    for c in b.cutouts {
-        let ring = c.points()
-        // A cutout over the edge of the board reshapes the outline, which stays with KiCad.
-        if whole.len() >= 3 && ring.len() >= 3 && rings_cross(whole, ring) { fail broken("") }
-    }
-    b.add_outline(b.outline.clone())
-    for c in b.cutouts.clone() { b.add_outline(c) }
+fn Board.finish_outline(mut b: Board) {
+    let (edges, others) = reshaped(b.outline, b.cutouts)
+    if edges is .Some(all) { b.put_edges(all) } else { b.add_outline(b.outline.clone()) }
+    for c in others { b.add_outline(c) }
     if b.jogs > 0 {
         let far = kicad_sexpr.unfixed(std.f64.round(b.jog_most / 100.0).to_i64(), 4)
         b.tell(1, "${b.jogs} tiny jogs in the board outline were removed; the largest moved an outline end by $far mm.")
@@ -188,16 +182,16 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
         .Arc => {
             all.push(d.a); all.push(d.b)
             let c = d.middle()
-            let r = nearest(apart(d.a, c))
-            let ring: Vec<kicad_plot.P> = [d.a]
-            kicad_plot.arc_points(mut ring, d.a, d.m, d.b)
-            // The far points of the circle count when the arc passes them.
-            for q in [pt(c.x + r, c.y), pt(c.x - r, c.y), pt(c.x, c.y + r), pt(c.x, c.y - r)] {
-                let from = bearing_of(minus(d.a, c))
-                let at = turned(bearing_of(minus(q, c)) - from)
-                let mid = turned(bearing_of(minus(d.m, c)) - from)
-                let end = turned(bearing_of(minus(d.b, c)) - from)
-                if if mid <= end { at <= end } else { at >= end } { all.push(q) }
+            let (from, mid, to) = (bearing_of(minus(d.a, c)), bearing_of(minus(d.m, c)), bearing_of(minus(d.b, c)))
+            // KiCad's arcs run towards larger angles.
+            let forward = turned(mid - from) <= turned(to - from)
+            let (t1, t2) = if forward { (turned(from), turned(to)) } else { (turned(to), turned(from)) }
+            let r = std.num.max(nearest(apart(if forward { d.a } else { d.b }, c)), 1)
+            // The far points of the circle count when the arc goes on past them.
+            let far = [pt(c.x + r, c.y), pt(c.x, c.y + r), pt(c.x - r, c.y), pt(c.x, c.y - r)]
+            for i in 0..4 {
+                let at = i.to_f64() * 90.0
+                if if t2 > t1 { t1 < at && t2 > at } else { t1 < at || t2 > at } { all.push(far[i]) }
             }
         }
     }
@@ -307,7 +301,7 @@ fn Board.finish(mut b: Board) fails { Broken } {
         let i = at.to_u64()
         for k in 0..b.zones[i].fills.len() { let (l, area) = b.zones[i].fills[k].clone(); b.zones[i].fills[k] = (l, area.fractured()) }
     }
-    b.finish_outline()?
+    b.finish_outline()
     for i in 0..b.foots.len() { b.foots[i].close_yard(F_YARD); b.foots[i].close_yard(B_YARD) }
     for i in 0..b.dimensions.len() { if b.dimensions[i].kind == 1 { b.settle_radial(i) } }
     b.center()

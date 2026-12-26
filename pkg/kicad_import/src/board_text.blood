@@ -196,6 +196,14 @@ fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "
 
 fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
     let kind = if f is .Some(_) { "fp" } else { "gr" }
+    if w.bars is .Some(c) {
+        let turn = turned(w.angle + (if f is .Some(o) { o.angle } else { 0.0 }))
+        s.put("(barcode (at ${mm2(w.at)} ${angle_text(turn)})(layer ${quoted(layer_text(w.layer))})(size ${mm(w.wide)} ${mm(w.high)})(text ${quoted(w.text)})(text_height 1.27)(type ${c.kind})(hide no)(knockout ${yes_no(w.knock)})")
+        if c.margin.x != 0 || c.margin.y != 0 { s.put("(margins ${mm(c.margin.x)} ${mm(c.margin.y)})") }
+        s.put_id(id, w.stamp)
+        s.put(")")
+        return
+    }
     if w.boxed {
         let from = w.at
         let to = plus(from, w.room)
