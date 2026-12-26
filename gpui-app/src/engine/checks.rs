@@ -455,7 +455,7 @@ fn consumed_sheet_stamps(
             if let Some(&hr) = open_stamps.get(p) {
                 (p.clone(), Some(hr), None)
             } else {
-                let disk = disk_stamps.get(p).copied().flatten().or_else(|| Stamp::of(p));
+                let disk = disk_stamps.get(p).copied().unwrap_or_else(|| Stamp::of(p));
                 (p.clone(), None, disk)
             }
         })
@@ -1152,24 +1152,23 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
     let exclusions = ProjectExclusions::load_for(path);
     let mut disk_stamps = HashMap::new();
-    if schematic
-        && root == live
-        && let Some(data) = blood_erc(path, &text, &open_sheets)
-    {
+    if schematic && root == live {
         let mut seen = HashSet::from([root.clone()]);
         collect_hierarchy_paths(path, &text, &open_sheets, &mut disk_stamps, &mut seen);
-        let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &seen);
-        return Ok(Report {
-            data,
-            text,
-            root: true,
-            schematic,
-            exclusions,
-            revision,
-            within,
-            project_dir,
-            consumed_deps,
-        });
+        if let Some(data) = blood_erc(path, &text, &open_sheets) {
+            let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &seen);
+            return Ok(Report {
+                data,
+                text,
+                root: true,
+                schematic,
+                exclusions,
+                revision,
+                within,
+                project_dir,
+                consumed_deps,
+            });
+        }
     }
     stop.check()?;
     let root_text = if root == live {
@@ -1951,5 +1950,17 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     fs::write(&disk_child_a, "(kicad_sch (edited))").unwrap();
     assert!(deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
     fs::remove_file(&disk_child_a).unwrap();
-    assert!(deps_outdated(&[(disk_child_key, None, disk_stamp)]));
+    assert!(deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    // A missing file recorded as Some(None) in disk_stamps stays None even if created before completion.
+    let missing_key = normalize_sheet_path(&proj_a.join("late_child.kicad_sch"));
+    let late_stamps = HashMap::from([(missing_key.clone(), None)]);
+    fs::write(&missing_key, "(kicad_sch (created_late))").unwrap();
+    let late_consumed = consumed_sheet_stamps(
+        &root_key,
+        &HashMap::new(),
+        &late_stamps,
+        &HashSet::from([root_key.clone(), missing_key.clone()]),
+    );
+    assert_eq!(late_consumed, vec![(missing_key.clone(), None, None)]);
+    assert!(deps_outdated(&late_consumed));
 }
