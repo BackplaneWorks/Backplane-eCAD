@@ -97,6 +97,8 @@ pub enum Command {
     Open,
     Save,
     SaveAs,
+    SaveCopy,
+    Revert,
     Fit,
     FitSelection,
     ZoomIn,

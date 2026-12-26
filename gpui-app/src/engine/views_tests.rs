@@ -374,7 +374,10 @@ fn a_board_replaced_during_a_save_is_not_taken_for_the_saved_one() {
     // Replaced again while the first one is written.
     let mut saving = doc.begin_save().unwrap().unwrap();
     saving.write().unwrap();
+    // Revert asks about the one and must not take the other for it.
+    let asked = doc.mark();
     layers(6);
+    assert!(doc.unsaved_now() && doc.mark() != asked, "both are at revision {}", asked.0);
     assert!(doc.finish_save(saving).is_err() && disk() == was && doc.unsaved_now());
     let mut saving = doc.begin_save().unwrap().unwrap();
     saving.write().unwrap();

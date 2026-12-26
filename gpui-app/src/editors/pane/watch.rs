@@ -156,11 +156,11 @@ impl KicadBloodPane {
 
     /// A dialog, a transaction or a job holds on to what is open. Not the catching up with agents' edits
     /// (`reading`): that is for one document, and dropped when another one has taken its place.
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.filling || self.checking
     }
     /// The documents, by the engine's number, that other panes hold on to, there also with a tool.
-    fn held_elsewhere(&self, cx: &App) -> Vec<u64> {
+    pub(super) fn held_elsewhere(&self, cx: &App) -> Vec<u64> {
         let of = |pane: &Self| {
             let held = pane.held();
             let sheets = pane.sheets.values().chain(pane.parked_schematics.values());
@@ -223,6 +223,12 @@ impl KicadBloodPane {
         soon
     }
 
+    /// Shows an open file as it is on the disk. The person agreed to lose what is unsaved in it.
+    pub(super) fn read_back(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(stamp) = Stamp::of(&path) else { return self.message = Some(format!("{} cannot be read", path.display())) };
+        self.outside.insert(path.clone(), Outside { stamp, since: Instant::now(), state: State::Reading });
+        self.read_again(path, stamp, true, None, cx);
+    }
     /// Reads the file off the UI thread and shows it in place of what is open. `lose`: also when that has
     /// unsaved changes, and in every pane, but not what was done since this was asked for. `asked` is the
     /// host that wants it, whatever tool is in use by then.
@@ -266,16 +272,26 @@ impl KicadBloodPane {
                     let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.unsaved_now());
                     return this.reload_anew(asked, path, dirty, cx);
                 };
+                let agreed = lose;
                 let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.doing()));
                 let now = arrived(&path, stamp, lose, || sheet.doc.unsaved_now());
+                let kept = format!("{} was changed meanwhile, so it is not read from the disk. Do it once more to lose that too", path.display());
                 if now != Arrived::Take {
                     if let Ok(Some(read)) = read { give_up(read) }
                     this.settle(&path, stamp);
+                    if agreed && asked.is_none() {
+                        this.message = Some(kept);
+                        cx.notify();
+                    }
                     return this.reload_anew(asked, path, Some(now == Arrived::Conflict), cx);
                 }
                 // A host may end what was being done when it asked, not what was done since.
                 let over = asked.is_some() && work.is_some_and(|w| w.2 == sheet.tools.doing());
                 let result = this.came_back(path.clone(), stamp, lose, over, read, peers, cx);
+                if agreed && asked.is_none() && result == Ok(CONFLICT) {
+                    this.message = Some(kept);
+                    cx.notify();
+                }
                 if let Some(asked) = asked { this.answer_reload(asked, &path, result, cx) }
             });
         })

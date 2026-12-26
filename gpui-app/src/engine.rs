@@ -737,6 +737,9 @@ pub(crate) fn person_turn() -> agents::Turn {
     agents::person()
 }
 
+/// See `Document::mark`.
+pub type Mark = (u64, u64, Option<u64>);
+
 /// The open files with unsaved changes, those of agents too, in all panes. A file whose changes were all
 /// undone may still be among them.
 pub fn unsaved_files() -> Vec<PathBuf> {
@@ -751,6 +754,10 @@ pub fn unsaved_files() -> Vec<PathBuf> {
 /// Schematic sheets with unsaved changes that no view has open: agents edit the sheets of an open schematic
 /// without opening them here. An error when the engine cannot say now, which is not the same as none.
 pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
+    Ok(unsaved_apart_at()?.into_iter().map(|(path, _)| path).collect())
+}
+/// The same with a number for each that changes when the sheet does.
+pub(crate) fn unsaved_apart_at() -> Result<Vec<(PathBuf, u64)>, String> {
     let _turn = agents::person();
     let docs = agents::snapshot_engine_docs()?;
     let open: Vec<String> = lock_opened()
@@ -766,7 +773,7 @@ pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
         .collect();
     Ok(docs.modified_docs().iter()
         .filter(|d| d.modified && d.kind == "sch" && !open.contains(&agents::exact_doc_key(&d.path)))
-        .map(|d| d.path.clone())
+        .map(|d| (d.path.clone(), d.seq))
         .collect())
 }
 /// Refuses, before anything is written, when `save_apart` of these files would also write a changed sheet that is
@@ -1030,8 +1037,9 @@ impl Document {
         opened_at(&path, |o| Some(!Arc::ptr_eq(&o.place, &self.place))).unwrap_or(false)
     }
     /// Changes when the document does, or is saved, in any of its views once they have caught up.
-    pub fn mark(&self) -> (u64, u64) {
-        (self.engine.revision(), self.place.saved.load(Ordering::Relaxed))
+    pub fn mark(&self) -> Mark {
+        // The revisions of a board that was replaced as a whole start again. Then the engine's save point differs.
+        (self.engine.revision(), self.place.saved.load(Ordering::Relaxed), self.engine.saved_revision().unwrap_or(None))
     }
     /// Whether no other view shows it.
     pub fn alone(&self) -> bool {
@@ -1548,6 +1556,20 @@ impl Document {
         self.saved = SavePoint::at(self.engine.revision());
         self.based = self.engine.revision();
         Ok(())
+    }
+    /// Writes it as it is here to another file, with what is unsaved. Its own file, name and changes stay. A file
+    /// that is there is replaced, but never one that is open.
+    pub fn save_copy(&mut self, path: &Path) -> Result<(), String> {
+        let _turn = self.turn()?;
+        if self.path.extension() != path.extension() {
+            return Err("A copy is of the same KiCad file type".into());
+        }
+        // Also of an agent alone, which could not save its changes any more.
+        if opened_at(path, |o| o.origin.upgrade()).is_some() || agents::snapshot_engine_docs()?.has(path) {
+            return Err(format!("{} is open. Choose another name for the copy", path.display()));
+        }
+        let text = self.text()?;
+        write_checked(path, text.as_bytes(), None).map_err(|e| format!("Saving a copy as {}: {e}", path.display())).map(drop)
     }
     /// Show a sheet as it is in this project and place: a sheet used more than once has other
     /// references in each. `path` is the full one, from the root's UUID on. True when the scene has to be read again.

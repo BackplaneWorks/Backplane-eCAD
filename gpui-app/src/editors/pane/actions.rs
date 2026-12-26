@@ -86,6 +86,7 @@ const COMMON: &[(&str, Does)] = {
         ("Control.save", Run(Save)),
         ("Control.saveAll", SaveAll),
         ("Control.saveAs", Run(SaveAs)),
+        ("Control.revert", Run(Revert)),
         ("Control.print", Run(Print)),
         ("Control.plot", Run(Export)),
         ("Control.pageSettings", Id("file.page_settings")),
@@ -150,6 +151,7 @@ const COMMON: &[(&str, Does)] = {
 
 /// Common ones that only the board has here.
 const BOARD_COMMON: &[(&str, Does)] = &[
+    ("Control.saveCopy", Does::Run(Command::SaveCopy)),
     ("Control.gridSetOrigin", Does::Id("board.grid_origin")),
     ("Control.editGridOrigin", Does::Id("board.grid_origin")),
     ("Control.gridResetOrigin", Does::Id("board.grid_origin_reset")),
@@ -159,6 +161,7 @@ const SCHEMATIC: &[(&str, Does)] = {
     use Command::*;
     use Does::*;
     &[
+        ("EditorControl.saveCurrSheetCopyAs", Run(SaveCopy)),
         ("Align.alignLeft", Id("align.left")),
         ("Align.alignRight", Id("align.right")),
         ("Align.alignTop", Id("align.top")),
@@ -777,7 +780,9 @@ mod tests {
         assert_eq!(refused("common.Interactive.deleteTool", 3, BOTH).0, 3);
         assert_eq!(refused("common.Interactive.deleteTool", 0, BOTH).0, 5);
         assert_eq!(refused("common.Interactive.selectSetRect", 3, BOTH).0, 3);
-        assert_eq!(refused("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH).0, 3);
+        // A copy of the board and of a sheet go by names of their own.
+        assert_eq!(choose("eeschema.EditorControl.saveCurrSheetCopyAs", 2, BOTH), Ok((EditorMode::Schematic, Does::Run(Command::SaveCopy))));
+        assert_eq!(refused("common.Control.saveCopy", 2, BOTH).0, 3);
         assert_eq!(refused("pcbnew.InteractiveEdit.changeTrackWidth", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.Control.changeTrackLayerNext", 3, BOTH).0, 3);
         assert_eq!(refused("pcbnew.Control.changeTrackLayerPrev", 3, BOTH).0, 3);

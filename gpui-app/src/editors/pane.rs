@@ -112,6 +112,8 @@ mod find;
 mod show_frame;
 #[path = "pane/live_probe.rs"]
 pub mod live_probe;
+#[path = "pane/revert.rs"]
+mod revert;
 #[path = "pane/saving.rs"]
 mod saving;
 #[cfg(test)]
@@ -885,6 +887,7 @@ enum Ask {
     /// Another footprint for these parts, which go by `names`.
     Footprint { names: String },
     SaveAs,
+    SaveCopy,
     /// The page of this copy of a sheet.
     SheetPage { instance: String, name: String },
     Find,
@@ -1508,7 +1511,7 @@ pub struct KicadBloodPane {
     /// A file that a view of another kind asked for: who, whether beside it, and the pane that has it.
     asked: Option<(EntityId, PathBuf, bool, Option<EntityId>)>,
     /// The state of the open files that the other panes know of.
-    told: Vec<(PathBuf, (u64, u64))>,
+    told: Vec<(PathBuf, crate::engine::Mark)>,
     /// Files being written by a save.
     saving: Option<saving::Run>,
     seen_tree: u64,
@@ -4489,6 +4492,10 @@ impl KicadBloodPane {
                 let result = self.save_under(PathBuf::from(value));
                 return self.say(result);
             }
+            Ask::SaveCopy => {
+                let result = self.save_copy_under(PathBuf::from(value));
+                return self.say(result);
+            }
             Ask::Property { id, fields, index } => {
                 if fields[index].1 != value {
                     let key = if new_net { crate::engine::NEW_NET.to_owned() } else { fields[index].0.clone() };
@@ -4984,6 +4991,8 @@ impl KicadBloodPane {
             Open => self.project.update(cx, |p, cx| p.ask_file(cx)),
             Save => self.save_behind(cx)?,
             SaveAs => self.ask_save_as(cx)?,
+            SaveCopy => self.ask_save_copy(cx)?,
+            Revert => self.ask_revert(window, cx)?,
             Cut | Copy => {
                 self.copy(command == Cut, cx)?;
             }
@@ -6507,6 +6516,8 @@ fn palette(id: &str) -> Option<Entry> {
         "file.open" => Command::Open,
         "file.save" => Command::Save,
         "file.save_as" => Command::SaveAs,
+        "file.save_copy" => Command::SaveCopy,
+        "file.revert" => Command::Revert,
         "tools.bom" => return Some(Fields),
         "tools.assign_footprints" => return Some(Assign),
         "file.export_older" => return Some(OlderVersion),
@@ -7313,6 +7324,7 @@ impl KicadBloodPane {
                 Ask::Footprint { names } => format!("Another footprint for {names}"),
                 Ask::SheetPage { name, .. } => format!("Page of {name}"),
                 Ask::SaveAs => "Save as".to_string(),
+                Ask::SaveCopy => "Save a copy as".to_string(),
                 Ask::Find => "Find".to_string(),
                 Ask::Replace(_) => "Replace (capitals count)".to_string(),
                 Ask::With { old, lines } => format!("Replace {old} in {} place{} with", lines.len(), if lines.len() == 1 { "" } else { "s" }),

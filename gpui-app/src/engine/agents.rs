@@ -187,6 +187,11 @@ impl EngineDocs {
                 .any(|c| commit_matches_path(c, path))
         }
     }
+    /// Whether the engine has this file open, under whatever name.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        let real = canonical_path(path).ok();
+        self.docs.iter().any(|d| exact_doc_key(&d.path) == exact_doc_key(path) || real.is_some() && canonical_path(&d.path).ok() == real)
+    }
     pub(crate) fn modified_docs(&self) -> &[EngineDoc] {
         &self.docs
     }

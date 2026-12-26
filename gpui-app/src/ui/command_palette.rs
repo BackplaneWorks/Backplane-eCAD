@@ -80,6 +80,8 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("file.open", "Open Project, Schematic, Board or Library...", "File", "Ctrl+O"),
         CommandEntry::new("file.save", "Save Document", "File", "Ctrl+S"),
         CommandEntry::new("file.save_as", "Save Document As...", "File", "Ctrl+Shift+S"),
+        CommandEntry::new("file.save_copy", "Save a Copy of the Board or Current Sheet As...", "File", ""),
+        CommandEntry::new("file.revert", "Revert to Last Version Saved", "File", ""),
         CommandEntry::new(
             "file.export",
             "Export Gerbers / Drill / BOM / POS / IPC-2581 / DXF / STEP / VRML / GLB",
@@ -391,7 +393,8 @@ fn command_icon(id: &str) -> Icon {
     match id {
         "file.open" => Icon::Open,
         "file.save" => Icon::Save,
-        "file.save_as" => Icon::SaveAs,
+        "file.save_as" | "file.save_copy" => Icon::SaveAs,
+        "file.revert" => Icon::Undo,
         "file.print" => Icon::Print,
         "file.export" | "file.export_older" | "file.export_ipc2581" | "file.export_ipcd356" | "file.export_gencad" | "file.export_odb" => Icon::Export,
         "file.import_graphics" | "file.import_foreign" => Icon::Import,

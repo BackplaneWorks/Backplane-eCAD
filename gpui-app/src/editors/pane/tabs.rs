@@ -92,13 +92,13 @@ pub enum Beside {
 
 /// Stands in a list of unsaved files for those the engine could not name.
 const CANNOT_SAY: &str = "other sheets (the engine is busy and cannot say)";
-fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
+pub(super) fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
     is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
 }
 /// Whether the hierarchy names this sheet as the engine does: from the root's real folder, with links below it
 /// left as they are. A sheet reached through a link is another document there than the file it leads to, and
 /// may be another project's.
-fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
+pub(super) fn names(tree: &HierarchyTree, sheet: &Path) -> bool {
     use crate::engine::agents::{canonical_path, exact_doc_key};
     let root = canonical_path(&tree.root_file).unwrap_or_else(|_| tree.root_file.clone());
     let (Some(shown), Some(real)) = (tree.root_file.parent(), root.parent()) else { return false };
@@ -523,7 +523,7 @@ impl KicadBloodPane {
     }
     /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
     /// open, and bring them back with the next one who opens or saves them.
-    fn drop_apart(&mut self, given_up: &[PathBuf]) {
+    pub(super) fn drop_apart(&mut self, given_up: &[PathBuf]) {
         let Ok(apart) = crate::engine::unsaved_apart() else {
             if !self.schematic_files().is_empty() {
                 self.message = Some("The discarded changes may come back: the engine is busy".into());
@@ -676,7 +676,7 @@ impl KicadBloodPane {
     }
     /// Names for the closing question. A sheet that no schematic open here has, and one of several of the same
     /// name, is shown with its folder.
-    fn told_apart(&self, files: &[PathBuf]) -> Vec<String> {
+    pub(super) fn told_apart(&self, files: &[PathBuf]) -> Vec<String> {
         let folders: Vec<&Path> = self.open_trees().filter_map(|t| t.root_file.parent()).collect();
         files.iter().map(|f| {
             let name = file_name(f);

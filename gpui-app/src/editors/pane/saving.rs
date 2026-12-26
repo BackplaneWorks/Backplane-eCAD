@@ -186,4 +186,96 @@ impl KicadBloodPane {
         failed.extend(run.apart.iter().filter_map(|apart| self.save_apart(apart).err()));
         (if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }, run.next)
     }
+
+    /// Asks for the name of a copy of the board or of the sheet on screen. That one stays open under its own.
+    pub(super) fn ask_save_copy(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let mode = self.mode();
+        let of = self.sheet()?.doc.path().to_owned();
+        let name = format!("{}-copy.{}", of.file_stem().unwrap_or_default().to_string_lossy(), of.extension().unwrap_or_default().to_string_lossy());
+        let answer = cx.prompt_for_new_path(of.parent().unwrap_or(Path::new(".")), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let chosen = project::chosen(answer.await.map(|r| r.map(|p| p.map(|p| vec![p]))));
+            let _ = this.update(cx, |this, cx| {
+                match chosen {
+                    Ok(None) => return,
+                    _ if this.mode() != mode || this.sheet().is_ok_and(|s| s.doc.path() != of) => this.message = Some(format!("{} is no longer shown, so no copy was saved", of.display())),
+                    Ok(Some(path)) => {
+                        // The dialog has asked before it gives a file that is there, but not when it left out the ending.
+                        let full = with_ending_of(path.clone(), &of);
+                        let result = if full != path && full.exists() { Err(taken(&full)) } else { this.save_copy(&full) };
+                        this.say(result);
+                    }
+                    Err(e) => {
+                        this.ask(Ask::SaveCopy, of.with_file_name(&name).to_string_lossy());
+                        this.message = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+    /// The same under a name that was typed in.
+    pub(super) fn save_copy_under(&mut self, path: PathBuf) -> Result<(), String> {
+        let of = self.sheet()?.doc.path().to_owned();
+        let path = of.parent().unwrap_or(Path::new(".")).join(with_ending_of(path, &of));
+        if path.exists() { Err(taken(&path)) } else { self.save_copy(&path) }
+    }
+    /// A board takes its project's settings and its rules along where there are none.
+    pub(super) fn save_copy(&mut self, path: &Path) -> Result<(), String> {
+        let of = self.sheet()?.doc.path().to_owned();
+        self.sheet()?.doc.save_copy(path)?;
+        if self.mode() != EditorMode::Pcb {
+            return Ok(());
+        }
+        settings_along(&of, path)
+    }
+}
+
+/// Takes a board's settings and rules along to a copy of it, each where there is none.
+fn settings_along(of: &Path, path: &Path) -> Result<(), String> {
+    let beside = |what: &str| Some((of.with_extension(what), path.with_extension(what))).filter(|(from, to)| from.is_file() && !to.exists());
+    let failed = |to: &Path, e: String| format!("The copy was saved, but not {}: {e}", to.display());
+    if let Some((from, to)) = beside("kicad_pro") {
+        let text = std::fs::read(&from).map_err(|e| failed(&to, e.to_string()))?;
+        let mut project = crate::engine::jsonc::parse(&text).map_err(|e| failed(&to, e.to_string()))?;
+        // It says its own name.
+        if project["meta"].is_object() {
+            project["meta"]["filename"] = to.file_name().unwrap_or_default().to_string_lossy().into();
+        }
+        let text = serde_json::to_string_pretty(&project).map_err(|e| failed(&to, e.to_string()))?;
+        std::fs::write(&to, text + "\n").map_err(|e| failed(&to, e.to_string()))?;
+    }
+    if let Some((from, to)) = beside("kicad_dru") {
+        std::fs::copy(&from, &to).map_err(|e| failed(&to, e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn taken(path: &Path) -> String {
+    format!("{} exists. Choose another name for the copy", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_copy_of_a_board_has_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |f: &str| dir.path().join(f);
+        std::fs::write(at("a.kicad_pro"), "\u{feff}{ /* mine */ \"meta\": { \"filename\": \"a.kicad_pro\" }, // more\n \"board\": { \"x\": 1 } }").unwrap();
+        std::fs::write(at("a.kicad_dru"), "(version 1)").unwrap();
+        settings_along(&at("a.kicad_pcb"), &at("b.kicad_pcb")).unwrap();
+        let read = |f: &str| std::fs::read_to_string(at(f)).unwrap();
+        let project: serde_json::Value = serde_json::from_str(&read("b.kicad_pro")).unwrap();
+        assert_eq!(project, serde_json::json!({ "meta": { "filename": "b.kicad_pro" }, "board": { "x": 1 } }));
+        assert_eq!(read("b.kicad_dru"), "(version 1)");
+        // What is there stays.
+        std::fs::write(at("b.kicad_dru"), "other").unwrap();
+        settings_along(&at("a.kicad_pcb"), &at("b.kicad_pcb")).unwrap();
+        assert_eq!(read("b.kicad_dru"), "other");
+    }
 }
