@@ -263,7 +263,138 @@ fn css(text: &str) -> Option<u32> {
     shade([*part.first()?, *part.get(1)?, *part.get(2)?], part.get(3).copied().unwrap_or(1.)).filter(|c| c & 0xff != 0)
 }
 
+/// Symbol instance properties as `schematic.blood:449-456` populates `b.vars`.
+fn symbol_vars(sym: &Sexpr) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for p in sym.all("property") {
+        if !matches!(p.items().get(1), Some(Sexpr::Atom(_))) || !matches!(p.items().get(2), Some(Sexpr::Atom(_))) {
+            continue;
+        }
+        let name = p.arg(0);
+        let val = p.arg(1);
+        match name.as_str() {
+            "Reference" => { vars.insert("REFERENCE".into(), val.clone()); }
+            "Value" => { vars.insert("VALUE".into(), val.clone()); }
+            "Footprint" => { vars.insert("FOOTPRINT".into(), val.clone()); }
+            "Datasheet" => { vars.insert("DATASHEET".into(), val.clone()); }
+            _ => {}
+        }
+        vars.insert(name, val);
+    }
+    vars
+}
+
+/// Exact mirror of `scene.blood:823-840`: single-pass `${NAME}` expansion; unknown names stay literal.
+fn expand_body_text(s: &str, vars: &HashMap<String, String>) -> String {
+    if !s.contains("${") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let Some(rel) = s[i..].find("${") else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let at = i + rel;
+        out.push_str(&s[i..at]);
+        let Some(end_rel) = s[at..].find('}') else {
+            out.push_str(&s[at..]);
+            break;
+        };
+        let end = at + end_rel;
+        let key = &s[at + 2..end];
+        if let Some(v) = vars.get(key) {
+            out.push_str(v);
+        } else {
+            out.push_str(&s[at..=end]);
+        }
+        i = end + 1;
+    }
+    out
+}
+
+fn plain_look(l: &Look) -> bool {
+    *l == Look::default() || *l == Look { style: Some(0), ..Look::default() }
+}
+
+/// Cached library body template before per-instance `${...}` filtering.
+struct BodyTemplate {
+    shapes: Vec<Look>,
+    texts: Vec<(String, Look, Option<String>)>,
+    has_vars: bool,
+    plain_body: Option<Body>,
+    plain_faces: Option<BodyFaces>,
+}
+
+impl BodyTemplate {
+    fn of(lib: &Sexpr, unit: u32, style: u32) -> Self {
+        let mut shapes = vec![];
+        let mut texts = vec![];
+        let mut has_vars = false;
+        for part in lib.all("symbol") {
+            let name = part.arg(0);
+            let mut ends = name.rsplitn(3, '_').map(|n| n.parse().unwrap_or(0));
+            let (s, u) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
+            if (u != 0 && u != unit) || (s != 0 && s != style) {
+                continue;
+            }
+            for n in part.items() {
+                match n.key() {
+                    "arc" | "bezier" | "circle" | "curve" | "line" | "polyline" | "rectangle" => {
+                        shapes.push(Look { width: None, raised: false, ..Look::read(n) });
+                    }
+                    "text" => {
+                        let raw = n.arg(0);
+                        if !raw.is_empty() {
+                            if raw.contains("${") {
+                                has_vars = true;
+                            }
+                            texts.push((raw, Look { width: None, raised: false, ..Look::read(n) }, Doc::face(n)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let plain_body = if !has_vars {
+            let t_looks: Vec<Look> = texts.iter().map(|(_, l, _)| *l).collect();
+            (!shapes.iter().all(plain_look) || !t_looks.iter().all(plain_look))
+                .then(|| [shapes.clone(), t_looks].into())
+        } else {
+            None
+        };
+        let plain_faces = if !has_vars {
+            let f: Vec<Option<String>> = texts.iter().map(|(_, _, f)| f.clone()).collect();
+            f.iter().any(Option::is_some).then(|| f.into())
+        } else {
+            None
+        };
+        Self { shapes, texts, has_vars, plain_body, plain_faces }
+    }
+
+    fn resolve(&self, sym: &Sexpr) -> (Option<Body>, Option<BodyFaces>) {
+        if !self.has_vars {
+            return (self.plain_body.clone(), self.plain_faces.clone());
+        }
+        let vars = symbol_vars(sym);
+        let mut t_looks = vec![];
+        let mut faces = vec![];
+        for (raw, look, face) in &self.texts {
+            if !expand_body_text(raw, &vars).is_empty() {
+                t_looks.push(*look);
+                faces.push(face.clone());
+            }
+        }
+        let body = (!self.shapes.iter().all(plain_look) || !t_looks.iter().all(plain_look))
+            .then(|| [self.shapes.clone(), t_looks].into());
+        let faces = faces.iter().any(Option::is_some).then(|| faces.into());
+        (body, faces)
+    }
+}
+
 /// The body of a library symbol as this unit and style of it show it, if anything in it has a look of its own.
+#[cfg(test)]
 fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
     let mut all = [vec![], vec![]];
     for part in lib.all("symbol") {
@@ -282,27 +413,7 @@ fn body(lib: &Sexpr, unit: u32, style: u32) -> Option<Body> {
             all[which].push(Look { width: None, raised: false, ..Look::read(n) });
         }
     }
-    let plain = |l: &Look| *l == Look::default() || *l == Look { style: Some(0), ..Look::default() };
-    (!all.iter().flatten().all(plain)).then(|| all.into())
-}
-
-/// The outline font faces of texts in a library symbol's body, if any text names one.
-fn body_faces_of(lib: &Sexpr, unit: u32, style: u32) -> Option<BodyFaces> {
-    let mut faces = vec![];
-    for part in lib.all("symbol") {
-        let name = part.arg(0);
-        let mut ends = name.rsplitn(3, '_').map(|n| n.parse().unwrap_or(0));
-        let (s, u) = (ends.next().unwrap_or(0), ends.next().unwrap_or(0));
-        if (u != 0 && u != unit) || (s != 0 && s != style) {
-            continue;
-        }
-        for n in part.items() {
-            if n.key() == "text" && !n.arg(0).is_empty() {
-                faces.push(Doc::face(n));
-            }
-        }
-    }
-    faces.iter().any(Option::is_some).then(|| faces.into())
+    (!all.iter().flatten().all(plain_look)).then(|| all.into())
 }
 
 impl Looks {
@@ -343,8 +454,7 @@ impl Looks {
     }
     fn read_bodies(&mut self, tree: &Sexpr) {
         let libs: HashMap<String, &Sexpr> = tree.get("lib_symbols").into_iter().flat_map(|l| l.all("symbol")).map(|n| (n.arg(0), n)).collect();
-        let mut known: HashMap<(String, u32, u32), Option<Body>> = HashMap::new();
-        let mut known_faces: HashMap<(String, u32, u32), Option<BodyFaces>> = HashMap::new();
+        let mut templates: HashMap<(String, u32, u32), BodyTemplate> = HashMap::new();
         self.bodies.clear();
         self.body_faces.clear();
         for n in tree.all("symbol") {
@@ -353,10 +463,12 @@ impl Looks {
             let (unit, style) = (one("unit").unwrap_or(1), one("body_style").or_else(|| one("convert")).unwrap_or(1));
             let Some(id) = n.get("uuid").and_then(|u| uuid_words(&u.arg(0))) else { continue };
             let Some(lib) = libs.get(&name) else { continue };
-            if let Some(b) = known.entry((name.clone(), unit, style)).or_insert_with(|| body(lib, unit, style)).clone() {
+            let tmpl = templates.entry((name, unit, style)).or_insert_with(|| BodyTemplate::of(lib, unit, style));
+            let (b, f) = tmpl.resolve(n);
+            if let Some(b) = b {
                 self.bodies.insert(id, b);
             }
-            if let Some(f) = known_faces.entry((name, unit, style)).or_insert_with(|| body_faces_of(lib, unit, style)).clone() {
+            if let Some(f) = f {
                 self.body_faces.insert(id, f);
             }
         }
@@ -895,4 +1007,89 @@ fn symbol_body_text_preserves_outline_font_face_and_embedded_fonts() {
     assert_eq!(f1, None);
     let (_, f2) = looks.of_body(sym, true, &mut drawn);
     assert_eq!(f2, Some("DejaVu Sans"));
+}
+
+#[test]
+fn symbol_body_text_ordinals_follow_per_instance_variable_expansion() {
+    let sch = sexpr::parse(r#"(kicad_sch
+        (lib_symbols
+            (symbol "Demo:Dual"
+                (symbol "Dual_0_1"
+                    (text "${FOOTPRINT}" (at 0 4 0) (effects (font (face "DejaVu Sans") (size 1.27 1.27) (color 200 10 10 1))))
+                    (text "${DATASHEET}" (at 0 2 0) (effects (font (face "DejaVu Serif") (size 1.27 1.27) (color 10 200 10 1))))
+                    (text "${FOOTPRINT}${DATASHEET}" (at 0 0 0) (effects (font (size 1.27 1.27))))
+                    (text "HIDDEN" (at 0 -2 0) (effects (font (face "DejaVu Sans Mono") (size 1.27 1.27)) (hide yes)))
+                    (text "ABC" (at 0 -4 0) (effects (font (face "Liberation Sans") (size 1.27 1.27) (color 10 10 200 1))))
+                )
+            )
+        )
+        (symbol (lib_id "Demo:Dual") (at 10 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000001")
+            (property "Footprint" "ABC")
+            (property "Datasheet" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 30 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000002")
+            (property "Footprint" "")
+            (property "Datasheet" "ABC")
+        )
+        (symbol (lib_id "Demo:Dual") (at 50 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000003")
+            (property "Footprint" "")
+            (property "Datasheet" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 70 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000004")
+            (property "Footprint" "")
+        )
+        (symbol (lib_id "Demo:Dual") (at 90 10 0) (unit 1) (uuid "00000000-0000-0000-0000-000000000005")
+            (property "Footprint" " ")
+            (property "Datasheet" "")
+        )
+    )"#).unwrap();
+    let mut looks = Looks::default();
+    looks.read_bodies(&sch);
+    looks.read_faces(&sch);
+
+    let slots = |lo: u64| -> Vec<(Option<u32>, Option<String>)> {
+        let sym = Raw { kind: KB_ITEM_SYMBOL, uuid_hi: 0, uuid_lo: lo, ..unsafe { std::mem::zeroed() } };
+        let mut drawn = HashMap::new();
+        let mut out = vec![];
+        for _ in 0..8 {
+            let (l, f) = looks.of_body(sym, true, &mut drawn);
+            if l.is_none() && f.is_none() {
+                break;
+            }
+            out.push((l.and_then(|l| l.words), f.map(str::to_owned)));
+        }
+        out
+    };
+
+    // Instance 1: Footprint=ABC, Datasheet="" -> ${FOOTPRINT} (Sans), ${FOOTPRINT}${DATASHEET} (plain), HIDDEN (Mono), ABC (Liberation)
+    let s1 = slots(1);
+    assert_eq!(s1.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+    assert!(s1[0].0.is_some() && s1[3].0.is_some() && s1[0].0 != s1[3].0);
+
+    // Instance 2: Footprint="", Datasheet=ABC -> ${DATASHEET} (Serif), ${FOOTPRINT}${DATASHEET} (plain), HIDDEN (Mono), ABC (Liberation)
+    let s2 = slots(2);
+    assert_eq!(s2.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Serif"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+    assert!(s2[0].0.is_some() && s2[0].0 != s1[0].0);
+
+    // Instance 3: both empty -> ${FOOTPRINT}, ${DATASHEET}, ${FOOTPRINT}${DATASHEET} all skipped; HIDDEN (Mono), ABC (Liberation) remain
+    let s3 = slots(3);
+    assert_eq!(s3.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+
+    // Instance 4: Footprint="", Datasheet property absent -> ${DATASHEET} stays literal, ${FOOTPRINT}${DATASHEET} stays literal
+    let s4 = slots(4);
+    assert_eq!(s4.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Serif"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
+
+    // Instance 5: Footprint=" " (non-empty space) -> consumes slot 0 (Sans) and slot 2 (plain)
+    let s5 = slots(5);
+    assert_eq!(s5.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
+        Some("DejaVu Sans"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
+    ]);
 }
