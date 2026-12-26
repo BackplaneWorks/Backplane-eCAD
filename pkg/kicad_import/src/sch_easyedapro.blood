@@ -1237,8 +1237,13 @@ fn epro_adjust_page(items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tr
     }
     let margin_iu = margin_mils * 254
     let grid_iu: i64 = 50 * 254
-    let off_x_iu = epro_round((-bb.x0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu
-    let off_y_iu = epro_round((-bb.y0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu
+    // V3 (margin_mils > 0) uses VECTOR2I integer division in sch_easyedapro_v3_parser.cpp:1875;
+    // V2 (margin_mils == 0) uses VECTOR2D floating-point division in sch_easyedapro_parser.cpp:1451.
+    let (off_x_iu, off_y_iu) = if margin_mils > 0 {
+        (((-bb.x0 + margin_iu) / grid_iu) * grid_iu, ((-bb.y0 + margin_iu) / grid_iu) * grid_iu)
+    } else {
+        (epro_round((-bb.x0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu, epro_round((-bb.y0 + margin_iu).to_f64() / grid_iu.to_f64()) * grid_iu)
+    }
     let w_mils = epro_round((bb.wide() + 2 * margin_iu).to_f64() / 254.0)
     let h_mils = epro_round((bb.tall() + 2 * margin_iu).to_f64() / 254.0)
     out.push(.List([kicad_sexpr.atom("paper"), kicad_sexpr.quoted("User"), kicad_sexpr.atom(epro_mm(w_mils * EPRO_MIL_NM)), kicad_sexpr.atom(epro_mm(h_mils * EPRO_MIL_NM))]))

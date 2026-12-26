@@ -235,3 +235,34 @@ test "easyedapro v2 NO_CONNECT marks every placed pin sharing that pin number" {
     }
     assert ncs == 2
 }
+
+test "epro_adjust_page matches V3 VECTOR2I truncation vs V2 VECTOR2D rounding" {
+    // Wire from x=-3.1mm (-31000 IU) to x=10mm:
+    // V3 (margin=200 mils = 50800 IU): (-(-31000) + 50800) = 81800; 81800 / 12700 = 6.44 -> int trunc 6 * 1.27 = 7.62mm (x0 -> 4.52mm)
+    // Wait: try x=-2.0mm (-20000 IU): (20000 + 50800) = 70800; 70800 / 12700 = 5.5748 -> int trunc 5 (6.35mm), float round 6 (7.62mm).
+    let w = kicad_sexpr.Tree.List([
+        kicad_sexpr.atom("wire"),
+        .List([
+            kicad_sexpr.atom("pts"),
+            kicad_sexpr.atoms("xy", ["-2", "0"]),
+            kicad_sexpr.atoms("xy", ["10", "0"]),
+        ]),
+    ])
+    let v3_out = epro_adjust_page([w.clone()], Map.new(), 200)
+    let v2_out = epro_adjust_page([w], Map.new(), 0)
+    // V3: off_x = 5 * 1.27 = 6.35 -> -2 + 6.35 = 4.35
+    let v3_x = ""
+    if v3_out.len() >= 2 {
+        if v3_out[1].find("pts") is .Some(pts) {
+            for p in pts.parts() { if p.is("xy") && v3_x.is_empty() { v3_x = p.arg(0) } }
+        }
+    }
+    // V2: (-(-20000)) / 12700 = 1.5748 -> round 2 * 1.27 = 2.54 -> -2 + 2.54 = 0.54
+    let v2_x = ""
+    if v2_out.len() >= 2 {
+        if v2_out[1].find("pts") is .Some(pts) {
+            for p in pts.parts() { if p.is("xy") && v2_x.is_empty() { v2_x = p.arg(0) } }
+        }
+    }
+    assert v3_x == "4.35" && v2_x == "0.54"
+}
