@@ -271,6 +271,18 @@ test "orcad pins of parts that are not on the board name their net" {
     }
 }
 
+test "orcad pins of parts placed with a # name nothing, unless their library has the #" {
+    for (library, placed, named) in [("R", "#R1", false), ("#R", "#R1", true), ("#R", "R1", true)] {
+        let (d, laid) = ora_test_graph("A", "B")
+        for i in 0..3u64 { laid[0].tags[i].given = false; laid[0].tags[i].text = "N$i" }
+        d.looks.insert("L:R", kicad_sexpr.tree("(symbol \"L:R\" (property \"Reference\" \"$library\" (at 0 0 0)) (symbol \"R_1_1\" (pin passive line (at 0 0 0) (length 0) (name \"K\") (number \"1\"))))") catch { _ => fail broken("") })
+        d.sheets[0].ora_add("(symbol (lib_id \"L:R\") (at 0 0 0) (unit 1) (on_board yes) (property \"Reference\" \"$placed\" (at 0 0 0)) (property \"Value\" \"R\" (at 0 0 0)))")?
+        let (_, repairs, _) = d.ora_minimize(laid, "S")?
+        // A net without a name gets its label back.
+        assert repairs.is_empty() == named
+    }
+}
+
 test "orcad texts in symbols lie as the part that shows them" {
     // Where KiCad has them for two parts of one symbol in its own design, once lying and once standing.
     let pens = OraPens { font: kicad_plot.Font.new(), faces: Map.new() }

@@ -4,7 +4,7 @@
     sch_orcad_designs.py path/to/kicad_cli CLAYR6.DSN
 
 Where sch_orcad_cases.py changes bytes where they lie, this adds what that design does not have: off-page connectors,
-ports, buses, more pages, folders that nothing links to, blocks with pages below them, and pictures. SEED, N, ONLY, KEEP and
+ports, buses, more pages, folders that nothing links to, blocks with pages below them, pictures, and references with a #. SEED, N, ONLY, KEEP and
 SHOW as there. An exit of 254 counts as left to KiCad.
 """
 import concurrent.futures, os, random, re, struct, sys, tempfile
@@ -239,6 +239,29 @@ def units(tree, page, strings, rng, done):
                 done.append(f"{reference.decode()} {name.decode()}{letters[i].decode()} {'/'.join(how or [])}")
 
 
+def prefixes(tree, page, rng, done):
+    """Packages whose references start with a #, or parts placed with such a reference."""
+    lists = cache_items(tree[("Cache",)])
+    for name, rows in lists[3]:
+        if rng.random() < .5:
+            continue
+        for i, (source, stamp, r) in enumerate(rows):
+            a, spots = stops(r)
+            body, at = r[a:], spots[1]
+            n = 3 + struct.unpack_from("<H", body, at)[0]
+            new = rng.choice([b"#U", b"#PWR", b"#"])
+            rows[i] = (source, stamp, record(31, body[:at] + word(new) + body[at + n:], more=[at]))
+            done.append(f"prefix {name.decode()} {body[at + 2:at + n - 1].decode()} {new.decode()}")
+    tree[("Cache",)] = cache_data(lists)
+    # The table of the design has the last word on what a part is called.
+    table = Occurrences(tree[ROOT + ("Hierarchy", "Hierarchy")])
+    for p in table.root["parts"]:
+        if re.fullmatch(rb"[A-Z]+\d+", p["ref"]) and rng.random() < .4:
+            done.append(f"placed {p['ref'].decode()}")
+            p["ref"] = b"#" + p["ref"]
+    tree[ROOT + ("Hierarchy", "Hierarchy")] = table.data()
+
+
 def without(page, rng, part):
     """The page with only some of its things."""
     for name in ("wires", "parts", "globals", "graphics"):
@@ -334,6 +357,10 @@ def build(data, seed, only):
         source = page.data()
         if rng.random() < .5:
             kinds.append(rng.choice(["block", "block", "pages", "spare"]))
+    if "hash" in kinds:
+        prefixes(tree, page, rng, done)
+        if rng.random() < .5:
+            kinds.append(rng.choice(["block", "pages", "part"]))
     if "picture" in kinds:
         pictures(tree, page, rng, done)
     if "busblock" in kinds:

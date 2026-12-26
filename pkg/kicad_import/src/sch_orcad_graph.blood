@@ -27,6 +27,7 @@ fn SchDesign.ora_way(d: SchDesign, source: str, s: u64) -> str {
 
 fn SchDesign.ora_base(d: SchDesign, source: str) -> OraBase fails { Broken } {
     let out = OraBase { settings: eeschema.erc.Settings.new() }
+    out.settings.library_references = true
     for s in 0..d.sheets.len() {
         let h = d.sheets[s]
         let file = if s == 0 { "first page.kicad_sch" } else { h.file.clone() }

@@ -154,9 +154,13 @@ fn ora_links(m: eeschema.erc.Model) -> OraLinks {
         let k = OraKnot { sheet: m.islands[i].sheet, claims: [] }
         if to[i] != i { k.absorbed = .Some(to[i]); k.dirty = false; g.knots.push(move k); continue }
         for o in all[i] {
-            for c in m.islands[o].claims { k.claims.push(c.clone()) }
+            for c in m.islands[o].claims {
+                // A part placed with a # is in no netlist. Its pins name nothing.
+                if c.priority == eeschema.erc.PRIORITY_PIN && m.facts[c.fact].reference.starts_with("#") { continue }
+                k.claims.push(c.clone())
+            }
             for f in m.islands[o].items {
-                // Pins of symbols that are not on the board come last of all, but still name what has nothing else.
+                // Pins of symbols that are not on the board, or whose library reference starts with a #, come last of all, but still name what has nothing else.
                 if m.facts[f].pin is .Some(p) {
                     if !p.can_drive { k.claims.push(eeschema.erc.Claim { fact: f, priority: 0, name: m.facts[f].name.clone(), nc_name: m.facts[f].nc_name.clone() }) }
                 }

@@ -774,6 +774,11 @@ fn World.symbol_drafts(
             }
         }
     }
+    let hushed = who.reference.starts_with("#")
+    if w.settings.library_references {
+        hushed = false
+        for f in part.fields { if f.0 == "Reference" { hushed = f.1.starts_with("#") } }
+    }
     let order: u64 = 0
     for q in pairs {
         let p = part.pins[q.0]
@@ -792,7 +797,7 @@ fn World.symbol_drafts(
             let key = if part.jumpers { p.number.clone() } else { "${p.number}\n${at.x} ${at.y}" }
             group = groups.lookup(key) ?? group
         }
-        let drive = gp || lp || (fitted && !who.reference.starts_with("#"))
+        let drive = gp || lp || (fitted && !hushed)
         let name = ""
         let nc_name = ""
         if gp || lp {
