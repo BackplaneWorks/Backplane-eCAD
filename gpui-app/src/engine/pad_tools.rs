@@ -186,13 +186,67 @@ fn pad_size_xy(pad: &Sexpr) -> Option<(f64, f64)> {
     Some((w, h))
 }
 
-fn pad_layers_set(pad: &Sexpr) -> Vec<String> {
-    let mut out: Vec<String> = pad
-        .get("layers")
-        .map(|l| l.items().iter().skip(1).map(|c| c.text()).collect())
-        .unwrap_or_default();
-    out.sort();
+fn expand_layer_token(tok: &str, out: &mut std::collections::BTreeSet<String>) {
+    match tok {
+        "F&B.Cu" => {
+            out.insert("F.Cu".into());
+            out.insert("B.Cu".into());
+        }
+        "*.Cu" => {
+            out.insert("F.Cu".into());
+            out.insert("B.Cu".into());
+            for i in 1..=30 {
+                out.insert(format!("In{i}.Cu"));
+            }
+        }
+        "*.Mask" => {
+            out.insert("F.Mask".into());
+            out.insert("B.Mask".into());
+        }
+        "*.Paste" => {
+            out.insert("F.Paste".into());
+            out.insert("B.Paste".into());
+        }
+        "*.SilkS" | "*.Silkscreen" => {
+            out.insert("F.SilkS".into());
+            out.insert("B.SilkS".into());
+        }
+        "F.Silkscreen" => {
+            out.insert("F.SilkS".into());
+        }
+        "B.Silkscreen" => {
+            out.insert("B.SilkS".into());
+        }
+        "*.Fab" => {
+            out.insert("F.Fab".into());
+            out.insert("B.Fab".into());
+        }
+        "*.CrtYd" => {
+            out.insert("F.CrtYd".into());
+            out.insert("B.CrtYd".into());
+        }
+        "*.Adhes" => {
+            out.insert("F.Adhes".into());
+            out.insert("B.Adhes".into());
+        }
+        other => {
+            out.insert(other.into());
+        }
+    }
+}
+
+fn pad_layers_set(pad: &Sexpr) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(l) = pad.get("layers") {
+        for c in l.items().iter().skip(1) {
+            expand_layer_token(&c.text(), &mut out);
+        }
+    }
     out
+}
+
+fn is_inner_cu_layer(layer: &str) -> bool {
+    layer == "Inner" || (layer.starts_with("In") && layer.ends_with(".Cu"))
 }
 
 fn pad_unique_layers(pad: &Sexpr) -> Vec<String> {
@@ -208,6 +262,27 @@ fn pad_unique_layers(pad: &Sexpr) -> Vec<String> {
     layers
 }
 
+fn pad_comparison_layers(src: &Sexpr, cand: &Sexpr) -> Vec<String> {
+    let mut raw = pad_unique_layers(src);
+    for l in pad_unique_layers(cand) {
+        if !raw.contains(&l) {
+            raw.push(l);
+        }
+    }
+    let has_concrete_inner = raw.iter().any(|l| l != "Inner" && is_inner_cu_layer(l));
+    let mut out = Vec::new();
+    for l in raw {
+        if l == "Inner" {
+            if !has_concrete_inner && !out.iter().any(|x| x == "In1.Cu") {
+                out.push("In1.Cu".into());
+            }
+        } else if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
 fn pad_shape_on_layer(pad: &Sexpr, layer: &str) -> String {
     if let Some(ps) = pad.get("padstack") {
         for l in ps.all("layer") {
@@ -215,6 +290,15 @@ fn pad_shape_on_layer(pad: &Sexpr, layer: &str) -> String {
                 && let Some(sh) = l.get("shape")
             {
                 return sh.arg(0);
+            }
+        }
+        if is_inner_cu_layer(layer) {
+            for l in ps.all("layer") {
+                if l.arg(0) == "Inner"
+                    && let Some(sh) = l.get("shape")
+                {
+                    return sh.arg(0);
+                }
             }
         }
     }
@@ -232,6 +316,17 @@ fn pad_size_on_layer(pad: &Sexpr, layer: &str) -> Option<(f64, f64)> {
                 return Some((w, h));
             }
         }
+        if is_inner_cu_layer(layer) {
+            for l in ps.all("layer") {
+                if l.arg(0) == "Inner"
+                    && let Some(s) = l.get("size")
+                {
+                    let w = s.items().get(1)?.text().parse::<f64>().ok()?;
+                    let h = s.items().get(2)?.text().parse::<f64>().ok()?;
+                    return Some((w, h));
+                }
+            }
+        }
     }
     pad_size_xy(pad)
 }
@@ -247,14 +342,8 @@ fn pad_matches_filter(
         if cand_pad.arg(2) != src_pad.arg(2) {
             return false;
         }
-        let mut unique = pad_unique_layers(src_pad);
-        for l in pad_unique_layers(cand_pad) {
-            if !unique.contains(&l) {
-                unique.push(l);
-            }
-        }
-        for l in &unique {
-            if pad_shape_on_layer(cand_pad, l) != pad_shape_on_layer(src_pad, l) {
+        for l in pad_comparison_layers(src_pad, cand_pad) {
+            if pad_shape_on_layer(cand_pad, &l) != pad_shape_on_layer(src_pad, &l) {
                 return false;
             }
         }
@@ -274,14 +363,8 @@ fn pad_matches_filter(
                 if (sw - cw).abs() < 1e-6 && (sh - ch).abs() < 1e-6 => {}
             _ => return false,
         }
-        let mut unique = pad_unique_layers(src_pad);
-        for l in pad_unique_layers(cand_pad) {
-            if !unique.contains(&l) {
-                unique.push(l);
-            }
-        }
-        for l in &unique {
-            match (pad_size_on_layer(src_pad, l), pad_size_on_layer(cand_pad, l)) {
+        for l in pad_comparison_layers(src_pad, cand_pad) {
+            match (pad_size_on_layer(src_pad, &l), pad_size_on_layer(cand_pad, &l)) {
                 (Some((sw, sh)), Some((cw, ch)))
                     if (sw - cw).abs() < 1e-6 && (sh - ch).abs() < 1e-6 => {}
                 _ => return false,
@@ -303,6 +386,7 @@ fn pad_matches_filter(
 
 /// Pure planner for `ApplyPadSettings`: given footprints and the set of pad UUIDs to update,
 /// returns the updated footprint S-expressions and the count of pads updated.
+#[cfg(test)]
 pub(crate) fn plan_apply_pad_settings(
     footprints: &[Sexpr],
     target_pad_uuids: &[String],
@@ -655,24 +739,33 @@ mod tests {
         .unwrap();
         assert_eq!(n_type, 0);
 
-        // 3. Identical outer layers with In1.Cu differing in padstack: match_shape & match_size reject.
+        // 3. Identical outer layers with `front_inner_back` `"Inner"` vs custom `In1.Cu`/`In2.Cu`
+        // (matching `pcb_io_kicad_sexpr.cpp:2615-2623`).
         let ps_fp = parse(
             r#"(footprint "DIP" (at 0 0 0) (uuid "fp-dip")
                 (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
-                    (padstack (mode front_inner_back) (layer "In1.Cu" (shape oval) (size 2.0 1.4))) (uuid "p-a"))
+                    (padstack (mode front_inner_back) (layer "Inner" (shape oval) (size 2.0 1.4))) (uuid "p-a"))
                 (pad "2" thru_hole circle (at 2.54 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
-                    (padstack (mode front_inner_back) (layer "In1.Cu" (shape circle) (size 1.6 1.6))) (uuid "p-b"))
+                    (padstack (mode custom) (layer "In1.Cu" (shape circle) (size 1.6 1.6))) (uuid "p-b"))
+                (pad "3" thru_hole circle (at 5.08 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
+                    (padstack (mode custom)
+                        (layer "In1.Cu" (shape oval) (size 2.0 1.4))
+                        (layer "In2.Cu" (shape oval) (size 2.0 1.4)))
+                    (clearance 0.25)
+                    (uuid "p-c"))
             )"#,
         )
         .unwrap();
-        let (_, n_sh) = plan_push_pad_settings(
+        // p-b differs on In1.Cu -> rejected; p-c matches Inner on In1.Cu & In2.Cu -> accepted!
+        let (put_sh, n_sh) = plan_push_pad_settings(
             &[ps_fp.clone()],
             "fp-dip",
             "p-a",
             PushPadFilter { match_shape: true, ..PushPadFilter::default() },
         )
         .unwrap();
-        assert_eq!(n_sh, 0);
+        assert_eq!(n_sh, 1);
+        assert!(put_sh[0].all("pad").nth(2).unwrap().get("clearance").is_none());
         let (_, n_sz) = plan_push_pad_settings(
             &[ps_fp],
             "fp-dip",
@@ -680,7 +773,24 @@ mod tests {
             PushPadFilter { match_size: true, ..PushPadFilter::default() },
         )
         .unwrap();
-        assert_eq!(n_sz, 0);
+        assert_eq!(n_sz, 1);
+
+        // 3b. Layer wildcard expansion: `"F&B.Cu" "*.Mask"` matches `"F.Cu" "B.Cu" "F.Mask" "B.Mask"`.
+        let lay_fp = parse(
+            r#"(footprint "TH" (at 0 0 0) (uuid "fp-lay")
+                (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "F&B.Cu" "*.Mask") (uuid "p-l1"))
+                (pad "2" thru_hole circle (at 2.54 0) (size 1.5 1.5) (drill 0.8) (layers "F.Cu" "B.Cu" "F.Mask" "B.Mask") (uuid "p-l2"))
+            )"#,
+        )
+        .unwrap();
+        let (_, n_lay) = plan_push_pad_settings(
+            &[lay_fp],
+            "fp-lay",
+            "p-l1",
+            PushPadFilter { match_layers: true, ..PushPadFilter::default() },
+        )
+        .unwrap();
+        assert_eq!(n_lay, 1);
 
         // 4. KiCad 17.4 `(transform (translate ...) (rotate R))` footprints, SMD `(drill (offset ...))`,
         // destination `sim_electrical_type`, and PTH `backdrill`/`tertiary_drill`/`front/back_post_machining`.
@@ -714,7 +824,7 @@ mod tests {
         // PTH advanced drill/post-machining fields transfer cleanly without being dropped.
         let pth_src = parse(
             r#"(pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
-                (backdrill (layer "B.Cu") (diameter 1.2))
+                (backdrill (size 1.2) (layers "B.Cu" "In2.Cu"))
                 (tertiary_drill (diameter 0.5))
                 (front_post_machining (depth 0.4))
                 (back_post_machining (depth 0.3))
