@@ -427,6 +427,19 @@ fn point_strictly_in_rings(p: [f64; 2], rings: &[Vec<[f64; 2]>]) -> bool {
     inside_count % 2 == 1
 }
 
+fn pts_bbox(pts: impl Iterator<Item = [f64; 2]>) -> Option<[f64; 4]> {
+    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut any = false;
+    for [x, y] in pts {
+        any = true;
+        b[0] = b[0].min(x);
+        b[1] = b[1].min(y);
+        b[2] = b[2].max(x);
+        b[3] = b[3].max(y);
+    }
+    any.then_some(b)
+}
+
 fn line_inside_area(
     line: &Line,
     area: &DruArea,
@@ -445,29 +458,39 @@ fn line_inside_area(
     if !layer_ok {
         return false;
     }
+    let half = line.size.max(line.drill) * 0.5;
+    let eps = 0.0005;
+    // Fast AABB rejection (expanded by copper half-width) before O(N*M) ring tests.
+    let Some(lb) = pts_bbox(line.pts.iter().copied()) else {
+        return false;
+    };
+    let Some(ab) = pts_bbox(area.rings.iter().flat_map(|r| r.iter().copied())) else {
+        return false;
+    };
+    if lb[2] + half < ab[0] || ab[2] + half < lb[0] || lb[3] + half < ab[1] || ab[3] + half < lb[1] {
+        return false;
+    }
     // 1. Any vertex strictly inside the solid region (odd parity across outer + cutout rings).
     if line.pts.iter().any(|&p| point_strictly_in_rings(p, &area.rings)) {
         return true;
     }
-    // 2. Any segment strictly crossing a ring boundary always enters the solid region.
-    if line.pts.len() >= 2 {
-        for seg in line.pts.windows(2) {
-            for ring in &area.rings {
-                let n = ring.len();
-                for i in 0..n {
-                    if segments_strictly_cross(seg[0], seg[1], ring[i], ring[(i + 1) % n]) {
-                        return true;
+    // 2. Effective copper half-width / via radius overlap with KiCad default DRC epsilon 0.0005 mm
+    //    (500 nm, `common/advanced_config.cpp:258`, `pcbexpr_functions.cpp:569,699-702`):
+    //    `dist_segment_to_segment` already returns 0.0 on strict crossings, so skip the separate
+    //    crossing pass when `half > eps`.
+    if half <= eps {
+        if line.pts.len() >= 2 {
+            for seg in line.pts.windows(2) {
+                for ring in &area.rings {
+                    let n = ring.len();
+                    for i in 0..n {
+                        if segments_strictly_cross(seg[0], seg[1], ring[i], ring[(i + 1) % n]) {
+                            return true;
+                        }
                     }
                 }
             }
         }
-    }
-    // 3. Effective copper half-width / via radius overlap with KiCad default DRC epsilon 0.0005 mm
-    //    (500 nm, `common/advanced_config.cpp:258`, `pcbexpr_functions.cpp:569,699-702`):
-    //    tangent touching (dist >= half - eps) does NOT match.
-    let half = line.size.max(line.drill) * 0.5;
-    let eps = 0.0005;
-    if half <= eps {
         return false;
     }
     let limit = half - eps;
