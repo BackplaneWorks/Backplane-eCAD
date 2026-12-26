@@ -243,6 +243,7 @@ impl Cache {
             // What is drawn over the document is not in the mesh.
             && (scene.veiled ^ self.scene.veiled) & !super::class::OVER == 0
             && scene.colors == self.scene.colors
+            && scene.layer_alpha == self.scene.layer_alpha
             && scene.high_contrast == self.scene.high_contrast
             && (scene.high_contrast == super::HighContrastMode::Normal || scene.active_layer == self.scene.active_layer)
             && scene.sketch == self.scene.sketch
@@ -647,6 +648,7 @@ fn ensure_mesh(
             nets: scene.nets.clone(),
             veiled: scene.veiled,
             colors: scene.colors.clone(),
+            layer_alpha: scene.layer_alpha.clone(),
             high_contrast: scene.high_contrast,
             active_layer: scene.active_layer,
             sketch: scene.sketch,
@@ -670,6 +672,7 @@ fn ensure_mesh(
                 hidden: base.hidden,
                 veiled: base.veiled,
                 colors: base.colors,
+                layer_alpha: base.layer_alpha,
                 high_contrast: base.high_contrast,
                 active_layer: base.active_layer,
                 sketch: base.sketch,
@@ -865,21 +868,19 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     if scene.veiled & super::class::RATSNEST == 0 && scene.review.is_none() {
         let across = width;
         let mut wire = |[a, b]: [XY; 2], color, width, curved| {
-            let ([a, b], [c, d]) = (t.project(a), t.project(b));
-            if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
-                if curved {
-                    let (dx, dy) = (c - a, d - b);
-                    let ctrl = [(a + c) * 0.5 - dy * 0.15, (b + d) * 0.5 + dx * 0.15];
-                    let pts = (0..=8).map(|i| {
-                        let u = i as f64 / 8.;
-                        let v = 1. - u;
-                        [
-                            v * v * a + 2. * v * u * ctrl[0] + u * u * c,
-                            v * v * b + 2. * v * u * ctrl[1] + u * u * d,
-                        ]
-                    });
+            if curved {
+                let (p0, pc, p3) = curved_airwire_control(a, b, t);
+                let min_x = p0[0].min(pc[0]).min(p3[0]);
+                let max_x = p0[0].max(pc[0]).max(p3[0]);
+                let min_y = p0[1].min(pc[1]).min(p3[1]);
+                let max_y = p0[1].max(pc[1]).max(p3[1]);
+                if max_x >= x && min_x <= x + across && max_y >= y && min_y <= y + height {
+                    let pts = (0..=8).map(|i| cubic_point(p0, pc, pc, p3, i as f64 / 8.));
                     batch.strokes(color, pts, width);
-                } else {
+                }
+            } else {
+                let ([a, b], [c, d]) = (t.project(a), t.project(b));
+                if a.max(c) >= x && a.min(c) <= x + across && b.max(d) >= y && b.min(d) <= y + height {
                     batch.line(color, [a, b], [c, d], width);
                 }
             }
@@ -1150,6 +1151,26 @@ impl Batch {
     }
 }
 
+/// KiCad `ratsnest_view_item.cpp`: compute control = midpoint + 0.1 * perpendicular in board space
+/// before projection so Flip Board mirrors the bow consistently and culling includes the control point.
+fn curved_airwire_control(a: XY, b: XY, t: Transform) -> (XY, XY, XY) {
+    let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    let ctrl_world = [mid[0] - (b[1] - a[1]) * 0.1, mid[1] + (b[0] - a[0]) * 0.1];
+    (t.project(a), t.project(ctrl_world), t.project(b))
+}
+
+fn cubic_point(p0: XY, p1: XY, p2: XY, p3: XY, u: f64) -> XY {
+    let v = 1. - u;
+    let b0 = v * v * v;
+    let b1 = 3. * v * v * u;
+    let b2 = 3. * v * u * u;
+    let b3 = u * u * u;
+    [
+        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+    ]
+}
+
 fn item_class(scene: &Scene, item: &super::Item) -> Option<u16> {
     let base = scene.items.as_ptr() as usize;
     let ptr = item as *const super::Item as usize;
@@ -1231,7 +1252,11 @@ fn shapes<'a>(
         } else if item.color == super::pictures::FRAME {
             continue;
         } else {
-            let base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            let mut base = scene.colors.get(&item.layer).copied().unwrap_or(item.color);
+            if let Some(&mult) = scene.layer_alpha.get(&item.layer) {
+                let scaled = ((base & 0xff) * u32::from(mult) + 127) / 255;
+                base = (base & 0xffffff00) | scaled;
+            }
             if inactive && scene.high_contrast == super::HighContrastMode::Dimmed {
                 // KiCad default m_hiContrastFactor = 0.2 (80% dimmed).
                 (base & 0xffffff00) | ((base & 0xff) / 5).max(0x18)
@@ -2010,15 +2035,61 @@ fn sketch_modes_and_layer_alpha_stepping() {
     assert!(item_sketched(&scene, &scene.items[0]) && !item_sketched(&scene, &scene.items[1]));
     scene.sketch = sketch::VIAS | sketch::PADS;
     assert!(!item_sketched(&scene, &scene.items[0]) && item_sketched(&scene, &scene.items[1]) && item_sketched(&scene, &scene.items[2]));
-    // Layer alpha stepping clamps to [51, 255] (~20%..100%) in 13-unit (~5%) steps.
-    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, true), 255);
-    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, false), 242);
-    assert_eq!(scene.colors[&0], 0xc83434f2);
+    // Layer alpha multiplier clamps to [51, 255] (~20%..100%) in 13-unit (~5%) steps
+    // and scales per-item alpha (e.g. a 0x52 filled zone) without clobbering scene.colors.
+    let zone = Scene::new(vec![Item {
+        id: 1,
+        layer: 0,
+        color: 0xc8343452,
+        shape: Shape::Line([0., 0.], [4., 0.], 0.25),
+    }]);
+    let mut zone = zone;
+    let painted_alpha = |s: &Scene| {
+        let mut batch = Batch::default();
+        let t = Transform { scale: 10., offset: [50., 50.], flipped: false };
+        geometry(&mut batch, s, t, [0., 0., 100., 100.], false, s.items.iter().enumerate().map(|(i, it)| (it, s.boxes[i])));
+        batch.flush();
+        batch.paths[0].1 & 0xff
+    };
+    assert_eq!(painted_alpha(&zone), 0x52);
+    // Pressing '}' at max leaves the layer untouched.
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 255);
+    assert!(zone.layer_alpha.is_empty() && zone.colors.is_empty());
+    assert_eq!(painted_alpha(&zone), 0x52);
+    // Pressing '{' scales 0x52 (82) down to 78, never up to 242; '}' restores exact 0x52.
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, false), 242);
+    assert_eq!(painted_alpha(&zone), 78);
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 255);
+    assert!(zone.layer_alpha.is_empty());
+    assert_eq!(painted_alpha(&zone), 0x52);
     for _ in 0..30 {
-        scene.step_layer_alpha(0, 0xc83434ff, false);
+        zone.step_layer_alpha(0, 0xc83434ff, false);
     }
-    assert_eq!(scene.colors[&0] & 0xff, 51);
-    assert_eq!(scene.step_layer_alpha(0, 0xc83434ff, true), 64);
+    assert_eq!(zone.layer_alpha.get(&0).copied(), Some(51));
+    assert_eq!(zone.step_layer_alpha(0, 0xc83434ff, true), 64);
+}
+
+#[test]
+fn curved_ratsnest_matches_kicad_cubic_culling_and_flip() {
+    let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
+    let (p0, pc, p3) = curved_airwire_control([0., -5.], [100., -5.], t);
+    assert_eq!(pc, [50., 5.]);
+    let q25 = cubic_point(p0, pc, pc, p3, 0.25);
+    let q50 = cubic_point(p0, pc, pc, p3, 0.5);
+    assert!((q25[0] - 29.6875).abs() < 1e-9);
+    assert!((q50[0] - 50.).abs() < 1e-9 && (q50[1] - 2.5).abs() < 1e-9);
+    // Viewport y >= 0 must NOT cull the curved airwire even though both endpoints are at y = -5.
+    let mut scene = Scene::default();
+    scene.airwires = std::sync::Arc::from([[[0., -5.], [100., -5.]]]);
+    scene.curved_ratsnest = true;
+    let mut batch = Batch::default();
+    overlays(&mut batch, &scene, t, [0., 0., 100., 50.], false, false);
+    batch.flush();
+    assert!(!batch.paths.is_empty(), "curved airwire bowing into y >= 0 must not be culled");
+    // Flipped transform mirrors the board-space control point consistently with the board.
+    let tf = Transform { scale: 1., offset: [100., 0.], flipped: true };
+    let (_, pc_flip, _) = curved_airwire_control([0., -5.], [100., -5.], tf);
+    assert_eq!(pc_flip, [50., 5.]);
 }
 
 #[test]
