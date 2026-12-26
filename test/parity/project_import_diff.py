@@ -173,6 +173,7 @@ def main():
     sch_eagle_multi = os.path.join(qa, "eeschema/io/eagle/eagle-import-testfile.sch")
     sch_pcad = os.path.join(qa, "eeschema/io/pcad/pcad_feature_test.sch")
     pcb_easy_std = os.path.join(qa, "pcbnew/plugins/easyeda/PCB_PCB_ESP32-PICO-D4 smart watch_2023-09-02.json")
+    epro_multi = os.path.join(qa, "pcbnew/plugins/easyedapro/ProProject_Yuzuki Chameleon_2023-09-02.epro")
 
     cases = [
         ("geda_sch_only", lambda d: ["-o", os.path.join(d, "demo"), sch_geda]),
@@ -182,6 +183,7 @@ def main():
         ("eagle_multi_root", lambda d: ["-o", os.path.join(d, "check"), sch_eagle_multi]),
         ("pcad_hier_names", lambda d: ["-o", os.path.join(d, "check"), sch_pcad]),
         ("easyeda_std_pcb", lambda d: ["-o", os.path.join(d, "eb"), pcb_easy_std]),
+        ("epro_multi_board", lambda d: ["-o", os.path.join(d, "ep"), epro_multi]),
         ("dot_in_stem", lambda d: ["-o", os.path.join(d, "my.v1"), sch_geda]),
         ("pro_ext_stripped", lambda d: ["-o", os.path.join(d, "my.kicad_pro"), sch_geda]),
         ("default_cwd_stem", lambda d: [sch_geda]),

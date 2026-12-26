@@ -1,7 +1,7 @@
 /// Native `pcb import`: boards of other tools, saved as KiCad's.
 namespace kicad_cli.import_job
 
-struct Asked { file: str = "", out: str = "", format: str = "auto", report: str = "none", report_file: str = "", map: str = "" }
+struct Asked { file: str = "", out: str = "", format: str = "auto", report: str = "none", report_file: str = "", map: str = "", pcb_id: str = "", multi_board: bool = false }
 
 fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { _ => {} } }
 
@@ -132,7 +132,14 @@ fn read_map(v: std.json.Value, mut map: Vec<(str, str)>) -> Option<str> {
 
 /// 254 leaves the file to KiCad; nothing was written or said then.
 pub fn run_pcb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    run_pcb_id(args, "", false)
+}
+
+/// Like `run_pcb`, selecting a specific PCB ID in multi-board archives (e.g. EasyEDA Pro).
+pub fn run_pcb_id(args: [str], pcb_id: str, multi_board: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let a = read_args(args)
+    a.pcb_id = pcb_id.clone()
+    a.multi_board = multi_board
     if a.file.is_empty() { return 254 }
     if !FORMATS.any({ f => f == a.format }) { std.sys.Stdio.eprintln("Invalid format: ${a.format}"); return 1 }
     if a.report != "none" && a.report != "json" && a.report != "text" { std.sys.Stdio.eprintln("Invalid report format: ${a.report}"); return 1 }
@@ -403,8 +410,8 @@ fn plain_board(move data: Vec<u8>, name: str, of: Plain, mut told: Vec<kicad_imp
 
 const UNMAPPED: str = "A layer map was provided, but this importer does not support layer remapping; it will be ignored"
 
-fn easy_board(version: u64, name: str, data: Vec<u8>) -> kicad_import.Board fails { kicad_import.Broken } {
-    if version == 2 { return kicad_import.read_easyeda_pro(name, data)? }
+fn easy_board(version: u64, name: str, data: Vec<u8>, pcb_id: str = "") -> kicad_import.Board fails { kicad_import.Broken } {
+    if version == 2 { return kicad_import.read_easyeda_pro_id(name, data, pcb_id)? }
     if version == 3 { return kicad_import.read_easyeda_pro3(name, data)? }
     kicad_import.read_easyeda(name, data)?
 }
@@ -415,7 +422,7 @@ fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.
     let version = kicad_import.pro_version(a.file, data)
     let kind = match version { 2 => "EasyEDA / JLCEDA Pro", 3 => "EasyEDA / JLCEDA Pro v3", _ => "EasyEDA / JLCEDA Std" }
     let start = "Importing '${a.file}' using $kind format...\n"
-    let b = easy_board(version, a.file, data) catch { kicad_import.Broken { what } => {
+    let b = easy_board(version, a.file, data, a.pcb_id) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
         say(start)
         std.sys.Stdio.eprintln("Failed to load board: $what")
@@ -431,7 +438,8 @@ fn run_easyeda(a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys.
 fn finish(a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>, kind: str, start: str, mut pens: kicad_import.Pens, shelf: bool = true) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
-    let made = if shelf { library(mut b, out, a.file, kept, mut pens) } else { [] }
+    let lib_source = if a.multi_board { out.clone() } else { a.file.clone() }
+    let made = if shelf { library(mut b, out, lib_source, kept, mut pens) } else { [] }
     let raw = kicad_sexpr.tree(b.text(kicad_cli.upgrade.plot_settings(), kept)) catch { _ => return 254 }
     let board = kicad_cli.upgrade.saved_board(raw, b.nets, "import ${stem_of(a.file)}", b.wide_zones()).pretty()
     let beside = std.sys.Fs.read_text(with_ending(out, "kicad_pro")) ?? ""

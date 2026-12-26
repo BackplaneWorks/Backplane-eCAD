@@ -300,8 +300,50 @@ pub fn pro_version(name: str, data: [u8]) -> u64 {
 
 const NO_BOARD: str = "No PCB was found in the project to import."
 
+/// Lists `(pcb_id, pcb_name)` pairs in sorted ID order for an EasyEDA Pro v2 project archive.
+pub fn easyeda_pro_pcbs(data: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !is_zip(data) { return out }
+    let members = zip_members(data) catch { _ => return out }
+    let index: Option<Member> = .None
+    for m in members { if index is .None && m.name == "project.json" { index = .Some(m.clone()) } }
+    let .Some(first) = index else { return out }
+    let raw = first.open(data) catch { _ => return out }
+    let project = read_project(raw) catch { _ => return out }
+    let .Some(pcbs) = project.whole.get_view("pcbs") else { return out }
+    let boards = sorted_keys(pcbs)
+    for id in boards {
+        let name = if pcbs.get_view(id) is .Some(.Str { value }) { value.clone() } else { id.clone() }
+        out.push((id.clone(), name))
+    }
+    out
+}
+
+/// Returns the root schematic name (first sorted key in `project.json`'s `schematics`) for EasyEDA Pro v2.
+pub fn easyeda_pro_root_sch_name(data: [u8]) -> str {
+    if !is_zip(data) { return "" }
+    let members = zip_members(data) catch { _ => return "" }
+    let index: Option<Member> = .None
+    for m in members { if index is .None && m.name == "project.json" { index = .Some(m.clone()) } }
+    let .Some(first) = index else { return "" }
+    let raw = first.open(data) catch { _ => return "" }
+    let project = read_project(raw) catch { _ => return "" }
+    let .Some(schs) = project.whole.get_view("schematics") else { return "" }
+    let keys = sorted_keys(schs)
+    if keys.is_empty() { return "" }
+    if schs.get_view(keys[0]) is .Some(entry) {
+        if entry.get_view("name") is .Some(.Str { value }) { return value.clone() }
+    }
+    ""
+}
+
 /// A board of the professional edition's second version. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
+    read_easyeda_pro_id(name, data, "")?
+}
+
+/// Like `read_easyeda_pro`, choosing `want_id` when non-empty.
+pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails { Broken } {
     let no_project = "'$name' does not appear to be a valid EasyEDA (JLCEDA) Pro project or library file. Cannot find project.json or device.json."
     if !is_zip(data) { fail broken("") }
     let members = zip_members(data)?
@@ -313,12 +355,13 @@ pub fn read_easyeda_pro(name: str, data: [u8]) -> Board fails { Broken } {
     let project = read_project(first.open(data)?)?
     let boards = sorted_keys(project.whole.get_view("pcbs") ?? fail broken(""))
     if boards.is_empty() { fail broken(NO_BOARD) }
+    let target = if want_id.is_empty() { boards[0].clone() } else { want_id.clone() }
     let a = Files { data: data.to_vec(), places: Map.new(), members, project, lib: pro_library(name), made: Map.new() }
     let sheet: Option<u64> = .None
     for i in 0..a.members.len() {
         let id = bare_stem(a.members[i].name)
         if a.members[i].name.ends_with(".efoo") && !a.places.contains(id) { a.places.insert(id.clone(), i) }
-        if a.members[i].name.ends_with(".epcb") && id == boards[0] && sheet.is_none() { sheet = .Some(i) }
+        if a.members[i].name.ends_with(".epcb") && id == target && sheet.is_none() { sheet = .Some(i) }
     }
     // Without the board's file KiCad makes an empty board.
     let .Some(at) = sheet else { let none = Pro.new(true); none.board.name_layers(); return none.board.clone() }
