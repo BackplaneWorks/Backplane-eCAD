@@ -99,7 +99,7 @@ fn PcadBoard.read_stack(mut o: PcadBoard, design: u64) fails { Broken } {
         k = o.t.after(n)
         if !called(o.t.all[n].name, "layerDef") { continue }
         let kind = o.t.find(n, "layerType") ?? continue
-        let number = if o.t.find(n, "layerNum") is .Some(_) { o.whole_in(n, "layerNum")? } else { -1 }
+        let number = if o.t.find(n, "layerNum") is .Some(m) { pcad_whole(o.t.all[m].text) ?? -1 } else { -1 }
         let says = trimmed_start(o.t.all[kind].text)
         let copper = called(says, "Signal") || called(says, "Plane")
         if number <= 0 { continue }
@@ -131,11 +131,10 @@ fn PcadBoard.map_layer(mut o: PcadBoard, k: u64) fails { Broken } {
         "top assy" => F_FAB, "top silk" => F_SILK, "top paste" => F_PASTE, "top mask" => F_MASK, "top" => F_CU, "bottom" => B_CU
         "bot mask" => B_MASK, "bot paste" => B_PASTE, "bot silk" => B_SILK, "bot assy" => B_FAB, "board" => EDGE, _ => o.stacked(name),
     }
-    let number = o.whole_in(k, "layerNum")?
+    let number = if o.t.find(k, "layerNum") is .Some(m) { pcad_whole(o.t.all[m].text) ?? 0 } else { 0 }
     if number < 0 { fail broken("layerNum = $number is out of range") }
-    // KiCad takes whatever it finds for a layer without a usual kind.
-    let kind = trimmed_start(o.t.all[o.t.find(k, "layerType") ?? fail broken("")].text)
-    let l = PcadLayer { id: if id == LOST { DWGS } else { id }, kind: if called(kind, "NonSignal") { 1 } else if called(kind, "Signal") { 0 } else if called(kind, "Plane") { 2 } else { fail broken("") } }
+    let kind = if o.t.find(k, "layerType") is .Some(t) { trimmed_start(o.t.all[t].text) } else { "" }
+    let l = PcadLayer { id: if id == LOST { DWGS } else { id }, kind: if called(kind, "NonSignal") { 1 } else if called(kind, "Plane") { 2 } else { 0 } }
     if id == LOST { if o.layers.lookup(number) is .Some(was) { l.id = was.id } }
     if o.t.word_in(k, "netNameRef") is .Some(n) { l.net = pcad_net(n) }
     o.layers.insert(number, l)
@@ -768,7 +767,7 @@ pub fn read_pcad(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Br
         fail broken(what)
     } }
     let b = o.b.clone()
-    b.enabled = b.enabled.either(layers_of(copper_of(b.copper)))
+    b.enabled = if b.copper > 0 { b.enabled.either(layers_of(copper_of(b.copper))) } else { b.enabled.less(ALL_COPPER) }
     b.name_layers()
     b
 }
@@ -778,6 +777,7 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     if o.t.find(0, "asciiHeader") is .Some(h) { if o.t.find(h, "fileUnits") is .Some(u) { o.unit = trimmed(lower(o.t.all[u].text)) } }
     let usual: [i64; 11] = [F_CU, B_CU, EDGE, F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, F_FAB, B_FAB]
     for i in 0..11u64 { o.layers.insert(i.to_i64() + 1, PcadLayer { id: usual[i], kind: if i < 2 { 0 } else { 1 } }) }
+    o.b.copper = 0
     let design = o.t.find(0, "pcbDesign") ?? return
     o.read_stack(design)?
     let kids = o.t.all[design].kids.clone()
@@ -791,7 +791,7 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     for k in kids {
         if called(o.t.all[k].name, "multiLayer") { o.on_all_layers(k)? }
         if !called(o.t.all[k].name, "layerContents") { continue }
-        let number = o.whole_in(k, "layerNumRef")?
+        let number = if o.t.find(k, "layerNumRef") is .Some(m) { pcad_whole(o.t.all[m].text) ?? 0 } else { 0 }
         if number <= 0 { continue }
         let nobody = pcad_plain()
         let found = o.contents(k, false, mut nobody)?
@@ -819,8 +819,8 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     for q in o.things { if q.at.y < y { y = q.at.y }; if q.at.x < x && q.at.x > 0 { x = q.at.x } }
     for i in 0..o.things.len() { o.things[i].shift(pt(10000 - x, 10000 - y)) }
     o.b.copper = o.stack.len().to_i64()
-    // KiCad always has a front and a back.
-    if o.b.copper < 2 { o.b.copper = 2 }
+    // KiCad's SetCopperLayerCount(0) leaves zero copper layers; 1 becomes 2.
+    if o.b.copper == 1 { o.b.copper = 2 }
     let all = std.mem.take(mut o.things)
     for q in all { o.make(q)? }
 }
@@ -842,4 +842,16 @@ test "a small P-CAD board" {
     let what = ""
     read_pcad(lost, "a.PCB", mut told) catch { e => { what = e.what.clone(); Board.new() } }
     assert what == "Unable to find padStyleDef Q"
+
+    // Zero-copper board (bare) and missing pcbDesign both leave copper == 0 with F.Cu/B.Cu disabled.
+    let bare = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(pcbDesign \"a\")\n"), "bare.PCB", mut told) catch { _ => Board.new() }
+    assert bare.copper == 0 && !bare.enabled.has(F_CU) && !bare.enabled.has(B_CU)
+    let no_design = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(library \"l\")\n"), "nod.PCB", mut told) catch { _ => Board.new() }
+    assert no_design.copper == 0 && !no_design.enabled.has(F_CU) && !no_design.enabled.has(B_CU)
+    // FileMatchesFormat checks (pcbDesign before (schematicDesign within the same 64 KiB chunk.
+    assert is_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(schematicDesign \"a\")\n(pcbDesign \"b\")\n"))
+    assert !is_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(schematicDesign \"a\")\n"))
+    // Missing/invalid layerType defaults to Signal (0); invalid layerNum defaults to 0 in map_layer and -1 in read_stack.
+    let bad_layer = read_pcad(std.bytes.of_str("ACCEL_ASCII \"x\"\n(pcbDesign \"a\" (layerDef \"Top\" (layerNum 1)) (layerDef \"Bottom\" (layerNum 22.5mm) (layerType Signal)))\n"), "bl.PCB", mut told) catch { _ => Board.new() }
+    assert bad_layer.copper == 0
 }

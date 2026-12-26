@@ -19,31 +19,42 @@ pub fn is_accel(d: [u8]) -> bool {
     true
 }
 
-/// Whether the file is a P-CAD text with a board in it; the design's name stands at the start of a line.
+/// Whether the file is a P-CAD text with a board in it; matches KiCad's `FileMatchesFormat(file, "pcbDesign")`,
+/// scanning in 64 KiB chunks (CR stripped) and checking `\n(pcbDesign` before `\n(schematicDesign` per chunk.
 pub fn is_pcad(d: [u8]) -> bool {
     if !is_accel(d) { return false }
-    let i: u64 = PCAD_HEAD.len()
-    let fresh = true
-    while i < d.len() {
-        if fresh && d[i] == '(' {
-            if pcad_says(d, i, "(pcbDesign") { return true }
-            if pcad_says(d, i, "(schematicDesign") { return false }
+    let wanted = std.bytes.of_str("\n(pcbDesign")
+    let sibling = std.bytes.of_str("\n(schematicDesign")
+    let overlap: u64 = sibling.len()
+    let window: Vec<u8> = ['\n']
+    let pos: u64 = PCAD_HEAD.len()
+    while pos < d.len() {
+        let end = pos + 65536
+        if end > d.len() { end = d.len() }
+        for i in pos..end { if d[i] != '\r' { window.push(d[i]) } }
+        pos = end
+        if bytes_has(window, wanted) { return true }
+        if bytes_has(window, sibling) { return false }
+        if window.len() > overlap {
+            let kept: Vec<u8> = []
+            for i in (window.len() - overlap)..window.len() { kept.push(window[i]) }
+            window = move kept
         }
-        if d[i] == '\n' { fresh = true } else if d[i] != '\r' { fresh = false }
-        i += 1
     }
     false
 }
 
-/// Whether `words` stand at `i`, with any carriage returns between their letters.
-fn pcad_says(d: [u8], i: u64, words: str) -> bool {
-    let k = i
-    for n in 0..words.len() {
-        while k < d.len() && d[k] == '\r' { k += 1 }
-        if k >= d.len() || d[k] != words.byte(n) { return false }
-        k += 1
+fn bytes_has(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    let first = needle[0]
+    for i in 0..limit {
+        if hay[i] != first { continue }
+        let ok = true
+        for j in 1..needle.len() { if hay[i + j] != needle[j] { ok = false; break } }
+        if ok { return true }
     }
-    true
+    false
 }
 
 fn pcad_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 }
