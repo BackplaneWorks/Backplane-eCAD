@@ -246,6 +246,8 @@ fn slot_box(at: P, size: P, angle: f64) -> Box {
 
 fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -> Box fails { Unsupported } {
     let width = b.d.length(i, "width")
+    // A hollow shape without a line gets one of 0.1 mm.
+    if width <= 0 && !b.is_filled(i, kind[3..kind.len()], width, false) { width = 100000 }
     let grow = if width > 0 { (width + 1) / 2 } else { 0 }
     if kind == "gr_poly" {
         let pts = b.d.outline(i)
@@ -263,9 +265,38 @@ fn BoardPlot.primitive_box(b: BoardPlot, i: u64, kind: str, at: P, angle: f64) -
         let r = high(1, near(distance(o, e)))
         return spot_box(turned([o], at, angle)[0]).grown(r + (if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }))
     }
-    if kind == "gr_arc" && b.d.kid(i, "mid") != NOWHERE_AT_ALL {
-        let p = turned([a, b.d.spot(i, "mid"), e], at, angle)
-        return arc_box(p[0], p[1], p[2]).grown(if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 })
+    let round = if width > 0 { near(width.to_f64() / 2.0) + 1 } else { 0 }
+    if kind == "gr_arc" {
+        let (from, mid, to, _) = b.arc_of(i, NOWHERE_AT_ALL)
+        let p = turned([from, mid, to], at, angle)
+        return arc_box(p[0], p[1], p[2]).grown(round)
+    }
+    if kind == "gr_curve" {
+        let .Some(q) = b.curve_of(i, NOWHERE_AT_ALL) else { return spot_box(at) }
+        let pts: Vec<P> = []
+        for p in curve_points(q.0, q.1, q.2, q.3, b.error) { pts.push(P { x: near(p.x), y: near(p.y) }) }
+        return box_around(turned(pts, at, angle)).grown(grow)
+    }
+    if kind == "gr_ellipse" || kind == "gr_ellipse_arc" {
+        return box_around(turned(b.oval_of(i, NOWHERE_AT_ALL).points(b.error), at, angle)).grown(grow)
+    }
+    if kind == "gr_rect" {
+        // A solid one without a line is its corners alone. The line goes along the sides and around the corners.
+        if width <= 0 {
+            let (whole, radius) = round_of(a, e, b.d.length(i, "radius"))
+            let pts: Vec<P> = []
+            for p in pcbnew.parts.box_outline(whole, radius, b.error) { pts.push(from_board(p)) }
+            return box_around(turned(pts, at, angle))
+        }
+        let out: Option<Box> = .None
+        for s in sides_of(a, e, b.d.length(i, "radius")) {
+            let p = turned([s.a, s.mid, s.b], at, angle)
+            let one = if !s.curve { box_of(p[0], p[2]).grown(grow) } else if is_at(s.a, s.b) {
+                spot_box(P { x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2 }).grown(near(distance(s.a, s.mid) / 2.0) + round)
+            } else { arc_box(p[0], p[1], p[2]).grown(round) }
+            out = .Some(if out is .Some(all) { all.join(one) } else { one })
+        }
+        return out ?? spot_box(at)
     }
     fail Unsupported { what: "$kind in a pad" }
 }
@@ -676,5 +707,24 @@ test "a fitted DXF page uses the target size without its stroke" {
         let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
         let box = b.shape_box(b.drawings[0].node, NOWHERE_AT_ALL)?
         assert box.x == 7500000 && box.y == 9500000 && box.w == 5000000 && box.h == 5000000
+    }
+}
+
+test "a custom pad's box holds curves, round corners and the line a hollow shape gets" {
+    provide { std.sys.MemFs() } {
+        // Half the width and half the height of what lies around the pad's middle.
+        let cases: [(str, i64, i64)] = [
+            ("(gr_rect (start -3 -2) (end 3 2) (width 0) (fill no))", 3050000, 2050000)
+            ("(gr_rect (start -3 -2) (end 3 2) (width 0) (fill hatch))", 3000000, 2000000)
+            ("(gr_rect (start -3 -2) (end 3 2) (radius 1) (width 0) (fill yes))", 3000000, 2000000)
+            ("(gr_curve (pts (xy -3 0) (xy -3 0) (xy 3 0) (xy 3 0)) (width 0.2))", 3100000, 500000)
+        ]
+        for (shape, x, y) in cases {
+            let src = "(kicad_pcb (version 20260623) (layers (0 \"F.Cu\" signal)) (footprint \"x\" (layer \"F.Cu\") (at 10 10)
+                (pad \"1\" smd custom (at 0 0) (size 1 1) (layers \"F.Cu\") (options (clearance outline) (anchor circle)) (primitives $shape))))"
+            let b = board_from(src, "/a.kicad_pcb", BoardOptions {})?
+            let box = b.pad_box(b.parts[0].pads[0].node, 0, 0.0)?
+            assert box.x == 10000000 - x && box.w == 2 * x && box.y == 10000000 - y && box.h == 2 * y
+        }
     }
 }
