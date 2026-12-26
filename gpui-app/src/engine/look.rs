@@ -10,6 +10,8 @@ use std::collections::HashSet;
 const PAPER: u32 = 0x0b0f14;
 /// The line of a class or item that names none.
 pub(super) const LINE: f64 = 0.1524;
+/// The bus width of a class that names none (12 mil).
+const BUS: f64 = 0.3048;
 /// How far KiCad draws free text of a schematic above its place, whatever its size.
 const RAISED: f64 = 0.25;
 /// The cross over a part or sheet that is not to be fitted, as KiCad has it.
@@ -718,10 +720,15 @@ impl Doc {
         }).unwrap_or_default()
     }
 
-    /// Whether any class of the project changes how a wire looks.
+    /// Whether any class of the project changes how a wire or bus looks.
     fn classes_show(&self) -> bool {
         let looks = &self.looks;
-        looks.classes.iter().any(|(_, c)| c.color.is_some() || c.style.is_some_and(|s| s > 0) || c.wire.is_some_and(|w| (w - LINE).abs() > 1e-6))
+        looks.classes.iter().any(|(_, c)| {
+            c.color.is_some()
+                || c.style.is_some_and(|s| s > 0)
+                || c.wire.is_some_and(|w| (w - LINE).abs() > 1e-6)
+                || c.bus.is_some_and(|w| (w - BUS).abs() > 1e-6)
+        })
     }
 
     /// Whether the wires may be on other nets, or the classes other ones, than they are drawn for.
@@ -1092,4 +1099,38 @@ fn symbol_body_text_ordinals_follow_per_instance_variable_expansion() {
     assert_eq!(s5.iter().map(|(_, f)| f.as_deref()).collect::<Vec<_>>(), vec![
         Some("DejaVu Sans"), None, Some("DejaVu Sans Mono"), Some("Liberation Sans"),
     ]);
+}
+
+#[test]
+fn classes_show_detects_bus_only_width_override_and_reset() {
+    let mut doc = Doc::default();
+    doc.kind = KB_DOC_SCHEMATIC;
+    // Bus-only width override (24 mil = 0.6096 mm), default 6 mil wire, transparent color, solid style 0.
+    doc.looks.read_project(&serde_json::json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 },
+                { "name": "WideBus", "wire_width": 6, "bus_width": 24, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 }
+            ],
+            "netclass_patterns": [
+                { "netclass": "WideBus", "pattern": "DATA*" }
+            ]
+        }
+    }));
+    assert!(doc.classes_show());
+    assert!(doc.classes_stale());
+    let cls = doc.looks.class_of("DATA0");
+    assert!((cls.bus.unwrap() - 0.6096).abs() < 1e-6);
+
+    // Reset back to default 12 mil bus width: no visual override remains.
+    doc.looks.read_project(&serde_json::json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 },
+                { "name": "WideBus", "wire_width": 6, "bus_width": 12, "schematic_color": "rgba(0, 0, 0, 0)", "line_style": 0 }
+            ]
+        }
+    }));
+    assert!(!doc.classes_show());
+    assert!(!doc.classes_stale());
 }
