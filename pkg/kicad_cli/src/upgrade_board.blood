@@ -1380,8 +1380,7 @@ pub fn in_order(move items: Vec<kicad_sexpr.Tree>, in_footprint: bool) -> Vec<ki
         if kind == 0 { out.push(taken(mut items, i)); i += 1; continue }
         let keys: Vec<str> = []
         while i < items.len() && run_kind(items[i]) == kind { keys.push("${if in_footprint { place_inside(items[i], stands) } else { place_of(items[i], false) }} ${wide(i, 9)}"); i += 1 }
-        keys.sort()
-        if kind == 3 && !in_footprint { settle(mut keys) }
+        if kind == 3 && !in_footprint { keys = set_order(keys) } else { keys.sort() }
         for k in keys { out.push(taken(mut items, whole_number(k[k.len() - 9..k.len()]))) }
     }
     out
@@ -1403,21 +1402,7 @@ priv fn drawn_first(move items: Vec<kicad_sexpr.Tree>) -> Vec<kicad_sexpr.Tree> 
     out
 }
 
-/// KiCad takes coordinates of the board's own shapes for equal when they are at most 2 nm apart.
-/// `keys` are in exact order, so only close neighbours can still change places.
-priv fn settle(mut keys: Vec<str>) {
-    for i in 1..keys.len() {
-        let j = i
-        while j > 0 && nearly_before(keys[j], keys[j - 1]) {
-            let k = keys[j].clone()
-            keys[j] = keys[j - 1].clone()
-            keys[j - 1] = move k
-            j -= 1
-        }
-    }
-}
-
-/// Whether shape `a` goes before `b`: layer, start and end, kind, number of corners, corners. See `drawing_place`.
+/// Whether shape `a` goes before `b`, where coordinates at most 2 nm apart are equal: layer, start and end, kind, number of corners, corners. See `drawing_place`.
 priv fn nearly_before(a: str, b: str) -> bool {
     if !(a.starts_with("0") || a.starts_with("2")) || a.starts_with("0~") || b.starts_with("0~") || a.len() < 70 || b.len() < 70 || a[0..4] != b[0..4] { return a < b }
     for f in 0..4 {

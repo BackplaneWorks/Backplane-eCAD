@@ -60,6 +60,11 @@ def drawings(rng, own, head, kinds):
                 rows.append(f'(image (at {near()}) {layer()} {own()} (data "{DOT}"))')
             elif kind == "point":
                 rows.append(f'(point (at {near()}) (size {rng.choice((1, 1, 2))}) {layer()} {own()})')
+    if head == "gr":
+        # KiCad takes places at most 2 nm apart for equal, so the order of a chain of them hangs on how it went in.
+        for _ in range(40):
+            x, y = 50 + rng.randrange(9) * 1e-6, 50 + rng.randrange(6) * 1e-6
+            rows.append(f'(gr_line (start {x:.6f} {y:.6f}) (end 60 60) (stroke (width 0.1) (type solid)) (layer "Dwgs.User") {own()})')
     rng.shuffle(rows)
     return rows
 
@@ -67,7 +72,7 @@ def drawings(rng, own, head, kinds):
 class Ids:
     """`(uuid "...")` with a new id at each call, in random order."""
     def __init__(self, rng):
-        self.left = list(range(1, 400)); rng.shuffle(self.left)
+        self.left = list(range(1, 600)); rng.shuffle(self.left)
 
     def other(self):
         return f"{self.left.pop():08x}-1a7e-4000-8000-000000000000"
