@@ -175,9 +175,29 @@ test "a project's sheets are taken in the order of their names as text, and top 
     assert alt_ref_prefix("R12") == "R" && alt_ref_prefix("#PWR?") == "#PWR" && alt_ref_prefix("7") == "U"
 }
 
+fn alt_test_spot(page: str, turn: u64) -> AltSpot { AltSpot { sheet: 0, way: "", above: NO_ENTRY, box: NO_ENTRY, page: page.clone(), first: false, turn } }
+
 test "of two ways to a sheet whole numbers come first" {
-    let way = AltWay { page: "9", turn: 5, first: true }
-    assert way.before(AltWay { page: "10", turn: 1, first: false }) && way.before(AltWay { page: "", turn: 1, first: false })
-    assert AltWay { page: "", turn: 1, first: false }.before(AltWay { page: "#", turn: 1, first: false })
-    assert !way.before(AltWay { page: "9", turn: 2, first: false })
+    let one = alt_test_spot("9", 5)
+    assert one.before(alt_test_spot("10", 1)) && one.before(alt_test_spot("", 1)) && alt_test_spot("", 1).before(alt_test_spot("#", 1)) && !one.before(alt_test_spot("9", 2))
+}
+
+fn alt_test_twice(file: str) -> Vec<u8> {
+    alt_test_file([
+        "|RECORD=31|FontIdCount=1|Size1=10|FontName1=Arial|SheetStyle=0",
+        "|RECORD=15|OwnerPartId=-1|Location.X=100|Location.Y=300|XSize=100|YSize=100", "|RECORD=32|OwnerIndex=1|OwnerPartId=-1|Text=A", "|RECORD=33|OwnerIndex=1|OwnerPartId=-1|Text=$file",
+        "|RECORD=15|OwnerPartId=-1|Location.X=300|Location.Y=300|XSize=100|YSize=100", "|RECORD=32|OwnerIndex=4|OwnerPartId=-1|Text=B", "|RECORD=33|OwnerIndex=4|OwnerPartId=-1|Text=$file",
+    ])
+}
+
+test "a sheet drawn twice on a sheet that is drawn twice has four references, each with the suffixes of both" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("/low.SchDoc", alt_test_file(ALT_TEST[0..5])) ?? ()
+        std.sys.Fs.write("/mid.SchDoc", alt_test_twice("low.SchDoc")) ?? ()
+        let d = read_altium_sch(alt_test_twice("mid.SchDoc"), "/top.SchDoc", "top")?
+        assert d.project.suffixes && d.sheets.len() == 3
+        let low = ""
+        for s in d.sheets { if s.file == "low.kicad_sch" { low = alt_test_items(s, "symbol")[0].pretty() } }
+        for a in ["_A", "_B"] { for b in ["_A_2", "_B_2"] { assert low.contains("\"R1$a$b\"") } }
+    }
 }

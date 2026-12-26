@@ -30,6 +30,8 @@ struct AltState {
     /// Parameters of the sheets read so far, and whether the first has its title.
     told: Map<str, str>, titled: bool = false
     project: AltProject = AltProject {}
+    /// Every place of every sheet, and whether the parts there take the sheets' suffixes.
+    spots: Vec<AltSpot> = [], suffixed: bool = false
 }
 
 fn AltState.tell(mut a: AltState, text: str, weight: i64) {
@@ -76,7 +78,7 @@ pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> Sch
     let boxes: Vec<Vec<u64>> = []
     for s in 0..a.pages.len() { for i in 0..a.pages[s].parts.len() {
         let p = a.pages[s].parts[i]
-        if p.ways.is_empty() { a.pages[s].parts[i].fits = a.project.fitted(p.mark, p.fields[0].text) }
+        a.pages[s].parts[i].fits = a.project.fitted(p.mark, p.fields[0].text)
     } }
     a.name_words()
     for w in a.project.words.keys() { if !a.ruler.words.contains(w) { a.ruler.words.insert(w.clone(), a.project.words.lookup(w) ?? "") } }
@@ -93,7 +95,7 @@ pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> Sch
         orders.push(order)
         boxes.push(under)
     }
-    a.keep_first_ways(roots)
+    a.keep_first_ways()
     let out = SchDesign.new()
     out.shared = true
     out.numbered_once = true
@@ -118,7 +120,7 @@ pub fn read_altium_roots(d: Vec<u8>, path: str, stem: str, others: [str]) -> Sch
     out.project.wire = thin.0
     out.project.bus = thin.1
     out.project.aliases = a.aliases.clone()
-    out.project.suffixes = a.pages.any({ q => q.boxes.any({ b => !b.gone && !b.suffix.is_empty() }) })
+    out.project.suffixes = a.suffixed
     out.project.words = a.told.clone()
     out.project.labels_first = !a.project.ports_first
     for w in a.project.words.keys() { out.project.more_words.insert(w.clone(), a.project.words.lookup(w) ?? "") }
@@ -968,38 +970,48 @@ fn alt_number(s: str) -> i64 {
     whole_number(t)
 }
 
-/// Suffixes that hold only for some of a sheet's places switch KiCad's suffixes off; that is left to KiCad.
-/// NormalizeRepeatedSheetInstances: one sheet drawn several times gets numbers in a row, and a suffix for its parts.
+/// NormalizeRepeatedSheetInstances: one sheet drawn several times on another gets numbers in a row and a suffix for its
+/// parts, anew for every way to the sheet around it. The last way's suffixes stay.
 fn AltState.number_channels(mut a: AltState, roots: [AltRoot]) fails { Broken } {
-    let ways: Vec<u64> = []
-    for _ in a.pages { ways.push(0) }
-    for r in roots { a.walk(r.page, 0, mut ways)? }
+    let spots: Vec<AltSpot> = []
+    for r in roots { a.find_spots(r.page, "/${a.pages[r.page].word}", NO_ENTRY, NO_ENTRY, r.number, mut spots)? }
+    let below: Vec<Vec<u64>> = []
+    for _ in spots { below.push([]) }
+    let start: u64 = 0
+    for i in 0..spots.len() {
+        if spots[i].above == NO_ENTRY { start = i } else { below[spots[i].above].push(i) }
+        spots[i].turn = i - start
+    }
     let used: Set<str> = Set.new()
-    let shared: Set<u64> = Set.new()
-    for s in 0..a.pages.len() {
+    // KiCad sorts by the way and the file with a bar between them: the sheets below come before the one around them.
+    let order: Vec<(str, u64)> = []
+    for i in 0..spots.len() { if below[i].len() > 1 { order.push(("${spots[i].way}|", i)) } }
+    order.sort()
+    for o in order {
+        let (s, top) = (spots[o.1].sheet, o.1)
         let done: Set<str> = Set.new()
-        for i in 0..a.pages[s].boxes.len() {
-            let file = lower(a.pages[s].boxes[i].file.text)
-            if a.pages[s].boxes[i].gone || file.is_empty() || done.contains(file) { continue }
+        let files: Vec<str> = []
+        for i in below[top] { files.push(lower(a.pages[s].boxes[spots[i].box].file.text)) }
+        files.sort()
+        for file in files {
+            if file.is_empty() || done.contains(file) { continue }
             done.insert(file.clone())
             let row: Vec<(i64, i64, u64)> = []
-            for k in 0..a.pages[s].boxes.len() { let b = a.pages[s].boxes[k]; if !b.gone && lower(b.file.text) == file { row.push((b.at.y, b.at.x, k)) } }
+            for k in below[top] { let b = a.pages[s].boxes[spots[k].box]; if lower(b.file.text) == file { row.push((b.at.y, b.at.x, k)) } }
             if row.len() < 2 { continue }
-            // Every way to this sheet has numbers of its own, which only KiCad tells apart.
-            if ways[s] > 1 { fail broken("") }
             row.sort()
             let base: i64 = 0
-            for r in row { let n = alt_number(a.pages[s].boxes[r.2].page); if n > 0 && (base == 0 || n < base) { base = n } }
+            for r in row { let n = alt_number(spots[r.2].page); if n > 0 && (base == 0 || n < base) { base = n } }
             if base == 0 {
                 let taken: Set<i64> = Set.new()
-                for r in roots { taken.insert(alt_number(r.number)) }
-                for q in a.pages { for b in q.boxes { if !b.gone { taken.insert(alt_number(b.page)) } } }
+                for q in spots { taken.insert(alt_number(q.page)) }
                 base = 1
                 while taken.contains(base) { base += 1 }
             }
             for r in row {
-                let b = r.2
-                a.pages[s].boxes[b].page = "$base"
+                let b = spots[r.2].box
+                spots[r.2].page = "$base"
+                spots[r.2].channel = true
                 base += 1
                 let word = "_${a.pages[s].boxes[b].name.text}".replace(" ", "_").replace("?", "_").replace(",", "_")
                 let one = word.clone()
@@ -1008,24 +1020,34 @@ fn AltState.number_channels(mut a: AltState, roots: [AltRoot]) fails { Broken } 
                 used.insert("$file\n$one")
                 a.pages[s].boxes[b].suffix = one
             }
-            // The file has every reference with its suffix.
-            let to = a.pages[s].boxes[row[0].2].to
-            shared.insert(to)
-            if !roots.any({ r => r.page == s }) || ways[to] != row.len() || a.pages[to].boxes.any({ b => !b.gone }) { fail broken("") }
-            for k in 0..a.pages[to].parts.len() {
-                let p = a.pages[to].parts[k]
-                let name = p.fields[0].text.clone()
-                let text = "(instances (project ${kicad_sexpr.quote(a.stem)}"
-                for r in row {
-                    let b = a.pages[s].boxes[r.2]
-                    let mark = if name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${b.suffix}" }
-                    text.push("(path \"/${a.pages[s].word}/${b.word}\" (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
-                }
-                a.pages[to].parts[k].ways = "$text))"
-            }
         }
     }
-    if !shared.is_empty() { for i in 0..ways.len() { if ways[i] > 1 && !shared.contains(i) { fail broken("") } } }
+    // A part's suffix is that of all sheets above it. Where two places of a sheet have the same, KiCad uses none at all.
+    let seen: Set<str> = Set.new()
+    a.suffixed = !used.is_empty()
+    for i in 0..spots.len() {
+        if spots[i].above != NO_ENTRY { spots[i].suffix = "${spots[spots[i].above].suffix}${a.pages[spots[spots[i].above].sheet].boxes[spots[i].box].suffix}" }
+        let key = "${spots[i].sheet}\n${spots[i].suffix}"
+        if seen.contains(key) { a.suffixed = false }
+        seen.insert(key)
+    }
+    a.spots = spots
+}
+
+/// Every place of a sheet, each after the one that it is on.
+fn AltState.find_spots(a: AltState, s: u64, way: str, above: u64, box: u64, page: str, mut out: Vec<AltSpot>) fails { Broken } {
+    if out.len() > 100000 || way.len() > 4000 { fail broken("") }
+    let here = out.len()
+    let first = way == a.pages[s].born
+    out.push(AltSpot { sheet: s, way: way.clone(), above, box, page: page.clone(), first })
+    let row: Vec<(i64, i64, u64)> = []
+    for i in 0..a.pages[s].boxes.len() { let b = a.pages[s].boxes[i]; if !b.gone && b.to != NO_ENTRY { row.push((b.at.x, b.at.y, i)) } }
+    row.sort()
+    for r in row {
+        let b = a.pages[s].boxes[r.2]
+        // A number holds only for the way that the sheet around it had first.
+        a.find_spots(b.to, "$way/${b.word}", here, r.2, if first { b.page } else { "" }, mut out)?
+    }
 }
 
 const ALT_KNOWN: [str; 48] = [

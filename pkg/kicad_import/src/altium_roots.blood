@@ -82,11 +82,12 @@ fn AltState.sort_pages(mut a: AltState, mut roots: Vec<AltRoot>) fails { Broken 
     a.pages = all
 }
 
-/// A way to a sheet: its number there, how KiCad came to it below its top sheet, and whether it is the first one it had.
-struct AltWay { page: str, turn: i64, first: bool }
+/// A place of a sheet: the box that shows it on the sheet above, the way there, its number, its turn below its top sheet, whether it is the first one it
+/// had, whether it is one of several of the same file, and what the parts there have after their references.
+struct AltSpot { sheet: u64, way: str, above: u64, box: u64, page: str, first: bool, turn: u64 = 0, channel: bool = false, suffix: str = "" }
 
-/// What comes first of two ways in KiCad's list: whole numbers, then other texts. Those of two top sheets can be equal; KiCad then takes any.
-fn AltWay.before(a: AltWay, b: AltWay) -> bool {
+/// What comes first of two places in KiCad's list: whole numbers, then other texts. Those of two top sheets can be equal; KiCad then takes any.
+fn AltSpot.before(a: AltSpot, b: AltSpot) -> bool {
     if a.page == b.page { return a.turn < b.turn }
     match (alt_count(a.page), alt_count(b.page)) {
         (.Some(x), .Some(y)) => x < y,
@@ -96,49 +97,56 @@ fn AltWay.before(a: AltWay, b: AltWay) -> bool {
     }
 }
 
-/// A sheet has its references and numbers only by the way that it had when it was read. Another sheet that shows it adds
-/// none, and where the first way leads nowhere any more KiCad knows no project for it.
-fn AltState.keep_first_ways(mut a: AltState, roots: [AltRoot]) {
-    let ways: Vec<Vec<AltWay>> = []
-    for _ in a.pages { ways.push([]) }
-    for r in roots { let turn: i64 = 1; a.all_ways(r.page, "/${a.pages[r.page].word}", r.number, mut turn, mut ways) }
+/// A sheet has its references and numbers by the way that it had when it was read, and by those where it is one of
+/// several. Another sheet that shows it adds none, and where the first way leads nowhere any more KiCad knows no project for it.
+fn AltState.keep_first_ways(mut a: AltState) {
+    let places: Vec<Vec<u64>> = []
+    for _ in a.pages { places.push([]) }
+    let below: Vec<Vec<u64>> = []
+    for i in 0..a.spots.len() { places[a.spots[i].sheet].push(i); below.push([]); if a.spots[i].above != NO_ENTRY { below[a.spots[i].above].push(i) } }
+    let project = kicad_sexpr.quote(a.stem)
     for s in 0..a.pages.len() {
-        let born = a.pages[s].born.clone()
-        let alive = ways[s].any({ w => w.first })
-        if alive && ways[s].len() < 2 { continue }
-        let best: u64 = 0
-        for k in 1..ways[s].len() { if ways[s][k].before(ways[s][best]) { best = k } }
-        let shown = alive && ways[s][best].first
-        let project = kicad_sexpr.quote(if alive { a.stem } else { "" })
+        let born = kicad_sexpr.quote(a.pages[s].born)
+        let alive = places[s].any({ k => a.spots[k].first })
+        if places[s].is_empty() { continue }
+        if alive && places[s].len() < 2 && !a.spots[places[s][0]].channel {
+            let k = places[s][0]
+            for q in below[k] { a.pages[s].boxes[a.spots[q].box].page = a.spots[q].page.clone() }
+            if !a.suffixed || a.spots[k].suffix.is_empty() { continue }
+        }
+        let best = places[s][0]
+        for k in places[s] { if a.spots[k].before(a.spots[best]) { best = k } }
+        let shown = a.spots[best].first || a.spots[best].channel
         for i in 0..a.pages[s].parts.len() {
             let p = a.pages[s].parts[i]
             let name = p.fields[0].text.clone()
-            if alive && !p.ways.is_empty() { continue }
-            let fits = if alive { a.project.fitted(p.mark, name) } else { "" }
-            let old = "(instances (project $project (path ${kicad_sexpr.quote(born)} (reference ${kicad_sexpr.quote(name)})(unit ${p.unit})$fits)))"
-            if !p.ways.is_empty() { a.pages[s].parts[i].ways = "${old[0..old.len() - 1]}${p.ways["(instances ".len()..p.ways.len()]}"; continue }
-            a.pages[s].parts[i].ways = old
+            let text = "(instances "
+            if !alive { text.push("(project \"\" (path $born (reference ${kicad_sexpr.quote(name)})(unit ${p.unit})))") }
+            let rows = ""
+            for k in places[s] {
+                let q = a.spots[k]
+                if !q.first && !q.channel { continue }
+                let mark = if !a.suffixed || name.starts_with("#") || name.ends_with("?") { name.clone() } else { "$name${q.suffix}" }
+                rows.push("(path ${kicad_sexpr.quote(q.way)} (reference ${kicad_sexpr.quote(mark)})(unit ${p.unit})${a.project.fitted(p.mark, mark)})")
+            }
+            if !rows.is_empty() { text.push("(project $project $rows)") }
+            a.pages[s].parts[i].ways = "$text)"
             a.pages[s].parts[i].fits = ""
             if !shown { a.pages[s].parts[i].fields[0].text = alt_ref_prefix(name); a.pages[s].parts[i].unit = 1 }
         }
         for i in 0..a.pages[s].boxes.len() {
             let b = a.pages[s].boxes[i]
-            if !b.gone { a.pages[s].boxes[i].ways = "(instances (project $project (path ${kicad_sexpr.quote(born)} (page ${kicad_sexpr.quote(b.page)}))))" }
+            if b.gone { continue }
+            let text = "(instances "
+            if !alive { text.push("(project \"\" (path $born (page ${kicad_sexpr.quote(b.page)})))") }
+            let rows = ""
+            for k in places[s] { for q in below[k] {
+                if a.spots[q].box != i || a.spots[q].page.is_empty() { continue }
+                rows.push("(path ${kicad_sexpr.quote(a.spots[k].way)} (page ${kicad_sexpr.quote(a.spots[q].page)}))")
+            } }
+            if !rows.is_empty() { text.push("(project $project $rows)") }
+            a.pages[s].boxes[i].ways = "$text)"
         }
-    }
-}
-
-fn AltState.all_ways(a: AltState, s: u64, way: str, page: str, mut turn: i64, mut out: Vec<Vec<AltWay>>) {
-    let first = way == a.pages[s].born
-    out[s].push(AltWay { page: page.clone(), turn, first })
-    let row: Vec<(i64, i64, u64)> = []
-    for i in 0..a.pages[s].boxes.len() { let b = a.pages[s].boxes[i]; if !b.gone && b.to != NO_ENTRY { row.push((b.at.x, b.at.y, i)) } }
-    row.sort()
-    for r in row {
-        let b = a.pages[s].boxes[r.2]
-        turn += 1
-        // A number holds only for the way that the sheet around it had first.
-        a.all_ways(b.to, "$way/${b.word}", if first { b.page } else { "" }, mut turn, mut out)
     }
 }
 

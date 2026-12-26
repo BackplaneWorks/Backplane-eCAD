@@ -62,7 +62,7 @@ def one(job, tries=6):
     """KiCad breaks ties between sheets of two top sheets by the hash of random ids: what it says only sometimes is right too."""
     for _ in range(tries):
         got = once(job)
-        if not got[2] or not all(b.startswith("/sheets:") or ' (symbol ' in b for b in got[2]):
+        if not got[2] or not all(b.startswith("/sheets:") or ' (symbol ' in b or ' (sheet ' in b for b in got[2]):
             break
     return got
 
