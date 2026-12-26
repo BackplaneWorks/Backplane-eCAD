@@ -27,7 +27,7 @@ fn read_design(kind: str, move s: Source, mut told: Vec<str>) -> kicad_import.Sc
         "OrCAD" => kicad_import.read_orcad(move s.data, kicad_cli.paths.leaf(s.path), s.fonts, mut told)?,
         "PADS Logic" if s.data.len() > 1 && s.data[0] == 0 && s.data[1] == 0xfe => kicad_import.read_sch_pads_binary(s.data, s.path, s.stem, s.fonts)?,
         "PADS Logic" => kicad_import.read_sch_pads(s.data, s.path, kicad_cli.import_job.stem_of(s.path), s.stem)?,
-        "TARGET 3001!" => kicad_import.read_sch_target3001(s.path, s.data, s.stem)?,
+        "TARGET 3001!" => kicad_import.read_sch_target3001_with_fonts(s.path, s.data, s.stem, kicad_cli.plot.places_here())?,
         "Easy-PC" => kicad_import.read_easypc_sch(move s.data, s.path)?,
         _ => fail kicad_import.Broken { what: "" },
     }

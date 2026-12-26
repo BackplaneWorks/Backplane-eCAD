@@ -173,7 +173,35 @@ fn t3001_utf8_codepoints(s: str) -> Vec<u32> {
     out
 }
 
-@derive(Copy)
+struct T3001SchFonts {
+    font: kicad_plot.Font
+    faces: Map<str, u64>
+    avg_widths: Map<u64, f64>
+}
+
+fn t3001_font_key(name: str, bold: bool, italic: bool) -> str {
+    "${lower(name)}|${if bold { "1" } else { "0" }}|${if italic { "1" } else { "0" }}"
+}
+
+fn t3001_preload_elem_fonts(e: T3001Elem, places: kicad_plot.FontPlaces, mut fonts: T3001SchFonts) needs { std.sys.Fs } {
+    if e.tag == T3001_TAG_TEXT {
+        let raw_font = e.text.font.trim().clone()
+        let fname = lower(raw_font)
+        if !fname.is_empty() && fname != "target" && fname != "din-iso-ansi" {
+            let bold = e.text.weight.to_i64() * 35 >= 551
+            let italic = t3001_sch_flag_prop(e.base, "ITALIC")
+            let k = t3001_font_key(raw_font, bold, italic)
+            if !fonts.faces.contains(k) {
+                let fid = fonts.font.face_named(raw_font, bold, italic, places)
+                fonts.faces.insert(k, fid)
+            }
+        }
+    }
+    for ch in e.children { t3001_preload_elem_fonts(ch, places, mut fonts) }
+    for s in e.comp_symbols { t3001_preload_elem_fonts(s, places, mut fonts) }
+    for s in e.sig_conns { t3001_preload_elem_fonts(s, places, mut fonts) }
+}
+
 struct T3001TextStyle {
     w_iu: i64 = 12700
     h_iu: i64 = 12700
@@ -181,65 +209,104 @@ struct T3001TextStyle {
     angle_deg: i64 = 0
     halign: i64 = -1 // -1 left, 0 center, 1 right
     valign: i64 = 1  // -1 top, 0 middle, 1 bottom
+    face: str = ""
+    bold: bool = false
+    italic: bool = false
+    face_id: u64 = 0
+}
+
+fn t3001_sch_flag_prop(b: T3001Base, key: str) -> bool {
+    let .Some(v) = t3001_find_prop(b, key) else { return false }
+    let s = lower(v.trim())
+    s == "yes" || s == "true" || s == "1" || s == "ja"
 }
 
 /// Compute KiCad text size, thickness, angle, justification, and anchor (in 100 nm units) for a TARGET 3001! text.
-fn t3001_configure_text(e: T3001Elem, content: str, use_right_end: bool) -> (T3001TextStyle, i64, i64) fails { Broken } {
-    let fname = lower(e.text.font.trim())
+fn t3001_configure_text(mut fonts: T3001SchFonts, e: T3001Elem, content: str, use_right_end: bool) -> (T3001TextStyle, i64, i64) fails { Broken } {
+    let raw_font = e.text.font.trim().clone()
+    let fname = lower(raw_font)
+    let (w_iu, h_iu, thick_iu, face, bold, italic, face_id) = (12700i64, 12700i64, 0i64, "", false, false, 0u64)
     if !fname.is_empty() && fname != "target" && fname != "din-iso-ansi" {
-        // Outline TrueType font metrics depend on system fonts; leave to KiCad
-        fail broken("")
-    }
-    let weight = if e.text.weight != 0 { e.text.weight.to_i64() } else { 10 }
-    let height = e.text.height.to_f64() / 100.0
-    let width = e.text.width.to_f64() / 100.0
-    let sx = width
-    let sy = height
-    let stroke_base = width
-    let cps = t3001_utf8_codepoints(content)
-
-    if fname == "din-iso-ansi" {
-        let scale = if height > width { height } else { width }
-        let pen = scale * weight.to_f64() * 0.01
-        sx = 0.68 * scale
-        sy = 0.9 * scale
-        stroke_base = scale
-        let din_c: Vec<f64> = []
-        let cur = 0.0
-        for cp in cps {
-            if cp == 32 { cur += 0.43 * scale; continue }
-            let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
-            din_c.push(cur + gw / 2.0)
-            cur += gw + 0.1 * scale + pen
-        }
-        let spans: Vec<(f64, f64)> = []
-        let xcur = 0.0
-        for cp in cps {
-            let gm = t3001_glyph_metrics(cp)
-            if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
-            xcur += gm.0
-        }
-        let h_m = t3001_glyph_metrics(72)
-        let stem = if h_m.1 { h_m.2 } else { 0.0 }
-        let (cross, norm) = (0.0f64, 0.0f64)
-        if din_c.len() > 1 && din_c.len() == spans.len() {
-            for i in 0..din_c.len() {
-                let c = (spans[i].0 + spans[i].1) / 2.0 - stem
-                cross += c * din_c[i]
-                norm += c * c
+        let b = e.text.weight.to_i64() * 35 >= 551
+        let it = t3001_sch_flag_prop(e.base, "ITALIC")
+        let fid = fonts.faces.lookup(t3001_font_key(raw_font, b, it)) ?? 0u64
+        if fid != 0 {
+            let avg = if fonts.avg_widths.lookup(fid) is .Some(v) {
+                v
+            } else {
+                let total = 0.0
+                for item in T3001_AVG_WEIGHTS {
+                    let adv = fonts.font.face_advance(fid, item.0, 1000000, 1000000, 0)
+                    total += adv.to_f64() * item.1.to_f64()
+                }
+                let v = total / 1000.0 / 1000000.0
+                fonts.avg_widths.insert(fid, v)
+                v
             }
+            let divisor = if fname == "calibri" { 241.0 } else { 222.0 }
+            let em = 300.0 / divisor * (e.text.height.to_f64() / 100.0)
+            let width = if avg > 0.0 { (e.text.width.to_f64() / 100.0) / avg } else { e.text.width.to_f64() / 100.0 }
+            w_iu = std.num.max(1i64, t3001_round(width))
+            h_iu = std.num.max(1i64, t3001_round(em / 1.4))
+            thick_iu = 0
+            face = raw_font
+            bold = b
+            italic = it
+            face_id = fid
         }
-        if cross > 0.0 && norm > 0.0 { sx = cross / norm }
-    } else {
-        let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
-        let total_adv = 0.0
-        for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
-        if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
     }
+    if face_id == 0 {
+        let weight = if e.text.weight != 0 { e.text.weight.to_i64() } else { 10 }
+        let height = e.text.height.to_f64() / 100.0
+        let width = e.text.width.to_f64() / 100.0
+        let sx = width
+        let sy = height
+        let stroke_base = width
+        let cps = t3001_utf8_codepoints(content)
 
-    let w_iu = std.num.max(1i64, t3001_round(sx))
-    let h_iu = std.num.max(1i64, t3001_round(sy))
-    let thick_iu = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
+        if fname == "din-iso-ansi" {
+            let scale = if height > width { height } else { width }
+            let pen = scale * weight.to_f64() * 0.01
+            sx = 0.68 * scale
+            sy = 0.9 * scale
+            stroke_base = scale
+            let din_c: Vec<f64> = []
+            let cur = 0.0
+            for cp in cps {
+                if cp == 32 { cur += 0.43 * scale; continue }
+                let gw = t3001_din_units(cp).to_f64() * 0.045 * scale
+                din_c.push(cur + gw / 2.0)
+                cur += gw + 0.1 * scale + pen
+            }
+            let spans: Vec<(f64, f64)> = []
+            let xcur = 0.0
+            for cp in cps {
+                let gm = t3001_glyph_metrics(cp)
+                if gm.1 { spans.push((xcur + gm.2, xcur + gm.3)) }
+                xcur += gm.0
+            }
+            let h_m = t3001_glyph_metrics(72)
+            let stem = if h_m.1 { h_m.2 } else { 0.0 }
+            let (cross, norm) = (0.0f64, 0.0f64)
+            if din_c.len() > 1 && din_c.len() == spans.len() {
+                for i in 0..din_c.len() {
+                    let c = (spans[i].0 + spans[i].1) / 2.0 - stem
+                    cross += c * din_c[i]
+                    norm += c * c
+                }
+            }
+            if cross > 0.0 && norm > 0.0 { sx = cross / norm }
+        } else {
+            let pitch = width * (1.0 + 2.0 * 0.01 * weight.to_f64())
+            let total_adv = 0.0
+            for cp in cps { total_adv += t3001_glyph_metrics(cp).0 }
+            if total_adv > 0.0 { sx = pitch * cps.len().to_f64() / total_adv }
+        }
+
+        w_iu = std.num.max(1i64, t3001_round(sx))
+        h_iu = std.num.max(1i64, t3001_round(sy))
+        thick_iu = std.num.max(1i64, t3001_round(stroke_base * weight.to_f64() * 0.01))
+    }
 
     let q = t3001_quadrant(e.text.direction)
     let upside_down = q >= 2
@@ -253,10 +320,22 @@ fn t3001_configure_text(e: T3001Elem, content: str, use_right_end: bool) -> (T30
     }
 
     let (ax, ay) = t3001_to_sch_pt(ax_raw, ay_raw)
-    (T3001TextStyle { w_iu, h_iu, thick_iu, angle_deg, halign, valign }, ax, ay)
+    (T3001TextStyle { w_iu, h_iu, thick_iu, angle_deg, halign, valign, face, bold, italic, face_id }, ax, ay)
 }
 
-fn t3001_baseline_shift(st: T3001TextStyle) -> (i64, i64) {
+fn t3001_baseline_shift(mut fonts: T3001SchFonts, st: T3001TextStyle) -> (i64, i64) {
+    if st.face_id != 0 {
+        let rings = fonts.font.rings(kicad_plot.Label { text: "H", at: pt(0, 0), w: st.w_iu, h: st.h_iu, hjust: -1, vjust: 1, bold: st.bold, italic: st.italic, face: st.face_id })
+        let has_ink = false
+        let max_y: i64 = 0
+        for ring in rings {
+            for p in ring.0 {
+                if !has_ink || p.y > max_y { max_y = p.y; has_ink = true }
+            }
+        }
+        let sy = if has_ink { -max_y } else { 0i64 }
+        return if st.angle_deg == 90 { (sy, 0) } else { (0, sy) }
+    }
     let h_m = t3001_glyph_metrics(72) // 'H'
     let off_x = (st.thick_iu.to_f64() / 1.52).to_i64()
     let off_y = st.h_iu - (st.thick_iu.to_f64() * 0.052).to_i64() - (st.h_iu.to_f64() * 1.17).to_i64()
@@ -266,11 +345,12 @@ fn t3001_baseline_shift(st: T3001TextStyle) -> (i64, i64) {
 }
 
 fn t3001_effects_tree(st: T3001TextStyle, hidden: bool) -> kicad_sexpr.Tree {
-    let font: Vec<kicad_sexpr.Tree> = [
-        kicad_sexpr.atom("font"),
-        kicad_sexpr.atoms("size", [sch_mm(st.h_iu), sch_mm(st.w_iu)]),
-    ]
+    let font: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("font")]
+    if !st.face.is_empty() { font.push(kicad_sexpr.strings("face", [st.face.clone()])) }
+    font.push(kicad_sexpr.atoms("size", [sch_mm(st.h_iu), sch_mm(st.w_iu)]))
     if st.thick_iu > 0 { font.push(kicad_sexpr.atoms("thickness", [sch_mm(st.thick_iu)])) }
+    if st.bold { font.push(kicad_sexpr.atoms("bold", ["yes"])) }
+    if st.italic { font.push(kicad_sexpr.atoms("italic", ["yes"])) }
     let eff: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("effects"), .List(move font)]
     let just: Vec<str> = []
     if st.halign < 0 { just.push("left") } else if st.halign > 0 { just.push("right") }
@@ -383,7 +463,7 @@ fn t3001_make_picture(e: T3001Elem) -> Option<(kicad_sexpr.Tree, SchBox)> fails 
     .Some((.List(move items), SchBox { set: true, x0: bx0, y0: by0, x1: bx0 + bw, y1: by0 + bh }))
 }
 
-fn t3001_make_graphic(p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: bool) -> Option<kicad_sexpr.Tree> fails { Broken } {
+fn t3001_make_graphic(mut fonts: T3001SchFonts, p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: bool) -> Option<kicad_sexpr.Tree> fails { Broken } {
     let (p0x, p0y) = t3001_to_sch_pt(e.base.x, e.base.y)
     let (dx0, dy0) = (p0x - ox, p0y - oy)
     let y_sign: i64 = if in_sym { -1 } else { 1 }
@@ -482,8 +562,8 @@ fn t3001_make_graphic(p: T3001Project, e: T3001Elem, ox: i64, oy: i64, in_sym: b
         8 => { // TEXT
             if t3001_is_hidden_text(e) { return .None }
             let content = t3001_function_text(p, e.text) ?? e.text.text.clone()
-            let (st, ax, ay) = t3001_configure_text(e, content, true)?
-            let (bsx, bsy) = t3001_baseline_shift(st)
+            let (st, ax, ay) = t3001_configure_text(mut fonts, e, content, true)?
+            let (bsx, bsy) = t3001_baseline_shift(mut fonts, st)
             let (tx, ty) = (ax - ox + bsx, ay - oy + bsy)
             .Some(.List([
                 kicad_sexpr.atom("text"),
@@ -605,9 +685,24 @@ struct T3001PinEnd {
     power: bool
 }
 
-/// Read a TARGET 3001! (`.t3001`) project file into a `SchDesign`.
+/// Read a TARGET 3001! (`.t3001`) project file into a `SchDesign` (stroke fonts only; pure).
 pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails { Broken } {
     let proj = t3001_parse(path, data)?
+    let fonts = T3001SchFonts { font: kicad_plot.Font.new(), faces: Map.new(), avg_widths: Map.new() }
+    t3001_build_sch(path, proj, stem, mut fonts)?
+}
+
+/// Read a TARGET 3001! (`.t3001`) project file into a `SchDesign` with system TrueType outline font support.
+pub fn read_sch_target3001_with_fonts(path: str, data: [u8], stem: str, places: kicad_plot.FontPlaces) -> SchDesign needs { std.sys.Fs } fails { Broken } {
+    let proj = t3001_parse(path, data)?
+    let fonts = T3001SchFonts { font: kicad_plot.Font.new(), faces: Map.new(), avg_widths: Map.new() }
+    for c in proj.components { t3001_preload_elem_fonts(c, places, mut fonts) }
+    for s in proj.signals { t3001_preload_elem_fonts(s, places, mut fonts) }
+    for e in proj.sch_items { t3001_preload_elem_fonts(e, places, mut fonts) }
+    t3001_build_sch(path, proj, stem, mut fonts)?
+}
+
+fn t3001_build_sch(path: str, proj: T3001Project, stem: str, mut fonts: T3001SchFonts) -> SchDesign fails { Broken } {
     let design = SchDesign { looks: Map.new() }
 
     // Discover used sheets in ascending order (layers 101..200)
@@ -729,7 +824,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                     let pdeg = t3001_pin_orient_deg(ch.pin.direction)
                     if name_shown {
                         if nt is .Some(ne) {
-                            let (nst, nax, nay) = t3001_configure_text(ne, pname, true)?
+                            let (nst, nax, nay) = t3001_configure_text(mut fonts, ne, pname, true)?
                             name_sz = nst.h_iu
                             let (pvx, pvy) = match pdeg { 0 => (plen, 0i64), 90 => (0i64, -plen), 180 => (-plen, 0i64), _ => (0i64, plen) }
                             let along = pvx * ((nax - ox) - dx) + pvy * ((nay - oy) - dy)
@@ -758,7 +853,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                 }
                 if ch.tag == T3001_TAG_TEXT && (ch.text.function == 1 || ch.text.function == 2) { continue }
                 if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { continue }
-                if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { shapes.push(gt) }
+                if t3001_make_graphic(mut fonts, proj, ch, ox, oy, true)? is .Some(gt) { shapes.push(gt) }
             }
             let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_${unit}_0")]
             for s in move shapes { sub0.push(move s) }
@@ -801,17 +896,17 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             let (gx, gy) = t3001_to_sch_pt(gate.base.x, gate.base.y)
             let unit = g_idx.to_i64() + 1
 
-            let (rx, ry, rst, rshown) = (gx, gy, def_st, false)
-            let (vx, vy, vst, vshown) = (gx, gy, def_st, false)
+            let (rx, ry, rst, rshown) = (gx, gy, def_st.clone(), false)
+            let (vx, vy, vst, vshown) = (gx, gy, def_st.clone(), false)
             for ch in gate.children {
                 if ch.tag != T3001_TAG_TEXT { continue }
                 if ch.text.function == 1 {
-                    let (st, ax, ay) = t3001_configure_text(ch, ref_str, true)?
-                    let (bsx, bsy) = t3001_baseline_shift(st)
+                    let (st, ax, ay) = t3001_configure_text(mut fonts, ch, ref_str, true)?
+                    let (bsx, bsy) = t3001_baseline_shift(mut fonts, st)
                     rx = ax + bsx; ry = ay + bsy; rst = st; rshown = !t3001_is_hidden_text(ch)
                 } else if ch.text.function == 2 {
-                    let (st, ax, ay) = t3001_configure_text(ch, val_str, true)?
-                    let (bsx, bsy) = t3001_baseline_shift(st)
+                    let (st, ax, ay) = t3001_configure_text(mut fonts, ch, val_str, true)?
+                    let (bsx, bsy) = t3001_baseline_shift(mut fonts, st)
                     vx = ax + bsx; vy = ay + bsy; vst = st; vshown = !t3001_is_hidden_text(ch)
                 }
             }
@@ -819,8 +914,8 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                 for ch in gate.children {
                     if ch.tag != T3001_TAG_PIN { continue }
                     if t3001_pin_name_text(ch) is .Some(nt) && !t3001_is_hidden_text(nt) {
-                        let (st, ax, ay) = t3001_configure_text(nt, val_str, true)?
-                        let (bsx, bsy) = t3001_baseline_shift(st)
+                        let (st, ax, ay) = t3001_configure_text(mut fonts, nt, val_str, true)?
+                        let (bsx, bsy) = t3001_baseline_shift(mut fonts, st)
                         vx = ax + bsx; vy = ay + bsy; vst = st; vshown = true
                         break
                     }
@@ -963,17 +1058,17 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
                         }
                     }
                     if has_anchor {
-                        let (st, _, _) = t3001_configure_text(e, sig.sig_name, false)?
+                        let (st, _, _) = t3001_configure_text(mut fonts, e, sig.sig_name, false)?
                         sh_list.push(t3001_label_tree(is_global, sig.sig_name, best_x, best_y, st.angle_deg, .Some(st)))
                         let ll = sheet_labels.lookup(sh) ?? []
                         ll.push(T3001NetLabel { sig: sig_id, x: best_x, y: best_y })
                         sheet_labels.insert(sh, move ll)
-                    } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
+                    } else if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) {
                         sh_list.push(gt)
                     }
                 }
                 _ => {
-                    if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) { sh_list.push(gt) }
+                    if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) { sh_list.push(gt) }
                 }
             }
             pending.insert(sh, move sh_list)
@@ -1155,7 +1250,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             let sub0: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("symbol"), kicad_sexpr.quoted("${sym_name}_1_0")]
             for ch in e.children {
                 if ch.tag == T3001_TAG_RECTANGLE && t3001_find_prop(ch.base, "JPEG_PICTURE").is_some() { continue }
-                if t3001_make_graphic(proj, ch, ox, oy, true)? is .Some(gt) { sub0.push(gt) }
+                if t3001_make_graphic(mut fonts, proj, ch, ox, oy, true)? is .Some(gt) { sub0.push(gt) }
             }
             let def_st = T3001TextStyle { halign: 0, valign: 0 }
             let lib_tree = kicad_sexpr.Tree.List([
@@ -1205,7 +1300,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
             let pbs = pic_boxes.lookup(sh) ?? []
             pbs.push(pbox)
             pic_boxes.insert(sh, move pbs)
-        } else if t3001_make_graphic(proj, e, 0, 0, false)? is .Some(gt) {
+        } else if t3001_make_graphic(mut fonts, proj, e, 0, 0, false)? is .Some(gt) {
             sh_list.push(gt)
         }
         pending.insert(sh, move sh_list)
@@ -1213,6 +1308,7 @@ pub fn read_sch_target3001(path: str, data: [u8], stem: str) -> SchDesign fails 
 
     // 4. Finish sheets: compute extents via SchMeasure, snap offset to 50 mil grid, User paper >= 297x210 mm
     let meas = SchMeasure.new()
+    meas.font = fonts.font.clone()
     for si in 0..sheets.len() {
         let sh = sheets[si]
         let items = pending.lookup(sh) ?? []
