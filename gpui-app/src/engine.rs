@@ -549,6 +549,7 @@ trait Session {
     fn uuid(&self, id: u64) -> Result<String, String>;
     fn filed(&self, id: u64) -> Result<Filed, String>;
     fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String>;
+    fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String>;
     fn unit_of(&self, id: u64) -> Result<Unit, String>;
     fn sheet_choices(&self, id: u64, key: &str, now: &str) -> Vec<String>;
     fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String>;
@@ -1144,6 +1145,11 @@ impl Document {
     pub fn ghost(&mut self, edits: &[Edit]) -> Result<Vec<Item>, String> {
         let _turn = agents::person();
         self.engine.ghost(edits)
+    }
+    /// The shapes of the hidden pins and the hidden fields of a sheet.
+    pub fn unseen(&mut self, pins: bool, fields: bool) -> Result<Vec<Item>, String> {
+        let _turn = agents::person();
+        self.engine.unseen(pins, fields)
     }
     /// Which unit of which part a symbol is.
     pub fn unit_of(&self, id: u64) -> Result<Unit, String> {

@@ -147,7 +147,12 @@ pub mod class {
     pub const MARKERS: u16 = 1 << 10;
     pub const GRID: u16 = 1 << 11;
     pub const IMAGES: u16 = 1 << 12;
-    pub const OVER: u16 = RATSNEST | MARKERS | GRID;
+    /// On a sheet: its directive labels, and the rule areas that are there for them alone.
+    pub const DIRECTIVES: u16 = 1 << 13;
+    /// See `Scene::unseen`.
+    pub const HIDDEN_PINS: u16 = 1 << 14;
+    pub const HIDDEN_FIELDS: u16 = 1 << 15;
+    pub const OVER: u16 = RATSNEST | MARKERS | GRID | HIDDEN_PINS | HIDDEN_FIELDS;
 }
 
 /// World units are mm. Angles are in degrees, positive counter-clockwise
@@ -299,6 +304,8 @@ pub struct Scene {
     pub host_markers: Vec<Marker>,
     pub presence: Vec<Presence>,
     pub overlay: Vec<Item>,
+    /// The hidden pins and fields of a sheet, while they are to be shown.
+    pub unseen: Arc<[Item]>,
     /// What someone is asked to look at. Everything else is dimmed.
     pub review: Option<Arc<Review>>,
     /// The routing plan, over the board and under what is selected.
@@ -437,6 +444,10 @@ impl Scene {
     }
     fn veils(&self, i: usize) -> bool {
         self.veiled != 0 && self.classes.get(i).is_some_and(|c| c & self.veiled != 0)
+    }
+    /// The same for what is selected: a directive label stays in sight as long as it is.
+    fn veils_chosen(&self, i: usize) -> bool {
+        self.classes.get(i).is_some_and(|c| c & self.veiled & !class::DIRECTIVES != 0)
     }
     fn stands_out(&self, i: usize) -> bool {
         self.items.get(i).is_some_and(|item| self.highlighted.contains(&item.id))

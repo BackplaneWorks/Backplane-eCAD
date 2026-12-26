@@ -153,6 +153,8 @@ mod sheet_rule_area;
 pub(crate) use back_annotate::letter as unit_letter;
 #[path = "units.rs"]
 pub mod units;
+#[path = "unseen.rs"]
+mod unseen;
 #[path = "sheet_fields.rs"]
 mod sheet_fields;
 #[path = "sheet_settings.rs"]
@@ -1512,6 +1514,9 @@ impl Session for Doc {
     }
     fn ghost(&mut self, edits: &[Edit]) -> R<Vec<Item>> {
         Doc::ghost(self, edits)
+    }
+    fn unseen(&mut self, pins: bool, fields: bool) -> R<Vec<Item>> {
+        Doc::unseen(self, pins, fields)
     }
     fn unit_of(&self, id: u64) -> R<units::Unit> {
         Doc::unit_of(self, id)

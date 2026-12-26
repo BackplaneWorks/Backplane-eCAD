@@ -120,7 +120,7 @@ impl LayersPanelState {
             tab: AppearanceTab::Layers,
             layers: default_schematic_layers(),
             active_layer: "Wires".to_string(),
-            objects: objects(false, 0),
+            objects: objects(false, class::HIDDEN_PINS | class::HIDDEN_FIELDS),
             nets: Vec::new(),
             highlighted_net: None,
         }
@@ -242,7 +242,13 @@ pub fn objects(board: bool, veiled: u16) -> Vec<ObjectVisibility> {
         ("Ratsnest", class::RATSNEST),
         ("DRC markers", class::MARKERS),
     ];
-    let shown: &[_] = if board { &of_board } else { &[("ERC markers", class::MARKERS)] };
+    let of_sheet = [
+        ("ERC markers", class::MARKERS),
+        ("Directive labels", class::DIRECTIVES),
+        ("Hidden pins", class::HIDDEN_PINS),
+        ("Hidden fields", class::HIDDEN_FIELDS),
+    ];
+    let shown: &[_] = if board { &of_board } else { &of_sheet };
     shown.iter().chain(&[("Grid", class::GRID)]).map(|&(name, bit)| ObjectVisibility::new(name, bit, veiled & bit == 0)).collect()
 }
 

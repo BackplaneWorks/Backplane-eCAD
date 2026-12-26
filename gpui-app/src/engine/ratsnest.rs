@@ -211,7 +211,7 @@ impl Doc {
     pub(super) fn classes(&self) -> Vec<u16> {
         use crate::canvas::class::*;
         if self.kind != KB_DOC_BOARD {
-            return vec![];
+            return if self.kind == KB_DOC_SCHEMATIC { self.sheet_classes() } else { vec![] };
         }
         let back = self.layers.iter().find(|l| l.name == "B.Cu").map(|l| l.id);
         let mut out: Vec<u16> = Vec::with_capacity(self.items.len());

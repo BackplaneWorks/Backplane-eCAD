@@ -159,6 +159,9 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("view.sketch_text", "Sketch Text Items (Line Mode)", "View", ""),
         CommandEntry::new("view.layer_alpha_inc", "Increase Active Layer Opacity", "View", "}"),
         CommandEntry::new("view.layer_alpha_dec", "Decrease Active Layer Opacity", "View", "{"),
+        CommandEntry::new("view.hidden_pins", "Show or Hide Hidden Pins", "View", ""),
+        CommandEntry::new("view.hidden_fields", "Show or Hide Hidden Fields", "View", ""),
+        CommandEntry::new("view.directive_labels", "Show or Hide Directive Labels", "View", ""),
         CommandEntry::new("view.ratsnest_curved", "Toggle Curved Ratsnest Lines", "View", ""),
         CommandEntry::new("view.ratsnest_mode_cycle", "Cycle Ratsnest Mode (All / Visible / Off)", "View", ""),
         CommandEntry::new("view.local_ratsnest", "Toggle Local Ratsnest (Selected Items)", "View", ""),
@@ -504,6 +507,9 @@ fn command_icon(id: &str) -> Icon {
         | "view.sketch_pads"
         | "view.sketch_graphics"
         | "view.sketch_text"
+        | "view.hidden_pins"
+        | "view.hidden_fields"
+        | "view.directive_labels"
         | "view.ratsnest_curved"
         | "view.ratsnest_mode_cycle"
         | "view.local_ratsnest" => Icon::Layers,

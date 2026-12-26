@@ -191,6 +191,9 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.lineModeOrthonal", Run(LineMode(Some(Lines::Right)))),
         ("EditorControl.lineMode45", Run(LineMode(Some(Lines::Eighth)))),
         ("EditorControl.lineModeNext", Run(LineMode(None))),
+        ("EditorControl.showHiddenPins", Object("Hidden pins")),
+        ("EditorControl.showHiddenFields", Object("Hidden fields")),
+        ("EditorControl.showDirectiveLabels", Object("Directive labels")),
         ("Align.alignLeft", Id("align.left")),
         ("Align.alignRight", Id("align.right")),
         ("Align.alignTop", Id("align.top")),
@@ -864,7 +867,7 @@ mod tests {
                     assert!(palette(id).is_some() || matches!(*id, "sch.hierarchy" | "sch.place_power"), "{id}");
                 }
                 if let Does::Object(object) = does {
-                    for board in [true, false].into_iter().filter(|b| *b || list == COMMON) {
+                    for board in [true, false].into_iter().filter(|b| list == COMMON || *b != (list == SCHEMATIC)) {
                         assert!(ui::layers_panel::objects(board, 0).iter().any(|o| o.name == *object), "{object}");
                     }
                 }

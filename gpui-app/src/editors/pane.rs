@@ -62,6 +62,7 @@ mod new_copies;
 mod routing;
 
 mod retrack;
+mod unseen;
 pub use routing::Sort as ViaSort;
 #[path = "pane/bulk.rs"]
 mod bulk;
@@ -682,6 +683,8 @@ impl Sheet {
         if sheet.doc.path().extension().is_some_and(|e| e == "kicad_sch") {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
+            sheet.scene.veiled |= unseen::veil();
+            sheet.show_unseen();
         }
         sheet.show_unrouted(Default::default());
         sheet.show_origins();
@@ -695,6 +698,7 @@ impl Sheet {
         self.layers = self.doc.layers()?;
         self.show_origins();
         self.show_unrouted(Default::default());
+        self.show_unseen();
         self.stale = true;
         // A variable of the project can have changed what a label is called.
         self.free_ends = None;
@@ -6426,6 +6430,9 @@ impl KicadBloodPane {
                     if let Ok(sheet) = self.sheet() {
                         sheet.scene.veiled = veiled;
                     }
+                    if self.mode() == EditorMode::Schematic {
+                        self.veil_sheets(veiled);
+                    }
                 }
                 if matches!(action, UiAction::ToggleLayerVisibility(_) | UiAction::ApplyLayerPreset(_)) {
                     let panel = &self.ui.layers;
@@ -7682,6 +7689,9 @@ fn palette(id: &str) -> Option<Entry> {
         "view.sketch_text" => Command::TextOutlines,
         "view.layer_alpha_inc" => Command::LayerAlphaInc,
         "view.layer_alpha_dec" => Command::LayerAlphaDec,
+        "view.hidden_pins" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden pins".into()))),
+        "view.hidden_fields" => return Some(Act(UiAction::ToggleObjectVisibility("Hidden fields".into()))),
+        "view.directive_labels" => return Some(Act(UiAction::ToggleObjectVisibility("Directive labels".into()))),
         "view.ratsnest_curved" => Command::RatsnestLineMode,
         "view.ratsnest_mode_cycle" => Command::RatsnestModeCycle,
         "view.local_ratsnest" => Command::LocalRatsnestTool,

@@ -19,6 +19,7 @@ fn paper_ink(color: u32) -> u32 {
         0xa3bffa | 0x7fb2e5 => return 0x23589600 | a as u32,
         0xf1f5fa | 0xe5edf4 => return 0x20354800 | a as u32, // labels and references
         0xffcc80 => return 0x8d450000 | a as u32,
+        0x737378 => return 0xa8a8a800 | a as u32, // hidden pins and fields
         0xffffff => return color, // footprint pad numbers
         0xf2eda1 => return 0x45330000 | a as u32, // front silk
         0xe8b2a7 => return 0x66221b00 | a as u32, // back silk
@@ -843,6 +844,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             }
         }
     }
+    geometry(batch, scene, t, [x, y, x + width, y + height], false, scene.unseen.iter().map(|i| (i, i.bounds())));
     let held = scene.held(&scene.selected);
     // Draw transient probes below local selection. Skip overlaps so translucent pours
     // are only highlighted once, and leave the cached board geometry alone.
@@ -860,7 +862,7 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
     if !scene.selected.is_empty() || !scene.highlighted.is_empty() || !scene.lit_nets.is_empty() {
         for (i, (item, area)) in scene.items.iter().zip(scene.boxes.iter().copied()).enumerate() {
             let (lit, chosen) = (scene.stands_out(i), held.has(i, item));
-            if (lit || chosen) && !scene.veils(i) {
+            if chosen && !scene.veils_chosen(i) || lit && !scene.veils(i) {
                 shapes(batch, scene, t, [x, y, x + width, y + height], (lit, chosen), std::iter::once((item, area)));
             }
         }
@@ -2326,4 +2328,29 @@ fn where_the_vertices_go() {
             });
         }
     });
+}
+
+#[test]
+fn a_directive_label_stays_in_sight_while_it_is_selected() {
+    use super::{Item, class};
+    let mut scene = Scene::new(vec![Item { id: 1, layer: 0, color: 0xc83434ff, shape: Shape::Circle([10., 10.], 1., 0.) }]);
+    scene.classes = [class::DIRECTIVES].into();
+    scene.veiled = class::DIRECTIVES;
+    let drawn = |s: &Scene| {
+        let mut batch = Batch::default();
+        overlays(&mut batch, s, Transform { scale: 1., offset: [0., 0.], flipped: false }, [0., 0., 50., 50.], false, false);
+        batch.flush();
+        batch.paths.len()
+    };
+    scene.highlighted.insert(1);
+    assert_eq!(drawn(&scene), 0);
+    scene.selected.insert(1);
+    assert!(drawn(&scene) > 0 && !scene.shows(0));
+    // Another kind that is off is not drawn, selected or not.
+    scene.classes = [class::TEXT].into();
+    scene.veiled = class::TEXT;
+    assert_eq!(drawn(&scene), 0);
+    scene.selected.clear();
+    scene.unseen = [Item { id: 0, layer: 0, color: 0x737378ff, shape: Shape::Circle([10., 10.], 1., 0.) }].into();
+    assert!(drawn(&scene) > 0);
 }

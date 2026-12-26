@@ -124,6 +124,7 @@ impl Sheet {
         std::mem::swap(&mut self.tools, &mut old.tools);
         std::mem::swap(&mut self.scene.hidden, &mut old.scene.hidden);
         self.scene.veiled = old.scene.veiled;
+        self.show_unseen();
         (self.tools.start, self.tools.laid, self.tools.figure) = (None, None, None);
         self.tools.selection = chosen.iter().filter_map(|u| self.doc.find(u).ok()).collect();
         // As it is by now, not as it was when the reading began.
