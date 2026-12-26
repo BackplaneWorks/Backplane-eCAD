@@ -1129,7 +1129,8 @@ pub fn embedded_fonts(doc: &LibDoc, cell: &Sexpr) -> String {
     let mut files = vec![];
     let mut collect_ef = |ef: &Sexpr| {
         for f in ef.all("file") {
-            if f.get("type").is_some_and(|t| t.arg(0) == "font") {
+            let has_data = f.get("data").is_some_and(|d| d.items()[1..].iter().any(|p| !p.text().is_empty()));
+            if has_data && f.get("type").is_some_and(|t| t.arg(0) == "font") {
                 let name = f.get("name").map(|n| n.arg(0)).unwrap_or_default();
                 if seen.insert(name) {
                     files.push(f.clone());
@@ -1352,12 +1353,15 @@ fn embedded_fonts_collects_font_files_from_cell_base_and_library_root() {
             (embedded_files
                 (file (name "shared.ttf") (type font) (data |BASE|))
                 (file (name "base.ttf") (type font) (data |ONLYBASE|))
+                (file (name "fallback.ttf") (type font) (data |BASEFALLBACK|))
                 (file (name "pic.png") (type other) (data |PNG|))
             )
         )
         (symbol "Derived" (extends "Base")
             (embedded_files
                 (file (name "shared.ttf") (type font) (data |CHILD|))
+                (file (name "fallback.ttf") (type font))
+                (file (name "nodata.ttf") (type font) (data))
             )
         )
         (embedded_files
@@ -1382,5 +1386,7 @@ fn embedded_fonts_collects_font_files_from_cell_base_and_library_root() {
     let out = embedded_fonts(&doc, derived);
     assert!(out.contains("shared.ttf") && out.contains("|CHILD|") && !out.contains("|BASE|"));
     assert!(out.contains("base.ttf") && out.contains("root.ttf"));
+    assert!(out.contains("fallback.ttf") && out.contains("|BASEFALLBACK|"));
+    assert!(!out.contains("nodata.ttf"));
     assert!(!out.contains("pic.png"));
 }
