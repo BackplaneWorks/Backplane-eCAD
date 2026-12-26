@@ -58,7 +58,7 @@ def project(r, files, ports):
     return "\r\n".join(out) + "\r\n"
 
 
-def one(job, tries=6):
+def one(job, tries=20):
     """KiCad breaks ties between sheets of two top sheets by the hash of random ids: what it says only sometimes is right too."""
     for _ in range(tries):
         got = once(job)
