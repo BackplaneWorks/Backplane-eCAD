@@ -522,6 +522,7 @@ impl KicadBloodPane {
         let pane = cx.new(|cx| {
             let mut pane = Self::preloaded(options, None, window, cx);
             pane.group = group;
+            pane.events = self.events.beside();
             pane
         });
         let (theme, project) = (self.theme, self.project.read(cx).project().map(|p| p.file.clone()));
@@ -793,6 +794,7 @@ impl KicadBloodPane {
         self.follow_library_tab(cx);
         self.tell_others(cx);
         self.show_probe(cx);
+        self.tell_events(cx);
     }
 
     pub(super) fn tab_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

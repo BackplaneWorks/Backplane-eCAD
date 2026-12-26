@@ -39,6 +39,8 @@ mod notices;
 mod actions;
 #[path = "pane/comment.rs"]
 pub mod comment;
+#[path = "pane/events.rs"]
+mod events;
 #[path = "pane/graphics.rs"]
 pub mod graphics;
 #[path = "pane/change_footprint.rs"]
@@ -1046,6 +1048,10 @@ pub struct KicadBloodPane {
     prompt: Option<Prompt>,
     found: find::Found,
     ipc: IpcBridge,
+    /// The hosts on the socket are told by this, also of a pane beside the main one.
+    events: crate::nng::events::Teller,
+    /// What the hosts know to be chosen on the board and on the sheet.
+    chosen: HashMap<EditorMode, Vec<u64>>,
     transactions: HashMap<u64, Transaction>,
     /// Zones are being poured on another thread.
     filling: bool,
@@ -1351,6 +1357,8 @@ impl KicadBloodPane {
             viewer: None,
             prompt: None,
             found: Default::default(),
+            events: crate::nng::events::Teller::new(ipc.events()),
+            chosen: HashMap::new(),
             ipc,
             transactions: HashMap::new(),
             filling: false,

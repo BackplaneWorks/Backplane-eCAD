@@ -1,0 +1,371 @@
+//! KiCad's events: a second request socket, `<socket>.events`, that answers `NextEvents` when
+//! something happened. A poll that waits there never holds up a request on the first one.
+use super::*;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::AtomicU64};
+use std::time::Duration;
+
+pub(super) const NEXT: &str = "kiapi.backplane.embed.NextEvents";
+pub(super) const FRAMES: &str = "kiapi.backplane.embed.GetFrames";
+const CANCEL: &str = "kiapi.backplane.embed.CancelProgress";
+const GEOMETRY: &str = "kiapi.backplane.embed.SetHostGeometry";
+
+/// KiCad's `MAX_EVENTS`.
+const KEPT: usize = 1024;
+const LONGEST: Duration = Duration::from_secs(60);
+/// After a poll, for how long a host counts as listening. Longer than the longest wait.
+const LISTENING: Duration = Duration::from_secs(90);
+
+const BAD_REQUEST: u8 = 3;
+const UNHANDLED: u8 = 5;
+
+/// KiCad's `EventType`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Opened = 1,
+    Closed = 2,
+    Shown = 3,
+    Hidden = 4,
+    Title = 5,
+    Modified = 6,
+    Document = 13,
+    Selection = 14,
+    Notice = 29,
+}
+
+/// An editor, KiCad's `FrameInfo`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Frame {
+    /// KiCad's `FrameKind`
+    pub kind: u8,
+    pub document: String,
+    pub title: String,
+    pub modified: bool,
+    pub shown: bool,
+}
+
+/// What is chosen, KiCad's `ItemNames`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Names {
+    pub references: Vec<String>,
+    pub nets: Vec<String>,
+    pub pins: Vec<String>,
+}
+
+fn count(number: u64, value: u64) -> Vec<u8> {
+    let (mut out, mut left) = (vec![(number << 3) as u8], value);
+    if value == 0 { return vec![] }
+    while left > 127 {
+        out.push(left as u8 | 128);
+        left >>= 7;
+    }
+    out.push(left as u8);
+    out
+}
+fn text(number: u64, value: &str) -> Vec<u8> {
+    if value.is_empty() { vec![] } else { field(number, value.as_bytes()) }
+}
+
+impl Frame {
+    fn encode(&self) -> Vec<u8> {
+        [count(1, self.kind.into()), text(2, &self.document), text(3, &self.title), count(4, self.modified.into()), count(8, self.shown.into())].concat()
+    }
+}
+impl Names {
+    fn encode(&self) -> Vec<u8> {
+        [(1, &self.references), (2, &self.nets), (3, &self.pins)].into_iter().flat_map(|(n, all)| all.iter().flat_map(move |s| text(n, s))).collect()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// Each with its number, the oldest first.
+    events: VecDeque<(u64, Vec<u8>)>,
+    last: u64,
+    frames: Vec<(u64, Frame)>,
+    polled: Option<Instant>,
+    shut: bool,
+    /// Where the socket is, "ipc://….events"; empty without one.
+    address: String,
+}
+
+impl State {
+    fn push(&mut self, kind: Kind, frame: Option<&Frame>, detail: &str, chosen: Option<&Names>) {
+        self.last += 1;
+        let mut event = [count(1, self.last), count(2, kind as u64)].concat();
+        event.extend(frame.map(|f| field(3, &f.encode())).unwrap_or_default());
+        event.extend(text(4, detail));
+        event.extend(chosen.map(|c| field(5, &c.encode())).unwrap_or_default());
+        self.events.push_back((self.last, event));
+        if self.events.len() > KEPT {
+            self.events.pop_front();
+        }
+    }
+    /// The body of a `NextEventsResponse`.
+    fn after(&self, since: u64, most: usize) -> Vec<u8> {
+        let lost = self.events.front().is_some_and(|e| e.0 > since.saturating_add(1));
+        // A number from an earlier run is more than any here.
+        let mut next = since.min(self.last);
+        let mut out = vec![];
+        for (seq, event) in self.events.iter().filter(|e| e.0 > since).take(most) {
+            out.extend(field(1, event));
+            next = *seq;
+        }
+        out.extend([count(2, next), count(3, lost.into())].concat());
+        out
+    }
+}
+
+/// The events of one socket.
+#[derive(Default)]
+pub struct Queue {
+    state: Mutex<State>,
+    rang: Condvar,
+}
+
+impl Queue {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn at(&self, address: String) {
+        self.state().address = address;
+    }
+    /// Lets every poll go.
+    pub(crate) fn shut(&self) {
+        self.state().shut = true;
+        self.rang.notify_all();
+    }
+    /// Whether a host asked lately. What is slow to find out is only told then.
+    fn heard(&self) -> bool {
+        self.state().polled.is_some_and(|at| at.elapsed() < LISTENING)
+    }
+    fn next(&self, since: u64, wait: Duration, most: usize) -> Vec<u8> {
+        let mut state = self.state();
+        state.polled = Some(Instant::now());
+        if !wait.is_zero() {
+            state = self.rang.wait_timeout_while(state, wait.min(LONGEST), |s| !s.shut && s.last <= since).unwrap_or_else(|e| e.into_inner()).0;
+            state.polled = Some(Instant::now());
+        }
+        state.after(since, most)
+    }
+    /// The body of a `GetFramesResponse`.
+    pub(super) fn frames(&self) -> Vec<u8> {
+        let state = self.state();
+        let mut out: Vec<u8> = state.frames.iter().flat_map(|(_, f)| field(1, &f.encode())).collect();
+        out.extend(text(7, &state.address));
+        out
+    }
+}
+
+/// One pane's side of the queue. Its editors are closed when it goes.
+pub struct Teller {
+    queue: Arc<Queue>,
+    pane: u64,
+}
+
+impl Teller {
+    pub fn new(queue: Arc<Queue>) -> Self {
+        static PANES: AtomicU64 = AtomicU64::new(0);
+        Self { queue, pane: PANES.fetch_add(1, Ordering::Relaxed) }
+    }
+    /// For another pane that the same socket answers for.
+    pub fn beside(&self) -> Self {
+        Self::new(self.queue.clone())
+    }
+    pub fn heard(&self) -> bool {
+        self.queue.heard()
+    }
+    /// These editors are open now, one of a kind. Tells what changed.
+    pub fn frames(&self, now: Vec<Frame>) {
+        let mut state = self.queue.state();
+        let first = state.last;
+        let had: Vec<Frame> = state.frames.iter().filter(|(pane, _)| *pane == self.pane).map(|(_, f)| f.clone()).collect();
+        if had == now {
+            return;
+        }
+        for old in had.iter().filter(|old| !now.iter().any(|f| f.kind == old.kind)) {
+            state.push(Kind::Closed, Some(old), "", None);
+        }
+        for frame in &now {
+            let new = Frame { kind: frame.kind, document: frame.document.clone(), title: frame.title.clone(), modified: frame.modified, shown: false };
+            let old = had.iter().find(|f| f.kind == frame.kind).unwrap_or_else(|| {
+                state.push(Kind::Opened, Some(&new), "", None);
+                &new
+            });
+            for (changed, kind) in [
+                (old.shown != frame.shown, if frame.shown { Kind::Shown } else { Kind::Hidden }),
+                (old.title != frame.title, Kind::Title),
+                (old.document != frame.document, Kind::Document),
+                (old.modified != frame.modified, Kind::Modified),
+            ] {
+                if changed { state.push(kind, Some(frame), "", None) }
+            }
+        }
+        state.frames.retain(|(pane, _)| *pane != self.pane);
+        state.frames.extend(now.into_iter().map(|f| (self.pane, f)));
+        if state.last != first { self.queue.rang.notify_all() }
+    }
+    pub fn chosen(&self, frame: &Frame, names: &Names) {
+        self.queue.state().push(Kind::Selection, Some(frame), "", Some(names));
+        self.queue.rang.notify_all();
+    }
+    /// `detail` is KiCad's JSON: kind, title, detail and error.
+    pub fn notice(&self, detail: &str) {
+        self.queue.state().push(Kind::Notice, None, detail, None);
+        self.queue.rang.notify_all();
+    }
+}
+
+impl Drop for Teller {
+    fn drop(&mut self) {
+        self.frames(vec![]);
+    }
+}
+
+/// `since`, `wait_ms` and `max` of a `NextEvents`.
+fn parse(request: &[u8]) -> Option<(u64, Duration, usize)> {
+    let raw = part(part(request, 2)?, 2).unwrap_or_default();
+    let (mut since, mut wait, mut most) = (0, 0, 0);
+    plan::fields(raw, |key, value, _| match key {
+        8 => since = value,
+        16 => wait = value,
+        24 => most = value,
+        _ => {}
+    })?;
+    // Both are int32; one below zero is a very large number here.
+    let positive = |n: u64| if n > i32::MAX as u64 { 0 } else { n };
+    let most = match positive(most) { 0 => 256, n => n as usize };
+    Some((since, Duration::from_millis(positive(wait)), most))
+}
+
+/// `NextEvents` on `queue`. `base` holds the header and the status of a good answer. On the first
+/// socket it never waits.
+pub(super) fn next(request: &[u8], base: &[u8], queue: &Queue, may_wait: bool) -> Vec<u8> {
+    match parse(request) {
+        Some((since, wait, most)) => {
+            let wait = if may_wait { wait } else { Duration::ZERO };
+            plan::response(base, "kiapi.backplane.embed.NextEventsResponse", &queue.next(since, wait, most))
+        }
+        None => action::refusal(base, BAD_REQUEST, "request could not be parsed"),
+    }
+}
+
+fn answer(request: &[u8], queue: &Queue) -> Vec<u8> {
+    let base = field(2, &[8, 1]);
+    match kind(request) {
+        None => action::refusal(&base, BAD_REQUEST, "request could not be parsed"),
+        Some(NEXT) => next(request, &base, queue, true),
+        // No job here can be called off by its number.
+        Some(CANCEL) => action::refusal(&base, BAD_REQUEST, "no running cancellable job with that id"),
+        // Only a KiCad with windows of its own has to be told where the host is.
+        Some(GEOMETRY) => plan::response(&base, "kiapi.backplane.embed.SetHostGeometryResponse", &[]),
+        Some(_) => action::refusal(&base, UNHANDLED, "this socket serves only kiapi.backplane.embed.NextEvents, CancelProgress and SetHostGeometry"),
+    }
+}
+
+/// Serve one client of the events socket until it hangs up or `stop` is set.
+pub fn listen(mut from: impl Read, mut to: impl Write, stop: &AtomicBool, queue: &Queue) -> io::Result<()> {
+    greet(&mut from, &mut to)?;
+    let going = || !stop.load(Ordering::Relaxed);
+    while let Some((id, request)) = receive(&mut from, going)? {
+        let reply = answer(&request, queue);
+        if !going() {
+            break;
+        }
+        send(&mut to, id, &reply)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(kind: u8, title: &str, shown: bool) -> Frame {
+        Frame { kind, document: format!("/p/{title}"), title: title.into(), modified: false, shown }
+    }
+    fn ask(name: &str, data: &[u8]) -> Vec<u8> {
+        field(2, &[field(1, name.as_bytes()), field(2, data)].concat())
+    }
+    /// (number, type, title of the frame) of each event, `next` and `lost`.
+    fn read(body: &[u8]) -> (Vec<(u64, u64, String)>, u64, bool) {
+        let (mut events, mut next, mut lost) = (vec![], 0, false);
+        plan::fields(body, |key, value, data| match key {
+            10 => {
+                let (mut seq, mut kind) = (0, 0);
+                plan::fields(data, |key, value, _| match key { 8 => seq = value, 16 => kind = value, _ => {} }).unwrap();
+                let title = part(data, 3).and_then(|f| part(f, 3)).unwrap_or_default();
+                events.push((seq, kind, String::from_utf8(title.to_vec()).unwrap()));
+            }
+            16 => next = value,
+            24 => lost = value != 0,
+            _ => {}
+        }).unwrap();
+        (events, next, lost)
+    }
+
+    #[test]
+    fn only_what_changed_is_told() {
+        let queue = Arc::new(Queue::default());
+        let one = Teller::new(queue.clone());
+        let two = one.beside();
+        one.frames(vec![frame(1, "a", true)]);
+        one.frames(vec![frame(1, "a", true)]);
+        two.frames(vec![frame(2, "s", true)]);
+        one.frames(vec![frame(1, "b", false)]);
+        drop(two);
+        let (events, next, lost) = read(&queue.next(0, Duration::ZERO, 256));
+        let told: Vec<_> = events.iter().map(|e| (e.1, e.2.as_str())).collect();
+        assert_eq!(told, [(1, "a"), (3, "a"), (1, "s"), (3, "s"), (4, "b"), (5, "b"), (13, "b"), (2, "s")]);
+        assert_eq!((events[0].0, next, lost), (1, 8, false));
+        assert_eq!(read(&queue.next(6, Duration::ZERO, 1)), (vec![(7, 13, "b".into())], 7, false));
+        // From an earlier run.
+        assert_eq!(read(&queue.next(900, Duration::ZERO, 9)), (vec![], 8, false));
+        queue.at("ipc:///s.events".into());
+        assert_eq!(part(&queue.frames(), 7), Some(&b"ipc:///s.events"[..]));
+        assert_eq!(part(part(&queue.frames(), 1).unwrap(), 3), Some(&b"b"[..]));
+    }
+
+    #[test]
+    fn old_events_are_dropped_and_said_to_be() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        (0..KEPT + 5).for_each(|_| pane.notice("{}"));
+        let (events, next, lost) = read(&queue.next(0, Duration::ZERO, 2));
+        assert_eq!((events[0].0, events[0].1, next, lost), (6, 29, 7, true));
+        assert!(!read(&queue.next(5, Duration::ZERO, 2)).2);
+    }
+
+    #[test]
+    fn a_poll_waits_for_the_next_event_or_the_end() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        assert!(!pane.heard());
+        let poll = |since: u8| {
+            let queue = queue.clone();
+            std::thread::spawn(move || answer(&ask(NEXT, &[8, since, 16, 0xa0, 0x9c, 1]), &queue))
+        };
+        let waiting = poll(0);
+        while !pane.heard() { std::thread::sleep(Duration::from_millis(1)) }
+        pane.chosen(&frame(1, "a", true), &Names { references: vec!["U3".into()], nets: vec![], pins: vec!["U3.4".into()] });
+        let reply = waiting.join().unwrap();
+        let body = part(part(&reply, 3).unwrap(), 2).unwrap();
+        assert_eq!(read(body).0, [(1, 14, "a".into())]);
+        let chosen = part(part(body, 1).unwrap(), 5).unwrap();
+        assert_eq!((part(chosen, 1), part(chosen, 3)), (Some(&b"U3"[..]), Some(&b"U3.4"[..])));
+        let waiting = poll(1);
+        queue.shut();
+        assert_eq!(read(part(part(&waiting.join().unwrap(), 3).unwrap(), 2).unwrap()), (vec![], 1, false));
+    }
+
+    #[test]
+    fn the_events_socket_serves_little_else() {
+        let queue = Queue::default();
+        let status = |request: &[u8]| part(&answer(request, &queue), 2).unwrap()[1];
+        assert_eq!(status(&ask(GEOMETRY, &[])), 1);
+        assert_eq!(status(&ask(CANCEL, &[])), 3);
+        assert_eq!(status(&ask(FRAMES, &[])), 5);
+        assert_eq!(status(b"\x07"), 3);
+        assert_eq!(status(&ask(NEXT, &[8])), 3);
+    }
+}

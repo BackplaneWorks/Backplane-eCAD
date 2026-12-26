@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod action;
 mod comment;
+pub mod events;
 mod plan;
 
 const MAX_FRAME: u64 = 1 << 30;
@@ -61,6 +62,25 @@ fn receive(
     Err(broken("no request id"))
 }
 
+/// NNG's greeting: a request socket is told that this is a reply socket.
+fn greet(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut hello = [0u8; 8];
+    from.read_exact(&mut hello)?;
+    if hello != *b"\0SP\0\0\x30\0\0" {
+        return Err(broken("not a request socket"));
+    }
+    to.write_all(b"\0SP\0\0\x31\0\0")
+}
+
+fn send(to: &mut impl Write, id: Vec<u8>, reply: &[u8]) -> io::Result<()> {
+    let mut head = vec![1];
+    head.extend(((id.len() + reply.len()) as u64).to_be_bytes());
+    head.extend(id);
+    to.write_all(&head)?;
+    to.write_all(reply)?;
+    to.flush()
+}
+
 /// Serve one client until it hangs up or `stop` is set. `changed` is called after each answer.
 pub fn converse(
     mut from: impl Read,
@@ -70,12 +90,7 @@ pub fn converse(
     peer: crate::ipc::takeover::Peer,
     client: IpcClient,
 ) -> io::Result<()> {
-    let mut hello = [0u8; 8];
-    from.read_exact(&mut hello)?;
-    if hello != *b"\0SP\0\0\x30\0\0" {
-        return Err(broken("not a request socket"));
-    }
-    to.write_all(b"\0SP\0\0\x31\0\0")?;
+    greet(&mut from, &mut to)?;
     let going = || !stop.load(Ordering::Relaxed);
     while let Some((id, request)) = receive(&mut from, going)? {
         let review_cmd = kind(&request)
@@ -86,8 +101,9 @@ pub fn converse(
         let select = kind(&request) == Some(plan::SELECT);
         let run = kind(&request) == Some(action::RUN);
         let comment = kind(&request) == Some(comment::COMMENT);
+        let event = matches!(kind(&request), Some(events::NEXT | events::FRAMES));
         let probe =
-            (review_cmd.is_some() || select || run || comment || kind(&request) == Some(plan::GET)).then(|| {
+            (review_cmd.is_some() || select || run || comment || event || kind(&request) == Some(plan::GET)).then(|| {
                 let any = [
                     field(1, b"type.googleapis.com/kiapi.backplane.v2.ListDocuments"),
                     field(2, &field(1, b"{}")),
@@ -131,17 +147,18 @@ pub fn converse(
                 action::run(&request, reply, &client)
             } else if comment {
                 comment::select(&request, reply, &client)
+            } else if event && plan::documents(&reply).is_some() {
+                if kind(&request) == Some(events::NEXT) {
+                    events::next(&request, &reply, client.events(), false)
+                } else {
+                    plan::response(&reply, "kiapi.backplane.embed.GetFramesResponse", &client.events().frames())
+                }
             } else {
                 plan::capabilities(&request, reply)
             }
         };
         changed();
-        let mut head = vec![1];
-        head.extend(((id.len() + reply.len()) as u64).to_be_bytes());
-        head.extend(id);
-        to.write_all(&head)?;
-        to.write_all(&reply)?;
-        to.flush()?;
+        send(&mut to, id, &reply)?;
     }
     Ok(())
 }

@@ -1,0 +1,56 @@
+//! What this pane tells the hosts on the events socket (`nng::events`): which editors are open, and
+//! what is chosen. KiCad looks for changes on a timer. Here every change is drawn, and looked for then.
+use super::*;
+use crate::nng::events::{Frame, Names};
+
+fn title(name: &str, unsaved: bool, editor: &str) -> String {
+    format!("{}{name} — {editor}", if unsaved { "*" } else { "" })
+}
+
+/// The names in what is chosen, each once.
+fn names(sheet: &mut Sheet) -> Names {
+    let key = comment::collect(sheet);
+    Names { references: key.references, nets: key.nets, pins: key.pins }
+}
+
+impl KicadBloodPane {
+    fn frames(&mut self, cx: &App) -> Vec<Frame> {
+        let on = self.mode();
+        let file = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut out = vec![];
+        for (kind, mode, editor) in [(1, EditorMode::Pcb, "PCB Editor"), (2, EditorMode::Schematic, "Schematic Editor")] {
+            let modified = self.dirty(mode);
+            let Some(path) = self.sheets.get(&mode).map(|s| s.doc.path()) else { continue };
+            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode });
+        }
+        for (kind, mode, editor) in [(3, EditorMode::Symbol, "Symbol Editor"), (4, EditorMode::Footprint, "Footprint Editor")] {
+            let Some(library) = self.libraries.get(&mode).map(|l| l.read(cx)) else { continue };
+            let (path, modified) = (&library.doc.path, library.dirty());
+            out.push(Frame { kind, document: path.display().to_string(), title: title(&file(path), modified, editor), modified, shown: on == mode });
+        }
+        if on == EditorMode::Viewer3D && let Some(board) = self.sheets.get(&EditorMode::Pcb) {
+            let path = board.doc.path();
+            out.push(Frame { kind: 5, document: path.display().to_string(), title: title(&file(path), false, "3D Viewer"), modified: false, shown: true });
+        }
+        out
+    }
+
+    /// Before each drawing.
+    pub(super) fn tell_events(&mut self, cx: &App) {
+        let frames = self.frames(cx);
+        self.events.frames(frames.clone());
+        let mode = self.mode();
+        let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };
+        let Some(sheet) = self.sheets.get_mut(&mode) else { return };
+        let chosen = sheet.tools.ordered();
+        let had = self.chosen.get(&mode).map_or(&[][..], |c| c);
+        if had == chosen {
+            return;
+        }
+        // The names of a whole board take a while to look up.
+        if self.events.heard() && let Some(frame) = frames.iter().find(|f| f.kind == kind) {
+            self.events.chosen(frame, &names(sheet));
+        }
+        self.chosen.insert(mode, chosen);
+    }
+}

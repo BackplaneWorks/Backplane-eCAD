@@ -50,6 +50,8 @@ pub(super) fn capabilities(request: &[u8], reply: Vec<u8>) -> Vec<u8> {
             (6, SELECT, has(6, GET)),
             (6, action::RUN, true),
             (6, comment::COMMENT, true),
+            (6, events::FRAMES, true),
+            (6, events::NEXT, true),
         ] {
             if wanted && !has(n, name) {
                 data.extend(field(n, name.as_bytes()));
@@ -249,7 +251,9 @@ mod tests {
                 field(5, b"embed-autopanels"),
                 field(5, b"embed-gl-fallback"),
                 field(6, action::RUN.as_bytes()),
-                field(6, comment::COMMENT.as_bytes())
+                field(6, comment::COMMENT.as_bytes()),
+                field(6, events::FRAMES.as_bytes()),
+                field(6, events::NEXT.as_bytes())
             ]
             .concat()
         );
