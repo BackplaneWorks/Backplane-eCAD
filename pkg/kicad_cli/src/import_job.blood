@@ -319,7 +319,7 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
         return 3
     }
     let file = kicad_import.open_compound(move data) catch { kicad_import.Broken { .. } => return 254 }
-    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here() }
+    let pens = kicad_import.Pens { font: kicad_plot.Font.new(), places: kicad_cli.plot.places_here(), world: kicad_cli.plot.world_here(), file: kicad_cli.paths.leaf(a.file) }
     let start = "Importing '${a.file}' using $kind format...\n"
     let b = kicad_import.read_altium(file, maker, mut pens, map) catch { kicad_import.Broken { what } => {
         if what.is_empty() { return 254 }
@@ -547,7 +547,17 @@ fn finish(mut a: Asked, move b: kicad_import.Board, kept: Vec<kicad_import.Kept>
     let beside = std.sys.Fs.read_text(with_ending(out, "kicad_pro")) ?? ""
     let whole = out.clone()
     if !kicad_cli.paths.absolute(whole) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { whole = kicad_cli.paths.join(here, whole) } }
-    if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, whole, .None, [], true) is .Some(t) { board = t }
+    // Names the project did not know are its variables now.
+    let had = kicad_cli.downgrade.project_vars(beside)
+    let named: Vec<(str, str)> = []
+    for v in b.pro.text_variables { if !had.any({ x => x.0 == v.0 }) { named.push(v.clone()) } }
+    // A board that was measured with its old name keeps that one in its letters.
+    let called = whole.clone()
+    if !pens.file.is_empty() {
+        called = a.file.clone()
+        if !kicad_cli.paths.absolute(called) { if (try std.sys.Fs.resolve(".")).ok() is .Some(here) { called = kicad_cli.paths.join(here, called) } }
+    }
+    if kicad_plot.letters_by(mut pens.font, board, "", beside, pens.places, called, .Some(kicad_cli.drc.world_here()), named, true, false, whole) is .Some(t) { board = t }
     say(start)
     for n in made { if n.weight == 2 { std.sys.Stdio.eprintln(n.text) } else { say("${n.text}\n") } }
     if !saved(out, shown, board) { return 2 }

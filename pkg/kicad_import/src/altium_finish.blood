@@ -152,7 +152,7 @@ fn Foot.close_yard(mut f: Foot, yard: i64) {
 /// A component's own layer stack, which it needs once it draws on inner copper.
 fn Board.stack_foot(b: Board, f: Foot) -> Vec<i64> {
     let used = NO_LAYERS
-    let inner = false
+    let deep: i64 = 0
     let own: Vec<Layers> = []
     for d in f.drawn { own.push(layers_of([d.layer])) }
     for t in f.texts { own.push(layers_of([t.layer])) }
@@ -163,12 +163,15 @@ fn Board.stack_foot(b: Board, f: Foot) -> Vec<i64> {
     for s in own {
         used = used.either(s)
         let copper = s.both(ALL_COPPER).list()
-        if copper.len() == 1 && is_inner(copper[0]) { inner = true }
+        if copper.len() == 1 && is_inner(copper[0]) && copper[0] <= DEEPEST { deep = std.num.max(deep, copper[0]) }
     }
-    for p in f.pads { if p.mode == 2 { for l in p.lands { if is_inner(l.layer) && !l.parts.is_empty() { inner = true } } } }
-    if !inner { return [] }
-    let out = copper_of(b.copper)
+    for p in f.pads { if p.mode == 2 { for l in p.lands { if is_inner(l.layer) && !l.parts.is_empty() { deep = std.num.max(deep, l.layer) } } } }
+    if deep == 0 { return [] }
+    // Copper of the part may lie deeper than the board goes. KiCad lists the layers by their numbers.
+    let least = (deep - 2) / 2 + 2
+    let out = copper_of(std.num.max(b.copper, least + least % 2))
     for k in used.list() { if k >= USER_1 && !is_copper(k) { out.push(k) } }
+    out.sort_by() { x, y => x.cmp(y) }
     out
 }
 

@@ -156,16 +156,19 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
         id = std.num.max(r.tiers[id - 1].next, 0).to_u64()
     }
     // KiCad adds an unused copper layer (and locked 0-thickness dielectric) before B.Cu when the count is odd.
-    if b.stack.is_empty() || b.stack.len() > 32 { fail broken("") }
+    if b.stack.is_empty() || b.stack.len() > 60 { fail broken("") }
     let last = r.tiers[b.stack[b.stack.len() - 1] - 1].next
-    if last != 0 { fail broken("") }
     let odd = b.stack.len() % 2 != 0
+    if last != 0 && !odd { fail broken("Board6 stream, unexpected id while parsing last stackup layer") }
     b.copper = if odd { b.stack.len().to_i64() + 1 } else { b.stack.len().to_i64() }
-    if b.copper > 32 { fail broken("") }
     let kicad = copper_of(b.copper)
     for k in kicad { b.enabled.put(k) }
     b.tiers = r.tiers.clone()
-    if odd {
+    if last != 0 {
+        // The way through the layers leads out of the list: the back stays as KiCad makes it.
+        b.tiers.push(Tier { id: 0, name: "", next: 0, prev: 0, copper: 35000, constant: 4.5, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0 })
+        b.stack.push(b.tiers.len())
+    } else if odd {
         b.tiers.push(Tier { id: 0, name: "[unused]", next: 0, prev: 0, copper: 0, constant: 4.5, thick: 0, material: "FR4", tangent: 0.02, used: true, kind: 0, locked: true })
         let unused_idx = b.tiers.len()
         let end = b.stack.len() - 1
@@ -177,11 +180,14 @@ fn Board.set_layers(mut b: Board, r: BoardRecord) fails { Broken } {
     for i in 0..b.stack.len() {
         let aid = b.stack[i]
         let t = b.tiers[aid - 1]
+        if t.id == 0 && t.name.is_empty() { total += t.copper; continue }
         b.names.insert(kicad[i], t.name.clone())
         if t.id == 0 { continue }
-        b.layers.insert(aid, kicad[i])
+        // KiCad counts through 32 layers here: the last of those is the back, and deeper ones have no place but the last of all.
+        let to = if i + 1 == b.stack.len() || i == 31 { B_CU } else if i > 31 { LOST } else { kicad[i] }
+        b.layers.insert(aid, to)
         if t.copper == 0 { b.kinds.insert(kicad[i], "jumper") } else if is_plane(aid) { b.kinds.insert(kicad[i], "power") }
-        if aid >= A_TOP && aid <= A_BOTTOM { b.spots.insert(kicad[i], aid - A_TOP) }
+        if aid >= A_TOP && aid <= A_BOTTOM && to >= 0 && aid - A_TOP >= (b.spots.lookup(to) ?? 0) { b.spots.insert(to, aid - A_TOP) }
         total += t.copper
         if i + 1 < b.stack.len() { total += t.thick }
     }

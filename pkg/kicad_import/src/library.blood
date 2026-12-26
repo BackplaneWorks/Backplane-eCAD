@@ -95,13 +95,14 @@ fn Words.laid(w: Words, f: Foot, copper: i64) -> Words {
         if f.back { out.angle = 180.0; out.layer = other_side(w.layer, copper) }
         return out
     }
-    out.at = mirrored(f.inside(w.at), f.back)
+    out.at = mirrored(if w.boxed { f.box_inside(w.at, w.room) } else { f.inside(w.at) }, f.back)
     out.angle = turned(w.angle - f.angle)
     if f.back {
         out.angle = turned(180.0 - out.angle)
         out.layer = other_side(w.layer, copper)
         out.room.y = -w.room.y
-        if sided(w.layer) { out.mirror = !w.mirror }
+        // KiCad knows no side for inner layers past In30.
+        if sided(out.layer) && !(is_copper(out.layer) && out.layer > DEEPEST) { out.mirror = !w.mirror }
         // KiCad turns the part round as it turns it over, and keeps the text the right way up.
         if !w.free && !w.boxed && out.angle < 180.0 {
             out.angle += 180.0

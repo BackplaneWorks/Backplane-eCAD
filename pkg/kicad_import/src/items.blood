@@ -64,6 +64,9 @@ fn Layers.list(s: Layers) -> Vec<i64> {
 fn Layers.count(s: Layers) -> u64 { s.list().len() }
 
 /// The copper of a board of `n` layers, front to back.
+/// In30.Cu, the last inner layer in KiCad's masks of copper.
+const DEEPEST: i64 = 62
+
 fn copper_of(n: i64) -> Vec<i64> {
     let out: Vec<i64> = [F_CU]
     for i in 1..n - 1 { out.push(2 * i + 2) }
@@ -222,6 +225,15 @@ fn Foot.seen_from(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: (p.x - f.at.x).to_f64(), y: (p.y - f.at.y).to_f64() }, -f.angle)
     pt(nearest(v.x), nearest(v.y))
 }
+
+/// Where a text box from `at` of the size `room` begins as its part sees it: its sides stay upright and only its middle turns.
+fn Foot.box_inside(f: Foot, at: kicad_plot.P, room: kicad_plot.P) -> kicad_plot.P {
+    let half = pt(room.x / 2, room.y / 2)
+    minus(f.inside(plus(at, half)), half)
+}
+
+/// The angle of a text box as its part sees it, which KiCad leaves below 0.
+fn Foot.box_angle(f: Foot, angle: f64) -> f64 { turned(angle) - (if f.angle > 180.0 { f.angle - 360.0 } else { f.angle }) }
 
 fn Foot.outside(f: Foot, p: kicad_plot.P) -> kicad_plot.P {
     let v = kicad_plot.spin(kicad_plot.PF { x: p.x.to_f64(), y: p.y.to_f64() }, f.angle)

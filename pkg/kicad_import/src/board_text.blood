@@ -190,7 +190,8 @@ fn effects(w: Words) -> str {
 
 /// Where a text stands and how it looks. `field` for those that can be hidden.
 fn Sheet.words(mut s: Sheet, w: Words, f: Option<Foot>, field: bool, id: str = "") {
-    let at = if f is .Some(o) { o.inside(w.at) } else { w.at }
+    // KiCad writes a text of a part by its place on the board, which turns it there and back once more.
+    let at = if f is .Some(o) { if o.own_frame { o.inside(w.at) } else { o.seen_from(o.outside(o.seen_from(w.at))) } } else { w.at }
     s.put("(at ${mm2(at)} ${angle_text(turned(w.angle) + 0.0)})")
     if f.is_some() && w.free { s.put("(unlocked yes)") }
     s.put("(layer ${quoted(layer_text(w.layer))}${if w.knock { " knockout" } else { "" }})")
@@ -214,7 +215,7 @@ fn Sheet.text(mut s: Sheet, w: Words, f: Option<Foot>, id: str = "") {
         let from = w.at
         let to = plus(from, w.room)
         let angle = turned(w.angle)
-        if f is .Some(o) { from = o.inside(from); to = plus(from, w.room); angle = turned(angle - o.angle) }
+        if f is .Some(o) { from = o.box_inside(from, w.room); to = plus(from, w.room); angle = o.box_angle(angle) }
         let g = mm(w.margin)
         s.put("(${kind}_text_box ${quoted(w.text)} (start ${mm2(from)}) (end ${mm2(to)})(margins $g $g $g $g)")
         if angle != 0.0 { s.put("(angle ${angle_text(angle)})") }
