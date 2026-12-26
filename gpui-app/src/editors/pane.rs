@@ -1736,7 +1736,7 @@ impl KicadBloodPane {
     }
     fn unsaved_here(&mut self, cx: &App) -> Vec<PathBuf> {
         let libraries: Vec<_> = self.open_libraries().map(|l| l.read(cx)).filter(|l| l.dirty()).map(|l| l.doc.path.clone()).collect();
-        self.unsaved_sheets().into_iter().chain(libraries).collect()
+        self.unsaved_sheets().into_iter().chain(self.unsaved_apart()).chain(libraries).collect()
     }
     fn save_here(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.make_sheets()?;
@@ -1744,6 +1744,7 @@ impl KicadBloodPane {
             .values_mut()
             .chain(self.parked_schematics.values_mut())
             .try_for_each(|s| if s.doc.unsaved_now() { s.doc.save() } else { Ok(()) })?;
+        self.save_apart()?;
         self.save_libraries(None, cx)
     }
     /// Every sheet of the schematic that is open, the one on screen first.
@@ -1763,7 +1764,8 @@ impl KicadBloodPane {
             return self.sheet()?.doc.save_changed();
         }
         self.make_sheets()?;
-        Document::save_each(self.open_schematics().map(|s| &mut s.doc))
+        Document::save_each(self.open_schematics().map(|s| &mut s.doc))?;
+        self.save_apart()
     }
     fn unsaved_in(&mut self, mode: EditorMode) -> bool {
         self.sheets.get_mut(&mode).is_some_and(|s| s.doc.alone() && s.doc.unsaved_now())
