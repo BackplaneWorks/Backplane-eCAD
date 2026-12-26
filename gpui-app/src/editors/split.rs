@@ -23,6 +23,7 @@ pub trait Guest {
     fn save(&self, cx: &mut App) -> Result<(), String>;
     fn set_theme(&self, theme: Theme, cx: &mut App);
     fn set_chrome(&self, _chrome: crate::nng::chrome::Chrome, _cx: &mut App) {}
+    fn set_key_forwarder(&self, _forwarder: crate::nng::events::KeyForwarder, _cx: &mut App) {}
     fn focus(&self, window: &mut Window, cx: &mut App);
     /// It leaves the screen: a native 3D surface would stay there.
     fn hide(&self, cx: &mut App);
@@ -116,6 +117,9 @@ impl Guest for Entity<GerbView> {
     }
     fn set_chrome(&self, chrome: crate::nng::chrome::Chrome, cx: &mut App) {
         self.update(cx, |v, cx| v.set_chrome(chrome, cx));
+    }
+    fn set_key_forwarder(&self, forwarder: crate::nng::events::KeyForwarder, cx: &mut App) {
+        self.update(cx, |v, _| v.set_key_forwarder(forwarder));
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle(cx).focus(window);
@@ -363,6 +367,8 @@ pub struct Group {
     pub notes: Cell<bool>,
     /// Current `SetChrome` visibility, inherited by newly added guests.
     pub chrome: Cell<crate::nng::chrome::Chrome>,
+    /// Reserved-key forwarder for guests (`GerbView`, etc.).
+    pub keys: RefCell<Option<crate::nng::events::KeyForwarder>>,
 }
 
 impl Node {
@@ -415,6 +421,7 @@ impl Group {
             sheets: Cell::new(0),
             notes: Cell::new(false),
             chrome: Cell::new(crate::nng::chrome::Chrome::default()),
+            keys: RefCell::new(None),
         })
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
@@ -449,6 +456,9 @@ impl Group {
         // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
             new.set_chrome(self.chrome.get(), cx);
+            if let Some(forwarder) = self.keys.borrow().clone() {
+                new.set_key_forwarder(forwarder, cx);
+            }
             let path = new.path(cx);
             if let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path)) {
                 self.active.set(old.id());

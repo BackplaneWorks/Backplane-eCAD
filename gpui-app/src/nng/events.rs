@@ -304,38 +304,16 @@ impl Queue {
     }
 }
 
-/// One pane's side of the queue. Its editors are closed when it goes.
-pub struct Teller {
+/// Cloneable, non-owning handle for forwarding reserved key chords from child/guest views
+/// (such as `LibraryEditor` and `GerbView`) without affecting `Teller`'s drop lifecycle.
+#[derive(Clone)]
+pub struct KeyForwarder {
     queue: Arc<Queue>,
     pane: u64,
 }
 
-impl Teller {
-    pub fn new(queue: Arc<Queue>) -> Self {
-        static PANES: AtomicU64 = AtomicU64::new(0);
-        Self { queue, pane: PANES.fetch_add(1, Ordering::Relaxed) }
-    }
-    /// For another pane that the same socket answers for.
-    pub fn beside(&self) -> Self {
-        Self::new(self.queue.clone())
-    }
-    /// The number that its events are told under.
-    pub fn pane(&self) -> u64 {
-        self.pane
-    }
-    pub fn heard(&self) -> bool {
-        self.queue.heard()
-    }
-    /// Notify hosts that `SetTheme` applied a theme (`ET_THEME_CHANGED`, `GetFramesResponse.theme`).
-    pub fn theme_changed(&self, mode: u8, detail: &str) {
-        let mut state = self.queue.state();
-        state.theme_mode = mode;
-        state.push(Kind::ThemeChanged, None, detail, &[]);
-        self.queue.rang.notify_all();
-    }
-    /// If a host is listening (or explicitly configured reserved keys) and this keystroke matches
-    /// a reserved chord, emit `ET_RESERVED_KEY` (30) and return `true`.
-    pub fn forward_reserved_key(
+impl KeyForwarder {
+    pub fn forward(
         &self,
         frame: Option<&Frame>,
         key: &str,
@@ -366,6 +344,54 @@ impl Teller {
         state.push_for(Some(self.pane), Kind::ReservedKey, frame, &chord.text, &more);
         self.queue.rang.notify_all();
         true
+    }
+}
+
+/// One pane's side of the queue. Its editors are closed when it goes.
+pub struct Teller {
+    queue: Arc<Queue>,
+    pane: u64,
+}
+
+impl Teller {
+    pub fn new(queue: Arc<Queue>) -> Self {
+        static PANES: AtomicU64 = AtomicU64::new(0);
+        Self { queue, pane: PANES.fetch_add(1, Ordering::Relaxed) }
+    }
+    /// For another pane that the same socket answers for.
+    pub fn beside(&self) -> Self {
+        Self::new(self.queue.clone())
+    }
+    /// The number that its events are told under.
+    pub fn pane(&self) -> u64 {
+        self.pane
+    }
+    pub fn heard(&self) -> bool {
+        self.queue.heard()
+    }
+    /// Notify hosts that `SetTheme` applied a theme (`ET_THEME_CHANGED`, `GetFramesResponse.theme`).
+    pub fn theme_changed(&self, mode: u8, detail: &str) {
+        let mut state = self.queue.state();
+        state.theme_mode = mode;
+        state.push(Kind::ThemeChanged, None, detail, &[]);
+        self.queue.rang.notify_all();
+    }
+    /// Non-owning handle for child/guest views to forward reserved key chords.
+    pub fn key_forwarder(&self) -> KeyForwarder {
+        KeyForwarder { queue: self.queue.clone(), pane: self.pane }
+    }
+    /// If a host is listening (or explicitly configured reserved keys) and this keystroke matches
+    /// a reserved chord, emit `ET_RESERVED_KEY` (30) and return `true`.
+    pub fn forward_reserved_key(
+        &self,
+        frame: Option<&Frame>,
+        key: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+    ) -> bool {
+        self.key_forwarder().forward(frame, key, control, alt, shift, platform)
     }
     /// A long job in the editor of `frame`, which hosts may stop if it is `cancellable`.
     pub fn job(&self, frame: Option<Frame>, title: &str, cancellable: bool) -> progress::Job {

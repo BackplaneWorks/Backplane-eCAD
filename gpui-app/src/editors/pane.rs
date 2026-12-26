@@ -1449,6 +1449,7 @@ impl KicadBloodPane {
         };
         pane.ui.status_bar.timings.t_window_ms = Some(pane.elapsed());
         pane.ui.status_bar.timings.t_ipc_ready_ms = Some(pane.elapsed());
+        *pane.group.keys.borrow_mut() = Some(pane.events.key_forwarder());
         pane.report("window", pane.elapsed());
         pane.watch_files(cx);
         if let Some((asked, path)) = early.as_ref().and_then(|e| Some((e.path.clone(), super::split::guest_file(&e.path)?))) {
@@ -1778,10 +1779,11 @@ impl KicadBloodPane {
                                 continue;
                             }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
-                            let (theme, chrome) = (this.theme, this.chrome);
+                            let (theme, chrome, forwarder) = (this.theme, this.chrome, this.events.key_forwarder());
                             editor.update(cx, |l, cx| {
                                 l.set_theme(theme, cx);
                                 l.set_chrome(chrome, cx);
+                                l.set_key_forwarder(forwarder);
                             });
                             cx.subscribe(&editor, |this, _, event: &LibraryEvent, cx| {
                                 match event {

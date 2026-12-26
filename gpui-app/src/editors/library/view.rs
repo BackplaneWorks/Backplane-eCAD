@@ -101,6 +101,7 @@ pub struct LibraryEditor {
     kind: Box<dyn Kind>,
     theme: Theme,
     chrome: crate::nng::chrome::Chrome,
+    key_forwarder: Option<crate::nng::events::KeyForwarder>,
     focus: FocusHandle,
     view: Viewport,
     scene: Scene,
@@ -190,6 +191,7 @@ impl LibraryEditor {
             conflict: None,
             ime_marked_utf16: 0,
             chrome: crate::nng::chrome::Chrome::default(),
+            key_forwarder: None,
         };
         this.show(current, cx);
         this
@@ -203,6 +205,10 @@ impl LibraryEditor {
     pub fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
         self.chrome = chrome;
         cx.notify();
+    }
+
+    pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
+        self.key_forwarder = Some(forwarder);
     }
 
     /// With what is being typed, which saving enters.
@@ -1403,6 +1409,28 @@ impl LibraryEditor {
         let (ctrl, shift) = (k.modifiers.secondary(), k.modifiers.shift);
         if k.modifiers.alt {
             return;
+        }
+        if self.menu.is_none() && self.array.is_none() && self.outset.is_none() && self.import.is_none()
+            && let Some(forwarder) = &self.key_forwarder
+        {
+            let frame = crate::nng::events::Frame {
+                kind: if self.doc.symbols { 3 } else { 4 },
+                document: self.doc.path.display().to_string(),
+                title: self.title(),
+                modified: self.dirty(),
+                shown: true,
+            };
+            if forwarder.forward(
+                Some(&frame),
+                &k.key,
+                k.modifiers.control,
+                k.modifiers.alt,
+                k.modifiers.shift,
+                k.modifiers.platform,
+            ) {
+                cx.stop_propagation();
+                return;
+            }
         }
         let g = self.view.grid_mm;
         match (ctrl, k.key.as_str()) {

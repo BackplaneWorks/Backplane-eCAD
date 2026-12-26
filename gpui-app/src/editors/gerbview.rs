@@ -2478,6 +2478,7 @@ pub struct GerbView {
     viewport: Viewport,
     theme: Theme,
     chrome: crate::nng::chrome::Chrome,
+    key_forwarder: Option<crate::nng::events::KeyForwarder>,
     focus: FocusHandle,
     xray: bool,
     highlight: GerbHighlight,
@@ -2527,6 +2528,7 @@ impl GerbView {
             viewport,
             theme,
             chrome: crate::nng::chrome::Chrome::default(),
+            key_forwarder: None,
             focus: cx.focus_handle(),
             xray: true,
             highlight: GerbHighlight::None,
@@ -2569,6 +2571,10 @@ impl GerbView {
     pub fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
         self.chrome = chrome;
         cx.notify();
+    }
+
+    pub fn set_key_forwarder(&mut self, forwarder: crate::nng::events::KeyForwarder) {
+        self.key_forwarder = Some(forwarder);
     }
 
     pub fn layers(&self) -> &[GerbLayer] {
@@ -2761,6 +2767,19 @@ impl GerbView {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+        if let Some(forwarder) = &self.key_forwarder {
+            let frame = crate::nng::events::Frame {
+                kind: 7,
+                document: self.path.display().to_string(),
+                title: self.title(),
+                modified: false,
+                shown: true,
+            };
+            if forwarder.forward(Some(&frame), &e.keystroke.key, m.control, m.alt, m.shift, m.platform) {
+                cx.stop_propagation();
+                return;
+            }
         }
         if m.control || m.alt || m.platform || m.function {
             return;
@@ -3124,6 +3143,7 @@ impl Render for GerbView {
                     .child(
                         div()
                             .id("gerb-canvas")
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .size_full()
@@ -3209,7 +3229,26 @@ impl Render for GerbView {
                                     this.dragging = None;
                                 }),
                             )
-                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme)),
+                            .child(canvas::render_themed(&self.viewport, &self.scene, &self.theme))
+                            .when(!self.chrome.status_bar, |d| {
+                                d.when_some(self.message.as_ref(), |d, msg| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left_2()
+                                            .right_2()
+                                            .bottom_2()
+                                            .px_2()
+                                            .py_1()
+                                            .bg(t.panel())
+                                            .border_1()
+                                            .border_color(t.warn())
+                                            .text_size(px(11.))
+                                            .text_color(t.warn())
+                                            .child(SharedString::from(msg.clone())),
+                                    )
+                                })
+                            }),
                     )
                     .child(
                         div()
