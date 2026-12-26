@@ -179,7 +179,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         if name == "effects" && x.parts().len() == 1 { continue }
         // KiCad reads a polyline of two points as a line, which has no fill. An importer makes such shapes, and they stay.
         if name == "fill" && !on.fresh && head == "polyline" && parent == "kicad_sch" { if t.find("pts") is .Some(p) { if p.parts().len() == 3 { continue } } }
-        if name == "lib_name" && head == "symbol" && x.arg(0).replace("{slash}", "/") == t.value("lib_id", 0).replace("{slash}", "/") { continue }
+        if name == "lib_name" && !on.fresh && head == "symbol" && x.arg(0).replace("{slash}", "/") == t.value("lib_id", 0).replace("{slash}", "/") { continue }
         if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
         if (name == "fields_autoplaced" || name == "hide") && x.parts().len() == 1 { children.push(flag(name)); continue }
         if name == "at" && head == "text" && parent == "kicad_sch" && !on.fresh && (number(x.arg(2)) == 180.0 || number(x.arg(2)) == 270.0) {
@@ -207,6 +207,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if on.tilde_empty && head == "name" && words.len() == 2 && words[1].raw() == "\"~\"" { words[1] = kicad_sexpr.quoted("") }
     if head == "property" && words.len() == 3 {
         if on.tilde_empty && words[2].raw() == "\"~\"" { words[2] = kicad_sexpr.quoted("") }
+        if on.fresh && words[1].raw() == "\"ki_description\"" { words[1] = kicad_sexpr.quoted("Description") }
+        if on.fresh && words[1].raw() == "\"ki_fp_filters\"" { words[2] = kicad_sexpr.quoted(kicad_sexpr.unquote(words[2].raw()).replace("\n", " ")) }
         if words[1].raw() == "\"Sheet name\"" { words[1] = kicad_sexpr.quoted("Sheetname") }
         if words[1].raw() == "\"Sheet file\"" { words[1] = kicad_sexpr.quoted("Sheetfile") }
         if words[1].raw() == "\"Intersheet References\"" { words[1] = kicad_sexpr.quoted("Intersheetrefs") }
