@@ -1387,16 +1387,13 @@ fn resolve_erc_click_sheet(
     tree: &super::schematic_hierarchy::HierarchyTree,
     active_instance_path: &str,
     marker_sheet_path: &str,
-) -> ErcClickTarget {
+) -> Option<ErcClickTarget> {
     let active_node = tree
         .find_by_path(active_instance_path)
         .or_else(|| tree.nodes.first());
     let active_kicad = active_node
         .map(|n| tree.kicad_instance_path(n))
         .unwrap_or_else(|| format!("/{}", tree.root_uuid));
-    let target_node = tree.nodes.iter().find(|n| {
-        host_sheet_matches(marker_sheet_path, &tree.kicad_instance_path(n), &tree.root_uuid)
-    });
     let node_hints = |n: &super::schematic_hierarchy::SheetNode| -> Vec<String> {
         let mut hints = vec![tree.kicad_instance_path(n), n.instance_path.clone()];
         if !n.name.is_empty() {
@@ -1405,32 +1402,33 @@ fn resolve_erc_click_sheet(
         }
         hints
     };
-    if let (Some(active), Some(target)) = (active_node, target_node) {
+    if marker_sheet_path.is_empty() {
+        return Some(ErcClickTarget {
+            switch_to: None,
+            chosen_sheet_path: active_kicad,
+            sheet_hints: active_node.map(node_hints).unwrap_or_default(),
+        });
+    }
+    let target = tree.nodes.iter().find(|n| {
+        host_sheet_matches(marker_sheet_path, &tree.kicad_instance_path(n), &tree.root_uuid)
+    })?;
+    if let Some(active) = active_node {
         // Shared-screen parity (`api_handler_sch.cpp:3617–3645`): if the active sheet displays the
         // same `.kicad_sch` file as the marker's sheet, stay on the active instance without
         // switching away, and emit the active instance's KIID path in `ET_MARKER_CLICKED`.
         if is_file(&active.file, &target.file) {
-            return ErcClickTarget {
+            return Some(ErcClickTarget {
                 switch_to: None,
                 chosen_sheet_path: active_kicad,
                 sheet_hints: node_hints(active),
-            };
+            });
         }
-        return ErcClickTarget {
-            switch_to: Some((target.file.clone(), target.instance_path.clone())),
-            chosen_sheet_path: tree.kicad_instance_path(target),
-            sheet_hints: node_hints(target),
-        };
     }
-    ErcClickTarget {
-        switch_to: None,
-        chosen_sheet_path: if marker_sheet_path.is_empty() {
-            active_kicad
-        } else {
-            marker_sheet_path.to_owned()
-        },
-        sheet_hints: active_node.map(node_hints).unwrap_or_default(),
-    }
+    Some(ErcClickTarget {
+        switch_to: Some((target.file.clone(), target.instance_path.clone())),
+        chosen_sheet_path: tree.kicad_instance_path(target),
+        sheet_hints: node_hints(target),
+    })
 }
 
 fn select_panel_violation(
@@ -3838,8 +3836,18 @@ impl KicadBloodPane {
         // before mutating selection, camera, or emitting `ET_MARKER_CLICKED`.
         if mode == EditorMode::Schematic {
             let target_sp = found["sheet_path"].as_str().unwrap_or_default().to_owned();
-            if !target_sp.is_empty() && let Some(tree) = self.hierarchy.tree.as_ref() {
-                let resolved = resolve_erc_click_sheet(tree, &self.hierarchy.active_path, &target_sp);
+            if !target_sp.is_empty() {
+                let Some(resolved) = self
+                    .hierarchy
+                    .tree
+                    .as_ref()
+                    .and_then(|tree| resolve_erc_click_sheet(tree, &self.hierarchy.active_path, &target_sp))
+                else {
+                    return request.reply_ok(json!({
+                        "status": 3,
+                        "error": format!("ClickMarker: no marker {marker_id} in {editor_name}"),
+                    }));
+                };
                 sheet_hints = resolved.sheet_hints;
                 if let Some((file, inst)) = resolved.switch_to {
                     if let Err(why) = self.activate_schematic_sync(&file, Some(&inst)) {
@@ -9040,15 +9048,25 @@ mod run_checks_idle_tests {
         // Viewing ChildB and clicking ChildA's marker stays on ChildB (same shared screen file)
         // and emits ChildB's instance path.
         let found_a = super::find_drc_marker(&stamped, EditorMode::Schematic, &kicad_b, &shared_tree.root_uuid, &id_a).unwrap();
-        let res_stay = super::resolve_erc_click_sheet(&shared_tree, &node_b.instance_path, found_a["sheet_path"].as_str().unwrap());
+        let res_stay = super::resolve_erc_click_sheet(&shared_tree, &node_b.instance_path, found_a["sheet_path"].as_str().unwrap()).unwrap();
         assert_eq!(res_stay.switch_to, None);
         assert_eq!(res_stay.chosen_sheet_path, kicad_b);
 
         // Viewing Root and clicking ChildB's marker switches to ChildB and selects ChildB's panel row (not ChildA's).
         let found_b = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{}", shared_tree.root_uuid), &shared_tree.root_uuid, &id_b).unwrap();
-        let res_switch = super::resolve_erc_click_sheet(&shared_tree, "/", found_b["sheet_path"].as_str().unwrap());
+        let res_switch = super::resolve_erc_click_sheet(&shared_tree, "/", found_b["sheet_path"].as_str().unwrap()).unwrap();
         assert_eq!(res_switch.switch_to.as_ref().map(|(_, inst)| inst.as_str()), Some(node_b.instance_path.as_str()));
         assert_eq!(res_switch.chosen_sheet_path, kicad_b);
+
+        // Stale/vanished non-empty sheet path returns None (ClickMarker replies AS_BAD_REQUEST before side effects).
+        assert_eq!(
+            super::resolve_erc_click_sheet(
+                &shared_tree,
+                "/",
+                &format!("/{}/deadbeef-0000-0000-0000-000000000000", shared_tree.root_uuid),
+            ),
+            None
+        );
 
         let panel_rows = vec![
             crate::ui::ViolationEntry {
