@@ -198,11 +198,8 @@ impl KicadBloodPane {
         self.variables = None;
         self.refocus = true;
         if matches!(action, Action::Save) {
-            let done = self.reread_project();
-            if done.is_ok() {
-                self.message = Some("Text variables saved to the project".into());
-            }
-            self.say(done);
+            self.message = Some("Text variables saved to the project".into());
+            self.project_written(cx);
             self.sync();
         }
     }
@@ -212,7 +209,9 @@ impl KicadBloodPane {
             sheet.doc.reread_project()?;
             sheet.refresh()?;
         }
-        self.refresh(self.mode())
+        // The project page and an empty pane show no document, and the 3D view shows the board.
+        let shown = match self.mode() { EditorMode::Viewer3D => EditorMode::Pcb, mode => mode };
+        if self.sheets.contains_key(&shown) { self.refresh(shown) } else { Ok(()) }
     }
 }
 

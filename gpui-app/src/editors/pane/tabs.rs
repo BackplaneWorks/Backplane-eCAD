@@ -637,9 +637,9 @@ impl KicadBloodPane {
         cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.look_again(cx))));
         cx.notify();
     }
-    /// A drawing sheet (`.kicad_wks`) was saved: invalidate cached worksheet layouts across all
-    /// open and parked sheets in this pane and its peers without disturbing unsaved edits.
-    pub(crate) fn worksheet_saved(&mut self, cx: &mut Context<Self>) {
+    /// The project file or its drawing sheet (`.kicad_wks`) was written: every open and parked
+    /// sheet in this pane and its peers draws again with it, and unsaved edits stay.
+    pub(crate) fn project_written(&mut self, cx: &mut Context<Self>) {
         let done = self.reread_project();
         self.say(done);
         let peers = self.other_panes();

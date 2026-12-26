@@ -269,7 +269,7 @@ pub(super) fn guest(path: &Path, theme: Theme, cx: &mut Context<KicadBloodPane>)
         };
         view.update(cx, |v, cx| v.set_theme(theme, cx));
         cx.subscribe(&view, move |this, _, _: &WksEditorEvent, cx| {
-            this.worksheet_saved(cx);
+            this.project_written(cx);
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
