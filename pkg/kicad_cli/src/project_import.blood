@@ -344,6 +344,16 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
         }
     }
     if ps.omit_meta_filename {
+        // A new project whose reader leaves the net settings untouched
+        // retains KiCad's initial Default priority until a class is assigned.
+        if pro_leaf.is_empty() && ps.classes.is_empty() && ps.patterns.is_empty() {
+            if root.get_view("net_settings") is .Some(ns) {
+                if ns.get_view("classes") is .Some(.List { items }) && items.len() == 1 {
+                    let only = obj_set(items[0].clone(), "priority", jint(2147483647))
+                    root = obj_set(root, "net_settings", obj_set(ns.clone(), "classes", jlist([only])))
+                }
+            }
+        }
         if root.get_view("board") is .Some(brd) {
             if brd.get_view("design_settings") is .Some(ds) {
                 if ds.get_view("meta") is .Some(meta) {
@@ -891,4 +901,13 @@ test "project import groups Altium roots and avoids filename collisions" {
         let next = extract_sheet_uuid("/out/b_1.kicad_sch")
         assert !first.is_empty() && !next.is_empty() && first != next && pro.contains(first) && pro.contains(next)
     }
+}
+
+test "a board without imported rules keeps the initial netclass priority only on new projects" {
+    let initial = render_pro("p.kicad_pro", [], [], true, false, false)
+    let ps = kicad_import.ProSettings { omit_meta_filename: true }
+    let fresh = apply_pro_settings(initial, ps)
+    assert !fresh.contains("board_design_settings.json") && fresh.contains("2147483647")
+    assert !apply_pro_settings(initial, ps, "existing.kicad_pro").contains("2147483647")
+    assert apply_pro_settings(initial, kicad_import.ProSettings {}) == initial
 }
