@@ -188,6 +188,7 @@ impl Form {
             Kind::Options => self.ink.outcome = Some(self.options_said()),
             Kind::Special => self.ink.outcome = Some(Ok(self.special_said())),
             Kind::PushPad => self.ink.outcome = Some(Ok(self.push_pad_said())),
+            Kind::SwapPadNets => self.ink.outcome = Some(Ok(self.swap_pad_nets_said())),
             _ => {}
         }
     }

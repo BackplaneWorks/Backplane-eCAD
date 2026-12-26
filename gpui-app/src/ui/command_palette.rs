@@ -288,6 +288,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.copy_pad_settings", "Copy Pad Settings", "Edit", ""),
         CommandEntry::new("edit.apply_pad_settings", "Apply Pad Settings", "Edit", ""),
         CommandEntry::new("edit.push_pad_settings", "Push Pad Settings to Footprint Pads", "Edit", ""),
+        CommandEntry::new("edit.swap_pad_nets", "Swap Pad Nets", "Edit", ""),
         CommandEntry::new("select.group", "Select Parent Group", "Select", ""),
         CommandEntry::new("group.create", "Group Items", "Edit", ""),
         CommandEntry::new("group.ungroup", "Ungroup Items", "Edit", ""),

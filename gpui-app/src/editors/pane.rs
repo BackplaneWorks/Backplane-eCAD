@@ -3226,6 +3226,9 @@ impl KicadBloodPane {
             QuickAction::PushPadSettings => {
                 self.open_push_pad()?;
             }
+            QuickAction::SwapPadNets => {
+                self.run_swap_pad_nets()?;
+            }
         }
         Ok(())
     }
@@ -7658,6 +7661,7 @@ enum QuickAction {
     CopyPadSettings,
     ApplyPadSettings,
     PushPadSettings,
+    SwapPadNets,
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -7839,6 +7843,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.copy_pad_settings" => return Some(Entry::QuickEdit(QuickAction::CopyPadSettings)),
         "edit.apply_pad_settings" => return Some(Entry::QuickEdit(QuickAction::ApplyPadSettings)),
         "edit.push_pad_settings" => return Some(Entry::QuickEdit(QuickAction::PushPadSettings)),
+        "edit.swap_pad_nets" => return Some(Entry::QuickEdit(QuickAction::SwapPadNets)),
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,

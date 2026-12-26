@@ -72,6 +72,8 @@ pub(super) enum Kind {
     Special,
     /// Push Pad Properties.
     PushPad,
+    /// Swap Pad Nets (connected pads decision).
+    SwapPadNets,
     Layers,
     Move,
     Relative,
@@ -108,6 +110,7 @@ impl Kind {
             Self::Options => ("Editing Options", Icon::Settings, "Set"),
             Self::Special => ("Paste Special", Icon::Paste, "Paste"),
             Self::PushPad => ("Push Pad Properties", Icon::Pad, "Apply"),
+            Self::SwapPadNets => ("Swap Pad Nets", Icon::Pad, "Apply"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -217,6 +220,8 @@ pub(super) struct Form {
     parts: renew_parts::Parts,
     clip: String,
     push_pad_mark: Option<crate::engine::Mark>,
+    swap_pad_ids: Vec<u64>,
+    swap_connected: Vec<String>,
 }
 
 const KEEP: &str = "leave as it is";
@@ -271,6 +276,8 @@ impl Form {
             fields: vec![],
             clip: String::new(),
             push_pad_mark: None,
+            swap_pad_ids: vec![],
+            swap_connected: vec![],
             active: 0,
             open: None,
             error: String::new(),
@@ -390,7 +397,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Special | Kind::PushPad => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Special | Kind::PushPad | Kind::SwapPadNets => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -564,7 +571,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Special | Kind::PushPad | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -711,6 +718,7 @@ impl KicadBloodPane {
             Kind::Options => return self.open_options(),
             Kind::Special => return Err("Paste Special starts from the clipboard".into()),
             Kind::PushPad => return self.open_push_pad(),
+            Kind::SwapPadNets => return self.run_swap_pad_nets(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -920,6 +928,9 @@ impl KicadBloodPane {
         if form.kind == Kind::PushPad {
             return self.apply_push_pad();
         }
+        if form.kind == Kind::SwapPadNets {
+            return self.apply_swap_pad_nets();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
@@ -953,7 +964,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Special | Kind::PushPad => what,
+            Kind::Drops | Kind::Options | Kind::Special | Kind::PushPad | Kind::SwapPadNets => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

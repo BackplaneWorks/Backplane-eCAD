@@ -733,6 +733,17 @@ trait Session {
     ) -> Result<usize, String> {
         Err("Pad settings are not supported by this engine".into())
     }
+    fn inspect_swap_pad_nets(&mut self, _pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        Err("Swap Pad Nets is not supported by this engine".into())
+    }
+    fn swap_pad_nets(
+        &mut self,
+        _actor: &str,
+        _pad_ids: &[u64],
+        _include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        Err("Swap Pad Nets is not supported by this engine".into())
+    }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
     }
@@ -2104,6 +2115,20 @@ impl Document {
         let _turn = self.turn()?;
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.push_pad_settings_from(actor, pad_id, filter)
+        })
+    }
+    pub(crate) fn inspect_swap_pad_nets(&mut self, pad_ids: &[u64]) -> Result<Vec<String>, String> {
+        let _turn = self.turn()?;
+        self.engine.inspect_swap_pad_nets(pad_ids)
+    }
+    pub(crate) fn swap_pad_nets(
+        &mut self,
+        pad_ids: &[u64],
+        include_connected_pads: bool,
+    ) -> Result<usize, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.swap_pad_nets(actor, pad_ids, include_connected_pads)
         })
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {

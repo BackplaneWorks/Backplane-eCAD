@@ -121,6 +121,8 @@ pub(crate) mod select_tools;
 pub(crate) mod quick_edits;
 #[path = "pad_tools.rs"]
 pub(crate) mod pad_tools;
+#[path = "swap_pad_nets.rs"]
+pub(crate) mod swap_pad_nets;
 pub(crate) use group_edits::GroupOp;
 pub(crate) use pad_tools::{PadSettings, PushPadFilter};
 pub(crate) use quick_edits::FootprintAttr;
@@ -2256,6 +2258,12 @@ impl Session for Doc {
     }
     fn push_pad_settings_from(&mut self, actor: &str, pad_id: u64, filter: PushPadFilter) -> R<usize> {
         Doc::push_pad_settings_from(self, actor, pad_id, filter)
+    }
+    fn inspect_swap_pad_nets(&mut self, pad_ids: &[u64]) -> R<Vec<String>> {
+        Doc::inspect_swap_pad_nets(self, pad_ids)
+    }
+    fn swap_pad_nets(&mut self, actor: &str, pad_ids: &[u64], include_connected_pads: bool) -> R<usize> {
+        Doc::swap_pad_nets(self, actor, pad_ids, include_connected_pads)
     }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();
