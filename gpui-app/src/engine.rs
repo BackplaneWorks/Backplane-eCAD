@@ -796,6 +796,7 @@ trait Session {
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> Result<usize, String>;
+    fn own_pads(&self, id: u64) -> Vec<u64>;
     fn pad_place(&self, id: u64) -> Result<(u64, usize), String>;
     fn whole_stacks(&mut self, ids: &[u64]) -> Result<Vec<u64>, String>;
     fn stack_at(&mut self, ids: &[u64]) -> Result<Option<via_stacks::Placed>, String>;
@@ -1950,6 +1951,10 @@ impl Document {
     }
     /// These with the rest of every microvia stack that one of them belongs to.
     /// The footprint of a chosen pad, and which of its pads it is.
+    /// The pads of a footprint in the order of its file, and none for anything else.
+    pub fn own_pads(&self, id: u64) -> Vec<u64> {
+        self.engine.own_pads(id)
+    }
     pub fn pad_place(&self, id: u64) -> Result<(u64, usize), String> {
         self.engine.pad_place(id)
     }

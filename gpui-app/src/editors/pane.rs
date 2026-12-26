@@ -101,6 +101,8 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/tune_steps.rs"]
+mod tune_steps;
 #[path = "pane/finish_route.rs"]
 pub(crate) mod finish_route;
 #[path = "pane/history.rs"]
@@ -5949,6 +5951,7 @@ impl KicadBloodPane {
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
             NextLayerPair => self.next_pair()?,
+            BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
             AttemptFinish => _ = self.attempt_finish()?,
             RouteFromEnd => self.route_from_end()?,
             RouteSelected(how) => self.route_selected(how)?,
@@ -8228,6 +8231,10 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "tune.wider" => Command::BumpStep { spacing: true, up: true },
+        "tune.narrower" => Command::BumpStep { spacing: true, up: false },
+        "tune.higher" => Command::BumpStep { spacing: false, up: true },
+        "tune.lower" => Command::BumpStep { spacing: false, up: false },
         "route.attempt_finish" => Command::AttemptFinish,
         "route.from_end" => Command::RouteFromEnd,
         "route.selected" => Command::RouteSelected(finish_route::Taking::Near),

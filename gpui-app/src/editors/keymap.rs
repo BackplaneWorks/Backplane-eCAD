@@ -175,6 +175,8 @@ pub enum Command {
     LayerToggle,
     /// The next preset of the two layers that `LayerToggle` goes between.
     NextLayerPair,
+    /// Of the bumps that make a track longer.
+    BumpStep { spacing: bool, up: bool },
     /// Of the track being drawn: on to the nearest open end, or go on from there.
     AttemptFinish,
     RouteFromEnd,
@@ -328,6 +330,10 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
         (false, true, false, "v") if kind == Pcb => NextLayerPair,
+        (false, false, false, "1") if kind == Pcb => BumpStep { spacing: true, up: true },
+        (false, false, false, "2") if kind == Pcb => BumpStep { spacing: true, up: false },
+        (false, false, false, "3") if kind == Pcb => BumpStep { spacing: false, up: true },
+        (false, false, false, "4") if kind == Pcb => BumpStep { spacing: false, up: false },
         (false, true, false, "x") if kind == Pcb => RouteSelected(Taking::Near),
         (false, true, false, "e") if kind == Pcb => RouteSelected(Taking::Far),
         (false, true, false, "f") if kind == Pcb => RouteSelected(Taking::Alone),

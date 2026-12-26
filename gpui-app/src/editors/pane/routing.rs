@@ -434,11 +434,11 @@ impl KicadBloodPane {
         Ok(())
     }
     /// What is being drawn, again with the settings as they are now.
-    fn guide_on(&mut self) -> Result<(), String> {
+    pub(super) fn guide_on(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
         let cursor = sheet.view.cursor.unwrap_or_default();
         let (tools, mut pick) = sheet.picking(filter);
-        if tools.routing() {
+        if tools.guided() {
             tools.guide(cursor, &mut pick);
         }
         pick.error.take().map_or(Ok(()), Err)

@@ -36,19 +36,18 @@ pub(super) struct Queue {
 fn same(a: XY, b: XY) -> bool {
     (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
 }
-/// The missing connections that end at this item, those of a footprint by the `place` of their pads.
-fn ends_of(unrouted: &[Unrouted], id: u64, place: impl Fn(u64) -> usize) -> VecDeque<End> {
-    let mut out = vec![];
+/// The missing connections that end at this pad or track.
+fn ends_of(unrouted: &[Unrouted], id: u64) -> VecDeque<End> {
+    let mut out = VecDeque::new();
     for u in unrouted {
         for (line, meta) in u.lines.iter().zip(&u.meta) {
             // As in KiCad one that goes from the item to itself counts once.
-            if let Some(i) = (0..2).find(|&i| meta.owners[i] == id || meta.pads[i] == id) {
-                out.push((meta.pads[i], End { net: u.net.clone(), at: line[i], layers: meta.layers[i] }));
+            if let Some(i) = (0..2).find(|&i| meta.pads[i] == id || meta.pads[i] == 0 && meta.owners[i] == id) {
+                out.push_back(End { net: u.net.clone(), at: line[i], layers: meta.layers[i] });
             }
         }
     }
-    out.sort_by_cached_key(|e| place(e.0));
-    out.into_iter().map(|e| e.1).collect()
+    out
 }
 /// The first of `copper` that is in `on`, or `now` when that is among them.
 fn layer_among(on: u64, now: &str, copper: &[(String, u64)]) -> Option<String> {
@@ -174,8 +173,12 @@ impl KicadBloodPane {
             let Some(queue) = &mut sheet.queue else { break };
             let Some(end) = queue.ends.pop_front() else {
                 if let Some(id) = queue.items.pop_front() {
-                    let unrouted = sheet.doc.unrouted()?;
-                    queue.ends = ends_of(&unrouted, id, |pad| sheet.doc.pad_place(pad).map_or(0, |p| p.1));
+                    // Pad by pad, as each track can change what is left for the next.
+                    let pads = sheet.doc.own_pads(id);
+                    if pads.is_empty() {
+                        queue.ends = ends_of(&sheet.doc.unrouted()?, id);
+                    }
+                    pads.into_iter().rev().for_each(|p| queue.items.push_front(p));
                     continue;
                 }
                 let done = sheet.queue.take();
@@ -256,17 +259,16 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn ends_are_those_of_the_item_pad_by_pad() {
+    fn ends_are_those_of_the_item() {
         let line = |a: f64, b: f64, owners, pads| ([[a, 0.], [b, 0.]], AirwireMeta { layers: [1, 4], owners, pads, net: 0 });
         let net = |name: &str, all: Vec<([[f64; 2]; 2], AirwireMeta)>| Unrouted { net: name.into(), lines: all.iter().map(|l| l.0).collect(), meta: all.iter().map(|l| l.1).collect() };
-        let all = [net("A", vec![line(1., 2., [7, 8], [72, 81])]), net("B", vec![line(3., 4., [8, 7], [82, 71]), line(5., 6., [9, 9], [0, 0])])];
+        let all = [net("A", vec![line(1., 2., [7, 8], [72, 81])]), net("B", vec![line(3., 4., [7, 7], [72, 71]), line(5., 6., [9, 9], [0, 0])])];
         let end = |net: &str, x: f64, layers| End { net: net.into(), at: [x, 0.], layers };
-        let ends_of = |all: &[Unrouted], id| ends_of(all, id, |pad| if pad == 72 { 1 } else { 0 });
-        // The footprint, one of its pads, a track, and one that has none.
-        assert_eq!(ends_of(&all, 7), [end("B", 4., 4), end("A", 1., 1)]);
-        assert_eq!(ends_of(&all, 81), [end("A", 2., 4)]);
+        // A pad with two, the other end of one inside the same footprint, and a track with one to itself.
+        assert_eq!(ends_of(&all, 72), [end("A", 1., 1), end("B", 3., 1)]);
+        assert_eq!(ends_of(&all, 71), [end("B", 4., 4)]);
         assert_eq!(ends_of(&all, 9), [end("B", 5., 1)]);
-        assert!(ends_of(&all, 3).is_empty());
+        assert!(ends_of(&all, 7).is_empty() && ends_of(&all, 3).is_empty());
     }
     #[test]
     fn the_layer_in_hand_goes_before_the_topmost() {

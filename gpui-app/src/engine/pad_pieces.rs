@@ -24,6 +24,11 @@ impl Doc {
         }
         Ok(out)
     }
+    /// The pads of a footprint, as its file has them. None for anything else.
+    pub(super) fn own_pads(&self, id: u64) -> Vec<u64> {
+        let of = |(i, t): (usize, &Raw)| (t.kind == KB_ITEM_PAD && self.ids[i] == id).then(|| self.pieces.of.get(i).copied()).flatten();
+        self.items.iter().enumerate().filter_map(of).filter(|p| *p != 0).collect()
+    }
     /// The footprint of a pad, and which of its pads in the file it is.
     pub(super) fn pad_place(&self, id: u64) -> R<(u64, usize)> {
         let i = self.piece_at(id)?;

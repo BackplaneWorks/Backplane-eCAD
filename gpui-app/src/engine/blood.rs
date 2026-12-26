@@ -2129,6 +2129,9 @@ impl Session for Doc {
     fn mending(&mut self, ids: &[u64], how: crate::editors::tools::Mend) -> R<usize> {
         Ok(self.mend(ids, how)?.1)
     }
+    fn own_pads(&self, id: u64) -> Vec<u64> {
+        Doc::own_pads(self, id)
+    }
     fn pad_place(&self, id: u64) -> R<(u64, usize)> {
         Doc::pad_place(self, id)
     }
