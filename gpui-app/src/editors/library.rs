@@ -503,6 +503,11 @@ impl LibDoc {
         if version.and_then(|v| v.num(0)).is_some_and(|v| v >= 20260826.) { 1.6 } else { 1. }
     }
 
+    /// Differs after every change, and is as before once that is undone.
+    pub(crate) fn state(&self) -> u64 {
+        self.state
+    }
+
     pub fn dirty(&self) -> bool {
         self.state != self.saved
     }

@@ -233,6 +233,18 @@ impl LibraryEditor {
             || self.import.is_some()
     }
 
+    /// What rereading the file would lose, to tell whether the person went on since.
+    pub(crate) fn work(&self) -> impl PartialEq + use<> {
+        let form = |f: &Option<Vec<Field>>| f.as_ref().map(|f| f.iter().map(|f| f.value.clone()).collect::<Vec<_>>());
+        (
+            self.doc.state(),
+            self.editing.as_ref().map(|e| e.text.clone()),
+            self.points.clone(),
+            (self.pad.is_some(), self.drag.is_some(), self.import.is_some()),
+            (form(&self.array), form(&self.outset)),
+        )
+    }
+
     /// Syncs this library view after another split pane saved the same file.
     /// Clean idle views reload from disk while preserving the active part, unit, and camera;
     /// others keep their state untouched, and `KicadBloodPane::watch_files` asks or waits.

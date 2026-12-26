@@ -35,10 +35,21 @@ impl KicadBloodPane {
         out
     }
 
-    /// The editor of that kind as the hosts know it.
-    pub(super) fn frame_of(&mut self, mode: EditorMode, cx: &App) -> Option<Frame> {
-        let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, EditorMode::Symbol => 3, EditorMode::Footprint => 4, _ => return None };
-        self.frames(cx).into_iter().find(|f| f.kind == kind)
+    /// The editor with that file, which is hidden when another of its kind has the page.
+    pub(super) fn frame_at(&mut self, path: &Path, cx: &App) -> Option<Frame> {
+        let document = path.display().to_string();
+        if let Some(frame) = self.frames(cx).into_iter().find(|f| f.kind < 5 && f.document == document) {
+            return Some(frame);
+        }
+        let (kind, editor, modified) = if let Some(sheet) = self.parked_schematics.values_mut().find(|s| s.doc.path() == path) {
+            (2, "Schematic Editor", sheet.doc.dirty())
+        } else {
+            let library = self.parked_libraries.iter().map(|l| l.read(cx)).find(|l| l.doc.path == path)?;
+            let (kind, editor) = if library.doc.symbols { (3, "Symbol Editor") } else { (4, "Footprint Editor") };
+            (kind, editor, library.dirty())
+        };
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        Some(Frame { kind, document, title: title(&name, modified, editor), modified, shown: false })
     }
 
     /// What was changed in the open documents, by the person or an agent.
