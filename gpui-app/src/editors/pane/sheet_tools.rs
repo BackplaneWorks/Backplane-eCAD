@@ -187,14 +187,14 @@ impl KicadBloodPane {
         self.hierarchy.new_files.retain(|f| f != file);
         self.reread_tree()
     }
-    /// The files of all sheets drawn here that are still on some sheet.
+    /// The files of all sheets drawn here that are still on some sheet of a schematic that is open.
     pub(super) fn make_sheets(&mut self) -> Result<(), String> {
         self.make_sheets_on(None)
     }
     /// The same, of those drawn on these sheets only.
     pub(super) fn make_sheets_on(&mut self, sheets: Option<&[PathBuf]>) -> Result<(), String> {
         let on = |t: &HierarchyTree, n: &SheetNode| sheets.is_none_or(|sheets| above(t, n).is_none_or(|a| sheets.iter().any(|s| is_file(s, a))));
-        let shown: Vec<PathBuf> = self.hierarchy.trees().flat_map(|t| t.nodes.iter().filter(move |n| on(t, n))).map(|n| n.file.clone()).collect();
+        let shown: Vec<PathBuf> = self.open_trees().flat_map(|t| t.nodes.iter().filter(move |n| on(t, n))).map(|n| n.file.clone()).collect();
         let wanted: Vec<PathBuf> = self.hierarchy.new_files.iter().filter(|f| shown.contains(f)).cloned().collect();
         wanted.iter().try_for_each(|f| self.make_sheet(f))
     }

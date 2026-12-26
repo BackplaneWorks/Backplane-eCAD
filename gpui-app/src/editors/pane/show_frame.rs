@@ -781,7 +781,8 @@ impl KicadBloodPane {
                         .get_mut(&EditorMode::Pcb)
                         .map_or(Ok(()), |s| s.doc.save_changed()),
                     EditorMode::Schematic => self
-                        .make_sheets()
+                        .saves_only_these(&engine_only_modified)
+                        .and_then(|()| self.make_sheets())
                         .and_then(|()| Document::save_each(self.open_schematics().map(|s| &mut s.doc)))
                         .and_then(|()| {
                             for (p, k) in &engine_only_modified {
@@ -1054,7 +1055,9 @@ impl KicadBloodPane {
                 );
             }
             if mode_code == 1 && has_unsaved {
-                if let Err(why) = self.save_all(cx) {
+                let apart: Vec<_> = engine_only_modified.iter().map(|(p, _)| p.clone()).collect();
+                let chosen: Vec<_> = apart.iter().cloned().chain(self.unsaved(cx)).collect();
+                if let Err(why) = crate::engine::saves_only(&apart, &chosen).and_then(|()| self.save_all(cx)) {
                     return refuse(
                         request,
                         (3, format!("KiCad did not close (a save failed or a frame is busy): {why}")),

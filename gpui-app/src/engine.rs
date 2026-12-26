@@ -678,6 +678,43 @@ pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
         .map(|d| d.path.clone())
         .collect())
 }
+/// Refuses, before anything is written, when `save_apart` of these files would also write a changed sheet that is
+/// not among the `chosen` ones: an engine without `save-one-sheet` saves the sheets below along.
+pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), String> {
+    use crate::editors::{schematic_hierarchy::HierarchyTree, sexpr};
+    let _turn = agents::person();
+    if !files.iter().any(|f| f.extension().is_some_and(|e| e == "kicad_sch")) {
+        return Ok(());
+    }
+    let mut apart = unsaved_apart()?;
+    apart.retain(|f| files.contains(f));
+    if apart.is_empty() || agents::saves_one_sheet()? {
+        return Ok(());
+    }
+    let docs = agents::snapshot_engine_docs()?;
+    let changed: HashMap<String, &Path> = docs.modified_docs().iter().filter(|d| d.modified && d.kind == "sch").map(|d| (agents::exact_doc_key(&d.path), d.path.as_path())).collect();
+    let chosen: Vec<String> = chosen.iter().map(|f| agents::exact_doc_key(f)).collect();
+    let mut along = std::collections::BTreeSet::new();
+    for file in &apart {
+        // As the engine has them: an agent may have added a sheet that no file tells of yet.
+        let tree = HierarchyTree::read(file, &mut |f| {
+            let text = match changed.get(&agents::exact_doc_key(f)) {
+                Some(doc) => agents::engine_text(doc)?,
+                None => fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?,
+            };
+            sexpr::parse(&text).map_err(|e| format!("{}: {e}", f.display()))
+        })?;
+        let below = tree.unique_files().into_iter().filter(|f| {
+            let key = agents::exact_doc_key(f);
+            changed.contains_key(&key) && !chosen.contains(&key)
+        });
+        along.extend(below.map(|f| f.file_name().unwrap_or_default().to_string_lossy().into_owned()));
+    }
+    if along.is_empty() {
+        return Ok(());
+    }
+    Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
+}
 /// Saves those of these files that `unsaved_apart` still names. One that cannot be written does not keep the
 /// others from it.
 pub(crate) fn save_apart(files: &[PathBuf]) -> Result<(), String> {

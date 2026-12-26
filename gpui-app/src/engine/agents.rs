@@ -390,6 +390,26 @@ pub(crate) fn discard_lazy_sheet(root_path: &Path, sheet_path: &Path) -> Result<
     Ok(())
 }
 
+/// The body of the engine's answer to a request about one document or none.
+fn asked(kind: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let server = lock(&DESK).server;
+    match dispatch(library()?, server, &call("", kind, body), Duration::ZERO)? {
+        Some(Answer::Reply(bytes)) => message(&bytes),
+        _ => Err("engine is busy".into()),
+    }
+}
+/// Whether the engine knows `only_this_sheet`. An older one ignores it and saves the sheets below too.
+pub(crate) fn saves_one_sheet() -> Result<bool, String> {
+    Ok(texts(&asked("kiapi.backplane.GetCapabilities", &[])?, 5).iter().any(|c| c == "save-one-sheet"))
+}
+/// A schematic sheet as the engine has it, with what is unsaved.
+pub(crate) fn engine_text(path: &Path) -> Result<String, String> {
+    let name = path.to_str().ok_or("The path is not text")?;
+    let spec = [vec![8, 1], field(4, name.as_bytes())].concat();
+    let reply = asked("kiapi.common.commands.SaveDocumentToString", &field(1, &spec))?;
+    texts(&reply, 2).pop().ok_or_else(|| format!("The engine gave no text for {}", path.display()))
+}
+
 /// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
 /// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
 /// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.

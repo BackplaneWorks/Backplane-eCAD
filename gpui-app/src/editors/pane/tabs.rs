@@ -475,7 +475,8 @@ impl KicadBloodPane {
         let turn = crate::engine::person_turn();
         if save {
             // Also a sheet that no hierarchy here names: the person was asked about it and said Save.
-            let saved = self.save_all(cx).and_then(|()| crate::engine::save_apart(asked)).and_then(|()| all_saved(&self.unsaved(cx)));
+            let chosen: Vec<_> = asked.iter().cloned().chain(self.unsaved(cx)).collect();
+            let saved = crate::engine::saves_only(&chosen, &chosen).and_then(|()| self.save_all(cx)).and_then(|()| crate::engine::save_apart(asked)).and_then(|()| all_saved(&self.unsaved(cx)));
             if saved.is_err() {
                 self.say(saved);
                 cx.notify();
@@ -524,6 +525,7 @@ impl KicadBloodPane {
         }
     }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {
+        crate::engine::saves_only(files, files)?;
         self.make_sheets_on(Some(files))?;
         for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()).filter(|s| files.iter().any(|f| f == s.doc.path())) {
             if sheet.doc.unsaved_now() {
@@ -533,6 +535,12 @@ impl KicadBloodPane {
         let sheets: Vec<_> = files.iter().filter(|f| f.extension().is_some_and(|e| e == "kicad_sch")).cloned().collect();
         crate::engine::save_apart(&sheets)?;
         self.save_libraries(Some(files), cx)
+    }
+    /// Before the schematic is saved with these sheets that only the engine has.
+    pub(super) fn saves_only_these(&self, apart: &[(PathBuf, String)]) -> Result<(), String> {
+        let apart: Vec<_> = apart.iter().map(|(p, _)| p.clone()).collect();
+        let chosen: Vec<_> = apart.iter().cloned().chain(self.schematic_files()).collect();
+        crate::engine::saves_only(&apart, &chosen)
     }
     fn schematic_files(&self) -> Vec<PathBuf> {
         self.sheets.get(&EditorMode::Schematic).into_iter().chain(self.parked_schematics.values()).map(|s| s.doc.path().to_owned()).collect()
@@ -577,7 +585,7 @@ impl KicadBloodPane {
         apart
     }
     /// The hierarchies that a tab shows a sheet of. Others were closed here before.
-    fn open_trees(&self) -> impl Iterator<Item = &HierarchyTree> {
+    pub(super) fn open_trees(&self) -> impl Iterator<Item = &HierarchyTree> {
         let tabs = self.tabs.schematic_tabs();
         self.hierarchy.trees().filter(move |t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
     }
@@ -1188,6 +1196,89 @@ mod tests {
                 cx.new(|_| EmptyView)
             }).unwrap();
         });
+    }
+
+    /// Root and Mid are saved. Leaf below Mid is open elsewhere, A is parked here; all four are changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated X display and Blood runtime"]
+    fn a_save_writes_only_the_sheets_it_was_asked_for() {
+        use crate::engine::agents::{self, field};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+        let u = |n: u32| format!("50000000-0000-4000-8000-{n:012}");
+        let small = "(effects (font (size 1.27 1.27)))";
+        let label = move |id: u32, text: &str| format!(r#"(label "{text}" (at 50 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(id));
+        let sheet = move |id: u32, name: &str, path: &str| format!(r#"(sheet (at {id} 50) (size 1 1) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
+            (property "Sheetname" "{name}" (at 50 49 0) {small}) (property "Sheetfile" "{name}.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "{path}" (page "{id}")))))"#, u(id));
+        let top = format!("/{}", u(1));
+        for (id, name, body) in [
+            (1, "root", format!("{} {}", sheet(2, "mid", &top), sheet(3, "a", &top))),
+            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "leaf", &format!("{top}/{}", u(2))), sheet(5, "under_mid", &format!("{top}/{}", u(2))))),
+            (13, "a", sheet(6, "under_a", &format!("{top}/{}", u(3)))),
+            (14, "leaf", String::new()),
+        ] {
+            std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
+        }
+        std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ended = done.clone();
+        Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let options = Options { started: Instant::now(), path: Some(dir.join("root.kicad_sch")), socket: None, timings: false };
+                let host = cx.new(|cx| KicadBloodPane::new(options, window, cx));
+                let pane = host.clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..200 {
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                        if pane.update(cx, |p, _| p.sheets.contains_key(&EditorMode::Schematic) && p.hierarchy.tree.is_some()).unwrap() {
+                            break;
+                        }
+                    }
+                    pane.update(cx, |p, cx| {
+                        let at = |name: &str| dir.join(name).with_extension("kicad_sch");
+                        let add = |doc: &mut Document, id: u32| doc.rewrite("Label", &[crate::editors::sexpr::parse(&label(id, "NEW")).unwrap()]).unwrap();
+                        add(&mut p.sheet().unwrap().doc, 30);
+                        let mut a = Document::open_shared(&at("a")).unwrap();
+                        add(&mut a, 31);
+                        p.parked_schematics.insert(at("a"), Sheet::new(Sheet::read(a, None).unwrap()));
+                        let mut leaf = Document::open_shared(&at("leaf")).unwrap();
+                        add(&mut leaf, 32);
+                        p.hierarchy.new_files = vec![at("under_mid"), at("under_a")];
+
+                        let document = [vec![8, 1], field(3, &field(2, b"mid.kicad_sch"))].concat();
+                        let body = [field(1, &field(1, &document)), field(2, &field(1, u(20).as_bytes()))].concat();
+                        let command = [field(1, b"type.googleapis.com/kiapi.common.commands.DeleteItems"), field(2, &body)].concat();
+                        let request = [field(1, &field(2, b"agent:test")), field(2, &command)].concat();
+                        agents::answer(&request, Duration::from_secs(5)).unwrap();
+                        assert_eq!(crate::engine::unsaved_apart().unwrap(), [at("mid")]);
+
+                        let disk = || ["root", "mid", "a", "leaf", "under_mid", "under_a"].map(|f| std::fs::read(at(f)).ok());
+                        let was = disk();
+                        let same = |now: &[Option<Vec<u8>>; 6]| std::array::from_fn::<_, 6, _>(|i| now[i] == was[i]);
+                        let asked = [at("root"), at("mid")];
+                        if agents::saves_one_sheet().unwrap() {
+                            p.save_these(&asked, cx).unwrap();
+                            assert_eq!(same(&disk()), [false, false, true, true, false, true]);
+                            assert!(leaf.unsaved_now());
+                        } else {
+                            let why = p.save_these(&asked, cx).unwrap_err();
+                            assert!(why.contains("would also save leaf.kicad_sch.") && !why.contains("mid"), "{why}");
+                            assert_eq!(same(&disk()), [true; 6], "nothing was written");
+                            // Asked about that one too.
+                            p.save_these(&[at("root"), at("mid"), at("leaf")], cx).unwrap();
+                            assert_eq!(same(&disk()), [false, false, true, false, false, true]);
+                        }
+                        assert_eq!(p.unsaved_sheets(), [at("a")]);
+                    }).unwrap();
+                    ended.set(true);
+                    cx.update(|cx| cx.quit()).unwrap();
+                }).detach();
+                host
+            }).unwrap();
+        });
+        assert!(done.get(), "the check did not finish");
     }
 
     #[cfg(unix)]
