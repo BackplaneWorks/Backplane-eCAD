@@ -233,6 +233,16 @@ pub(crate) fn library_body_style_count(sheet_root: &Sexpr, lib_id: &str) -> u32 
     max_style
 }
 
+/// Preferred library symbol key for a schematic `(symbol ...)`: KiCad 17.4 (`sch_symbol.cpp:1139-1145`,
+/// `sch_screen.cpp:783`) prefers a non-empty `(lib_name ...)` over `(lib_id ...)`.
+fn symbol_lib_key(symbol: &Sexpr) -> String {
+    let lib_name = symbol.get("lib_name").map(|n| n.arg(0)).unwrap_or_default();
+    if !lib_name.is_empty() {
+        return lib_name;
+    }
+    symbol.get("lib_id").map(|n| n.arg(0)).unwrap_or_default()
+}
+
 /// Returns `true` if `symbol`'s library definition (following `(extends ...)`) carries a
 /// `(power)` / `(power global)` / `(power local)` flag (`sch_symbol.cpp:5070-5094`).
 pub(crate) fn is_power_symbol(sheet_root: &Sexpr, symbol: &Sexpr) -> bool {
@@ -242,7 +252,7 @@ pub(crate) fn is_power_symbol(sheet_root: &Sexpr, symbol: &Sexpr) -> bool {
     let Some(lib_symbols) = sheet_root.get("lib_symbols") else {
         return false;
     };
-    let lib_id = symbol.get("lib_id").map(|n| n.arg(0)).unwrap_or_default();
+    let lib_id = symbol_lib_key(symbol);
     if lib_id.is_empty() {
         return false;
     }
@@ -287,10 +297,7 @@ pub(crate) fn plan_cycle_body_style(
     if symbol.key() != "symbol" {
         return Err("Cycle Body Style: select a schematic symbol".into());
     }
-    let lib_id = symbol
-        .get("lib_id")
-        .map(|n| n.arg(0))
-        .unwrap_or_default();
+    let lib_id = symbol_lib_key(symbol);
     if lib_id.is_empty() {
         return Err("Cycle Body Style: symbol has no lib_id".into());
     }
@@ -544,6 +551,27 @@ mod tests {
         // Graphics-only symbol WITH '#' reference prefix but no `(power ...)` flag is NOT a power symbol.
         let graphic = parse(r##"(symbol (lib_id "Graphic:LOGO") (property "Reference" "#G1"))"##).unwrap();
         assert!(!is_power_symbol(&sch, &graphic));
+
+        // Non-empty `(lib_name ...)` takes precedence over `(lib_id ...)` in both directions.
+        let sch_ln = parse(
+            r#"(kicad_sch
+                (lib_symbols
+                    (symbol "R" (symbol "R_1_1"))
+                    (symbol "R_1" (power local) (symbol "R_1_1_1") (symbol "R_1_1_2"))
+                    (symbol "P_BASE" (power global) (symbol "P_BASE_1_1") (symbol "P_BASE_1_2"))
+                    (symbol "P_PLAIN" (symbol "P_PLAIN_1_1"))
+                )
+            )"#,
+        )
+        .unwrap();
+        // lib_name "R_1" has power + 2 body styles, while lib_id "R" has neither.
+        let sym_a = parse(r#"(symbol (lib_name "R_1") (lib_id "R") (unit 1) (body_style 1))"#).unwrap();
+        assert!(is_power_symbol(&sch_ln, &sym_a));
+        assert_eq!(plan_cycle_body_style(&sch_ln, &sym_a).unwrap().unwrap().0, 2);
+        // Reverse: lib_name "P_PLAIN" has neither, while lib_id "P_BASE" has power + 2 body styles.
+        let sym_b = parse(r#"(symbol (lib_name "P_PLAIN") (lib_id "P_BASE") (unit 1) (body_style 1))"#).unwrap();
+        assert!(!is_power_symbol(&sch_ln, &sym_b));
+        assert!(plan_cycle_body_style(&sch_ln, &sym_b).unwrap().is_none());
     }
 
     #[test]
