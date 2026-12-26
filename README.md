@@ -27,7 +27,8 @@ where the two still differ. Read the row for the feature you need before you rel
 - DRC, the router and the desktop editor are marked partial.
 - ODB++ export is refused by default.
 - When the command line can't do a job itself, it exits with an error. Set `BLOOD_KICAD_BRIDGE` to the path
-  of a KiCad `kicad-cli` to pass those jobs on to it.
+  of a KiCad `kicad-cli` to pass those jobs on to it. Set `BLOOD_KICAD_NO_BRIDGE=1` to prevent the CLI
+  from launching that companion even when `BLOOD_KICAD_BRIDGE` is set.
 
 ## Build
 

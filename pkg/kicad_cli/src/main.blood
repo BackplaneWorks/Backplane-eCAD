@@ -126,7 +126,9 @@ fn bridge(args: [str]) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio
 
 // Report the command without echoing file names or option values.
 fn bridge_reason(args: [str], reason: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    let .Some(path) = std.sys.Env.var("BLOOD_KICAD_BRIDGE") else {
+    let disabled = (std.sys.Env.var("BLOOD_KICAD_NO_BRIDGE") ?? "") == "1"
+    let companion: Option<str> = if disabled { .None } else { std.sys.Env.var("BLOOD_KICAD_BRIDGE") }
+    let .Some(path) = companion else {
         let name = if args.is_empty() { "command" } else { args[0].clone() }
         if args.len() >= 2 && (name == "pcb" || name == "sch" || name == "jobset") {
             name = "$name ${args[1]}"
