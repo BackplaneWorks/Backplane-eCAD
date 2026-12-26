@@ -99,10 +99,10 @@ impl Stamp {
     pub(crate) fn of(path: &Path) -> Option<Self> {
         Self::from(&fs::metadata(path).ok()?)
     }
-    /// Whether the engine means this one: it counts the time in ns. Systems round that differently.
+    /// Whether the engine means this one: it counts the time in ns. Windows has it in steps of 100 ns.
     fn is(&self, len: u64, ns: i64) -> bool {
         let at = self.1.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
-        self.0 == len && at.abs_diff(ns) < 1_000_000
+        self.0 == len && at.abs_diff(ns) < if cfg!(windows) { 1_000_000 } else { 1 }
     }
     /// One that the engine knew, and that no file has now.
     fn past(len: u64, ns: i64) -> Self {
@@ -355,6 +355,23 @@ impl SavePoint {
     fn dirty(&self, revision: u64) -> bool {
         self.unreachable || self.observed != revision || !self.changed.is_empty()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_written_again_at_once_is_another_one() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let at = std::time::UNIX_EPOCH + std::time::Duration::new(1_798_000_000, 800_000);
+    let write = |text: &str, at| {
+        fs::write(file.path(), text).unwrap();
+        file.as_file().set_modified(at).unwrap();
+        Stamp::of(file.path()).unwrap()
+    };
+    let a = write("A", at);
+    let ns = 1_798_000_000_000_800_000;
+    assert!(a.is(1, ns) && Stamp::past(1, ns).is(1, ns) && Stamp::past(1, ns) != a);
+    // As long, and half a millisecond later.
+    assert!(!write("B", at + std::time::Duration::from_micros(500)).is(1, ns));
 }
 
 #[test]
