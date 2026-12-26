@@ -135,7 +135,7 @@ impl KicadBloodPane {
 
     /// A dialog, a transaction or a job holds on to what is open.
     fn held(&self) -> bool {
-        self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.filling
+        self.overlaid() || !self.transactions.is_empty() || self.loading.is_some() || self.reading || self.filling || self.checking
     }
     /// The documents, by the engine's number, that other panes hold on to, there also with a tool.
     fn held_elsewhere(&self, cx: &App) -> Vec<u64> {

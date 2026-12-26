@@ -1079,6 +1079,8 @@ pub struct KicadBloodPane {
     fill_job: Option<Job>,
     /// DRC or ERC is running on another thread.
     checking: bool,
+    /// Last pointer, wheel, or keyboard activity on this pane's canvas (for `RunChecks.min_canvas_idle_ms`).
+    last_canvas_input: Option<Instant>,
     /// A timer is waiting to clear marks and expired regions.
     expiring: bool,
     /// The canvas is behind the document.
@@ -1392,6 +1394,7 @@ impl KicadBloodPane {
             filling: false,
             fill_job: None,
             checking: false,
+            last_canvas_input: None,
             expiring: false,
             behind: false,
             reviewed: None,
@@ -1717,10 +1720,6 @@ impl KicadBloodPane {
         let seq = self.load_seq;
         let title = format!("Loading {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         let job = self.events.job(None, &title, true);
-        let project = path.with_extension("kicad_pro");
-        if project.is_file() && self.project.read(cx).project().is_none_or(|p| p.file != project) {
-            self.project.update(cx, |p, cx| p.load(project, cx));
-        }
         let task = cx.background_executor().spawn(async move {
             thread.join().unwrap_or_else(|_| (vec![Err("Reading the file failed unexpectedly".into())], 0.))
         });
@@ -1754,6 +1753,10 @@ impl KicadBloodPane {
                         None => this.message = Some(msg.into()),
                     }
                     return cx.notify();
+                }
+                let project = path.with_extension("kicad_pro");
+                if project.is_file() && this.project.read(cx).project().is_none_or(|p| p.file != project) {
+                    this.project.update(cx, |p, cx| p.load(project, cx));
                 }
                 let mut errors = Vec::new();
                 let mut last = None;
@@ -2606,8 +2609,8 @@ impl KicadBloodPane {
             .sheets
             .get_mut(&mode)
             .ok_or_else(|| format!("No {} is open", mode.label()))
-            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned())));
-        let (check, path) = match started {
+            .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned(), sheet.doc.handle())));
+        let (check, path, handle) = match started {
             Ok(started) => started,
             Err(e) => {
                 return match reply {
@@ -2631,7 +2634,7 @@ impl KicadBloodPane {
                     this.message = None;
                 }
                 let result = if job.keep() { report } else { Err("The check was cancelled".into()) }.and_then(|report| {
-                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == path);
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
                     let count = this.show_report(mode, &report)?;
                     if outdated {
@@ -2702,6 +2705,7 @@ impl KicadBloodPane {
         let kind = params["kind"].as_u64().unwrap_or(0) as u8;
         let refill_zones = params["refill_zones"].as_bool().unwrap_or(false);
         let parity = params["parity"].as_bool().unwrap_or(false);
+        let min_canvas_idle_ms = params["min_canvas_idle_ms"].as_u64().unwrap_or(0);
         let mode = match kind {
             1 => EditorMode::Pcb,
             2 => EditorMode::Schematic,
@@ -2710,9 +2714,11 @@ impl KicadBloodPane {
         match self.pane_with(mode, cx) {
             None => request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())})),
             Some(Some(peer)) => {
-                window.defer(cx, move |_, cx| peer.update(cx, |p, cx| p.run_checks(request, mode, kind, refill_zones, parity, cx)));
+                window.defer(cx, move |_, cx| {
+                    peer.update(cx, |p, cx| p.run_checks(request, mode, kind, refill_zones, parity, min_canvas_idle_ms, cx))
+                });
             }
-            Some(None) => self.run_checks(request, mode, kind, refill_zones, parity, cx),
+            Some(None) => self.run_checks(request, mode, kind, refill_zones, parity, min_canvas_idle_ms, cx),
         }
     }
 
@@ -2725,11 +2731,35 @@ impl KicadBloodPane {
         kind: u8,
         refill_zones: bool,
         parity: bool,
+        min_canvas_idle_ms: u64,
         cx: &mut Context<Self>,
     ) {
         const CHECKING: &str = "Checking the design rules...";
         if self.overlaid() {
             return request.reply_ok(json!({"status": 7, "error": "a dialog or prompt is open"}));
+        }
+        if min_canvas_idle_ms > 0 {
+            let mut inputs = vec![self.last_canvas_input];
+            let mut sch_busy = self
+                .sheets
+                .get(&EditorMode::Schematic)
+                .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some());
+            for peer in self.other_panes() {
+                let p = peer.read(cx);
+                inputs.push(p.last_canvas_input);
+                if p.sheets
+                    .get(&EditorMode::Schematic)
+                    .is_some_and(|s| s.tools.busy() || s.tools.turning().is_some())
+                {
+                    sch_busy = true;
+                }
+            }
+            if let Some(why) = canvas_in_use(&inputs, Instant::now(), min_canvas_idle_ms) {
+                return request.reply_ok(json!({"status": 7, "error": why}));
+            }
+            if mode == EditorMode::Pcb && parity && sch_busy {
+                return request.reply_ok(json!({"status": 7, "error": "a tool is active in the schematic editor"}));
+            }
         }
         if self.loading.is_some() {
             return request.reply_ok(json!({"status": 7, "error": "a document is loading"}));
@@ -2753,7 +2783,8 @@ impl KicadBloodPane {
             return request.reply_ok(json!({"status": 7, "error": why}));
         }
         let path = sheet.doc.path().to_owned();
-        let document_modified = sheet.doc.dirty();
+        let handle = sheet.doc.handle();
+        let initial_modified = sheet.doc.dirty();
         let initial = if mode == EditorMode::Pcb && refill_zones {
             sheet.doc.start_fill().map(Err)
         } else {
@@ -2783,6 +2814,11 @@ impl KicadBloodPane {
                 this.message = None;
             }
             let kept = job.keep();
+            let document_modified = this
+                .sheets
+                .get_mut(&mode)
+                .filter(|s| s.doc.handle() == handle)
+                .map_or(initial_modified, |s| s.doc.dirty());
             let mut summary = crate::nng::events::Checks {
                 kind,
                 cancelled: !kept,
@@ -2792,7 +2828,7 @@ impl KicadBloodPane {
             };
             if kept {
                 let applied = result.and_then(|report| {
-                    let open = this.sheets.get(&mode).filter(|s| s.doc.path() == finish_path);
+                    let open = this.sheets.get(&mode).filter(|s| s.doc.handle() == handle && s.doc.path() == finish_path);
                     let outdated = open.ok_or("The document was closed during the check")?.doc.outdates(&report);
                     this.show_report(mode, &report)?;
                     if outdated {
@@ -2839,7 +2875,7 @@ impl KicadBloodPane {
                             let sheet = this
                                 .sheets
                                 .get_mut(&EditorMode::Pcb)
-                                .filter(|s| s.doc.path() == path)
+                                .filter(|s| s.doc.handle() == handle && s.doc.path() == path)
                                 .ok_or("The board was closed while its zones were being filled")?;
                             let made = sheet.doc.finish_fill(None, filled)?;
                             sheet.shared.record(HUMAN_ACTOR_ID, "fill_zones", made);
@@ -2847,6 +2883,7 @@ impl KicadBloodPane {
                             this.sync();
                             this.sheets
                                 .get_mut(&EditorMode::Pcb)
+                                .filter(|s| s.doc.handle() == handle && s.doc.path() == path)
                                 .ok_or("The board was closed during the check")?
                                 .doc
                                 .start_check()
@@ -3377,6 +3414,9 @@ impl KicadBloodPane {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.overlaid() {
+            self.last_canvas_input = Some(Instant::now());
+        }
         let k = &event.keystroke;
         let m = k.modifiers;
         let cmd = if cfg!(target_os = "macos") { m.platform } else { m.control };
@@ -4278,6 +4318,7 @@ impl KicadBloodPane {
         .detach();
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_canvas_input = Some(Instant::now());
         self.focus.focus(window);
         cx.notify();
         if e.button != MouseButton::Left {
@@ -4309,6 +4350,7 @@ impl KicadBloodPane {
         self.sync();
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_canvas_input = Some(Instant::now());
         let from = if matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
             self.panning.replace(e.position)
         } else {
@@ -4449,6 +4491,7 @@ impl KicadBloodPane {
     }
     /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.last_canvas_input = Some(Instant::now());
         let Ok(sheet) = self.sheet() else { return };
         let (dx, dy, wheel) = match e.delta {
             ScrollDelta::Lines(d) => (d.x as f64 * 40., d.y as f64 * 40., true),
@@ -7189,4 +7232,41 @@ fn find_blood_cli_for(
 fn heading(fields: &[(String, String, bool)]) -> String {
     let kind = fields.iter().find(|f| f.0 == "Kind").map_or("item".into(), |f| f.1.replace('_', " "));
     kind[..1].to_uppercase() + &kind[1..]
+}
+
+/// Returns a `canvas in use: ...` reason when any open pane had canvas input within `min_idle_ms`.
+fn canvas_in_use(last_inputs: &[Option<Instant>], now: Instant, min_idle_ms: u64) -> Option<String> {
+    if min_idle_ms == 0 {
+        return None;
+    }
+    let min_idle = Duration::from_millis(min_idle_ms);
+    for input in last_inputs.iter().flatten() {
+        let elapsed = now.saturating_duration_since(*input);
+        if elapsed < min_idle {
+            return Some(format!(
+                "canvas in use: input {}ms ago (need {}ms idle)",
+                elapsed.as_millis(),
+                min_idle_ms
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod run_checks_idle_tests {
+    use super::{Duration, Instant, canvas_in_use};
+
+    #[test]
+    fn canvas_in_use_checks_every_pane_and_respects_zero() {
+        let now = Instant::now();
+        let recent = now - Duration::from_millis(200);
+        let old = now - Duration::from_millis(2000);
+        // Zero disables the check even with fresh input.
+        assert_eq!(canvas_in_use(&[Some(recent)], now, 0), None);
+        // Any recent pane (e.g. a split schematic panned 200 ms ago) blocks a 1000 ms idle requirement.
+        assert!(canvas_in_use(&[Some(old), Some(recent)], now, 1000).is_some());
+        // Once all panes exceed the idle window (or have no input), the check passes.
+        assert_eq!(canvas_in_use(&[None, Some(old)], now, 1000), None);
+    }
 }
