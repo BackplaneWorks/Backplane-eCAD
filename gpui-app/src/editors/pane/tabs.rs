@@ -420,10 +420,13 @@ impl KicadBloodPane {
     /// Asks about the files `look` finds unsaved, and goes on unless the person stays. `look` is asked again once
     /// they have answered: agents work on meanwhile, and the engine may have been too busy to say the first time.
     fn before_closing(&mut self, look: impl Fn(&mut Self, &App) -> Vec<PathBuf> + 'static, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        // Agents are kept out from this look until it is closed. The prompt does not hold them up.
+        let turn = crate::engine::person_turn();
         let unsaved = look(self, cx);
         if unsaved.is_empty() {
             return then(self, window, cx);
         }
+        drop(turn);
         let names: Vec<_> = unsaved.iter().map(|p| file_name(p)).collect();
         let answer = window.prompt(gpui::PromptLevel::Warning, "Save changes before closing?", Some(&names.join("\n")), &["Save", "Discard", "Cancel"], cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -463,24 +466,37 @@ impl KicadBloodPane {
         } else if self.unsaved(cx).iter().any(|f| !asked.contains(f)) {
             return false;
         }
+        self.leaves(turn);
+        true
+    }
+    /// What the person has to be asked about before the whole window closes. With nothing it is closing now.
+    pub fn unsaved_at_close(&mut self, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        let turn = crate::engine::person_turn();
+        let unsaved = self.unsaved(cx);
+        if unsaved.is_empty() {
+            self.leaves(turn);
+        }
+        unsaved
+    }
+    fn leaves(&self, turn: crate::engine::agents::Turn) {
         if self.standalone_exit {
             // The process ends now. An agent's edit would still be answered OK, and be lost.
             std::mem::forget(turn);
         }
-        true
     }
     /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
     /// open, and bring them back with the next one who opens or saves them.
     fn drop_apart(&mut self, given_up: &[PathBuf]) {
         let Ok(apart) = crate::engine::unsaved_apart() else { return };
-        for tree in self.hierarchy.trees().filter(|t| given_up.iter().any(|f| in_tree(t, f))) {
-            // The engine drops all that this root brought in. Not when one of them is still wanted elsewhere.
-            if apart.iter().any(|f| in_tree(tree, f) && !given_up.contains(f)) {
-                continue;
-            }
-            if apart.iter().any(|f| in_tree(tree, f)) && let Err(why) = crate::engine::agents::discard_lazy_children(&tree.root_file) {
-                self.message = Some(format!("The discarded changes may come back: {why}"));
-            }
+        // Only sheets the hierarchy names: one that is merely in the folder may be another project's.
+        let ours: Vec<_> = self.hierarchy.trees()
+            .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && in_tree(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
+            .collect();
+        let refused = ours.iter().find_map(|(root, sheet)| crate::engine::agents::discard_lazy_sheet(root, sheet).err());
+        // The engine also says yes to a sheet it did not find.
+        let left: Vec<_> = crate::engine::unsaved_apart().unwrap_or_else(|_| apart.clone()).iter().filter(|f| given_up.contains(f)).map(|f| file_name(f)).collect();
+        if !left.is_empty() {
+            self.message = Some(format!("The discarded changes may come back in {}{}", left.join(", "), refused.map(|why| format!(": {why}")).unwrap_or_default()));
         }
     }
     fn save_these(&mut self, files: &[PathBuf], cx: &mut Context<Self>) -> Result<(), String> {

@@ -71,7 +71,7 @@ fn main() {
 
 /// Whether the window may close at once. If not the person is asked, and it closes with their answer.
 fn may_close(pane: &gpui::Entity<KicadBloodPane>, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
-    let unsaved = pane.update(cx, |p, cx| p.unsaved(cx));
+    let unsaved = pane.update(cx, |p, cx| p.unsaved_at_close(cx));
     if unsaved.is_empty() {
         return true;
     }
