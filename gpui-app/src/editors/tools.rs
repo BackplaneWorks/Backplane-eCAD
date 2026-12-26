@@ -730,6 +730,16 @@ pub trait Picker {
     fn whole(&mut self, ids: Vec<u64>) -> Vec<u64> {
         ids
     }
+    /// Contained (`!touching`) marquee group promotion: drops partial groups whose full inflated
+    /// bounding box is not inside `area` (`pcb_selection_tool.cpp:1789-1824`).
+    fn whole_contained_rect(&mut self, ids: Vec<u64>, _area: Rect) -> Vec<u64> {
+        self.whole(ids)
+    }
+    /// Contained (`!touching`) lasso group promotion: drops partial groups or groups whose
+    /// inflated bounding box is not wholly enclosed by `polygon`.
+    fn whole_contained_lasso(&mut self, ids: Vec<u64>, _polygon: &[XY]) -> Vec<u64> {
+        self.whole(ids)
+    }
     /// Tell the person why nothing happened.
     fn refuse(&mut self, _why: &str) {}
     /// How far from a point still counts as on it.
@@ -2478,9 +2488,14 @@ impl Tools {
                 self.phase = Phase::Idle;
                 // Screen left-to-right takes what is inside; right-to-left what it touches.
                 // When the board view is flipped, screen X is inverted relative to world X.
+                let area = normal(from, to);
                 let touching = (to[0] < from[0]) ^ self.flipped;
-                let found = doc.within(normal(from, to), touching);
-                let found = doc.whole(found);
+                let found = doc.within(area, touching);
+                let found = if touching {
+                    doc.whole(found)
+                } else {
+                    doc.whole_contained_rect(found, area)
+                };
                 self.select(found, mods);
                 vec![]
             }
@@ -2488,7 +2503,11 @@ impl Tools {
                 self.phase = Phase::Idle;
                 let touching = crate::engine::select_tools::lasso_touching(&points, self.flipped);
                 let found = doc.within_lasso(&points, touching);
-                let found = doc.whole(found);
+                let found = if touching {
+                    doc.whole(found)
+                } else {
+                    doc.whole_contained_lasso(found, &points)
+                };
                 self.select(found, mods);
                 vec![]
             }

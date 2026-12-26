@@ -605,6 +605,105 @@ pub(crate) fn lasso_touching(poly: &[XY], flipped: bool) -> bool {
     !is_clockwise
 }
 
+fn point_to_segment_dist(p: XY, a: XY, b: XY) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+}
+
+/// Test a line/track segment `(a, b)` with half-width `half_w` directly against a lasso polygon.
+/// In touching mode (`crossing`), a lasso over an empty corner of a diagonal segment's AABB
+/// returns `false` (matching KiCad `pcb_track.cpp:3117`).
+pub(crate) fn lasso_hits_segment(a: XY, b: XY, half_w: f64, poly: &[XY], crossing: bool) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let edge_hits = (0..poly.len()).any(|i| {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        segments_intersect(a, b, p0, p1)
+    });
+    if !crossing {
+        if !point_in_polygon(a, poly) || !point_in_polygon(b, poly) || edge_hits {
+            return false;
+        }
+        if half_w > 0.0 {
+            const EPS: f64 = 1e-9;
+            for i in 0..poly.len() {
+                let p0 = poly[i];
+                let p1 = poly[(i + 1) % poly.len()];
+                if point_to_segment_dist(p0, a, b) < half_w - EPS
+                    || point_to_segment_dist(a, p0, p1) < half_w - EPS
+                    || point_to_segment_dist(b, p0, p1) < half_w - EPS
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    } else {
+        if point_in_polygon(a, poly) || point_in_polygon(b, poly) || edge_hits {
+            return true;
+        }
+        if half_w > 0.0 {
+            if poly.iter().any(|&v| point_to_segment_dist(v, a, b) <= half_w) {
+                return true;
+            }
+            if (0..poly.len()).any(|i| {
+                let p0 = poly[i];
+                let p1 = poly[(i + 1) % poly.len()];
+                point_to_segment_dist(a, p0, p1) <= half_w
+                    || point_to_segment_dist(b, p0, p1) <= half_w
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Test a canvas `Shape` against a lasso polygon, using exact segment/polygon geometry for
+/// `Shape::Line` and `Shape::Polygon` instead of AABB-only testing.
+pub(crate) fn lasso_hits_shape(
+    shape: &crate::canvas::Shape,
+    bounds: [f64; 4],
+    poly: &[XY],
+    crossing: bool,
+) -> bool {
+    match shape {
+        crate::canvas::Shape::Line(a, b, w) => {
+            lasso_hits_segment(*a, *b, w * 0.5, poly, crossing)
+        }
+        crate::canvas::Shape::Polygon(verts, w) if verts.len() >= 3 => {
+            if poly.len() < 3 {
+                return false;
+            }
+            let any_edge = (0..verts.len()).any(|i| {
+                let a = verts[i];
+                let b = verts[(i + 1) % verts.len()];
+                (0..poly.len()).any(|j| {
+                    segments_intersect(a, b, poly[j], poly[(j + 1) % poly.len()])
+                })
+            });
+            if !crossing {
+                verts.iter().all(|&v| point_in_polygon(v, poly))
+                    && !any_edge
+                    && !poly.iter().any(|&p| point_in_polygon(p, verts))
+            } else {
+                verts.iter().any(|&v| point_in_polygon(v, poly))
+                    || any_edge
+                    || (*w == 0.0 && poly.iter().any(|&p| point_in_polygon(p, verts)))
+            }
+        }
+        _ => lasso_hits_box(bounds, poly, crossing),
+    }
+}
+
 /// Check if an axis-aligned bounding box `[min_x, min_y, max_x, max_y]` is selected by a lasso
 /// polygon (`!crossing`: wholly enclosed with no polygon vertex inside or edge crossing the box;
 /// `crossing`: any box corner inside the polygon, any polygon vertex inside the box, or any
@@ -832,5 +931,27 @@ mod tests {
         assert!(!lasso_touching(&ccw_closed, true));
         assert!(lasso_touching(&zero_area, false));
         assert!(lasso_touching(&zero_area, true));
+
+        // Diagonal thin segment (0,0)->(10,10) vs touching lasso around empty corner (1,9):
+        // must NOT false-hit via AABB, while crossing the midpoint (5,5) MUST hit.
+        let corner_lasso = [[0.5, 8.5], [1.5, 8.5], [1.5, 9.5], [0.5, 9.5]];
+        assert!(!lasso_hits_segment([0.0, 0.0], [10.0, 10.0], 0.1, &corner_lasso, true));
+        let mid_lasso = [[4.5, 4.5], [5.5, 4.5], [5.5, 5.5], [4.5, 5.5]];
+        assert!(lasso_hits_segment([0.0, 0.0], [10.0, 10.0], 0.1, &mid_lasso, true));
+        assert!(!lasso_hits_segment([0.0, 0.0], [10.0, 10.0], 0.1, &mid_lasso, false));
+        // Enclosing notched polygon cuts across the diagonal segment (1,1)->(9,1): must reject.
+        assert!(!lasso_hits_segment([1.0, 1.0], [9.0, 1.0], 0.1, &notched, false));
+        assert!(lasso_hits_segment([1.0, 8.0], [9.0, 8.0], 0.1, &notched, false));
+        // 1 mm track (0,0)->(10,0) (half_w=0.5) hits touching lasso x=4..6, y=0.3..0.7 even though
+        // its centerline misses (pcb_track.cpp:3239-3246).
+        let strip = [[4.0, 0.3], [6.0, 0.3], [6.0, 0.7], [4.0, 0.7]];
+        assert!(lasso_hits_segment([0.0, 0.0], [10.0, 0.0], 0.5, &strip, true));
+        assert!(!lasso_hits_segment([0.0, 0.0], [10.0, 0.0], 0.1, &strip, true));
+        // Enclosing mode honors half_w (`geometry_utils.cpp:285-308`): width-1 track (half_w=0.5)
+        // is NOT enclosed by y=±0.3, and IS enclosed by y=±0.7.
+        let tight = [[-1.0, -0.3], [11.0, -0.3], [11.0, 0.3], [-1.0, 0.3]];
+        let roomy = [[-1.0, -0.7], [11.0, -0.7], [11.0, 0.7], [-1.0, 0.7]];
+        assert!(!lasso_hits_segment([0.0, 0.0], [10.0, 0.0], 0.5, &tight, false));
+        assert!(lasso_hits_segment([0.0, 0.0], [10.0, 0.0], 0.5, &roomy, false));
     }
 }

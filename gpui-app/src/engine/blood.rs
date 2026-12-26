@@ -2181,6 +2181,19 @@ impl Session for Doc {
     fn promote_in_group(&self, ids: &[u64], entered: Option<u64>) -> Vec<u64> {
         self.groups.promote_in_group(ids, entered, |id| self.owner(id).ok())
     }
+    fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        entered: Option<u64>,
+        group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        self.groups.promote_contained_in_group(
+            ids,
+            entered,
+            |id| self.owner(id).ok(),
+            |gid, leaves| group_fits(gid, leaves),
+        )
+    }
     fn enter_group_target(&self, ids: &[u64], entered: Option<u64>) -> Option<u64> {
         self.groups.enter_target(ids, entered)
     }

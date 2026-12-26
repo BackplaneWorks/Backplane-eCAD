@@ -209,6 +209,75 @@ impl Groups {
         out
     }
 
+    /// Each leaf under `gid` paired with its ancestor group count up to and including `gid`
+    /// (1 for a direct member of `gid`, 2 for a member of a child group of `gid`, etc.) so each
+    /// leaf's bounding box can be inflated by `0.25 mm * depth` before merging (`pcb_group.cpp:366-380`).
+    pub(super) fn leaves_with_depth(&self, gid: u64) -> Vec<(u64, usize)> {
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&m, &p) in &self.parent {
+            children.entry(p).or_default().push(m);
+        }
+        children.values_mut().for_each(|v| v.sort_unstable());
+        let mut seen = HashSet::new();
+        let mut stack = vec![(gid, 0usize)];
+        let mut out = Vec::new();
+        while let Some((cur, d)) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if self.count.contains_key(&cur) {
+                if let Some(kids) = children.get(&cur) {
+                    for &k in kids.iter().rev() {
+                        stack.push((k, d + 1));
+                    }
+                }
+            } else {
+                out.push((cur, d));
+            }
+        }
+        out
+    }
+
+    /// Contained (`!touching`) marquee/lasso group filter (`pcb_selection_tool.cpp:1789-1824`):
+    /// for any item belonging to a group `G` strictly below `entered`, keep `G`'s leaves ONLY if
+    /// every leaf of `G` is present in `ids` AND `group_fits(G, &leaves_with_depth)` holds
+    /// (merging each leaf's box inflated by `0.25 mm` per ancestor level); otherwise drop the
+    /// item so neither `G` nor a partial member is selected.
+    pub(super) fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        entered: Option<u64>,
+        owner: impl Fn(u64) -> Option<u64>,
+        group_fits: impl Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        let contained: HashSet<u64> = ids
+            .iter()
+            .copied()
+            .flat_map(|id| [id, owner(id).unwrap_or(id)])
+            .collect();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &id in ids {
+            let check = owner(id).unwrap_or(id);
+            if let Some(sub) = self.child_group_in(check, entered) {
+                let leaves = self.leaves_with_depth(sub);
+                if !leaves.is_empty()
+                    && leaves.iter().all(|(l, _)| contained.contains(l))
+                    && group_fits(sub, &leaves)
+                {
+                    for (leaf, _) in leaves {
+                        if seen.insert(leaf) {
+                            out.push(leaf);
+                        }
+                    }
+                }
+            } else if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Resolve the single group strictly below `entered` to enter for `EnterGroup`.
     /// Handles `Outer = { Inner = { A, B } }` (coincident leaf sets) by entering `Outer` first
     /// when `entered == None`, then `Inner` when `entered == Some(Outer)`.
@@ -435,6 +504,25 @@ mod tests {
         assert_eq!(solo.enter_target(&[1, 2], None), Some(20));
         assert_eq!(solo.enter_target(&[1, 2], Some(20)), Some(10));
         assert_eq!(solo.enter_target(&[1, 2], Some(10)), None);
+
+        // Contained marquee/lasso mode (`pcb_selection_tool.cpp:1789-1824`):
+        // Per-leaf ancestor depth: A(1), B(2) under Outer(20) have depth 2; direct D(3) has depth 1.
+        let mut depths = g.leaves_with_depth(20);
+        depths.sort_unstable();
+        assert_eq!(depths, vec![(1, 2), (2, 2), (3, 1)]);
+        assert_eq!(g.promote_contained_in_group(&[1], None, |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 2], None, |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 4], None, |_| None, |_, _| true), vec![4]);
+        let mut full_outer = g.promote_contained_in_group(&[1, 2, 3], None, |_| None, |_, _| true);
+        full_outer.sort_unstable();
+        assert_eq!(full_outer, vec![1, 2, 3]);
+        // Even if all leaves are inside a concave lasso, if the inflated group box crosses a notch
+        // (`group_fits` returns false), the group is excluded.
+        assert_eq!(g.promote_contained_in_group(&[1, 2, 3], None, |_| None, |_, _| false), Vec::<u64>::new());
+        // Inside Outer(20): {A, B} is full Inner -> kept; {A} alone is partial Inner -> dropped; D is direct -> kept.
+        assert_eq!(g.promote_contained_in_group(&[1], Some(20), |_| None, |_, _| true), Vec::<u64>::new());
+        assert_eq!(g.promote_contained_in_group(&[1, 2], Some(20), |_| None, |_, _| true), vec![1, 2]);
+        assert_eq!(g.promote_contained_in_group(&[3], Some(20), |_| None, |_, _| true), vec![3]);
 
         // Cyclic group does not hang.
         g.parent.insert(20, 10);

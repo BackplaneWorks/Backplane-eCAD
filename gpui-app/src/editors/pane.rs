@@ -324,20 +324,27 @@ impl Picker for Pick<'_> {
         within(self.scene, area, touching, pins, &mut |id| self.allowed(id))
     }
     fn within_lasso(&mut self, polygon: &[XY], touching: bool) -> Vec<u64> {
-        let mut boxes: HashMap<u64, Rect> = HashMap::new();
+        let mut hits: HashMap<u64, (bool, bool)> = HashMap::new();
         for (i, item) in self.scene.items().iter().enumerate() {
             if !self.scene.shows(i) {
                 continue;
             }
-            let b = item.bounds();
-            boxes
-                .entry(item.id)
-                .and_modify(|cur| *cur = shared::union(*cur, b))
-                .or_insert(b);
+            let h = crate::engine::select_tools::lasso_hits_shape(
+                &item.shape,
+                item.bounds(),
+                polygon,
+                touching,
+            );
+            hits.entry(item.id)
+                .and_modify(|(any_h, all_h)| {
+                    *any_h |= h;
+                    *all_h &= h;
+                })
+                .or_insert((h, h));
         }
         let mut out = Vec::new();
-        for (id, b) in boxes {
-            if crate::engine::select_tools::lasso_hits_box(b, polygon, touching) && self.allowed(id) {
+        for (id, (any_h, all_h)) in hits {
+            if (if touching { any_h } else { all_h }) && self.allowed(id) {
                 out.push(id);
             }
         }
@@ -433,6 +440,62 @@ impl Picker for Pick<'_> {
             Err(e) => keep_first_error(&mut self.error, || e),
         }
         all
+    }
+    fn whole_contained_rect(&mut self, ids: Vec<u64>, area: Rect) -> Vec<u64> {
+        let all = match self.doc.whole_stacks(&ids) {
+            Ok(all) => all,
+            Err(e) => {
+                self.error = Some(e);
+                ids
+            }
+        };
+        let scene = self.scene;
+        let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
+            let mut merged: Option<Rect> = None;
+            for &(leaf, depth) in leaves {
+                let Some([x0, y0, x1, y1]) = scene.bounds_of(&[leaf]) else { continue };
+                let pad = 0.25 * (depth as f64);
+                let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+                merged = Some(merged.map_or(b, |m| shared::union(m, b)));
+            }
+            let Some([x0, y0, x1, y1]) = merged else { return false };
+            x0 >= area[0] && x1 <= area[2] && y0 >= area[1] && y1 <= area[3]
+        };
+        match self.doc.promote_contained_in_group(&all, self.entered_group, &fits) {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                keep_first_error(&mut self.error, || e);
+                all
+            }
+        }
+    }
+    fn whole_contained_lasso(&mut self, ids: Vec<u64>, polygon: &[XY]) -> Vec<u64> {
+        let all = match self.doc.whole_stacks(&ids) {
+            Ok(all) => all,
+            Err(e) => {
+                self.error = Some(e);
+                ids
+            }
+        };
+        let scene = self.scene;
+        let fits = |_gid: u64, leaves: &[(u64, usize)]| -> bool {
+            let mut merged: Option<Rect> = None;
+            for &(leaf, depth) in leaves {
+                let Some([x0, y0, x1, y1]) = scene.bounds_of(&[leaf]) else { continue };
+                let pad = 0.25 * (depth as f64);
+                let b = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+                merged = Some(merged.map_or(b, |m| shared::union(m, b)));
+            }
+            let Some(b) = merged else { return false };
+            crate::engine::select_tools::lasso_hits_box(b, polygon, false)
+        };
+        match self.doc.promote_contained_in_group(&all, self.entered_group, &fits) {
+            Ok(promoted) => promoted,
+            Err(e) => {
+                keep_first_error(&mut self.error, || e);
+                all
+            }
+        }
     }
     fn reach(&self) -> f64 {
         self.tolerance
@@ -9950,7 +10013,26 @@ mod run_checks_idle_tests {
         sheet.doc.undo().unwrap();
         assert_eq!(sheet.doc.text().unwrap(), baseline);
 
-        // 5. Removing both members of Inner while entered in Inner clears entered_group on refresh.
+        // 5. Contained marquee/lasso drops partial groups and checks concave lasso group box;
+        //    diagonal track touching lasso uses exact segment geometry (p1798295247, p1798295831).
+        {
+            sheet.entered_group = None;
+            let (_, mut pick) = sheet.picking(&filter);
+            // Marquee containing only B (at 30,10) with A & D outside must select nothing.
+            let partial_rect = [25.0, 5.0, 35.0, 15.0];
+            let in_rect = pick.within(partial_rect, false);
+            assert!(in_rect.contains(&id_b));
+            assert!(
+                pick.whole_contained_rect(in_rect, partial_rect).is_empty(),
+                "contained marquee with only B of Outer must not promote or keep partial member"
+            );
+            // CW lasso containing only B drops B as well.
+            let partial_cw = [[25.0, 5.0], [35.0, 5.0], [35.0, 15.0], [25.0, 15.0]];
+            let in_lasso = pick.within_lasso(&partial_cw, false);
+            assert!(pick.whole_contained_lasso(in_lasso, &partial_cw).is_empty());
+        }
+
+        // 6. Removing both members of Inner while entered in Inner clears entered_group on refresh.
         sheet.entered_group = Some(gid_inner);
         sheet.doc.group_op(crate::engine::GroupOp::Remove(vec![id_a, id_b], Some(gid_inner))).unwrap();
         sheet.refresh().unwrap();

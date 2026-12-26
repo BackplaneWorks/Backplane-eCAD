@@ -682,6 +682,14 @@ trait Session {
     fn promote_in_group(&self, ids: &[u64], _entered: Option<u64>) -> Vec<u64> {
         ids.to_vec()
     }
+    fn promote_contained_in_group(
+        &self,
+        ids: &[u64],
+        _entered: Option<u64>,
+        _group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Vec<u64> {
+        ids.to_vec()
+    }
     fn enter_group_target(&self, _ids: &[u64], _entered: Option<u64>) -> Option<u64> {
         None
     }
@@ -1975,6 +1983,15 @@ impl Document {
     pub fn promote_in_group(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Vec<u64>, String> {
         let _turn = self.turn()?;
         Ok(self.engine.promote_in_group(ids, entered))
+    }
+    pub fn promote_contained_in_group(
+        &mut self,
+        ids: &[u64],
+        entered: Option<u64>,
+        group_fits: &dyn Fn(u64, &[(u64, usize)]) -> bool,
+    ) -> Result<Vec<u64>, String> {
+        let _turn = self.turn()?;
+        Ok(self.engine.promote_contained_in_group(ids, entered, group_fits))
     }
     pub fn enter_group_target(&mut self, ids: &[u64], entered: Option<u64>) -> Result<Option<u64>, String> {
         let _turn = self.turn()?;
