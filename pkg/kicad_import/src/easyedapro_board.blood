@@ -409,7 +409,15 @@ fn Foot.body(mut f: Foot, id: str, title: str, place: str) fails { Broken } {
     let (offset, turn) = (P3 { x: 0.0, y: 0.0, z: 0.0 }, P3 { x: 0.0, y: 0.0, z: 0.0 })
     if !place.is_empty() && !f.has_field("JLC_3D_Size") {
         let v: Vec<f64> = []
-        for w in place.split(",") { v.push(easy_number(cut_end(w))?) }
+        for w in place.split(",") {
+            // KiCad does not look at the third, nor at more than nine.
+            if v.len() == 2 || v.len() > 8 { v.push(0.0); continue }
+            v.push(easy_number(cut_end(w)) catch { Broken { what } => {
+                // These KiCad takes for numbers.
+                let odd = lower(w)
+                fail broken(if what.is_empty() || odd.contains("nan") || odd.contains("inf") { "" } else { "Failed to parse value: '$w'" })
+            } })
+        }
         if v.len() < 9 { fail broken("") }
         if pro_mm(v[0]) > 0.0 && pro_mm(v[1]) > 0.0 { f.field("JLC_3D_Size", "${six_digits(pro_mm(v[0]))} ${six_digits(pro_mm(v[1]))}") }
         turn = P3 { x: -v[4], y: -v[5], z: -v[3] }

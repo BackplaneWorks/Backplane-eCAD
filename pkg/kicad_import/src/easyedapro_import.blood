@@ -68,7 +68,8 @@ fn bare_stem(name: str) -> str {
 }
 
 /// The project a file belongs to: its lists of boards, footprints and devices.
-struct Project { whole: std.json.Value, bodies: Map<str, str> }
+/// `wrong` is what KiCad says of the devices when it first looks at them, which is with the first footprint.
+struct Project { whole: std.json.Value, bodies: Map<str, str>, wrong: str = "" }
 
 fn sorted_keys(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; if v is .Object { keys, .. } { for k in 0..keys.len() { out.push(keys[k].clone()) } }; out.sort(); out }
 
@@ -86,6 +87,11 @@ fn read_project(data: [u8]) -> Project fails { Broken } {
     // Of the devices with one footprint the first has its body.
     if p.whole.get_view("devices") is .Some(all) {
         for id in sorted_keys(all) {
+            let one = all.get_view(id) ?? fail broken("")
+            for names in [["desc", "description"], ["display_title", "title"]] {
+                let v = one.get_view(names[0]) ?? one.get_view(names[1]) ?? continue
+                if p.wrong.is_empty() && v.as_str() is .None { p.wrong = pro_bad_type("string", v.to_owned()).what }
+            }
             if (all.get_view(id) ?? fail broken("")).get_view("attributes") is .Some(a) { if a.get_view("Footprint") is .Some(.Str { value }) { if !p.bodies.contains(value) { p.bodies.insert(value.clone(), id.clone()) } } }
         }
     }
@@ -171,6 +177,7 @@ fn read_part(p: Project, lib: str, id: str, title: str, rows: [std.json.Value]) 
             _ => {},
         }
     }
+    if !p.wrong.is_empty() { fail broken(p.wrong) }
     if p.bodies.lookup(id) is .Some(device) {
         let a = p.item("devices", device)?.get_view("attributes") ?? fail broken("")
         let body = attribute(a, "3D Model", false)? ?? ""
@@ -336,7 +343,7 @@ fn Pro.read_placed(mut p: Pro, mut a: Files, rows: [std.json.Value]) fails { Bro
         }
     }
     if device.is_empty() { return }
-    let words = a.project.item("devices", device)?.get_view("attributes") ?? fail broken("")
+    let words = a.project.item("devices", device)?.get_view("attributes") ?? fail lost_key("attributes")
     if print.is_empty() { print = attribute(words, "Footprint", true)? ?? fail lost_key("Footprint") }
     let f = a.part(print)? ?? return
     let body = attribute(own, "3D Model", true)? ?? attribute(words, "3D Model", true)? ?? ""
@@ -484,7 +491,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
         let at: u64 = match cell_text(blocks[rows][i], 0)? { "COMPONENT" | "PAD_NET" => 1, "ATTR" => 3, _ => 0 }
         if at == 0 {
             p.read_row(mut all, blocks[rows][i], own, blobs) catch { Broken { what } => {
-                fail broken(if what.is_empty() { "" } else { "JSON error reading '$board_member': $what" })
+                fail epro_said(board_member, what)
             } }
             continue
         }
@@ -498,7 +505,7 @@ pub fn read_easyeda_pro_id(name: str, data: [u8], want_id: str) -> Board fails {
     for id in names {
         let mine: Vec<std.json.Value> = []
         for i in placed.lookup(id) ?? [] { mine.push(blocks[rows][i].clone()) }
-        p.read_placed(mut a, mine) catch { Broken { what } => fail broken(if what.is_empty() { "" } else { "JSON error reading '$board_member': $what" }) }
+        p.read_placed(mut a, mine) catch { Broken { what } => fail epro_said(board_member, what) }
     }
     // Of the project's footprints with one name the library takes the first, whether a part uses it or not.
     let wanted: Set<str> = Set.new()
@@ -531,4 +538,26 @@ test "empty lines part the blocks of a file, and what is no JSON is passed over"
     let all = json_blocks(std.bytes.of_str("[\"DOCTYPE\",\"FOOTPRINT\"]\nnonsense\n\r\n[\"DOCTYPE\",\"PCB\"]\n[1]"))?
     assert all.len() == 2 && all[0].len() == 1 && all[1].len() == 2
     assert bare_stem("a/b\\c.d.epcb") == "c"
+}
+
+fn refused_json(s: str) -> str {
+    let _ = pro_json(s, "here") catch { Broken { what } => return what }
+    ""
+}
+
+test "what KiCad's JSON reader refuses, ours refuses in its words" {
+    assert refused_json("{\"a\":[1,2.5e3,\"\\u00e9\"]}").is_empty()
+    assert refused_json("{\"a\":1e999}") == "here: [json.exception.out_of_range.406] number overflow parsing '1e999'"
+    assert refused_json("{\"a\":\"\\ud800x\"}").contains("surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF")
+    assert refused_json("{\"a\":fals}").contains("column 10: syntax error while parsing value - invalid literal; last read: '\"a\":fals}'")
+}
+
+test "a broken place of a 3D body is told as KiCad does, but for the third number, which it leaves out" {
+    let f = part_foot("L", "F")
+    f.body("m", "m", "1,2,x,0,0,0,0,0,0")?
+    assert f.has_field("JLC_3D_Size")
+    let g = part_foot("L", "F")
+    let what = ""
+    g.body("m", "m", "1,2,3,0;0,0,0,0,0,0") catch { Broken { what: w } => { what = w } }
+    assert what == "Failed to parse value: '0;0'"
 }
