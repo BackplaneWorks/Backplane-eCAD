@@ -301,7 +301,7 @@ fn record_link_dep(
 #[derive(Default)]
 struct WalkState {
     seen: HashSet<PathBuf>,
-    staged: HashSet<PathBuf>,
+    staged: HashMap<PathBuf, PathBuf>,
     visited_logical: HashSet<PathBuf>,
     stack: Vec<PathBuf>,
     disk_stamps: HashMap<PathBuf, Option<Stamp>>,
@@ -353,9 +353,20 @@ fn snapshot_sheet(
     let logical_norm = lexical_path(&source);
     record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
     state.seen.insert(actual.clone());
-    if !state.staged.insert(target.clone()) || state.stack.contains(&actual) {
+    if let Some(prev) = state.staged.get(&target) {
+        if *prev != actual {
+            return Err(format!(
+                "Conflicting sheet path {} collides with staged {}",
+                source.display(),
+                target.display()
+            ));
+        }
         return Ok(());
     }
+    if state.stack.contains(&actual) {
+        return Ok(());
+    }
+    state.staged.insert(target.clone(), actual.clone());
     let child = if actual == live.0 {
         state.alias_texts.insert(logical_norm, live.1.to_owned());
         live.1.to_owned()
@@ -1283,7 +1294,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             let staged_sch = input.with_extension("kicad_sch");
             persist(&staged_sch, sch_text.as_bytes()).map_err(|e| e.to_string())?;
             state.seen.insert(sch_canon.clone());
-            state.staged.insert(staged_sch);
+            state.staged.insert(staged_sch, sch_canon.clone());
             state.stack.push(sch_canon.clone());
             sheets((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &sch_text)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
@@ -1316,7 +1327,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     }
     if args[0] == "sch" {
         state.seen.insert(root.clone());
-        state.staged.insert(input.clone());
+        state.staged.insert(input.clone(), root.clone());
         state.stack.push(root.clone());
         sheets((&live, &text), &open_sheets, &mut state, base, &scratch, source)?;
         // Only the primary project's settings supply additional top sheets.
@@ -2160,5 +2171,21 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         assert_eq!(walk_state.alias_texts.get(&lexical_path(&dir_m2.join("mid.kicad_sch"))).map(String::as_str), Some(mid_live));
         assert!(walk_state.seen.contains(&normalize_sheet_path(&dir_m1.join("leaf.kicad_sch"))));
         assert!(walk_state.seen.contains(&normalize_sheet_path(&dir_m2.join("leaf.kicad_sch"))));
+
+        // Conflicting scratch destination: `child.kicad_sch` and `dir_link/../child.kicad_sch`
+        // collapse to the same scratch file while resolving to two distinct canonical files.
+        let collide_root_text = r#"(kicad_sch (sheet (property "Sheetfile" "child.kicad_sch")) (sheet (property "Sheetfile" "dir_link/../child.kicad_sch")))"#;
+        let collide_scratch = temp.path().join("collide_scratch");
+        let mut collide_state = WalkState::default();
+        let err = sheets(
+            (&root_key, collide_root_text),
+            &HashMap::new(),
+            &mut collide_state,
+            &proj_a,
+            &collide_scratch,
+            collide_root_text,
+        )
+        .unwrap_err();
+        assert!(err.contains("Conflicting sheet path"), "unexpected error: {err}");
     }
 }
