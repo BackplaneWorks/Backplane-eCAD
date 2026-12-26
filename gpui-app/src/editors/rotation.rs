@@ -115,6 +115,10 @@ impl Rotation {
         let (a, b) = self.marked();
         self.typing().then(|| [&self.text[..a], &self.text[a..b], &self.text[b..]].map(String::from))
     }
+    /// Whether the caret is at the start of what is marked, not at its end.
+    pub fn caret_first(&self) -> bool {
+        self.caret < self.anchor
+    }
     fn marked(&self) -> (usize, usize) {
         (self.anchor.min(self.caret), self.anchor.max(self.caret))
     }

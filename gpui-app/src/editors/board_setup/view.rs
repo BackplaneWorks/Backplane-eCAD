@@ -379,7 +379,7 @@ impl Pen {
                         })
                         .child(div().absolute().top_0().left(px(gutter - shift)).whitespace_nowrap().text_color(color).child(SharedString::from(seen(&own))))
                         .when_some(caret.filter(|c| c.0 == n), |d, (_, x)| {
-                            d.child(div().absolute().top(px(2.)).h(px(LINE - 4.)).left(px(gutter + x - shift)).w(px(1.5)).bg(t.accent()))
+                            d.child(div().absolute().top(px(2.)).h(px(LINE - 4.)).left(px(gutter + x - shift)).w(px(1.5)).bg(t.accent()).child(crate::ui::caret::mark()))
                         })
                         .child(
                             div()

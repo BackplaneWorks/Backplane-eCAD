@@ -5359,11 +5359,15 @@ impl KicadBloodPane {
         };
         let text = div().flex().items_center().text_color(theme.text());
         let text = match turn.parts() {
-            None => text.child(turn.readout()),
+            // The first digit takes the place of the angle shown.
+            None => text.child(crate::ui::caret::text(turn.readout(), 0)),
             Some([before, marked, after]) => {
                 let caret = || div().w(px(1.)).h(px(16.)).relative().bg(theme.accent()).child(crate::ui::caret::mark());
                 text.child(before)
-                    .child(if marked.is_empty() { caret() } else { div().relative().bg(theme.accent()).text_color(theme.on_accent()).child(marked).child(crate::ui::caret::mark()) })
+                    .child(if marked.is_empty() { caret() } else { {
+                        let at = if turn.caret_first() { 0 } else { marked.len() };
+                        div().bg(theme.accent()).text_color(theme.on_accent()).child(crate::ui::caret::text(marked, at))
+                    } })
                     .child(after)
             }
         };
