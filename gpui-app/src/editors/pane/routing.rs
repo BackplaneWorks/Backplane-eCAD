@@ -55,6 +55,55 @@ pub(super) fn many(n: usize, one: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }
 
+impl Sheet {
+    /// How many of the selection it no longer has, as they are locked. As in KiCad a group with something locked in it
+    /// stays as a whole.
+    fn leave_locked(&mut self, filter: &ui::SelectionFilterState) -> Result<usize, String> {
+        const LOCKED: &str = "It is locked. L unlocks it";
+        if filter.is_enabled(ui::FilterCategory::LockedItems) {
+            return Ok(0);
+        }
+        let entered = self.entered_group;
+        let pointed = self.tools.selection.is_empty();
+        let chosen: Vec<u64> = if !pointed {
+            self.tools.selection.iter().copied().collect()
+        } else if *self.tools.mode() == Mode::Select && !self.tools.busy() {
+            // What is under the cursor would be taken.
+            let (tools, mut pick) = self.picking(filter);
+            pick.hit(tools.at()).into_iter().collect()
+        } else {
+            return Ok(0);
+        };
+        // A pad or a text of a part is asked about by itself.
+        let whole: Vec<u64> = chosen.iter().copied().filter(|id| !crate::engine::is_piece(*id)).collect();
+        let mut stay = vec![];
+        for id in self.doc.promote_in_group(&whole, entered)? {
+            if self.doc.kind(id)?.1 {
+                stay.push(id);
+            }
+        }
+        let mut stay: BTreeSet<u64> = self.doc.promote_in_group(&stay, entered)?.into_iter().chain(stay).collect();
+        if pointed {
+            return if stay.is_empty() { Ok(0) } else { Err(LOCKED.into()) };
+        }
+        for id in chosen.iter().filter(|id| crate::engine::is_piece(**id)) {
+            if self.doc.kind(*id)?.1 {
+                stay.insert(*id);
+            }
+        }
+        let free: BTreeSet<u64> = chosen.iter().copied().filter(|id| !stay.contains(id)).collect();
+        let left = chosen.len() - free.len();
+        if left == 0 {
+            return Ok(0);
+        }
+        if free.is_empty() {
+            return Err(LOCKED.into());
+        }
+        self.tools.selection = free;
+        Ok(left)
+    }
+}
+
 impl KicadBloodPane {
     fn board(&mut self) -> Result<(&mut Sheet, &ui::SelectionFilterState), String> {
         if self.mode() != EditorMode::Pcb {
@@ -306,24 +355,10 @@ impl KicadBloodPane {
     /// selection filter lets locked items through.
     pub(super) fn leave_locked(&mut self) -> Result<(), String> {
         let (sheet, filter) = self.picked()?;
-        if filter.is_enabled(ui::FilterCategory::LockedItems) || sheet.tools.selection.is_empty() {
-            return Ok(());
+        let left = sheet.leave_locked(filter)?;
+        if left > 0 {
+            self.message = Some(format!("{} locked and left alone", if left == 1 { "1 item is".into() } else { format!("{left} items are") }));
         }
-        let mut free = BTreeSet::new();
-        for id in sheet.tools.selection.iter().copied() {
-            if !sheet.doc.kind(id)?.1 {
-                free.insert(id);
-            }
-        }
-        let left = sheet.tools.selection.len() - free.len();
-        if left == 0 {
-            return Ok(());
-        }
-        if free.is_empty() {
-            return Err("It is locked. L unlocks it".into());
-        }
-        sheet.tools.selection = free;
-        self.message = Some(format!("{} locked and left alone", if left == 1 { "1 item is".into() } else { format!("{left} items are") }));
         Ok(())
     }
 
@@ -533,5 +568,42 @@ mod tests {
         assert_eq!(at("F.SilkS", true), "B.Cu");
         assert_eq!(at("F.SilkS", false), "F.Cu");
         assert_eq!(beside(&copper[..1], "F.Cu", true), None);
+    }
+    #[test]
+    #[ignore = "requires the real Blood library"]
+    fn a_group_with_something_locked_stays_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("b.kicad_pcb");
+        let uuid = |n: usize| format!("40000000-0000-4000-8000-{n:012}");
+        let line = |n: usize, more: &str| format!("(gr_line (start {n}0 10) (end {n}4 13) {more}(stroke (width 0.2) (type solid)) (layer \"F.SilkS\") (uuid \"{}\"))", uuid(n));
+        let text = format!(
+            "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (5 \"F.SilkS\" user) (25 \"Edge.Cuts\" user)) (setup (pad_to_mask_clearance 0)) {} {} {} (group \"G\" (uuid \"{}\") (members \"{}\" \"{}\")))",
+            line(1, ""), line(2, "(locked yes) "), line(3, ""), uuid(9), uuid(1), uuid(2)
+        );
+        std::fs::write(&file, text).unwrap();
+        let mut sheet = super::Sheet::new(super::Sheet::load(&file, None).unwrap());
+        let [a, b, c, group] = [1, 2, 3, 9].map(|n| sheet.doc.find(&uuid(n)).unwrap());
+        let mut filter = crate::ui::SelectionFilterState::default();
+        if filter.is_enabled(crate::ui::FilterCategory::LockedItems) {
+            filter.toggle(crate::ui::FilterCategory::LockedItems);
+        }
+        // Also when only the unlocked one of the two is chosen.
+        for chosen in [vec![a, b, c], vec![a, c]] {
+            let n = chosen.len() - 1;
+            sheet.tools.choose(&chosen);
+            assert_eq!(sheet.leave_locked(&filter), Ok(n));
+            assert_eq!(sheet.tools.selection, [c].into());
+        }
+        // Only under the cursor.
+        sheet.tools.selection.clear();
+        sheet.tools.point([10., 10.]);
+        assert!(sheet.leave_locked(&filter).is_err());
+        sheet.tools.point([30., 10.]);
+        assert_eq!(sheet.leave_locked(&filter), Ok(0));
+        // Inside the group each is by itself.
+        sheet.entered_group = Some(group);
+        sheet.tools.choose(&[a, b]);
+        assert_eq!(sheet.leave_locked(&filter), Ok(1));
+        assert_eq!(sheet.tools.selection, [a].into());
     }
 }
