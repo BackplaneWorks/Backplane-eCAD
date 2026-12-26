@@ -36,6 +36,27 @@ fn give_up((read, others): Again) {
     others.into_iter().flatten().chain([read]).for_each(|mut r| r.0.withdraw());
 }
 
+/// What to do with a file that was read off the UI thread.
+#[derive(Debug, PartialEq)]
+enum Arrived {
+    /// It is still as it was read.
+    Take,
+    /// Written again meanwhile, here or elsewhere: what was read is older than that.
+    Again,
+    /// The same, and there are changes that nobody agreed to lose.
+    Conflict,
+}
+/// `lose`: the person or the host agreed to lose what is unsaved by now.
+fn arrived(path: &Path, stamp: Stamp, lose: bool, dirty: impl FnOnce() -> bool) -> Arrived {
+    if Stamp::of(path) == Some(stamp) {
+        Arrived::Take
+    } else if !lose && dirty() {
+        Arrived::Conflict
+    } else {
+        Arrived::Again
+    }
+}
+
 /// A file as someone else left it.
 pub(super) struct Outside {
     stamp: Stamp,
@@ -240,17 +261,17 @@ impl KicadBloodPane {
                 let Some((_, sheet)) = this.watched().find(|(_, s)| s.doc.path() == path && work.as_ref().is_some_and(|w| w.0 == s.doc.handle())) else {
                     if let Ok(Some(read)) = read { give_up(read) }
                     this.settle(&path, stamp);
-                    let Some(asked) = asked else { return };
                     // The watcher was faster, as when a host writes the file and asks at once.
                     let dirty = this.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| s.doc.unsaved_now());
-                    return match dirty {
-                        // Changed since it was asked for, so nobody agreed to lose that.
-                        Some(true) => this.answer_reload(asked, &path, Ok(CONFLICT), cx),
-                        Some(false) => this.reload_for(asked, Some(path), None, cx),
-                        None => this.answer_reload(asked, &path, Err((3, NO_FRAME.into())), cx),
-                    };
+                    return this.reload_anew(asked, path, dirty, cx);
                 };
                 let lose = lose && !sheet.doc.behind().unwrap_or(true) && work == Some((sheet.doc.handle(), sheet.doc.mark(), sheet.tools.doing()));
+                let now = arrived(&path, stamp, lose, || sheet.doc.unsaved_now());
+                if now != Arrived::Take {
+                    if let Ok(Some(read)) = read { give_up(read) }
+                    this.settle(&path, stamp);
+                    return this.reload_anew(asked, path, Some(now == Arrived::Conflict), cx);
+                }
                 // A host may end what was being done when it asked, not what was done since.
                 let over = asked.is_some() && work.is_some_and(|w| w.2 == sheet.tools.doing());
                 let result = this.came_back(path.clone(), stamp, lose, over, read, peers, cx);
@@ -258,6 +279,18 @@ impl KicadBloodPane {
             });
         })
         .detach();
+    }
+
+    /// What was read is not taken. `asked` is answered by how the file and the document are now; without
+    /// it the next look at the files does. `conflict`: changed since it was asked for, so nobody agreed to
+    /// lose that. `None` when it is closed.
+    fn reload_anew(&mut self, asked: Option<IpcEnvelope>, path: PathBuf, conflict: Option<bool>, cx: &mut Context<Self>) {
+        let Some(asked) = asked else { return };
+        match conflict {
+            Some(true) => self.answer_reload(asked, &path, Ok(CONFLICT), cx),
+            Some(false) => self.reload_for(asked, Some(path), None, cx),
+            None => self.answer_reload(asked, &path, Err((3, NO_FRAME.into())), cx),
+        }
     }
 
     /// Done with the file as it was at `stamp`; a later version is still to be dealt with.
@@ -290,6 +323,11 @@ impl KicadBloodPane {
                     return;
                 }
                 let lose = lose && work == library.read(cx).work();
+                let now = arrived(&path, stamp, lose, || library.read(cx).dirty());
+                if now != Arrived::Take {
+                    this.settle(&path, stamp);
+                    return this.reload_anew(asked, path, Some(now == Arrived::Conflict), cx);
+                }
                 let result = this.library_back(&library, &path, stamp, lose, read, cx);
                 if let Some(asked) = asked { this.answer_reload(asked, &path, result, cx) }
             });
@@ -662,6 +700,34 @@ mod tests {
         agent.apply(&edit).unwrap();
         assert!(shown.behind().unwrap());
         assert_eq!(next(&mut shown), Next::Ask);
+    }
+
+    #[test]
+    #[ignore = "needs the Blood library"]
+    fn what_was_read_does_not_take_the_place_of_what_was_saved_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, BOARD).unwrap();
+        let mut one = Document::open_shared(&path).unwrap();
+        let mut two = Document::open_shared(&path).unwrap();
+        let id = one.find("11111111-1111-4111-8111-111111111111").unwrap();
+        let edit = Edit::Move { ids: vec![id], delta: [1., 0.] };
+        one.apply(&edit).unwrap();
+        // Read to replace the unsaved changes, as was agreed to.
+        let stamp = Stamp::of(&path).unwrap();
+        assert_eq!(arrived(&path, stamp, true, || one.unsaved_now()), Arrived::Take);
+        // Another view saves them first: what was read is older.
+        two.save().unwrap();
+        assert_eq!(arrived(&path, stamp, false, || one.unsaved_now()), Arrived::Again);
+        assert!(one.outside().is_none() && !one.unsaved_now());
+        // Changed after that.
+        two.apply(&edit).unwrap();
+        assert_eq!(arrived(&path, stamp, false, || one.unsaved_now()), Arrived::Conflict);
+        // Another program wrote it once more: what was agreed to goes for the new file.
+        std::fs::write(&path, format!("{BOARD}\n\n")).unwrap();
+        assert_eq!(arrived(&path, stamp, true, || one.unsaved_now()), Arrived::Again);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(arrived(&path, stamp, true, || one.unsaved_now()), Arrived::Again);
     }
 
     #[test]
