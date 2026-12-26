@@ -114,6 +114,9 @@ mod show_frame;
 pub mod live_probe;
 #[path = "pane/saving.rs"]
 mod saving;
+#[cfg(test)]
+#[path = "pane/save_older_engine_tests.rs"]
+mod save_older_engine_tests;
 #[path = "pane/tabs.rs"]
 pub mod tabs;
 mod replace;
