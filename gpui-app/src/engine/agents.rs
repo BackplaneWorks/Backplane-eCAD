@@ -812,6 +812,11 @@ mod tests {
         assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
         assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
         assert!(!doc.written_elsewhere());
+        // The person's save has nothing to write, so the agent's next one is not refused.
+        doc.save_changed().unwrap();
+        doc.apply(&movement).unwrap();
+        assert!(matches!(answer(&req, Duration::ZERO).unwrap(), Answer::Reply(_)));
+        assert_eq!(fs::read(&path).unwrap(), doc.text().unwrap().as_bytes());
         doc.apply(&movement).unwrap();
         doc.save().unwrap();
         doc.apply(&movement).unwrap();

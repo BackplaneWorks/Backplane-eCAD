@@ -1548,9 +1548,7 @@ impl KicadBloodPane {
     fn save(&mut self) -> Result<(), String> {
         self.sheet()?;
         if self.mode() != EditorMode::Schematic {
-            let doc = &mut self.sheet()?.doc;
-            // As in KiCad nothing is written when nothing changed: an agent's session would take that for another program's save.
-            return if doc.dirty() || doc.written_elsewhere() { doc.save() } else { Ok(()) };
+            return self.sheet()?.doc.save_changed();
         }
         self.make_sheets()?;
         // One that cannot be written does not keep the others from it.
@@ -5020,7 +5018,7 @@ impl KicadBloodPane {
                     "loaded_ms": t.t_board_loaded_ms, "ipc_ready_ms": t.t_ipc_ready_ms,
                 }))
             }
-            Save => sheet!().doc.save().and_then(|_| done()),
+            Save => sheet!().doc.save_changed().and_then(|_| done()),
             SaveAs { path } => {
                 let mode = target?;
                 self.save_as(mode, path).and_then(|_| done())

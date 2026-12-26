@@ -63,6 +63,39 @@ fn what_one_view_changes_all_views_have() {
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_save_without_changes_writes_nothing() {
+    let file = sheet("unchanged");
+    let mut doc = Document::open_shared(&file).unwrap();
+    let first = Stamp::of(&file);
+    doc.save_changed().unwrap();
+    assert!(Stamp::of(&file) == first, "an unchanged file was written");
+    moved(&mut doc, [51., 49.5], [0., 10.]);
+    doc.save_changed().unwrap();
+    let second = Stamp::of(&file);
+    assert!(second != first && !doc.dirty());
+    doc.save_changed().unwrap();
+    assert!(Stamp::of(&file) == second);
+    // A view that has yet to catch up: what the other one saved is not written again, what it did not save is.
+    let mut late = Document::open_shared(&file).unwrap();
+    moved(&mut doc, [51., 59.5], [0., 10.]);
+    doc.save().unwrap();
+    let third = Stamp::of(&file);
+    assert!(third != second && late.behind().unwrap());
+    late.save_changed().unwrap();
+    assert!(Stamp::of(&file) == third, "a saved file was written again");
+    moved(&mut doc, [51., 69.5], [0., 10.]);
+    assert!(late.behind().unwrap());
+    late.save_changed().unwrap();
+    assert!(Stamp::of(&file) != third && !late.dirty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc.text().unwrap());
+    // Someone else's file is not taken for saved.
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + "\n").unwrap();
+    assert!(doc.save_changed().is_err());
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+}
+
 /// However many threads open it at once, by whatever name, it is open once.
 #[test]
 #[ignore = "requires the real Blood library"]

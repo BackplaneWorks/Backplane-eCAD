@@ -1143,6 +1143,13 @@ impl Document {
         let _turn = self.turn()?;
         decode_snapshot(self.engine.render()?)
     }
+    /// As in an embedded KiCad nothing is written when nothing changed: an agent's session would take that for another
+    /// program's save. A file that someone else wrote is still refused.
+    pub fn save_changed(&mut self) -> Result<(), String> {
+        // Caught up first: what an agent has already saved is not a change.
+        let _turn = self.turn()?;
+        if self.dirty() || self.written_elsewhere() { self.save() } else { Ok(()) }
+    }
     pub fn save(&mut self) -> Result<(), String> {
         let _turn = agents::person();
         self.follow_name();
