@@ -733,7 +733,7 @@ pub(super) fn render(p: &Printing, c: &Choice, t: &Theme, cx: &mut Context<Kicad
                 let (a, b) = p.own_scale.text.split_at(p.own_scale.caret);
                 let marked = !p.own_scale.selected().is_empty();
                 d.child(div().w(px(70.)).h(px(22.)).px_2().flex().items_center().border_1().border_color(t.accent()).bg(if marked { t.active() } else { t.bg() })
-                    .child(SharedString::from(if marked { p.own_scale.text.clone() } else { format!("{a}│{b}") })))
+                    .child(crate::ui::caret::text(if marked { p.own_scale.text.clone() } else { format!("{a}│{b}") }, a.len())))
             }));
     } else {
         left = left.child(div().mt_1p5().text_color(t.dim()).child("Each sheet is made to fit the paper."));

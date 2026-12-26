@@ -114,7 +114,7 @@ impl Pen {
     fn typing(&self, field: &TextBox) -> Div {
         let (t, range) = (self.t, field.selected());
         let piece = |r: std::ops::Range<usize>| SharedString::from(field.text[r].to_owned());
-        let caret = || div().w(px(1.)).h(px(13.)).flex_shrink_0().bg(t.accent());
+        let caret = || div().w(px(1.)).h(px(13.)).flex_shrink_0().relative().bg(t.accent()).child(crate::ui::caret::mark());
         div()
             .flex()
             .items_center()

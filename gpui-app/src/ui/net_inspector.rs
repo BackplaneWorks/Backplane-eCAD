@@ -192,7 +192,8 @@ pub fn render_net_inspector(
         .child(icon(Icon::Filter).size(px(12.)).text_color(t.dim()))
         .child(match (state.filter.as_str(), state.typing) {
             ("", false) => div().text_color(t.faint()).child("Filter by net or class"),
-            (text, typing) => div().text_color(t.text()).child(SharedString::from(format!("{text}{}", if typing { "|" } else { "" }))),
+            (text, false) => div().text_color(t.text()).child(SharedString::from(text.to_owned())),
+            (text, true) => div().text_color(t.text()).child(crate::ui::caret::text(format!("{text}|"), text.len())),
         });
     let head = NetColumn::ALL.map(|c| {
         let sorted = state.sort == c;

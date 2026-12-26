@@ -985,7 +985,7 @@ pub(super) fn render(form: &Form, t: &Theme, cx: &mut Context<KicadBloodPane>) -
                     .border_1()
                     .border_color(if active { t.accent() } else { t.line() })
                     .on_mouse_down(MouseButton::Left, click(Action::Press(i)))
-                    .child(div().truncate().child(shown));
+                    .child(div().truncate().map(|d| if active { d.child(crate::ui::caret::text(shown, text.caret)) } else { d.child(shown) }));
                 label(div().flex().items_center().gap_2().h(px(29.)).px_1()).child(line)
             }
             Value::One(all, at) => {

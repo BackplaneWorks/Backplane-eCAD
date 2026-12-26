@@ -402,7 +402,7 @@ pub(super) fn render(
             if !field.text.is_empty() {
                 text = text.tooltip(ui::tooltip(field.text.clone(), None, *t));
             }
-            row = row.child(text.child(div().truncate().child(content)));
+            row = row.child(text.child(div().truncate().map(|d| if active { d.child(crate::ui::caret::text(content, field.caret)) } else { d.child(content) })));
         }
         rows = rows.child(row);
     }

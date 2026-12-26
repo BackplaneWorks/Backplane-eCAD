@@ -4,6 +4,7 @@
 //! and emit `UiAction` values through a single `UiCallback`, keeping UI logic testable
 //! and decoupled from `KicadBloodPane` and Blood FFI internals.
 
+pub(crate) mod caret;
 pub mod command_palette;
 pub mod erc_drc_panel;
 pub mod export_dialog;

@@ -668,7 +668,7 @@ pub fn render_command_palette(
                             theme.text()
                         })
                         .child(icon(Icon::Search).size(px(14.0)).text_color(theme.accent()))
-                        .child(SharedString::from(query_display)),
+                        .child(crate::ui::caret::text(query_display, state.query.len())),
                 )
                 .child(list),
         )

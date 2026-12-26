@@ -1544,11 +1544,13 @@ pub fn render_symbol_browser(
                             theme.text()
                         })
                         .child(icon(Icon::Search).size(px(13.0)).text_color(theme.faint()))
-                        .child(SharedString::from(if state.query.is_empty() {
-                            "Type to filter by name, library, description, or footprint…".to_string()
+                        .child(if state.query.is_empty() {
+                            crate::ui::caret::text("Type to filter by name, library, description, or footprint…", 0)
                         } else {
-                            format!("Filter: {}", state.query)
-                        })),
+                            let shown = format!("Filter: {}", state.query);
+                            let end = shown.len();
+                            crate::ui::caret::text(shown, end)
+                        }),
                 )
                 // Quick Power chips when in power mode
                 .when(state.power_only, |el| el.child(quick_power_bar))

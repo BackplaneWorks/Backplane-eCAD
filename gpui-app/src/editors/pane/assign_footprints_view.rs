@@ -102,9 +102,9 @@ pub(in crate::editors::pane) fn render(a: &Assign, t: &Theme, cx: &mut Context<K
             .bg(t.bg()).border_1().border_color(if empty { t.line() } else { t.accent() })
             .child(icon(Icon::Search).size(px(12.)).text_color(if empty { t.dim() } else { t.accent() }))
             .child(match (empty, whole) {
-                (true, _) => div().text_color(t.faint()).child("Type to search footprints"),
-                (_, true) => div().bg(t.active()).text_color(t.text()).child(SharedString::from(a.text.text.clone())),
-                _ => div().text_color(t.text()).child(SharedString::from(format!("{l}│{r}"))),
+                (true, _) => div().text_color(t.faint()).child(crate::ui::caret::text("Type to search footprints", 0)),
+                (_, true) => div().bg(t.active()).text_color(t.text()).child(crate::ui::caret::text(a.text.text.clone(), a.text.caret)),
+                _ => div().text_color(t.text()).child(crate::ui::caret::text(format!("{l}│{r}"), l.len())),
             })
     };
     let chosen = a.chosen();

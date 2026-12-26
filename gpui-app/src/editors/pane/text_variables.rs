@@ -251,7 +251,7 @@ pub(super) fn render(v: &Variables, t: &Theme, cx: &mut Context<KicadBloodPane>)
                 .border_1()
                 .border_color(if active { t.accent() } else { t.line() })
                 .on_mouse_down(MouseButton::Left, click(Action::Go(i, column)))
-                .child(div().truncate().child(shown))
+                .child(div().truncate().map(|d| if active { d.child(crate::ui::caret::text(shown, v.text.caret)) } else { d.child(shown) }))
         };
         rows = rows.child(
             div()

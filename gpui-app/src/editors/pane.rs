@@ -5361,9 +5361,9 @@ impl KicadBloodPane {
         let text = match turn.parts() {
             None => text.child(turn.readout()),
             Some([before, marked, after]) => {
-                let caret = || div().w(px(1.)).h(px(16.)).bg(theme.accent());
+                let caret = || div().w(px(1.)).h(px(16.)).relative().bg(theme.accent()).child(crate::ui::caret::mark());
                 text.child(before)
-                    .child(if marked.is_empty() { caret() } else { div().bg(theme.accent()).text_color(theme.on_accent()).child(marked) })
+                    .child(if marked.is_empty() { caret() } else { div().relative().bg(theme.accent()).text_color(theme.on_accent()).child(marked).child(crate::ui::caret::mark()) })
                     .child(after)
             }
         };
@@ -6681,10 +6681,10 @@ impl EntityInputHandler for KicadBloodPane {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
@@ -6966,13 +6966,17 @@ impl KicadBloodPane {
                 div().occlude().px_2().pt_2().child(
                     if matches!(prompt.ask, Ask::Comment(_)) {
                         // A note may be long: it goes below.
-                        strip(title, theme.dim()).child(div().text_color(theme.text()).child(format!("{}|", prompt.value)))
+                        strip(title, theme.dim()).child(div().text_color(theme.text()).child(crate::ui::caret::text(format!("{}|", prompt.value), prompt.value.len())))
                     } else {
                         strip(String::new(), theme.text())
                             .flex()
                             .gap_2()
                             .child(div().text_color(theme.dim()).child(title))
-                            .child(format!("{}|", prompt.said(&prompt.value)))
+                            .child({
+                                let said = prompt.said(&prompt.value);
+                                let end = said.len();
+                                crate::ui::caret::text(format!("{said}|"), end)
+                            })
                     },
                 )
                 .when(listed, |d| d.child(if pictures {
@@ -7052,6 +7056,7 @@ impl KicadBloodPane {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     ElementInputHandler::new(bounds, ime_entity.clone()),
