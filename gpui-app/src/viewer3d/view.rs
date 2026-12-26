@@ -66,6 +66,9 @@ impl Viewer3dView {
     pub fn set_auto_focus(&mut self, auto_focus: bool) {
         self.auto_focus = auto_focus;
     }
+    pub fn focus_handle(&self) -> Option<FocusHandle> {
+        self.focus.clone()
+    }
     pub fn sync_board_live(&mut self, board: Board3dSummary, cx: &mut Context<Self>) {
         if self.board != board || self.studio.is_none() {
             self.board = board;

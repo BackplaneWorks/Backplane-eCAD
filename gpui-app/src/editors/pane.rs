@@ -1104,6 +1104,8 @@ pub struct KicadBloodPane {
     /// The board changed since the 3D page last drew it.
     stale_3d: bool,
     studio_generation: u64,
+    /// Pending explicit refocus requested while the 3D viewer was still loading.
+    focus_3d_on_load: bool,
     message: Option<String>,
     loading: Option<PathBuf>,
     /// Counts what was asked to be read: one file can be asked for twice.
@@ -1417,6 +1419,7 @@ impl KicadBloodPane {
             reading: false,
             stale_3d: false,
             studio_generation: 0,
+            focus_3d_on_load: false,
             message,
             loading: None,
             load_seq: 0,
@@ -1940,6 +1943,7 @@ impl KicadBloodPane {
         self.drop_reread(cx);
         self.refocus = true;
         self.studio_generation += 1;
+        self.focus_3d_on_load = false;
         if mode != EditorMode::Viewer3D {
             if let Some(viewer) = &self.viewer {
                 viewer.update(cx, |v, _| v.hide());
@@ -2067,6 +2071,7 @@ impl KicadBloodPane {
             let board = task.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.studio_generation { return; }
+                let auto_focus = auto_focus || std::mem::take(&mut this.focus_3d_on_load);
                 match board {
                     Ok(board) => match &this.viewer {
                         Some(viewer) => {
@@ -5786,6 +5791,24 @@ fn run_blood_pcb_render(
     height: u32,
     job: &Job,
 ) -> Result<Vec<String>, String> {
+    let mut cmd = std::process::Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    run_blood_pcb_render_cmd(&mut cmd, cli, board, out, width, height, job)
+}
+
+fn run_blood_pcb_render_cmd(
+    cmd: &mut std::process::Command,
+    cli_label: &Path,
+    board: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+    job: &Job,
+) -> Result<Vec<String>, String> {
     let parent = out.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let staging = tempfile::Builder::new()
@@ -5794,12 +5817,6 @@ fn run_blood_pcb_render(
         .map_err(|e| format!("Cannot create render staging dir: {e}"))?;
     let staged = staging.path().join("render.png");
 
-    let mut cmd = std::process::Command::new(cli);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     let w = width.to_string();
     let h = height.to_string();
     cmd.args(["pcb", "render", "-o"])
@@ -5807,7 +5824,7 @@ fn run_blood_pcb_render(
         .args(["--width", &w, "--height", &h])
         .arg(board)
         .env("BLOOD_KICAD_NO_BRIDGE", "1");
-    let run = run_until(&mut cmd, cli, &job.stop())?;
+    let run = run_until(cmd, cli_label, &job.stop())?;
     let said = String::from_utf8_lossy(&run.stderr);
     if !run.status.success() || said.contains("exited with status") {
         return Err(format!(
@@ -5965,6 +5982,19 @@ impl KicadBloodPane {
         if !overlay && std::mem::take(&mut self.refocus) && !self.keep_focus {
             match (self.mode(), self.libraries.get(&self.mode())) {
                 (EditorMode::Project, _) => self.project.focus_handle(cx).focus(window),
+                (EditorMode::Viewer3D, _) => {
+                    if let Some(viewer) = &self.viewer {
+                        viewer.update(cx, |v, _| v.set_auto_focus(true));
+                        if let Some(handle) = viewer.read(cx).focus_handle() {
+                            handle.focus(window);
+                        } else {
+                            self.focus.focus(window);
+                        }
+                    } else {
+                        self.focus_3d_on_load = true;
+                        self.focus.focus(window);
+                    }
+                }
                 (_, Some(library)) => library.focus_handle(cx).focus(window),
                 _ => self.focus.focus(window),
             }
@@ -7465,8 +7495,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn blood_pcb_render_fallback_validates_png_and_rejects_empty_runs() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::Builder::new().prefix("kb-render-fb-").tempdir().unwrap();
         let job = crate::nng::events::Teller::new(Default::default()).job(None, "Export", true);
         let board = tmp.path().join("board.kicad_pcb");
@@ -7481,26 +7509,25 @@ mod tests {
         let sentinel_bytes = std::fs::read(&sentinel_path).unwrap();
         std::fs::write(&out_png, &sentinel_bytes).unwrap();
 
-        let make_cli = |name: &str, body: &str| {
-            let p = tmp.path().join(name);
-            std::fs::write(&p, body).unwrap();
-            let mut perms = std::fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&p, perms).unwrap();
-            p
+        // Run stand-in CLI scripts via `/bin/sh -c` so concurrent test forks
+        // cannot hit ETXTBSY on a freshly written executable file.
+        let run_standin = |body: &str| {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", body, "fake-cli"]);
+            run_blood_pcb_render_cmd(&mut cmd, Path::new("fake-cli"), &board, &out_png, 32, 24, &job)
         };
 
         // 1. Zero-exit CLI that writes nothing must fail and leave out_png intact
-        let noop_cli = make_cli("noop-cli.sh", "#!/bin/sh\nexit 0\n");
-        assert!(run_blood_pcb_render(&noop_cli, &board, &out_png, 32, 24, &job).is_err());
+        let err = run_standin("exit 0").unwrap_err();
+        assert!(err.contains("no output PNG was written"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 2. Truncated PNG (signature + FAKE) must fail and leave out_png intact
-        let trunc_cli = make_cli(
-            "trunc-cli.sh",
-            "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
-        );
-        assert!(run_blood_pcb_render(&trunc_cli, &board, &out_png, 32, 24, &job).is_err());
+        let err = run_standin(
+            "out=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\nprintf '\\211PNG\\r\\n\\032\\nFAKE' > \"$out\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("render produced invalid PNG"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 3. Valid PNG with wrong dimensions (1x1 instead of 32x24) must fail and leave out_png intact
@@ -7508,14 +7535,12 @@ mod tests {
         image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
             .save(&wrong_size)
             .unwrap();
-        let wrong_cli = make_cli(
-            "wrong-size-cli.sh",
-            &format!(
-                "#!/bin/sh\nout=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\ncp '{}' \"$out\"\n",
-                wrong_size.display()
-            ),
-        );
-        assert!(run_blood_pcb_render(&wrong_cli, &board, &out_png, 32, 24, &job).is_err());
+        let err = run_standin(&format!(
+            "out=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\ndone\ncp '{}' \"$out\"\n",
+            wrong_size.display()
+        ))
+        .unwrap_err();
+        assert!(err.contains("1x1 PNG, expected 32x24"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&out_png).unwrap(), sentinel_bytes);
 
         // 4. Positive control: CLI verifies `pcb render`, `--width 32`, `--height 24`, and writes a real 32x24 PNG
@@ -7524,14 +7549,11 @@ mod tests {
             .save(&good_src)
             .unwrap();
         let good_bytes = std::fs::read(&good_src).unwrap();
-        let good_cli = make_cli(
-            "good-cli.sh",
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\necho 'warning: skipped missing 3D model' >&2\necho 'warning: skipped missing 3D model' >&2\ncp '{}' \"$out\"\n",
-                good_src.display()
-            ),
-        );
-        let warnings = run_blood_pcb_render(&good_cli, &board, &out_png, 32, 24, &job).unwrap();
+        let warnings = run_standin(&format!(
+            "if [ \"$1\" != \"pcb\" ] || [ \"$2\" != \"render\" ]; then exit 2; fi\nout=\"\"; w=\"\"; h=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --width) w=\"$2\"; shift 2 ;;\n    --height) h=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ \"$w\" != \"32\" ] || [ \"$h\" != \"24\" ]; then exit 3; fi\necho 'warning: skipped missing 3D model' >&2\necho 'warning: skipped missing 3D model' >&2\ncp '{}' \"$out\"\n",
+            good_src.display()
+        ))
+        .unwrap();
         assert_eq!(warnings, vec!["skipped missing 3D model"]);
         assert_eq!(std::fs::read(&out_png).unwrap(), good_bytes);
     }
