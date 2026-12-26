@@ -39,7 +39,10 @@ pub(crate) fn resolve_theme(
     }
     let mode = mode as u8;
     let trimmed = requested_color_theme.trim();
-    let without_ext = if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".json") {
+    let without_ext = if trimmed
+        .get(trimmed.len().saturating_sub(5)..)
+        .is_some_and(|s| s.eq_ignore_ascii_case(".json"))
+    {
         &trimmed[..trimmed.len() - 5]
     } else {
         trimmed
@@ -96,7 +99,7 @@ pub(crate) fn resolve_theme(
     let gtk_dark = match mode {
         1 => false,
         2 => true,
-        _ => !preset.is_light(),
+        _ => !saved_preset.is_light(),
     };
     let icon_theme = if mode == 2 || (mode == 0 && gtk_dark) { "dark" } else { "light" };
     Ok(AppliedTheme {
@@ -201,6 +204,24 @@ mod tests {
         assert_eq!(dark_default.color_theme, "_builtin_default");
         assert_eq!(dark_default.icon_theme, "dark");
         assert_eq!(dark_default.detail, "dark");
+
+        // TM_KICAD with a light saved preset and dark canvas override keeps light toolkit/icon polarity.
+        let own_light_dark_canvas =
+            resolve_theme(0, "_builtin_backplane_dark", ThemePreset::BackplaneLight).unwrap();
+        assert_eq!(own_light_dark_canvas.preset, ThemePreset::BackplaneDark);
+        assert!(!own_light_dark_canvas.gtk_dark);
+        assert_eq!(own_light_dark_canvas.icon_theme, "light");
+        assert_eq!(own_light_dark_canvas.color_theme, "_builtin_backplane_dark");
+
+        // Multi-byte UTF-8 unknown theme names must return Err without panicking on suffix check.
+        assert_eq!(
+            resolve_theme(2, "夜空", ThemePreset::BackplaneDark).unwrap_err(),
+            "unknown color_theme: 夜空"
+        );
+        assert_eq!(
+            resolve_theme(2, "Éclat", ThemePreset::BackplaneDark).unwrap_err(),
+            "unknown color_theme: Éclat"
+        );
 
         assert_eq!(resolve_theme(9, "", ThemePreset::BackplaneDark).unwrap_err(), "unknown theme mode");
         assert_eq!(
