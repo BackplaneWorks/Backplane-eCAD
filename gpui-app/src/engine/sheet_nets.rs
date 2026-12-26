@@ -56,30 +56,32 @@ fn only_this_copy(tree: &mut Sexpr, project: &str, here: Option<&str>) {
     }
 }
 
-/// Every `(word …)` in the text of a sheet, without reading all of it.
+/// Every `(word …)` directly in a sheet, without reading the rest of it. In a text it is only a text.
 fn all_in(text: &str, word: &str) -> Vec<Sexpr> {
-    let one = |from: &str| {
-        let (mut depth, mut quoted, mut escaped) = (0, false, false);
-        for (i, c) in from.char_indices() {
-            match c {
-                _ if escaped => escaped = false,
-                '\\' if quoted => escaped = true,
-                '"' => quoted = !quoted,
-                '(' if !quoted => depth += 1,
-                ')' if !quoted => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return sexpr::parse(&from[..=i]).ok();
-                    }
+    let (mut depth, mut quoted, mut escaped, mut start) = (0, false, false, 0);
+    let mut out = vec![];
+    for (i, c) in text.bytes().enumerate() {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'(' if !quoted => {
+                depth += 1;
+                if depth == 2 {
+                    start = i;
                 }
-                _ => {}
             }
+            b')' if !quoted => {
+                let rest = text[start + 1..].strip_prefix(word).filter(|_| depth == 2);
+                if rest.is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"'))) {
+                    out.extend(sexpr::parse(&text[start..=i]).ok());
+                }
+                depth -= 1;
+            }
+            _ => {}
         }
-        None
-    };
-    let ends = |rest: &str| rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '(' | '"'));
-    let start = format!("({word}");
-    text.match_indices(&start).filter(|(i, s)| ends(&text[i + s.len()..])).filter_map(|(i, _)| one(&text[i..])).collect()
+    }
+    out
 }
 fn aliases_in(text: &str) -> Vec<Sexpr> {
     all_in(text, "bus_alias")

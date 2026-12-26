@@ -76,6 +76,9 @@ fn a_bus_alias_is_the_projects_wherever_it_is() {
     // The space around a name is not part of it, and what follows the word may be on the next line.
     assert_eq!(known("root.kicad_sch", root(), &open("(kicad_sch (bus_alias\n\" DATA \" (members \"D0\")))".into())).0, "DATA=D0 TOP=X");
     assert_eq!(known("root.kicad_sch", sheet(&["sub/child.kicad_sch"], &alias(" DATA ", "OWN")), &[]).0, "DATA=OWN OLD=X TOP=X");
+    // One in a text, or in something else, is none.
+    let note = r#"(kicad_sch (text "Ex. \" (bus_alias DATA (members D0)) (sheet (property Sheetfile deep.kicad_sch))") (group (bus_alias "DATA" (members "D0"))))"#;
+    assert_eq!(known("root.kicad_sch", root(), &open(note.into())).0, "TOP=X");
     // A list in the project stands in for all of those, also for the sheet's own. An empty one did not in old projects.
     let with = |settings: &str| {
         write("root.kicad_pro", settings.into());
