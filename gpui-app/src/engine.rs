@@ -440,6 +440,7 @@ trait Session {
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
     fn all_nets(&mut self) -> Result<Vec<String>, String>;
+    fn pins_on(&mut self, net: &str) -> Result<Vec<(String, String)>, String>;
     fn claim(
         &mut self,
         actor: Actor<'_>,
@@ -812,6 +813,11 @@ impl Document {
     pub fn all_nets(&mut self) -> Result<Vec<String>, String> {
         let _turn = agents::person();
         self.engine.all_nets()
+    }
+    /// The pins on a net on every sheet of a schematic's project, by part and number.
+    pub fn pins_on(&mut self, net: &str) -> Result<Vec<(String, String)>, String> {
+        let _turn = agents::person();
+        self.engine.pins_on(net)
     }
     /// The pins of all symbols on the sheet, with the label that each has to itself.
     pub fn swappable(&mut self) -> Result<std::sync::Arc<Vec<Swappable>>, String> {

@@ -1494,6 +1494,9 @@ impl Session for Doc {
     fn all_nets(&mut self) -> R<Vec<String>> {
         Doc::all_nets(self)
     }
+    fn pins_on(&mut self, net: &str) -> R<Vec<(String, String)>> {
+        Doc::pins_on(self, net)
+    }
     fn swappable(&mut self) -> R<std::sync::Arc<Vec<pin_swaps::Swappable>>> {
         let now = (self.revision(), self.here.clone());
         if let Some((_, pins)) = self.known_pins.as_ref().filter(|k| k.0 == now) {

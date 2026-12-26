@@ -80,6 +80,17 @@ fn may_name(sheet: &Sexpr, copy: &str, net: &str) -> bool {
     })
 }
 
+/// The net can be on this sheet: by its name, by a pin on it, or by way of the sheets below, whose pins can have
+/// any other name than the net.
+fn may_have(sheet: &Sexpr, copy: &str, net: &str, pins: &[(String, String)]) -> bool {
+    may_name(sheet, copy, net)
+        || sheet.all("sheet").any(|below| below.get("pin").is_some())
+        || sheet.all("symbol").any(|symbol| {
+            let (reference, unit) = placed(symbol, copy);
+            pins.iter().any(|(part, number)| *part == reference && has_pin(sheet, symbol, &unit, number))
+        })
+}
+
 /// The reference and the unit of a symbol on one copy of its sheet.
 fn placed(symbol: &Sexpr, copy: &str) -> (String, String) {
     let mut paths = symbol.get("instances").into_iter().flat_map(|i| i.all("project")).flat_map(|p| p.all("path"));
@@ -541,11 +552,13 @@ impl KicadBloodPane {
                 self.show_copy_at(&places[at], &before)?;
             }
         } else {
-            // Which sheets have a net is only known of the one shown. Those that can give it its name come first,
-            // in their order. As in KiCad a net asked for earlier goes before a sheet that comes earlier.
+            // Which sheets have a net is only known of the one shown, so those that can have it are looked at in
+            // their order. As in KiCad a net asked for earlier goes before a sheet that comes earlier.
             let mut done = false;
             'nets: for net in &nets {
-                let mut may: Vec<usize> = (0..copies.len()).filter(|&at| net.iter().any(|n| may_name(copies[at].1, &copies[at].0, n))).collect();
+                let doc = &mut self.sheets.get_mut(&EditorMode::Schematic).ok_or(LOST)?.doc;
+                let pins = net.iter().map(|n| Ok((n, doc.pins_on(n)?))).collect::<Result<Vec<_>, String>>()?;
+                let mut may: Vec<usize> = (0..copies.len()).filter(|&at| pins.iter().any(|(n, on)| may_have(copies[at].1, &copies[at].0, n, on))).collect();
                 may.extend(here.filter(|h| !may.contains(h)));
                 for at in may {
                     let now = self.hierarchy.active_path.clone();
@@ -645,6 +658,20 @@ mod tests {
         for net in ["10k", "/SCL", "Net-(R12-Pad1)", "Net-(U1-Pad1)", ""] {
             assert!(!may_name(&sheet, "/r", net), "{net}");
         }
+    }
+
+    #[test]
+    fn a_sheet_can_have_a_net_that_it_does_not_name() {
+        let r1 = r#"(lib_symbols (symbol "D:R" (symbol "R_1_1" (pin passive line (number "1")) (pin passive line (number "2")))))
+            (symbol (lib_id "D:R") (unit 1) (property "Reference" "R1"))"#;
+        let on = [("R1".to_owned(), "1".to_owned())];
+        let may = |body: &str, net: &str| may_have(&sexpr::parse(&format!("(kicad_sch {body} (wire (uuid \"w\")))")).unwrap(), "/r", net, &on);
+        // The only label is on the child: the parent has the part, or just a wire between two of its sheets' pins.
+        assert!(may(r1, "/child/OUT"));
+        assert!(may(r#"(sheet (pin "IN" input)) (sheet (pin "Q" output))"#, "/child/OUT"));
+        assert!(!may(r#"(sheet (property "Sheetname" "child"))"#, "/child/OUT"));
+        assert!(!may(&r1.replace("R1", "R2"), "/child/OUT"));
+        assert!(!may(&r1.replace(r#"(number "1")"#, r#"(number "3")"#), "/child/OUT"));
     }
 
     #[test]

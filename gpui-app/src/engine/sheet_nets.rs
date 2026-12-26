@@ -409,6 +409,12 @@ impl Doc {
         out.dedup();
         Ok(out)
     }
+    pub(super) fn pins_on(&mut self, net: &str) -> R<Vec<(String, String)>> {
+        if self.kind != KB_DOC_SCHEMATIC {
+            return Ok(vec![]);
+        }
+        Ok(self.sheet_nets()?.of_pins.iter().filter(|p| p.1 == net).map(|p| p.0.clone()).collect())
+    }
     pub(super) fn sheet_net(&mut self, id: u64) -> R<Option<String>> {
         Ok(self.sheet_nets()?.of.get(&id).cloned())
     }
