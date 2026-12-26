@@ -9,7 +9,7 @@ priv const V2: str = "kiapi.backplane.v2."
 
 pub const RPCS: [(str, str); 52] = [
     ("DescribeApi", "Commands with their fields: {} -> {commands, version, latency}"),
-    ("ListDocuments", "{} -> {documents: [{doc_id, kind, path, seq, modified, items}]}"),
+    ("ListDocuments", "{} -> {documents: [{doc_id, kind, seq, modified, items, open_commits}]}"),
     ("ClaimRegion", "Hold areas: {doc_id?, bbox_nm | regions, layers?: [name] | layer_mask?, ttl_ms?, is_human?} -> {status, token, preempted, conflict?}"),
     ("ClaimItems", "Hold items: {doc_id?, uuids, ttl_ms?, is_human?} -> {status, token, preempted, conflict?}"),
     ("HeartbeatClaim", "{doc_id?, token, ttl_ms?} -> {ok}"),
@@ -315,6 +315,7 @@ priv fn list_documents(s: Server, c: Call) -> Reply {
         w.field_u64("seq", kicad_doc.sequence(d.src.doc))
         w.field_bool("modified", modified(d))
         w.field_u64("items", kicad_doc.count(d.src.doc))
+        w.field_u64("open_commits", d.txs.len())
         w.end_object()
     }
     w.end_array()

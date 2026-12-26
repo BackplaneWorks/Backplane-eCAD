@@ -138,8 +138,47 @@ static DESK: Mutex<Desk> = Mutex::new(Desk {
     open_commits: Vec::new(),
 });
 
+/// Query the engine's actual `d.txs.len()` via `ListDocuments` (already under the caller's turn).
+/// Returns `None` only when running against an older `libkicad_blood` that omits `open_commits`.
+fn engine_open_commits() -> Option<Vec<(PathBuf, u64)>> {
+    let server = lock(&DESK).server;
+    if server == 0 {
+        return None;
+    }
+    let a = library().ok()?;
+    // Flush any pending UI-closed detaches before reading `s.docs`.
+    let _ = prepare(a, true);
+    let reply = match dispatch(a, server, &call("", "kiapi.backplane.v2.ListDocuments", &[]), Duration::ZERO) {
+        Ok(Some(Answer::Reply(bytes))) => bytes,
+        _ => return None,
+    };
+    let json_bytes = part(&reply, 3)
+        .and_then(|any| part(any, 2))
+        .and_then(|body| part(body, 1))?;
+    let val: Value = serde_json::from_slice(json_bytes).ok()?;
+    let docs = val["documents"].as_array()?;
+    if docs.is_empty() {
+        return Some(Vec::new());
+    }
+    if !docs.iter().any(|d| d.get("open_commits").is_some()) {
+        return None;
+    }
+    Some(
+        docs.iter()
+            .filter_map(|d| {
+                let path = PathBuf::from(d["doc_id"].as_str()?);
+                let count = d["open_commits"].as_u64().unwrap_or(0);
+                Some((path, count))
+            })
+            .collect(),
+    )
+}
+
 /// True when any agent holds an open `BeginCommit` on the engine.
 pub(crate) fn has_any_open_commit() -> bool {
+    if let Some(docs) = engine_open_commits() {
+        return docs.iter().any(|(_, count)| *count > 0);
+    }
     !lock(&DESK).open_commits.is_empty()
 }
 
@@ -210,6 +249,12 @@ fn clear_detached_commit(desk: &mut Desk, doc: u64) {
 
 /// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
 pub(crate) fn has_open_commit(path: &Path) -> bool {
+    if let Some(docs) = engine_open_commits() {
+        let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+        return docs.iter().any(|(doc_path, count)| {
+            *count > 0 && canonical_path(doc_path).unwrap_or_else(|_| doc_path.clone()) == canon
+        });
+    }
     lock(&DESK).open_commits.iter().any(|c| commit_matches_path(c, path))
 }
 
