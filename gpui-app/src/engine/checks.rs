@@ -302,7 +302,7 @@ fn record_link_dep(
 struct WalkState {
     seen: HashSet<PathBuf>,
     staged: HashMap<PathBuf, PathBuf>,
-    visited_logical: HashSet<PathBuf>,
+    visited_logical: HashMap<PathBuf, PathBuf>,
     stack: Vec<PathBuf>,
     disk_stamps: HashMap<PathBuf, Option<Stamp>>,
     link_deps: HashSet<PathBuf>,
@@ -403,9 +403,9 @@ fn collect_hierarchy_paths(
     root_text: &str,
     open_sheets: &HashMap<PathBuf, String>,
     state: &mut WalkState,
-) {
-    let Some(base) = root_path.parent() else { return };
-    collect_sheet_paths(base, root_text, open_sheets, state);
+) -> Result<(), String> {
+    let Some(base) = root_path.parent() else { return Ok(()) };
+    collect_sheet_paths(base, root_text, open_sheets, state)?;
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
         && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
@@ -424,9 +424,20 @@ fn collect_hierarchy_paths(
                 let logical_norm = lexical_path(&source);
                 record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
                 state.seen.insert(actual.clone());
-                if !state.visited_logical.insert(logical_norm.clone()) || state.stack.contains(&actual) {
+                if let Some(prev) = state.visited_logical.get(&logical_norm) {
+                    if *prev != actual {
+                        return Err(format!(
+                            "Conflicting sheet path {} collides with {}",
+                            source.display(),
+                            logical_norm.display()
+                        ));
+                    }
                     continue;
                 }
+                if state.stack.contains(&actual) {
+                    continue;
+                }
+                state.visited_logical.insert(logical_norm.clone(), actual.clone());
                 let child = if let Some(open) = open_sheets.get(&actual) {
                     state.alias_texts.insert(logical_norm, open.clone());
                     Some(open.clone())
@@ -436,12 +447,14 @@ fn collect_hierarchy_paths(
                 };
                 if let Some(child) = child {
                     state.stack.push(actual);
-                    collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, state);
+                    let res = collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, state);
                     state.stack.pop();
+                    res?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn collect_sheet_paths(
@@ -449,8 +462,8 @@ fn collect_sheet_paths(
     text: &str,
     open_sheets: &HashMap<PathBuf, String>,
     state: &mut WalkState,
-) {
-    let Ok(tree) = parse(text) else { return };
+) -> Result<(), String> {
+    let Ok(tree) = parse(text) else { return Ok(()) };
     for sheet in tree.all("sheet") {
         let Some(field) = sheet
             .all("property")
@@ -472,9 +485,20 @@ fn collect_sheet_paths(
         let logical_norm = lexical_path(&source);
         record_link_dep(&source, &actual, &mut state.disk_stamps, &mut state.link_deps);
         state.seen.insert(actual.clone());
-        if !state.visited_logical.insert(logical_norm.clone()) || state.stack.contains(&actual) {
+        if let Some(prev) = state.visited_logical.get(&logical_norm) {
+            if *prev != actual {
+                return Err(format!(
+                    "Conflicting sheet path {} collides with {}",
+                    source.display(),
+                    logical_norm.display()
+                ));
+            }
             continue;
         }
+        if state.stack.contains(&actual) {
+            continue;
+        }
+        state.visited_logical.insert(logical_norm.clone(), actual.clone());
         let child = if let Some(open) = open_sheets.get(&actual) {
             state.alias_texts.insert(logical_norm, open.clone());
             Some(open.clone())
@@ -484,10 +508,12 @@ fn collect_sheet_paths(
         };
         if let Some(child) = child {
             state.stack.push(actual);
-            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, state);
+            let res = collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, state);
             state.stack.pop();
+            res?;
         }
     }
+    Ok(())
 }
 
 fn consumed_sheet_stamps(
@@ -1217,9 +1243,11 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     let exclusions = ProjectExclusions::load_for(path);
     if schematic && root == live {
         state.seen.insert(root.clone());
+        state.visited_logical.insert(lexical_path(path), root.clone());
         state.stack.push(root.clone());
-        collect_hierarchy_paths(path, &text, &open_sheets, &mut state);
+        let walked = collect_hierarchy_paths(path, &text, &open_sheets, &mut state);
         state.stack.pop();
+        walked?;
         if let Some(data) = blood_erc(path, &text, &open_sheets, &state.alias_texts) {
             state.seen.extend(state.link_deps);
             let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &state.disk_stamps, &state.seen);
@@ -2013,7 +2041,7 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
     ]);
     let mut state = WalkState::default();
     state.seen.insert(root_key.clone());
-    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut state);
+    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut state).unwrap();
     let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &state.disk_stamps, &state.seen);
     let disk_stamp = Stamp::of(&disk_child_a);
     assert!(disk_stamp.is_some());
@@ -2166,7 +2194,7 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         let mid_root_text = r#"(kicad_sch (sheet (property "Sheetfile" "m1/mid.kicad_sch")) (sheet (property "Sheetfile" "m2/mid.kicad_sch")))"#;
         let mid_open = HashMap::from([(normalize_sheet_path(&mid_target), mid_live.into())]);
         let mut walk_state = WalkState::default();
-        collect_hierarchy_paths(&root_a, mid_root_text, &mid_open, &mut walk_state);
+        collect_hierarchy_paths(&root_a, mid_root_text, &mid_open, &mut walk_state).unwrap();
         assert_eq!(walk_state.alias_texts.get(&lexical_path(&dir_m1.join("mid.kicad_sch"))).map(String::as_str), Some(mid_live));
         assert_eq!(walk_state.alias_texts.get(&lexical_path(&dir_m2.join("mid.kicad_sch"))).map(String::as_str), Some(mid_live));
         assert!(walk_state.seen.contains(&normalize_sheet_path(&dir_m1.join("leaf.kicad_sch"))));
@@ -2187,5 +2215,13 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         )
         .unwrap_err();
         assert!(err.contains("Conflicting sheet path"), "unexpected error: {err}");
+        // Direct root ERC walk rejects the same collision in both sheet orders as well.
+        let collide_rev_text = r#"(kicad_sch (sheet (property "Sheetfile" "dir_link/../child.kicad_sch")) (sheet (property "Sheetfile" "child.kicad_sch")))"#;
+        for text in [collide_root_text, collide_rev_text] {
+            let mut direct_state = WalkState::default();
+            direct_state.visited_logical.insert(lexical_path(&root_a), root_key.clone());
+            let err = collect_hierarchy_paths(&root_a, text, &HashMap::new(), &mut direct_state).unwrap_err();
+            assert!(err.contains("Conflicting sheet path"), "unexpected direct error: {err}");
+        }
     }
 }
