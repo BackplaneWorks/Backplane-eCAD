@@ -25,3 +25,20 @@ test "TARGET 3001 PCB design rule formatting helpers" {
     m.insert(150000, 5)
     assert t3001_most_common(m) == 150000
 }
+
+test "Form.Curve gr_curve serialization omits fill" {
+    let b = Board.new()
+    b.drawn.push(Drawn {
+        layer: F_SILK,
+        form: Form.Curve,
+        a: pt(0, 0),
+        m: pt(2000000, 4000000),
+        c: .Some(pt(6000000, 4000000)),
+        b: pt(9000000, 0),
+        width: 200000,
+        pen: 0,
+    })
+    let text = b.text("", [])
+    assert text.contains("(gr_curve (pts (xy 0 0) (xy 2 4) (xy 6 4) (xy 9 0))(stroke (width 0.2) (type solid))(layer \"F.SilkS\")")
+    assert !text.contains("(fill ")
+}

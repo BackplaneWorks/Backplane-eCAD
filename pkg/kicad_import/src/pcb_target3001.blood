@@ -885,8 +885,14 @@ fn T3001PcbBuilder.add_shape(mut tb: T3001PcbBuilder, e: T3001PcbElem, has_fp: b
     }
 
     if e.tag == T3001_TAG_SPLINE {
-        // Quadratic Bezier curves have no Form.Curve in Board yet; defer to KiCad.
-        tb.has_unsupported = true
+        let s = e.spline
+        let p0 = t3001_ki_pt(b.x, b.y)
+        let c = t3001_ki_pt(s.ctrl_x, s.ctrl_y)
+        let p2 = t3001_ki_pt(s.end_x, s.end_y)
+        let c1 = pt(p0.x + nearest(((c.x - p0.x) * 2).to_f64() / 3.0), p0.y + nearest(((c.y - p0.y) * 2).to_f64() / 3.0))
+        let c2 = pt(p2.x + nearest(((c.x - p2.x) * 2).to_f64() / 3.0), p2.y + nearest(((c.y - p2.y) * 2).to_f64() / 3.0))
+        let d = Drawn { layer, form: Form.Curve, a: p0, m: c1, c: .Some(c2), b: p2, width: s.width.to_i64(), pen: 0, net: net_code }
+        if has_fp { fp.drawn.push(move d) } else { tb.b.drawn.push(move d) }
         return
     }
 
@@ -1235,7 +1241,12 @@ fn t3001_shift_board(mut b: Board) {
     for d in b.drawn {
         if d.layer != EDGE { continue }
         let hw = d.width / 2
-        for p in [d.a, d.b] {
+        let pts: Vec<kicad_plot.P> = if d.form == Form.Curve {
+            let out: Vec<kicad_plot.P> = []
+            for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { out.push(pt(nearest(q.x), nearest(q.y))) }
+            move out
+        } else { [d.a, d.b] }
+        for p in pts {
             if !has { has = true; min_x = p.x - hw; min_y = p.y - hw }
             else {
                 if p.x - hw < min_x { min_x = p.x - hw }

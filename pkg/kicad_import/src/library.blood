@@ -66,7 +66,9 @@ fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
     let out = d.clone()
     out.net = 0
     out.a = mirrored(f.inside(d.a), f.back); out.m = mirrored(f.inside(d.m), f.back); out.b = mirrored(f.inside(d.b), f.back)
-    out.c = .None
+    out.c = if d.form == Form.Curve {
+        if d.c is .Some(cp) { .Some(mirrored(f.inside(cp), f.back)) } else { .None }
+    } else { .None }
     if f.back {
         out.layer = other_side(d.layer, copper)
         if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
@@ -79,6 +81,7 @@ fn Drawn.laid(d: Drawn, f: Foot, copper: i64) -> Drawn {
 fn Drawn.over(d: Drawn) -> Drawn {
     let out = d.clone()
     out.a.y = -d.a.y; out.m.y = -d.m.y; out.b.y = -d.b.y
+    if d.form == Form.Curve { if d.c is .Some(cp) { out.c = .Some(pt(cp.x, -cp.y)) } }
     if d.form == Form.Arc { let first = out.a; out.a = out.b; out.b = first }
     for i in 0..d.rings.len() { for j in 0..d.rings[i].flat.len() { out.rings[i].flat[j].0.y = -d.rings[i].flat[j].0.y } }
     for i in 0..d.rings.len() { for j in 0..d.rings[i].nodes.len() { let n = d.rings[i].nodes[j]; out.rings[i].nodes[j] = Node { p: mirrored(n.p, true), m: mirrored(n.m, true), e: mirrored(n.e, true), round: n.round } } }
@@ -159,6 +162,7 @@ fn Reach4.drawing(mut r: Reach4, d: Drawn) {
         .Line | .Box => { own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y) }
         .Circle => { let s = nearest(length(minus(d.b, d.a))); own.meet(d.a.x - s, d.a.y - s); own.meet(d.a.x + s, d.a.y + s) }
         .Poly => { for ring in d.rings { for p in ring.points() { own.meet(p.x, p.y) } } }
+        .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { own.meet(nearest(q.x), nearest(q.y)) } }
         .Arc => {
             own.meet(d.a.x, d.a.y); own.meet(d.b.x, d.b.y)
             let at = kicad_plot.whole_center(d.a, d.m, d.b)
@@ -270,13 +274,17 @@ fn Drawn.upright(d: Drawn, angle: f64) -> Drawn {
 }
 
 fn Drawn.place(d: Drawn) -> str {
-    let kind: u64 = match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4 }
+    let kind: u64 = match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4, .Curve => 5 }
     let out = "${sort_number(d.layer)}$kind"
     if d.form == Form.Poly {
         let points = if d.rings.is_empty() { [] } else { d.rings[0].points() }
         out.push(sort_number(points.len().to_i64()))
         for p in points { out.push(sort_point(p)) }
-    } else { out.push(sort_point(d.a)); out.push(sort_point(d.b)); if d.form == Form.Arc { out.push(sort_point(d.m)) } }
+    } else {
+        out.push(sort_point(d.a)); out.push(sort_point(d.b))
+        if d.form == Form.Arc { out.push(sort_point(d.m)) }
+        if d.form == Form.Curve { out.push(sort_point(d.m)); out.push(sort_point(d.c ?? d.b)) }
+    }
     out.push(sort_number(d.width))
     out
 }
@@ -314,6 +322,9 @@ fn same_shape(a: Drawn, b: Drawn, in_pad: bool) -> bool {
     if a.form == Form.Poly {
         if a.rings.is_empty() || b.rings.is_empty() { return false }
         return a.rings[0].marked().len() == b.rings[0].marked().len() && same_ring(a.rings[0], b.rings[0])
+    }
+    if a.form == Form.Curve {
+        return near(a.a, b.a) && near(a.m, b.m) && near(a.c ?? a.b, b.c ?? b.b) && near(a.b, b.b)
     }
     near(a.a, b.a) && near(a.b, b.b) && (a.form != Form.Arc || apart(a.m, b.m) <= 500.0)
 }

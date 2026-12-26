@@ -424,7 +424,7 @@ fn two_off(a: kicad_plot.P, b: kicad_plot.P) -> bool { size_of(a.x - b.x) <= 2 &
 /// Whether no drawing like this one was met: the same, but for two nanometres in the middle of an arc and the corners of a polygon.
 fn AlgSeen.first(mut s: AlgSeen, d: Drawn) -> bool {
     let h: u64 = 0
-    for v in [d.layer, d.net.to_i64(), (match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4 }), d.a.x, d.a.y, d.b.x, d.b.y, d.width] { h = mixed(h, v) }
+    for v in [d.layer, d.net.to_i64(), (match d.form { .Line => 0, .Box => 1, .Arc => 2, .Circle => 3, .Poly => 4, .Curve => 5 }), d.a.x, d.a.y, d.b.x, d.b.y, d.width] { h = mixed(h, v) }
     let way: Vec<kicad_plot.P> = []
     for r in d.rings { for p in r.points() { way.push(p) } }
     h = mixed(h, way.len().to_i64())

@@ -184,6 +184,7 @@ fn Drawn.box(d: Drawn) -> (kicad_plot.P, kicad_plot.P) {
         .Line | .Box => { all.push(d.a); all.push(d.b) }
         .Circle => { let r = nearest(length(minus(d.b, d.a))); all.push(plus(d.a, pt(r, r))); all.push(minus(d.a, pt(r, r))) }
         .Poly => { if !d.rings.is_empty() { all = d.rings[0].points() } }
+        .Curve => { for q in kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, 5000) { all.push(pt(nearest(q.x), nearest(q.y))) } }
         .Arc => {
             all.push(d.a); all.push(d.b)
             let c = d.middle()

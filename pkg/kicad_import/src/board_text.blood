@@ -84,8 +84,13 @@ fn Sheet.drawing(mut s: Sheet, d: Drawn, f: Option<Foot>, part: bool, nets: [str
         .Circle => s.put("(${kind}_circle (center ${mm2(a)}) (end ${mm2(e)})"),
         .Arc => s.put("(${kind}_arc (start ${mm2(a)}) (mid ${mm2(m)}) (end ${mm2(e)})"),
         .Poly => { s.put("(${kind}_poly"); if !d.rings.is_empty() { s.points(d.rings[0], f) } }
+        .Curve => {
+            let c2 = d.c ?? d.b
+            if f is .Some(o) { if !o.own_frame { c2 = o.inside(c2) } }
+            s.put("(${kind}_curve (pts (xy ${mm2(a)}) (xy ${mm2(m)}) (xy ${mm2(c2)}) (xy ${mm2(e)}))")
+        }
     }
-    let filled = if d.form == Form.Line || d.form == Form.Arc { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
+    let filled = if d.form == Form.Line || d.form == Form.Arc || d.form == Form.Curve { "" } else { "(fill ${match d.lines { 1 => "hatch", 2 => "reverse_hatch", _ => yes_no(d.filled) }})" }
     if part { s.put("(width ${mm(d.width)})$filled)"); return }
     s.put("(stroke (width ${mm(std.num.max(0, d.width))}) (type ${match d.pen { 0 => "solid", 1 => "default", 3 => "dot", 4 => "dash_dot", 5 => "dash_dot_dot", _ => "dash" }}))$filled${if d.locked { "(locked yes)" } else { "" }}(layer ${quoted(layer_text(d.layer))})")
     if d.net > 0 { s.put("(net ${quoted(nets[d.net])})") }

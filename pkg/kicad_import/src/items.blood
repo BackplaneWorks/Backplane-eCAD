@@ -84,7 +84,7 @@ pub fn layer_text(id: i64) -> str {
 }
 
 @derive(Copy, Eq)
-pub enum Form { Line, Box, Arc, Circle, Poly }
+pub enum Form { Line, Box, Arc, Circle, Poly, Curve }
 
 /// A drawn shape. A circle has its centre in `a` and a point on it in `b`; an arc runs from `a` over `m` to `b`.
 /// `c` is the centre of an arc made from one. `pen`: 0 solid, 1 whatever is usual, 2 dashes, 3 dots, 4 and 5 a dash and one or two dots. `lines`: filled with lines, 1 one way and 2 the other. `rings` hold an outline and then its holes.
@@ -306,6 +306,14 @@ fn Drawn.area(d: Drawn, error: i64, outside: bool = false) -> kicad_plot.PolySet
             if d.rings.len() > 1 { whole = whole.fractured() }
             if d.width > 0 { whole = whole.grown(d.width / 2 + (if outside { error } else { 0 }), kicad_plot.Corners.Round, error) }
             out.append(whole)
+        }
+        .Curve => {
+            let pts = kicad_plot.curve_points(d.a, d.m, d.c ?? d.b, d.b, error)
+            for i in 1..pts.len() {
+                let p0 = pt(nearest(pts[i - 1].x), nearest(pts[i - 1].y))
+                let p1 = pt(nearest(pts[i].x), nearest(pts[i].y))
+                out.oval(p0, p1, d.width, error, 0, outside)
+            }
         }
     }
     out

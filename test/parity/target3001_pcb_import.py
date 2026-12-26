@@ -207,6 +207,31 @@ keepout_and_text = outline + [
 ]
 emit("pours_text.t3001", build_t3001(signals=[pour_sig], components=[], board_items=keepout_and_text))
 
+# Case 5: Quadratic Bezier splines (board silkscreen, copper with net, Edge.Cuts, front & back footprints)
+spline_outline = [
+    make_line(0, 0, 40*MM, 0, int(0.15*MM), 23),
+    make_line(40*MM, 0, 40*MM, 30*MM, int(0.15*MM), 23),
+    make_spline(40*MM, 30*MM, 0, 30*MM, 20*MM, 36*MM, int(0.15*MM), 23),
+    make_line(0, 30*MM, 0, 0, int(0.15*MM), 23),
+]
+sp_fp_front = make_component(1, "U", 1, "FRONT", [
+    make_package(12*MM, 12*MM, "SP_FRONT", layer=21, bottom=0, direction=90.0, comp=1),
+    make_pad(12*MM, 12*MM, int(1.0*MM), int(1.0*MM), 0, 0, 16, number=1, sig=1, comp=1),
+    make_spline(10*MM, 10*MM, 14*MM, 10*MM, 12*MM, 15*MM, int(0.15*MM), 21, comp=1),
+])
+sp_fp_back = make_component(2, "U", 2, "BACK", [
+    make_package(28*MM, 12*MM, "SP_BACK", layer=7, bottom=1, direction=45.0, comp=2),
+    make_pad(28*MM, 12*MM, int(1.0*MM), int(1.0*MM), 0, 0, 2, number=1, sig=1, comp=2),
+    make_spline(26*MM, 10*MM, 30*MM, 10*MM, 28*MM, 14*MM, int(0.12*MM), 7, comp=2),
+])
+sp_sig = make_signal(1, "SIG_SPLINE", [
+    make_spline(5*MM, 5*MM, 20*MM, 5*MM, 12*MM, 10*MM, int(0.25*MM), 16, sig=1),
+])
+sp_board = spline_outline + [
+    make_spline(4*MM, 20*MM, 18*MM, 24*MM, 10*MM, 28*MM, int(0.2*MM), 21),
+]
+emit("splines.t3001", build_t3001(signals=[sp_sig], components=[sp_fp_front, sp_fp_back], board_items=sp_board))
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 if not bad:
     shutil.rmtree(T)
