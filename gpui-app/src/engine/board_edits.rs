@@ -1273,6 +1273,9 @@ impl Doc {
     }
 
     pub(super) fn set_board_property(&self, n: &mut Sexpr, key: &str, value: &str) -> R<()> {
+        if key == unused_pads::KEY {
+            return unused_pads::set(n, None, value, &self.copper_names());
+        }
         if let Some(field) = n.items_mut().iter_mut().find(|c| c.key() == "property" && c.arg(0) == key) {
             *field.items_mut().get_mut(2).ok_or("Missing property value")? = quote(value);
             field.items_mut().retain(|c| c.key() != "render_cache");

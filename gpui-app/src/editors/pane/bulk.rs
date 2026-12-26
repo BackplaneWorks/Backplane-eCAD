@@ -24,6 +24,8 @@ mod cleanup_drawings;
 mod options;
 #[path = "reannotate.rs"]
 mod reannotate;
+#[path = "unused_pads.rs"]
+mod unused_pads;
 #[path = "renew.rs"]
 mod renew;
 #[path = "renew_parts.rs"]
@@ -60,6 +62,8 @@ pub(super) enum Kind {
     Convert,
     /// Microvia stack properties.
     Stack,
+    /// Remove Unused Pads.
+    Unused,
     /// Editing Options, which change no document.
     Options,
     Layers,
@@ -91,6 +95,7 @@ impl Kind {
             Self::CleanUp => ("Cleanup Tracks & Vias", Icon::Merge, "Clean Up"),
             Self::Neaten => ("Cleanup Graphics", Icon::Merge, "Clean Up"),
             Self::Numbers => ("Geographical Reannotate", Icon::Annotate, "Renumber"),
+            Self::Unused => ("Remove Unused Pads", Icon::Via, "Apply"),
             Self::Outset => ("Outset Items", Icon::Polygon, "Draw"),
             Self::Convert => ("Create from Selection", Icon::Polygon, "Create"),
             Self::Stack => ("Microvia Stack", Icon::ViaStack, "Apply"),
@@ -195,6 +200,7 @@ pub(super) struct Form {
     tidy: cleanup::Tidy,
     neat: cleanup_drawings::Neat,
     numbers: reannotate::Numbers,
+    unused: unused_pads::Unused,
     brought: import_drawing::Brought,
     outset: outset::Outsets,
     convert: convert::Converts,
@@ -249,6 +255,7 @@ impl Form {
             tidy: Default::default(),
             neat: Default::default(),
             numbers: Default::default(),
+            unused: Default::default(),
             brought: Default::default(),
             outset: Default::default(),
             convert: Default::default(),
@@ -353,6 +360,7 @@ impl Form {
             Kind::Pad => self.lay_out_pad(),
             Kind::Own => {}
             Kind::Neaten => self.lay_out_neat(),
+            Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
             Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options => {}
             Kind::Layers => {
@@ -519,6 +527,7 @@ impl Form {
             Kind::Own => self.own_edit(),
             Kind::Neaten => self.neat_edit(),
             Kind::Numbers => self.numbers_edit(),
+            Kind::Unused => self.unused_edit(),
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
@@ -768,6 +777,7 @@ impl KicadBloodPane {
         let tidy = if kind == Kind::CleanUp { cleanup::Tidy::read(&mut sheet.doc)? } else { Default::default() };
         let neat = if kind == Kind::Neaten { cleanup_drawings::Neat::read(&mut sheet.doc)? } else { Default::default() };
         let numbers = if kind == Kind::Numbers { reannotate::Numbers::read(&mut sheet.doc)? } else { Default::default() };
+        let unused = if kind == Kind::Unused { unused_pads::Unused::read(&mut sheet.doc)? } else { Default::default() };
         let grid = sheet.view.grid_mm;
         let revision = sheet.doc.revision();
         let mut form = Form {
@@ -785,6 +795,7 @@ impl KicadBloodPane {
             tidy,
             neat,
             numbers,
+            unused,
             ..Form::new(kind, path, revision)
         };
         if kind == Kind::Numbers {
@@ -837,7 +848,7 @@ impl KicadBloodPane {
                     }
                     return;
                 }
-                let fill = self.bulk.take().is_some_and(|f| f.kind == Kind::Drops);
+                let fill = self.bulk.take().is_some_and(|f| f.kind == Kind::Drops || f.kind == Kind::Unused && f.has_zones());
                 self.refocus = true;
                 self.sync();
                 if fill {
@@ -895,6 +906,7 @@ impl KicadBloodPane {
             Kind::CleanUp => format!("{}. Run DRC", cleanup::done(&what)),
             Kind::Neaten => cleanup_drawings::done(&what),
             Kind::Numbers => self.bulk.as_ref().map(Form::numbers_done).unwrap_or_default(),
+            Kind::Unused => unused_pads::done(&what),
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),

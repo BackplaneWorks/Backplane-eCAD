@@ -182,6 +182,7 @@ impl Form {
             Kind::CleanUp => self.ink.outcome = Some(self.tidy_outcome()),
             Kind::Neaten => self.ink.outcome = Some(self.neat_outcome()),
             Kind::Numbers => self.ink.outcome = Some(self.numbers_outcome()),
+            Kind::Unused => self.ink.outcome = Some(self.unused_outcome()),
             Kind::Pad => self.settle_pad(),
             Kind::Outset => self.ink.outcome = Some(self.outset_outcome()),
             Kind::Options => self.ink.outcome = Some(self.options_said()),

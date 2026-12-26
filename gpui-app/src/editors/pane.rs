@@ -6209,6 +6209,7 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.cleanup_tracks" => return Some(Bulk(bulk::Kind::CleanUp)),
         "edit.pad" => return Some(Bulk(bulk::Kind::Pad)),
         "edit.teardrops" => return Some(Bulk(bulk::Kind::Drops)),
+        "edit.unused_pads" => return Some(Bulk(bulk::Kind::Unused)),
         "edit.swap_layers" => return Some(Bulk(bulk::Kind::Layers)),
         "file.editing_options" => return Some(Bulk(bulk::Kind::Options)),
         "file.board_setup" => return Some(Act(UiAction::OpenBoardSetup)),

@@ -217,6 +217,9 @@ impl Doc {
     /// Changes this setting of the pad in this place of a footprint. Where it lies is that of the footprint, which
     /// goes along, as in `KiCad`.
     pub(in super::super) fn set_pad_row(&self, fp: &mut Sexpr, at: usize, key: &str, value: &str) -> R<()> {
+        if key == unused_pads::KEY {
+            return unused_pads::set(fp, Some(at), value, &self.copper_names());
+        }
         let (value, new_net) = (value.trim(), key == board_edits::NEW_NET);
         let key = if new_net { "Net" } else { key };
         if new_net {

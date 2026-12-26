@@ -55,6 +55,8 @@ pub(crate) mod bulk;
 pub(crate) mod cleanup;
 #[path = "reannotate.rs"]
 pub(crate) mod reannotate;
+#[path = "unused_pads.rs"]
+pub(crate) mod unused_pads;
 #[path = "tidy_drawings.rs"]
 pub(crate) mod tidy_drawings;
 #[path = "dimensions.rs"]
@@ -1390,6 +1392,7 @@ fn op_label(edit: &Edit) -> &'static str {
             Some(("Locked", _)) => "Unlock",
             Some(("Width", _)) => "Track width",
             Some(("Size", _)) => "Via size",
+            Some((unused_pads::KEY, _)) => "Unused pads",
             _ => "Edit properties",
         },
         _ => "Edit properties",
@@ -2035,6 +2038,9 @@ impl Session for Doc {
     }
     fn numbered(&mut self) -> R<Vec<reannotate::Numbered>> {
         Doc::numbered(self)
+    }
+    fn rings(&mut self) -> R<Vec<unused_pads::Ring>> {
+        Doc::rings(self)
     }
     fn counting(&mut self, path: &Path) -> R<statistics::Counting> {
         Doc::counting(self, path)

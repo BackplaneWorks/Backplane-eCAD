@@ -548,6 +548,7 @@ trait Session {
     fn connection(&mut self, ids: &[u64], reach: Option<Reach>) -> Result<Vec<u64>, String>;
     fn drawings(&mut self) -> Result<tidy_drawings::Drawings, String>;
     fn numbered(&mut self) -> Result<Vec<reannotate::Numbered>, String>;
+    fn rings(&mut self) -> Result<Vec<unused_pads::Ring>, String>;
     fn counting(&mut self, path: &Path) -> Result<statistics::Counting, String>;
     fn all_copper_pieces(&mut self) -> Result<cleanup::Copper, String>;
     fn drop_sites(&mut self) -> Result<Vec<teardrops::Site>, String>;
@@ -1429,6 +1430,11 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.numbered()
     }
+    /// The vias and pads of a board that can go without copper where nothing joins them.
+    pub fn rings(&mut self) -> Result<Vec<unused_pads::Ring>, String> {
+        let _turn = self.turn()?;
+        self.engine.rings()
+    }
     /// The board, to be counted without keeping the document busy.
     pub fn counting(&mut self) -> Result<statistics::Counting, String> {
         let _turn = self.turn()?;
@@ -1683,7 +1689,7 @@ pub(crate) use blood::look::pattern as net_pattern;
 pub(crate) fn bus_members(name: &str) -> Vec<String> {
     blood::sheet_nets::members(name, &HashMap::new())
 }
-pub(crate) use blood::{reannotate, tidy_drawings};
+pub(crate) use blood::{reannotate, tidy_drawings, unused_pads};
 pub use blood::corner_cuts::Tally;
 pub(crate) use blood::pictures::clipping as picture_clip;
 pub(crate) use blood::plates::choices as plate_choices;
