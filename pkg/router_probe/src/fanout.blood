@@ -15,7 +15,7 @@ priv fn refill(text: str,project: str,rules: str) -> Option<str> needs { std.tas
         edits.push(pcbnew.zone_delta.Replacement { uuid:job.uuid.clone(),layer:job.layer_name.clone(),pours:job.pours.clone() })
     }
     let .Ok(doc) = try kicad_doc.open(text) else { return .None }
-    let .Some(batch) = pcbnew.zone_delta.prepare(doc.doc,"refill",0,edits) else { return .None }
+    let .Some(batch) = pcbnew.zone_delta.prepare(doc,"refill",0,edits) else { return .None }
     let log = pcbnew.zone_delta.journal()
     if pcbnew.zone_delta.apply(mut doc.doc,mut log,0,batch).changed == 0 { return .None }
     let .Ok(out) = try kicad_doc.render(doc) else { return .None }

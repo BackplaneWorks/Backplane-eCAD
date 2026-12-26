@@ -20,6 +20,16 @@ pub struct Source {
 /// A document with nothing in it, to stand where a real one is lent out.
 pub fn vacant() -> Source { Source { doc: new(), text: "", spans: [], close: 0 } }
 
+/// The version the file says it has, 0 without one. An edit does not change it.
+pub fn file_version(src: Source) -> u64 {
+    let .Ok(at) = try src.text.find("(version") else { return 0 }
+    let i = at + 8
+    while i < src.text.len() && src.text.byte(i) <= ' ' { i += 1 }
+    let end = i
+    while end < src.text.len() && src.text.byte(end) >= '0' && src.text.byte(end) <= '9' { end += 1 }
+    std.num.parse_u64(src.text[i..end]) ?? 0
+}
+
 pub fn count(doc: Document) -> u64 {
     let n: u64 = 0
     for id in doc.items.keys_view() {

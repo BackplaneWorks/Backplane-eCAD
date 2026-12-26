@@ -370,7 +370,7 @@ priv fn commit_zones(mut s: Session, input: str, mut out: [u8], mut needed: u64)
     let .Some(i) = find_tx(s, req.tx) else { return E_NO_TX }
     if !s.txs[i].edits.is_empty() { return E_INVALID }
     if s.txs[i].base != req.base_seq || kicad_doc.sequence(s.source.doc) != req.base_seq { return E_STALE }
-    let .Some(delta) = pcbnew.zone_delta.prepare(s.source.doc, s.txs[i].actor, req.base_seq, req.replacements)
+    let .Some(delta) = pcbnew.zone_delta.prepare(s.source, s.txs[i].actor, req.base_seq, req.replacements)
         else { return E_INVALID }
     let reply = r#"{"ok":true}"#
     if out.len() < reply.len() {
@@ -394,7 +394,7 @@ priv fn zone_command(mut s: Session, op: str, input: str, mut out: [u8], mut nee
         let req = std.json.decode<pcbnew.zone_delta.Replacement>(input) catch { std.json.Bad { .. } => return E_PARSE }
         let .Some(item) = kicad_doc.item(s.source.doc, req.uuid) else { return E_NOT_FOUND }
         let .Some(text) = item.fields.lookup("sexpr") else { return E_PARSE }
-        let patch = pcbnew.zone_io.patch(text, req.uuid, req.layer, req.pours) catch {
+        let patch = pcbnew.zone_io.refilled(text, req.uuid, [(req.layer.clone(), req.pours.clone())], kicad_doc.file_version(s.source)) catch {
             kicad_sexpr.Bad { .. } => return E_PARSE
         }
         return copy_bytes(patch, mut out, mut needed)

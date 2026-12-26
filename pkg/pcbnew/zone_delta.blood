@@ -104,41 +104,42 @@ priv fn source(doc: kicad_doc.Document, id: str) -> Option<str> {
 /// Only the trusted adapter sets actor_id. Require a snapshot at the
 /// computation's base sequence. All envelopes are derived from the original
 /// record and checked replacement geometry, never supplied by the client.
-pub fn prepare(doc: kicad_doc.Document, actor_id: str, base_seq: u64,
+pub fn prepare(src: kicad_doc.Source, actor_id: str, base_seq: u64,
                replacements: Vec<Replacement>) -> Option<Delta> {
-    if kicad_doc.sequence(doc) != base_seq || replacements.is_empty() { return .None }
+    if kicad_doc.sequence(src.doc) != base_seq || replacements.is_empty() { return .None }
     let info = Scope { actor_id: actor_id.clone(), base_seq, touched_uuids: [], touched_nets: [], dirty_bbox: [] }
     let edits: Vec<kicad_doc.Edit> = []
     let uuid_slot: Map<str, u64> = Map.new()
     let seen_pairs: Set<str> = Set.new()
     let texts: Vec<str> = []
     let boxes: Vec<kicad_geom.Box> = []
+    let fills: Vec<Vec<(str, Vec<pcbnew.zone_io.Pour>)>> = []
     for change in replacements {
         let pair_key = "${change.uuid}|${change.layer}"
         if seen_pairs.contains(pair_key) { return .None }
         let _ = seen_pairs.insert(move pair_key)
-        if uuid_slot.lookup(change.uuid) is .Some(slot) {
-            let cur = texts[slot]
-            let row = pcbnew.zone_io.single(cur, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
-            let next = pcbnew.zone_io.patch(cur, change.uuid, change.layer, change.pours) catch {
-                kicad_sexpr.Bad { .. } => { return .None }
-            }
-            let area = influence(row, change.pours)
-            texts[slot] = move next
-            boxes[slot] = kicad_geom.merge(boxes[slot], area)
-        } else {
-            let .Some(text) = source(doc, change.uuid) else { return .None }
-            let row = pcbnew.zone_io.single(text, change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
-            let next = pcbnew.zone_io.patch(text, change.uuid, change.layer, change.pours) catch {
-                kicad_sexpr.Bad { .. } => { return .None }
-            }
-            let area = influence(row, change.pours)
-            let slot = info.touched_uuids.len()
+        let slot = uuid_slot.lookup(change.uuid) ?? texts.len()
+        let fresh = slot == texts.len()
+        if fresh {
+            let .Some(text) = source(src.doc, change.uuid) else { return .None }
+            texts.push(text)
+            fills.push([])
+        }
+        let row = pcbnew.zone_io.single(texts[slot], change.layer) catch { kicad_sexpr.Bad { .. } => { return .None } }
+        let area = influence(row, change.pours)
+        if fresh {
             uuid_slot.insert(change.uuid.clone(), slot)
             info.touched_uuids.push(change.uuid.clone())
             info.touched_nets.push(row.net.clone())
-            texts.push(move next)
             boxes.push(area)
+        } else { boxes[slot] = kicad_geom.merge(boxes[slot], area) }
+        fills[slot].push((change.layer.clone(), change.pours.clone()))
+    }
+    // All layers of a zone at once: a file from before 20250210 has one word for the pours of them all.
+    let version = kicad_doc.file_version(src)
+    for i in 0..texts.len() {
+        texts[i] = pcbnew.zone_io.refilled(texts[i], info.touched_uuids[i], fills[i], version) catch {
+            kicad_sexpr.Bad { .. } => { return .None }
         }
     }
     for i in 0..info.touched_uuids.len() {
