@@ -3,6 +3,7 @@
 use super::track_drag::{Dragged, Held};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
+use crate::editors::track_corners::chords;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -64,6 +65,8 @@ impl Doc {
         Ok(json!({
             "base_seq": self.rev, "seed": held.seed(), "x": units(to[0])?, "y": units(to[1])?,
             "project": project, "dru": dru, "shove": shove, "stack": held.stack,
+            // Rounded corners may be cut, as `router_lead` shows them. An older engine leaves them whole.
+            "arcs": true,
         }))
     }
     /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
@@ -83,10 +86,13 @@ impl Doc {
             return Ok(out);
         }
         let list = |k: &str| reply[k].as_array().ok_or(format!("Invalid Blood reply: no {k}"));
-        for s in list("segments")? {
+        let arcs = reply["arcs"].as_array().map_or(&[][..], |a| a);
+        for (s, bent) in list("segments")?.iter().map(|s| (s, false)).chain(arcs.iter().map(|s| (s, true))) {
             let n = |k: &str| s[k].as_i64().ok_or("Invalid Blood reply: a track without a place");
             let layer = self.layers.iter().find(|l| l.copper && Some(l.id as i64) == s["layer"].as_i64()).ok_or("Unknown copper layer")?;
-            out.runs.push((layer.name.clone(), mm(n("width")?), vec![xy(n("x1")?, n("y1")?), xy(n("x2")?, n("y2")?)]));
+            let (a, b) = (xy(n("x1")?, n("y1")?), xy(n("x2")?, n("y2")?));
+            let line = if bent { chords([a, xy(n("mx")?, n("my")?), b]).0 } else { vec![a, b] };
+            out.runs.push((layer.name.clone(), mm(n("width")?), line));
         }
         for v in list("vias")? {
             let at = v["x"].as_i64().zip(v["y"].as_i64()).ok_or("Invalid Blood reply: a via without a place")?;

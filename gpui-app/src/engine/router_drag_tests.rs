@@ -84,3 +84,37 @@ fn a_stack_of_vias_moves_as_one() {
         std::fs::write(&path, doc.text().unwrap()).unwrap();
     }
 }
+
+/// A via with a track that has a rounded corner, pushed at another via. What the preview shows is what is written.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_rounded_corner_is_cut_as_shown() {
+    let m = 3. * std::f64::consts::FRAC_1_SQRT_2;
+    let board = format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0") (general (thickness 1.6)) (paper "A4")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0))
+        (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type default)) (fill no) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000001"))
+        (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000002"))
+        (segment (start 10 10) (end 12 10) (width 0.2) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000003"))
+        (arc (start 12 10) (mid {:.6} {:.6}) (end 15 13) (width 0.2) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000004"))
+        (segment (start 15 13) (end 15 25) (width 0.2) (layer "F.Cu") (net "A") (uuid "20000000-0000-4000-8000-000000000005"))
+        (via (at 12.5 11.5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "20000000-0000-4000-8000-000000000006")))"#, 12. + m, 13. - m);
+    let path = std::env::temp_dir().join(format!("cut-corner-{}.kicad_pcb", std::process::id()));
+    std::fs::write(&path, &board).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let was = doc.text().unwrap();
+    let id = doc.find("20000000-0000-4000-8000-000000000002").unwrap();
+    let (from, to) = ([10., 10.], [12.5, 11.2]);
+    let held = doc.hold_track(&[id], from, false, false).unwrap().unwrap();
+    let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
+    assert!(lead.clear && lead.routed, "{lead:?}");
+    doc.apply(&Edit::DragTrack { ids: vec![id], from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+    let arc = now.get("arc").unwrap();
+    let [a, m, b] = ["start", "mid", "end"].map(|k| arc.xy(k).unwrap());
+    assert!([a, b] != [[12., 10.], [15., 13.]], "the corner is cut: {arc:?}");
+    let line = chords([a, m, b]).0;
+    assert!(lead.runs.iter().any(|r| r.2 == line), "{line:?} is shown: {:?}", lead.runs);
+    doc.undo().unwrap();
+    assert!(doc.text().unwrap() == was, "one step takes it back");
+}
