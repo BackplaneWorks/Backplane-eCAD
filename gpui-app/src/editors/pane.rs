@@ -4711,6 +4711,7 @@ impl KicadBloodPane {
     }
     /// The circuit simulator, with the schematic that is open.
     fn open_simulator(&mut self, cx: &mut Context<Self>) {
+        self.spice_sim_hidden = None;
         let root = self.schematic_root_path();
         if self.spice_sim.source_schematic.as_ref() != root.as_ref() {
             self.spice_run_seq = self.spice_run_seq.wrapping_add(1);

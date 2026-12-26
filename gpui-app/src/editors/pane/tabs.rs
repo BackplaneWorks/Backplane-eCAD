@@ -353,7 +353,12 @@ impl KicadBloodPane {
                     && (is_file(&t.path, &hidden_root)
                         || self.hierarchy.trees().any(|tree| {
                             is_file(&tree.root_file, &hidden_root)
-                                && tree.nodes.iter().any(|n| is_file(&n.file, &t.path))
+                                && tree.nodes.iter().any(|n| {
+                                    is_file(&n.file, &t.path)
+                                        && t.instance
+                                            .as_deref()
+                                            .is_none_or(|inst| inst == n.instance_path)
+                                })
                         }))
             });
             if !still_open {
