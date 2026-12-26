@@ -710,6 +710,75 @@ pub(crate) fn plan_schematic_align(
         }
     }
 
+    // Stage 3b: Verify direct coincident connections (pin-to-pin, pin-to-sheet-pin,
+    // pin-to-locked/selected label, or pin-to-junction/no-connect without a wire) do not split.
+    let mut coincident_final: HashMap<(i64, i64), XY> = HashMap::new();
+    let mut check_coincident = |old_p: XY, new_p: XY| -> R<()> {
+        let k = nm_key(old_p);
+        if let Some(&prev) = coincident_final.get(&k) {
+            if moved_by(prev, new_p) {
+                return Err(
+                    "Align Items to Grid: move would disconnect a direct pin connection".into(),
+                );
+            }
+        } else {
+            coincident_final.insert(k, new_p);
+        }
+        Ok(())
+    };
+    for (other_id, other) in all_items {
+        let is_selected = selected_set.contains(other_id);
+        match other.key() {
+            "symbol" => {
+                if let Some(pins) = pins_by_symbol.get(other_id) {
+                    for &pin in pins {
+                        let new_pin = if is_selected {
+                            point_targets.get(&nm_key(pin)).copied().unwrap_or(pin)
+                        } else {
+                            pin
+                        };
+                        check_coincident(pin, new_pin)?;
+                    }
+                }
+            }
+            "sheet" => {
+                for pin in other.all("pin") {
+                    let Some(pin_at) = pin.xy("at") else { continue };
+                    let new_pin = if is_selected {
+                        point_targets.get(&nm_key(pin_at)).copied().unwrap_or(pin_at)
+                    } else {
+                        pin_at
+                    };
+                    check_coincident(pin_at, new_pin)?;
+                }
+            }
+            "label" | "global_label" | "hierarchical_label" => {
+                let is_locked = other.get("locked").is_some_and(|l| l.arg(0) != "no");
+                if (is_selected || is_locked)
+                    && let Some(at) = other.xy("at")
+                {
+                    let new_at = if is_selected {
+                        point_targets.get(&nm_key(at)).copied().unwrap_or(at)
+                    } else {
+                        at
+                    };
+                    check_coincident(at, new_at)?;
+                }
+            }
+            "junction" | "no_connect" => {
+                if let Some(at) = other.xy("at") {
+                    let new_at = if is_selected {
+                        point_targets.get(&nm_key(at)).copied().unwrap_or(at)
+                    } else {
+                        final_points.get(other_id).copied().unwrap_or(at)
+                    };
+                    check_coincident(at, new_at)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
     Ok(put)
 }
 
@@ -1051,5 +1120,20 @@ mod tests {
             (3, parse(r#"(wire (pts (xy 2 0.2) (xy 2 5)) (uuid "w5"))"#).unwrap()),
         ];
         assert!(plan_schematic_align(&tee_junc, &HashMap::new(), &[1], 1.0, [0.0, 0.0]).is_err());
+
+        // 6. Direct pin-to-pin contact without a wire (e.g. power symbol on component pin).
+        let direct_pins = vec![
+            (10, parse(r#"(symbol (lib_id "Device:R") (at 2 0.2 0) (uuid "s10"))"#).unwrap()),
+            (11, parse(r#"(symbol (lib_id "power:VCC") (at 2 2.2 0) (uuid "s11"))"#).unwrap()),
+        ];
+        let mut dp = HashMap::new();
+        dp.insert(10, vec![[2.0, 0.2]]);
+        dp.insert(11, vec![[2.0, 0.2]]);
+        assert!(plan_schematic_align(&direct_pins, &dp, &[10], 1.0, [0.0, 0.0]).is_err());
+        assert!(plan_schematic_align(&direct_pins, &dp, &[11], 1.0, [0.0, 0.0]).is_err());
+        let put = plan_schematic_align(&direct_pins, &dp, &[10, 11], 1.0, [0.0, 0.0]).unwrap();
+        assert_eq!(put.len(), 2);
+        assert_eq!(put[0].xy("at"), Some([2.0, 0.0]));
+        assert_eq!(put[1].xy("at"), Some([2.0, 2.0]));
     }
 }
