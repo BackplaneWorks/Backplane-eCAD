@@ -1961,7 +1961,7 @@ impl KicadBloodPane {
             self.count_unrouted();
         }
         if mode == EditorMode::Viewer3D {
-            self.open_3d(cx);
+            self.open_3d(!self.keep_focus, cx);
         }
         self.sync();
     }
@@ -2052,14 +2052,13 @@ impl KicadBloodPane {
             Ok(board)
         })
     }
-    fn open_3d(&mut self, cx: &mut Context<Self>) {
+    fn open_3d(&mut self, auto_focus: bool, cx: &mut Context<Self>) {
         self.stale_3d = false;
         let generation = self.studio_generation;
         let read = match self.board_3d() {
             Ok(read) => read,
             Err(e) => return self.message = Some(format!("3D: {e}")),
         };
-        let auto_focus = !self.keep_focus;
         if let Some(viewer) = &self.viewer {
             viewer.update(cx, |v, _| v.set_auto_focus(auto_focus));
         }
@@ -2103,7 +2102,7 @@ impl KicadBloodPane {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             let _ = this.update(cx, |this, cx| {
-                if generation == this.studio_generation { this.open_3d(cx); }
+                if generation == this.studio_generation { this.open_3d(false, cx); }
             });
         })
         .detach();
