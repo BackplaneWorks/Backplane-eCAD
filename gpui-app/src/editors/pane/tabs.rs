@@ -685,7 +685,7 @@ impl KicadBloodPane {
             // Someone else wrote the file: another program, or a view that only writes files.
             if (sheet.doc.superseded() || sheet.doc.written_elsewhere()) && !sheet.doc.dirty() {
                 let path = sheet.doc.path().to_owned();
-                match Sheet::load(&path, None) {
+                match Document::open_shared(&path).and_then(|doc| Sheet::read(doc, None)) {
                     Ok(read) => {
                         sheet.take_over(read).doc.withdraw();
                         anew = true;

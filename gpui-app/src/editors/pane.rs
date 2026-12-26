@@ -452,7 +452,7 @@ impl Sheet {
     /// The part of opening that runs off the UI thread.
     /// With the canvas's `frame` it also builds the picture, so the first frame shows all of it.
     fn load(path: &Path, frame: Option<Rect>) -> Result<Read, String> {
-        Self::read(Document::open_shared(path)?, frame)
+        Self::read(Document::join(path)?, frame)
     }
     fn read(mut doc: Document, frame: Option<Rect>) -> Result<Read, String> {
         let scene = doc.scene()?;

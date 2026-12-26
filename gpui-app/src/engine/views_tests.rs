@@ -118,6 +118,7 @@ fn a_document_stays_open_until_its_last_view_is_gone() {
     assert!(!b.dirty());
 
     // Written by someone else, it is read again, but not while changes would be lost.
+    // A pane joins what is open all the same, and looks after the file itself.
     let text = std::fs::read_to_string(&new).unwrap();
     moved(&mut c, [81., 49.5], [0., 10.]);
     std::fs::write(&new, text.replace("\"two\"", "\"three\"")).unwrap();
@@ -125,6 +126,7 @@ fn a_document_stays_open_until_its_last_view_is_gone() {
     assert!(d.same_as(&c) && d.dirty() && !c.superseded());
     d.undo().unwrap();
     assert!(!d.dirty() && d.steps() == (true, true));
+    assert!(Document::join(&new).unwrap().same_as(&c) && !c.superseded());
     let e = Document::open_shared(&new).unwrap();
     assert!(!e.same_as(&c) && c.superseded() && !e.superseded());
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();

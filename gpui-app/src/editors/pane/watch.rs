@@ -197,8 +197,10 @@ impl KicadBloodPane {
     /// host that wants it, whatever tool is in use by then.
     fn read_again(&mut self, path: PathBuf, stamp: Stamp, lose: bool, asked: Option<IpcEnvelope>, cx: &mut Context<Self>) {
         // What the person agreed to lose.
+        let mut newer = false;
         let work = self.watched().find(|(_, s)| s.doc.path() == path).map(|(_, s)| {
             let _ = s.catch_up();
+            newer = s.doc.superseded();
             (s.doc.handle(), s.doc.mark(), s.tools.doing())
         });
         let of = |s: &Sheet| Some((s.view.looks()?, s.scene.hidden.clone(), s.scene.veiled));
@@ -215,10 +217,11 @@ impl KicadBloodPane {
             if !lose && std::fs::read_to_string(&file).is_ok_and(|disk| crate::engine::text_of(&file).is_ok_and(|here| here == disk)) {
                 return Ok(None);
             }
-            let doc = if lose { Document::open_anew(&file) } else { Document::open_shared(&file) }?;
+            // Nobody else finds it before it is taken, as this can still be refused.
+            let doc = if newer && !lose { Document::open_shared(&file) } else { Document::open(&file) }?;
             let read = read_for(doc, looks)?;
             // One that fails here is tried again by its pane, which then tells why.
-            let others = theirs.into_iter().map(|looks| read_for(Document::open_shared(&file).ok()?, looks).ok()).collect();
+            let others = theirs.into_iter().map(|looks| read_for(read.0.beside().ok()?, looks).ok()).collect();
             Ok(Some((read, others)))
         });
         cx.spawn(async move |this, cx| {
@@ -323,7 +326,17 @@ impl KicadBloodPane {
             return if dirty { Ok(CONFLICT) } else { Err((7, actions::OCCUPIED.into())) };
         }
         let was = sheet.doc.handle();
-        let (read, others) = read;
+        // Something else here has opened the file as it is now, which it then shares with the panes.
+        let (read, others) = if sheet.doc.superseded() && read.0.0.superseded() {
+            give_up(read);
+            match Document::open_shared(&path).and_then(|doc| Sheet::read(doc, None)) {
+                Ok(read) => (read, vec![]),
+                Err(e) => return Err(self.unreadable(&path, e, cx)),
+            }
+        } else {
+            read
+        };
+        read.0.publish();
         let mut old = sheet.take_over(read);
         old.doc.withdraw();
         // Freeing a large document is slow enough to miss a frame.
@@ -608,7 +621,14 @@ mod tests {
         // The file instead, though there are changes here.
         one.apply(&Edit::Move { ids: vec![id], delta: [1., 0.] }).unwrap();
         std::fs::write(&path, BOARD).unwrap();
-        let mut file = Document::open_anew(&path).unwrap();
+        let mut file = Document::open(&path).unwrap();
+        let beside = file.beside().unwrap();
+        // Known to nobody until it is taken.
+        assert!(beside.same_as(&file) && !one.superseded());
+        assert!(Document::join(&path).unwrap().same_as(&one));
+        file.publish();
+        beside.publish();
+        assert!(one.superseded() && !file.superseded() && !beside.superseded());
         assert!(!file.same_as(&one) && !file.dirty());
         assert!(Document::open_shared(&path).unwrap().same_as(&file));
     }

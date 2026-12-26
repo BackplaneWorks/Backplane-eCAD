@@ -654,20 +654,34 @@ impl Document {
             steps: Default::default(),
         })
     }
-    /// The file as it is now, though it is open here with changes, which its other views then have alone.
-    pub fn open_anew(path: &Path) -> Result<Self, String> {
-        let doc = Self::open(path)?;
-        // The latest is the one that is found.
-        lock_opened().push(Opened { place: doc.place.clone(), origin: doc.engine.origin(), steps: doc.steps.beside(), stamp: doc.stamp });
-        Ok(doc)
+    /// From now on this is what `open_shared` finds for the file, not one that was opened before. Until
+    /// then a document from `open` is known to nobody else.
+    pub fn publish(&self) {
+        if !opened_at(self.path(), |o| Some(Arc::ptr_eq(&o.place, &self.place))).unwrap_or(false) {
+            // The latest is the one that is found.
+            lock_opened().push(Opened { place: self.place.clone(), origin: self.engine.origin(), steps: self.steps.beside(), stamp: self.stamp });
+        }
+    }
+    /// Another view of this one, published or not.
+    pub fn beside(&self) -> Result<Self, String> {
+        let origin = self.engine.origin().upgrade().ok_or("The document was closed")?;
+        Self::view(origin, self.place.clone(), self.steps.beside(), self.stamp)
     }
     /// Another view of the document when it is already open: with a drawing, and a copy of the sheet, of
     /// its own. What is changed, undone or saved in one is so in all of them, once they have caught up.
     /// A file that someone else wrote is read again, unless changes would be lost.
     pub fn open_shared(path: &Path) -> Result<Self, String> {
+        Self::open_or_join(path, false)
+    }
+    /// The same for a pane, which looks at the file itself: what is open is shown as it is, so that all
+    /// its panes go over to a new file together.
+    pub fn join(path: &Path) -> Result<Self, String> {
+        Self::open_or_join(path, true)
+    }
+    fn open_or_join(path: &Path, stale: bool) -> Result<Self, String> {
         loop {
             let was = find_opened(&lock_opened(), path).map(|o| Arc::as_ptr(&o.place) as usize);
-            if let Some(view) = Self::view_of(path)? {
+            if let Some(view) = Self::view_of(path, stale)? {
                 return Ok(view);
             }
             let doc = Self::open(path)?;
@@ -681,10 +695,14 @@ impl Document {
             return Ok(doc);
         }
     }
-    fn view_of(path: &Path) -> Result<Option<Self>, String> {
+    fn view_of(path: &Path, stale: bool) -> Result<Option<Self>, String> {
         let Some((origin, place, steps, stamp)) = opened_at(path, |o| Some((o.origin.upgrade()?, o.place.clone(), o.steps.beside(), o.stamp))) else {
             return Ok(None);
         };
+        let doc = Self::view(origin, place, steps, stamp)?;
+        Ok((stale || doc.saved.dirty(doc.engine.revision()) || !doc.written_elsewhere()).then_some(doc))
+    }
+    fn view(origin: Arc<dyn Origin>, place: Arc<Common>, steps: steps::Steps, stamp: Option<Stamp>) -> Result<Self, String> {
         let _turn = agents::person();
         place.shared.store(true, Ordering::Relaxed);
         let engine = origin.view()?;
@@ -711,7 +729,7 @@ impl Document {
         if !doc.engine.unsaved()? {
             doc.saved = SavePoint::at(revision);
         }
-        Ok((doc.saved.dirty(revision) || !doc.written_elsewhere()).then_some(doc))
+        Ok(doc)
     }
     /// Whether its file was opened anew since, because someone else had written it.
     pub fn superseded(&self) -> bool {
