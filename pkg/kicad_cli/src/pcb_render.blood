@@ -506,6 +506,115 @@ priv fn raster_tri(
     }
 }
 
+priv fn grow_v3(mut bmin: Vec3, mut bmax: Vec3, p: Vec3) {
+    bmin = v3(std.f64.min(bmin.x, p.x), std.f64.min(bmin.y, p.y), std.f64.min(bmin.z, p.z))
+    bmax = v3(std.f64.max(bmax.x, p.x), std.f64.max(bmax.y, p.y), std.f64.max(bmax.z, p.z))
+}
+
+priv fn grow_2d_nm(mut bmin: Vec3, mut bmax: Vec3, x_nm: f64, y_nm: f64, pad_nm: f64, back_y: f64, front_y: f64) {
+    let x0 = (x_nm - pad_nm) * 1e-9
+    let x1 = (x_nm + pad_nm) * 1e-9
+    let z0 = (y_nm - pad_nm) * 1e-9
+    let z1 = (y_nm + pad_nm) * 1e-9
+    grow_v3(mut bmin, mut bmax, v3(x0, back_y, z0))
+    grow_v3(mut bmin, mut bmax, v3(x1, front_y, z1))
+}
+
+/// World-space bounding box of one focused footprint (2D pads/graphics/zones at board surface + 3D model vertices),
+/// matching KiCad 17.4's `FOOTPRINT::GetBoundingBox(false)` + `raytrace.ExpandItemBounds`.
+priv fn footprint_focus_bounds(
+    scene: kicad_cli.models3d_glb.Scene3d,
+    fp: kicad_cli.model.Footprint,
+    back_y: f64,
+    front_y: f64,
+) -> (Vec3, Vec3) {
+    let bmin = v3(1e30, 1e30, 1e30)
+    let bmax = v3(-1e30, -1e30, -1e30)
+
+    for pad in fp.pads {
+        let rad = pad.angle_mdeg.to_f64() * 1e-3 * DEG2RAD
+        let (c, s) = (std.f64.cos(rad), std.f64.sin(rad))
+        let ox = pad.offset_x.to_f64()
+        let oy = pad.offset_y.to_f64()
+        let cx = pad.x.to_f64() + ox * c + oy * s
+        let cy = pad.y.to_f64() - ox * s + oy * c
+        let hx = std.f64.abs(c) * (pad.sx.to_f64() * 0.5) + std.f64.abs(s) * (pad.sy.to_f64() * 0.5)
+        let hy = std.f64.abs(s) * (pad.sx.to_f64() * 0.5) + std.f64.abs(c) * (pad.sy.to_f64() * 0.5)
+        grow_v3(mut bmin, mut bmax, v3((cx - hx) * 1e-9, back_y, (cy - hy) * 1e-9))
+        grow_v3(mut bmin, mut bmax, v3((cx + hx) * 1e-9, front_y, (cy + hy) * 1e-9))
+        for p in pad.custom_polys {
+            for pt in p.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y) }
+        }
+        for ci in pad.custom_circles {
+            let r = std.f64.hypot((ci.ex - ci.cx).to_f64(), (ci.ey - ci.cy).to_f64()) + ci.width_nm.to_f64() * 0.5
+            grow_2d_nm(mut bmin, mut bmax, ci.cx.to_f64(), ci.cy.to_f64(), r, back_y, front_y)
+        }
+        for ln in pad.custom_lines {
+            let hw = ln.width_nm.to_f64() * 0.5
+            grow_2d_nm(mut bmin, mut bmax, ln.x1.to_f64(), ln.y1.to_f64(), hw, back_y, front_y)
+            grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
+        }
+        for ac in pad.custom_arcs {
+            let hw = ac.width_nm.to_f64() * 0.5
+            grow_2d_nm(mut bmin, mut bmax, ac.x1.to_f64(), ac.y1.to_f64(), hw, back_y, front_y)
+            grow_2d_nm(mut bmin, mut bmax, ac.mx.to_f64(), ac.my.to_f64(), hw, back_y, front_y)
+            grow_2d_nm(mut bmin, mut bmax, ac.x2.to_f64(), ac.y2.to_f64(), hw, back_y, front_y)
+        }
+    }
+    for ln in fp.lines {
+        let hw = ln.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, ln.x1.to_f64(), ln.y1.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
+    }
+    for ac in fp.arcs {
+        let hw = ac.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, ac.x1.to_f64(), ac.y1.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, ac.mx.to_f64(), ac.my.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, ac.x2.to_f64(), ac.y2.to_f64(), hw, back_y, front_y)
+    }
+    for cv in fp.curves {
+        let hw = cv.width_nm.to_f64() * 0.5
+        for pt in cv.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), hw, back_y, front_y) }
+    }
+    for rc in fp.rects {
+        let hw = rc.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, rc.x1.to_f64(), rc.y1.to_f64(), hw, back_y, front_y)
+        grow_2d_nm(mut bmin, mut bmax, rc.x2.to_f64(), rc.y2.to_f64(), hw, back_y, front_y)
+    }
+    for ci in fp.circles {
+        let r = std.f64.hypot((ci.ex - ci.cx).to_f64(), (ci.ey - ci.cy).to_f64()) + ci.width_nm.to_f64() * 0.5
+        grow_2d_nm(mut bmin, mut bmax, ci.cx.to_f64(), ci.cy.to_f64(), r, back_y, front_y)
+    }
+    for py in fp.polys {
+        for pt in py.pts { grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y) }
+        for arc in py.arcs { grow_2d_nm(mut bmin, mut bmax, arc.1.x.to_f64(), arc.1.y.to_f64(), 0.0, back_y, front_y) }
+    }
+    for pt in fp.zone_corners {
+        grow_2d_nm(mut bmin, mut bmax, pt.x.to_f64(), pt.y.to_f64(), 0.0, back_y, front_y)
+    }
+    if bmin.x > bmax.x {
+        grow_2d_nm(mut bmin, mut bmax, fp.x.to_f64(), fp.y.to_f64(), 0.0, back_y, front_y)
+    }
+
+    // Expand with any 3D model meshes placed for this footprint reference.
+    if !fp.refdes.is_empty() {
+        for node in scene.nodes {
+            if node.0 != fp.refdes { continue }
+            let mid = node.1
+            if mid >= scene.meshes.len() { continue }
+            for prim in scene.meshes[mid] {
+                if prim.lines { continue }
+                let nverts = prim.positions.len() / 3
+                for vi in 0..nverts {
+                    let lp = v3(prim.positions[vi * 3].to_f64(), prim.positions[vi * 3 + 1].to_f64(), prim.positions[vi * 3 + 2].to_f64())
+                    grow_v3(mut bmin, mut bmax, m4_point(node.2.view_of(), lp))
+                }
+            }
+        }
+    }
+    (bmin, bmax)
+}
+
 /// Render a `Scene3d` into an RGBA pixel buffer (`RRGGBBAA` u32) and encode as RGBA PNG.
 pub fn render_scene_png(
     scene: kicad_cli.models3d_glb.Scene3d,
@@ -535,12 +644,15 @@ pub fn render_scene_png(
 
     let vm = view_matrix(o.side, o.rotate)
 
-    // Pass 1: compute world-space bounding box of scene (or focus region) and scene center.
+    // Pass 1: compute world-space bounding box of scene (and board substrate Y bounds) and scene center.
     let wmin = v3(1e30, 1e30, 1e30)
     let wmax = v3(-1e30, -1e30, -1e30)
+    let board_y_min = 1e30
+    let board_y_max = -1e30
     for node in scene.nodes {
         let mid = node.1
         if mid >= scene.meshes.len() { continue }
+        let is_pcb = node.0 == "PCB"
         for prim in scene.meshes[mid] {
             if prim.lines { continue }
             let nverts = prim.positions.len() / 3
@@ -549,12 +661,18 @@ pub fn render_scene_png(
                 let wp = m4_point(node.2.view_of(), lp)
                 wmin = v3(std.f64.min(wmin.x, wp.x), std.f64.min(wmin.y, wp.y), std.f64.min(wmin.z, wp.z))
                 wmax = v3(std.f64.max(wmax.x, wp.x), std.f64.max(wmax.y, wp.y), std.f64.max(wmax.z, wp.z))
+                if is_pcb {
+                    board_y_min = std.f64.min(board_y_min, wp.y)
+                    board_y_max = std.f64.max(board_y_max, wp.y)
+                }
             }
         }
     }
     if wmin.x > wmax.x {
         return encode_rgba_png(w.to_u64(), h.to_u64(), pixels.view_of())
     }
+    let back_y = if board_y_min <= board_y_max { board_y_min } else { wmin.y }
+    let front_y = if board_y_min <= board_y_max { board_y_max } else { wmax.y }
 
     let center = v3_scale(v3_add(wmin, wmax), 0.5)
     // Apply --pivot (in cm -> 0.01 m) relative to board center.
@@ -567,8 +685,8 @@ pub fn render_scene_png(
     if !o.focus_bbox.is_empty() {
         if parse_bbox(o.focus_bbox) is .Some((x0, y0, x1, y1)) {
             let m = o.margin_mm * 0.001
-            fmin = v3(x0 * 0.001 - m, wmin.y, y0 * 0.001 - m)
-            fmax = v3(x1 * 0.001 + m, wmax.y, y1 * 0.001 + m)
+            fmin = v3(x0 * 0.001 - m, back_y - m, y0 * 0.001 - m)
+            fmax = v3(x1 * 0.001 + m, front_y + m, y1 * 0.001 + m)
             has_focus = true
         }
     } else if !o.focus.is_empty() {
@@ -577,15 +695,18 @@ pub fn render_scene_png(
             let s = tok.trim()
             if !s.is_empty() { want.push(s.clone()) }
         }
-        let m = o.margin_mm * 0.001 + 0.002
         for fp in board.footprints {
             if want.contains(fp.refdes) {
-                let fx = fp.x.to_f64() * 1e-9
-                let fz = fp.y.to_f64() * 1e-9
-                fmin = v3(std.f64.min(fmin.x, fx - m), wmin.y, std.f64.min(fmin.z, fz - m))
-                fmax = v3(std.f64.max(fmax.x, fx + m), wmax.y, std.f64.max(fmax.z, fz + m))
+                let (pmin, pmax) = footprint_focus_bounds(scene, fp, back_y, front_y)
+                grow_v3(mut fmin, mut fmax, pmin)
+                grow_v3(mut fmin, mut fmax, pmax)
                 has_focus = true
             }
+        }
+        if has_focus {
+            let m = o.margin_mm * 0.001
+            fmin = v3(fmin.x - m, fmin.y - m, fmin.z - m)
+            fmax = v3(fmax.x + m, fmax.y + m, fmax.z + m)
         }
     }
     if has_focus {
@@ -1001,4 +1122,29 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     0
+}
+
+test "footprint_focus_bounds includes pads, graphics, and 3D model vertices" {
+    let src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user) (49 \"F.Fab\" user))\n  (gr_rect (start 0 0) (end 50 50) (layer \"Edge.Cuts\") (width 0.1))\n  (footprint \"Conn\" (layer \"F.Cu\") (at 20 15 0)\n    (property \"Reference\" \"J1\" (at 0 0 0) (layer \"F.SilkS\"))\n    (pad \"1\" smd rect (at -10 0 0) (size 2 4) (layers \"F.Cu\"))\n    (pad \"2\" smd rect (at 10 0 0) (size 2 4) (layers \"F.Cu\"))\n    (fp_line (start -12 -5) (end 12 5) (layer \"F.Fab\") (stroke (width 0.2)))\n  )\n)\n"
+    let board = kicad_cli.model.checked_board(src, "focus") catch { _ => { assert false; return } }
+    assert board.footprints.len() == 1
+    let empty_scene = kicad_cli.models3d_glb.Scene3d {}
+    let (bmin, bmax) = footprint_focus_bounds(empty_scene, board.footprints[0], -0.0008, 0.0008)
+    // Footprint at (20, 15) mm with line from (-12,-5) to (12,5) width 0.2 -> [7.9, 32.1] mm x [9.9, 20.1] mm
+    assert std.f64.abs(bmin.x - 0.0079) < 1e-6 && std.f64.abs(bmax.x - 0.0321) < 1e-6
+    assert std.f64.abs(bmin.z - 0.0099) < 1e-6 && std.f64.abs(bmax.z - 0.0201) < 1e-6
+    assert std.f64.abs(bmin.y - (-0.0008)) < 1e-6 && std.f64.abs(bmax.y - 0.0008) < 1e-6
+
+    // Add a 3D model mesh node for J1 extending up to y=0.015 m (15 mm tall) and x=0.040 m
+    let prim = kicad_cli.models3d_glb.GlbPrim {
+        positions: [0.005f32, 0.0f32, 0.010f32, 0.040f32, 0.015f32, 0.025f32],
+        normals: [], indices: [], r: 0.5f32, g: 0.5f32, b: 0.5f32, a: 1.0f32, metallic: 0.0f32, roughness: 0.5f32,
+    }
+    let scene = kicad_cli.models3d_glb.Scene3d {
+        meshes: [[prim]],
+        nodes: [("J1", 0u64, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])],
+    }
+    let (mmin, mmax) = footprint_focus_bounds(scene, board.footprints[0], -0.0008, 0.0008)
+    assert std.f64.abs(mmin.x - 0.005) < 1e-6 && std.f64.abs(mmax.x - 0.040) < 1e-6
+    assert std.f64.abs(mmax.y - 0.015) < 1e-6 && std.f64.abs(mmax.z - 0.025) < 1e-6
 }
