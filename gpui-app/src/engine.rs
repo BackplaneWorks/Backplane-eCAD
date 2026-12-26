@@ -705,6 +705,8 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
         if !seen.insert(key.clone()) {
             continue;
         }
+        // The engine drops `..` before it reads, so `gone/../x` is found without a folder `gone`.
+        let file = PathBuf::from(&key);
         let text = match held.get(&key) {
             Some((path, changed)) => {
                 if *changed && !chosen.contains(&key) {
@@ -719,12 +721,21 @@ pub(crate) fn saves_only(files: &[PathBuf], chosen: &[PathBuf]) -> Result<(), St
         };
         let sheet = crate::editors::sexpr::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         let dir = file.parent().unwrap_or(Path::new(""));
-        left.extend(sheet.all("sheet").filter_map(|s| s.sheet_file()).map(|f| dir.join(f)));
+        // An older engine takes the last of several file names, and one with spaces around it as it is.
+        let names = sheet.all("sheet").flat_map(|s| s.all("property")).filter(|p| crate::editors::sexpr::is_sheet_file(&p.arg(0)));
+        left.extend(names.flat_map(|p| sheet_files(dir, &p.arg(1))));
     }
     if along.is_empty() {
         return Ok(());
     }
     Err(format!("Nothing was saved. This version of the engine would also save {}. Save the whole schematic instead", along.into_iter().collect::<Vec<_>>().join(", ")))
+}
+/// What a sheet's file name can mean in this folder: as it is written, and without the spaces around it.
+fn sheet_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let name = name.replace('\\', "/");
+    let mut names = vec![name.as_str(), name.trim()];
+    names.dedup();
+    names.into_iter().filter(|n| !n.is_empty()).map(|n| dir.join(n)).collect()
 }
 /// The top sheets that projects in this sheet's folder list: an older engine's save of any sheet goes through them all.
 fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
@@ -737,7 +748,7 @@ fn top_sheets_beside(sheet: &Path) -> Result<Vec<PathBuf>, String> {
             // The engine takes one it cannot read for a project without any.
             let project = jsonc::parse(&bytes).unwrap_or_default();
             let tops = project["schematic"]["top_level_sheets"].as_array().into_iter().flatten();
-            out.extend(tops.filter_map(crate::editors::schematic_hierarchy::top_sheet_file).map(|f| dir.join(f)));
+            out.extend(tops.filter_map(|t| t["filename"].as_str()).flat_map(|f| sheet_files(dir, f)));
         }
     }
     Ok(out)

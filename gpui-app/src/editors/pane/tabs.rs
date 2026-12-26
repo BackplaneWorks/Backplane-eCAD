@@ -1198,7 +1198,7 @@ mod tests {
         });
     }
 
-    /// Root and Mid are saved. Leaf below Mid is open elsewhere, A is parked here; all four are changed.
+    /// Root and Mid are saved. Leaf, two sheets below Mid, is open elsewhere, A is parked here; all four are changed.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires isolated X display and Blood runtime"]
@@ -1215,8 +1215,11 @@ mod tests {
         let top = format!("/{}", u(1));
         for (id, name, body) in [
             (1, "root", format!("{} {}", sheet(2, "mid", &top), sheet(3, "a", &top))),
-            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "leaf", &format!("{top}/{}", u(2))), format!("{} {}", sheet(5, "under_mid", &format!("{top}/{}", u(2))), sheet(7, "bridge", &format!("{top}/{}", u(2)))))),
+            (12, "mid", format!("{} {} {}", label(20, "GONE"), sheet(4, "gone/../via", &format!("{top}/{}", u(2))), format!("{} {}", sheet(5, "under_mid", &format!("{top}/{}", u(2))), sheet(7, "bridge", &format!("{top}/{}", u(2)))))),
             (13, "a", sheet(6, "under_a", &format!("{top}/{}", u(3)))),
+            // Only on disk, and named through a folder that is not there.
+            // The sheet on it has two file names, of which older engines take the last.
+            (17, "via", sheet(9, "leaf", &format!("{top}/{}/{}", u(2), u(4))).replacen("(property \"Sheetfile\"", &format!(r#"(property "Sheetfile" "other.kicad_sch" (at 50 71 0) {small}) (property "Sheet file""#), 1)),
             (14, "leaf", String::new()),
         ] {
             std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
