@@ -2952,8 +2952,13 @@ impl EntityInputHandler for PcbCalculatorView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let caret = self.drawn.borrow().as_ref().map(|(from, line)| from.x + line.x_for_index(self.edit.caret));
-        Some(Bounds::new(point(caret.unwrap_or(element_bounds.origin.x), element_bounds.origin.y), size(px(1.), px(18.))))
+        if let Some((from, line)) = self.drawn.borrow().as_ref() {
+            return Some(Bounds::new(
+                point(from.x + line.x_for_index(self.edit.caret), from.y),
+                size(px(1.), px(14.)),
+            ));
+        }
+        Some(Bounds::new(element_bounds.origin, size(px(1.), px(18.))))
     }
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {

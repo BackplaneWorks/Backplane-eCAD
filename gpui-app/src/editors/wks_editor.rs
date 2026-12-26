@@ -1180,6 +1180,8 @@ impl EntityInputHandler for WksEditorView {
         let mut at = element_bounds.origin;
         if let Some((from, line)) = self.drawn.borrow().as_ref() {
             at.x = from.x + line.x_for_index(edit.caret);
+            at.y = from.y;
+            return Some(Bounds::new(at, size(px(1.), px(14.))));
         }
         Some(Bounds::new(at, size(px(1.), px(16.))))
     }

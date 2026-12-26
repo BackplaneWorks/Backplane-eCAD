@@ -3557,10 +3557,10 @@ impl EntityInputHandler for GerbView {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(Bounds::new(element_bounds.origin, size(px(1.), px(16.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -4027,24 +4027,12 @@ impl Render for GerbView {
                                                 } else {
                                                     t.text()
                                                 })
-                                                .child(SharedString::from(
-                                                    if self.highlight_query.is_empty() {
-                                                        if self.searching_highlight {
-                                                            "Type to filter nets, parts, D-codes…".to_owned()
-                                                        } else {
-                                                            "Filter nets, parts, D-codes (/)…".to_owned()
-                                                        }
-                                                    } else if self.searching_highlight {
-                                                        format!("{}|", self.highlight_query)
-                                                    } else {
-                                                        self.highlight_query.clone()
-                                                    },
-                                                ))
                                                 .when(self.searching_highlight, |d| {
                                                     d.child(
                                                         gpui::canvas(
                                                             |_, _, _| {},
                                                             move |bounds, _, window, cx| {
+                                                                crate::ui::caret::begin(window, bounds);
                                                                 window.handle_input(
                                                                     &ime_focus,
                                                                     ElementInputHandler::new(bounds, ime_entity.clone()),
@@ -4055,6 +4043,25 @@ impl Render for GerbView {
                                                         .absolute()
                                                         .inset_0(),
                                                     )
+                                                })
+                                                .map(|d| {
+                                                    if self.searching_highlight {
+                                                        if self.highlight_query.is_empty() {
+                                                            d.child(crate::ui::caret::text(
+                                                                "Type to filter nets, parts, D-codes…",
+                                                                0,
+                                                            ))
+                                                        } else {
+                                                            d.child(crate::ui::caret::text(
+                                                                format!("{}|", self.highlight_query),
+                                                                self.highlight_query.len(),
+                                                            ))
+                                                        }
+                                                    } else if self.highlight_query.is_empty() {
+                                                        d.child("Filter nets, parts, D-codes (/)…")
+                                                    } else {
+                                                        d.child(self.highlight_query.clone())
+                                                    }
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.focus.focus(window);

@@ -433,6 +433,11 @@ impl EntityInputHandler for EmSim {
     /// What is being composed is not in the text until it is done.
     fn replace_and_mark_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, _: &str, _: Option<std::ops::Range<usize>>, _: &mut Window, _: &mut Context<Self>) {}
     fn bounds_for_range(&mut self, _: std::ops::Range<usize>, b: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if let Some(form) = self.form.as_ref()
+            && let Some((from, line)) = form.drawn.borrow().as_ref()
+        {
+            return Some(Bounds::new(point(from.x + line.x_for_index(form.edit.caret), from.y), size(px(1.), px(14.))));
+        }
         Some(Bounds::new(b.origin, size(px(1.), b.size.height)))
     }
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {

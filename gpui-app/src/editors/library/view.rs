@@ -1614,7 +1614,7 @@ impl LibraryEditor {
         match self.editing.as_ref().filter(|e| e.target == *target && e.field.label == f.label) {
             Some(e) => {
                 let text = |c: &[char]| SharedString::from(c.iter().collect::<String>());
-                let caret = || div().w(px(1.)).h(px(14.)).flex_none().bg(t.accent());
+                let caret = || div().w(px(1.)).h(px(14.)).flex_none().relative().bg(t.accent()).child(crate::ui::caret::mark());
                 cell.flex()
                     .items_center()
                     .px_1()
@@ -2177,10 +2177,10 @@ impl gpui::EntityInputHandler for LibraryEditor {
         &mut self,
         _: std::ops::Range<usize>,
         element_bounds: gpui::Bounds<gpui::Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<gpui::Bounds<gpui::Pixels>> {
-        Some(gpui::Bounds::new(element_bounds.origin, gpui::size(px(1.), px(18.))))
+        Some(crate::ui::caret::within(window, element_bounds))
     }
 
     fn character_index_for_point(
@@ -2282,6 +2282,7 @@ impl Render for LibraryEditor {
         let ime_hook = gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                crate::ui::caret::begin(window, bounds);
                 window.handle_input(
                     &ime_focus,
                     gpui::ElementInputHandler::new(bounds, ime_entity.clone()),
