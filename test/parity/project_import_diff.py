@@ -231,6 +231,7 @@ def main():
     sch_eagle_multi = os.path.join(qa, "eeschema/io/eagle/eagle-import-testfile.sch")
     sch_pcad = os.path.join(qa, "eeschema/io/pcad/pcad_feature_test.sch")
     pcb_easy_std = os.path.join(qa, "pcbnew/plugins/easyeda/PCB_PCB_ESP32-PICO-D4 smart watch_2023-09-02.json")
+    backup = os.path.join(qa, "pcbnew/plugins/easyeda/BackupProjects_ESP32-PICO-D4_smart_watch.zip")
     epro_multi = os.path.join(qa, "pcbnew/plugins/easyedapro/ProProject_Yuzuki Chameleon_2023-09-02.epro")
     epro3_multi = os.path.join(qa, "pcbnew/plugins/easyedapro/ProProject_LS2K0300Core_2025-11-14.epro2")
 
@@ -242,6 +243,7 @@ def main():
         ("eagle_multi_root", lambda d: ["-o", os.path.join(d, "check"), sch_eagle_multi]),
         ("pcad_hier_names", lambda d: ["-o", os.path.join(d, "check"), sch_pcad]),
         ("easyeda_std_pcb", lambda d: ["-o", os.path.join(d, "eb"), pcb_easy_std]),
+        ("easyeda_nested_zip", lambda d: ["-o", os.path.join(d, "backup"), backup]),
         ("epro_multi_board", lambda d: ["-o", os.path.join(d, "ep"), epro_multi]),
         ("epro3_multi_board", lambda d: ["-o", os.path.join(d, "ep3"), epro3_multi]),
         ("dot_in_stem", lambda d: ["-o", os.path.join(d, "my.v1"), sch_geda]),

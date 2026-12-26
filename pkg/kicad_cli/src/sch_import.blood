@@ -113,13 +113,15 @@ fn find_kind(name: str, data: [u8]) -> Found {
         if kicad_import.is_eagle(text) { return .Kind("EAGLE") }
     }
     if ending == "json" || ending == "zip" {
-        if kicad_import.is_sch_easyeda(name, data) { return .Kind("EasyEDA (JLCEDA) Std") }
+        // Standard advertises only JSON for auto-detection. Explicit --format easyeda can still read ZIPs.
+        if ending == "json" && kicad_import.is_sch_easyeda(name, data) { return .Kind("EasyEDA (JLCEDA) Std") }
         if ending == "zip" {
             match kicad_import.pro_version(name, data) {
                 2 => return .Kind("EasyEDA (JLCEDA) Pro"),
                 3 => return .Kind("EasyEDA (JLCEDA) Pro v3"),
                 _ => {},
             }
+            if kicad_import.is_sch_easyeda(name, data) { return .Nothing }
         }
         return if ending == "json" && !kicad_import.may_be_easy_board(name, data) { .Nothing } else { .Unsure }
     }

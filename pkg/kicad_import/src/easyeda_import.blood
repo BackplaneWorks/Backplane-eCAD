@@ -28,6 +28,11 @@ fn easy_document(name: str, data: [u8], depth: u64 = 0) -> Option<std.json.Value
     .None
 }
 
+/// Positive detection for project import, unlike may_be_easy_board after a failed read.
+pub fn is_easy_board(name: str, data: [u8]) -> bool {
+    (easy_document(name, data) catch { _ => .None }).is_some()
+}
+
 fn easy_texts(v: std.json.Value, name: str) -> Vec<str> fails { Broken } {
     let .Some(.List { items }) = v.get_view(name) else { fail broken("") }
     let out: Vec<str> = []

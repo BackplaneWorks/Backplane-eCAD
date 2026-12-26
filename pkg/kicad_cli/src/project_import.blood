@@ -54,6 +54,7 @@ fn probe_pcb(path: str, data: [u8]) -> PcbProbe needs { std.sys.Fs } {
             if pv == 3 {
                 return if !kicad_import.easyeda_pro3_pcbs(data).is_empty() { PcbProbe.Yes } else { PcbProbe.No }
             }
+            if low.ends_with(".zip") && kicad_import.is_easy_board(path, data) { return PcbProbe.Yes }
             return PcbProbe.No
         }
         if low.ends_with(".json") {
