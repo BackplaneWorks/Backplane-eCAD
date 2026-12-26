@@ -50,14 +50,16 @@ pub fn flats(text: str) -> Vec<Flat> {
         let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
         if a.len() < 2 { continue }
         let pd = of_shape.lookup(v[a[0]].id) ?? continue
-        if r.kind_of(pd) != "PRODUCT_DEFINITION" || w.inside.contains(pd) { continue }
-        let all: Vec<u64> = [v[a[1]].id]
+        if r.kind_of(pd) != "PRODUCT_DEFINITION" { continue }
+        // A product can have its shape in several representations.
+        let all = w.inside.lookup(pd) ?? []
+        if all.is_empty() { owners.push(pd) }
+        if !all.contains(v[a[1]].id) { all.push(v[a[1]].id) }
         let i: u64 = 0
         while i < all.len() {
             for other in beside.lookup(all[i]) ?? [] { if !all.contains(other) { all.push(other) } }
             i += 1
         }
-        owners.push(pd)
         w.inside.insert(pd, all)
     }
     let children: Set<u64> = Set.new()

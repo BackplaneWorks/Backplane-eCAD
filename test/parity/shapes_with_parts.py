@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BREP and XAO with parts, ours beside KiCad's: a board for each of some stock models, its solids measured by Open CASCADE.
 
-usage: shapes_with_parts.py OURS [--count 200] [--seed 1] [--format brep] [--only TEXT] [--boards BOARD...]
+usage: shapes_with_parts.py OURS [--count 200] [--seed 1] [--format brep] [--only TEXT] [--boards BOARD... | --list FILE]
        (KICAD_CLI names KiCad's, KICAD10_3DMODEL_DIR its models)
 """
 import argparse, collections, os, random, subprocess, sys, tempfile
@@ -34,20 +34,30 @@ def reader_in(work):
 
 
 def case(o, reader, work, path):
-    name = path.stem
+    name = o.called.get(path, path.stem)
     ours, theirs = work / f"{name}.ours.{o.format}", work / f"{name}.kicad.{o.format}"
     base = ["pcb", "export", o.format, "-f"]
     if not theirs.exists():
         with tempfile.TemporaryDirectory(dir=work) as own:
-            k = subprocess.run([os.environ["KICAD_CLI"], *base, "-o", Path(own) / theirs.name, path], capture_output=True, text=True, timeout=300, cwd=own)
-            if (Path(own) / theirs.name).exists(): os.replace(Path(own) / theirs.name, theirs)
-            else: return "KiCad made none", (k.stdout + k.stderr).strip()[-150:]
+            try: k = subprocess.run([os.environ["KICAD_CLI"], *base, "-o", Path(own) / theirs.name, path], capture_output=True, text=True, timeout=o.limit, cwd=own)
+            except subprocess.TimeoutExpired: return "KiCad too slow", f"over {o.limit} s"
+            # A crash can leave half a file.
+            if k.returncode >= 0 and (Path(own) / theirs.name).exists(): os.replace(Path(own) / theirs.name, theirs)
+            else:
+                m = subprocess.run([o.ours, *base, "-o", ours, path], capture_output=True, text=True, timeout=o.limit)
+                said = f"KiCad ends with {k.returncode}, ours with {m.returncode}, file {ours.exists()}: " + (k.stdout + k.stderr).strip()[-150:]
+                if ours.exists() and not o.keep: ours.unlink()
+                return "KiCad crashes" if k.returncode < 0 else "KiCad made none", said
     if ours.exists(): ours.unlink()
-    m = subprocess.run([o.ours, *base, "-o", ours, path], capture_output=True, text=True, timeout=300, env={k: v for k, v in os.environ.items() if k != "KICAD_CLI"})
+    m = subprocess.run([o.ours, *base, "-o", ours, path], capture_output=True, text=True, timeout=o.limit, env={k: v for k, v in os.environ.items() if k != "KICAD_CLI"})
     if not ours.exists(): return "refused", (m.stderr or m.stdout).strip()[-200:]
     a, bad = solids(reader, ours)
     b, worse = solids(reader, theirs)
+    if o.thrift:
+        for f in (ours, theirs): f.unlink()
     why = []
+    if not a["SOLID"] and b["SOLID"]: why.append("ours cannot be read")
+    if b["SOLID"] == [] and a["SOLID"]: why.append("KiCad's cannot be read")
     if bad > worse: why.append(f"{bad} invalid (KiCad {worse})")
     for kind in ("SOLID", "SHEET"):
         lone, box, size = paired(a[kind], b[kind])
@@ -62,12 +72,15 @@ def main():
     p.add_argument("ours"); p.add_argument("--count", type=int, default=200); p.add_argument("--seed", type=int, default=1)
     p.add_argument("--format", default="brep"); p.add_argument("--only", default=""); p.add_argument("--names", help="a file with names of models"); p.add_argument("--keep"); p.add_argument("--jobs", type=int, default=6)
     p.add_argument("--boards", nargs="*", default=[]); p.add_argument("--near", type=float, default=0.0005); p.add_argument("--part", type=float, default=0.0001)
+    p.add_argument("--list", help="a file with a board on each line"); p.add_argument("--limit", type=int, default=300); p.add_argument("--thrift", action="store_true", help="delete each board's files once measured")
     o = p.parse_args()
     o.ours = str(Path(o.ours).resolve())
     work = Path(o.keep or tempfile.mkdtemp(prefix="shapes-")).resolve()
     work.mkdir(parents=True, exist_ok=True)
     reader = reader_in(work)
-    todo = [Path(b).resolve() for b in o.boards]
+    todo = [Path(b).resolve() for b in o.boards + (Path(o.list).read_text().splitlines() if o.list else [])]
+    # Boards of different folders can have the same name.
+    o.called = {b: f"{k}-{b.stem}" for k, b in enumerate(todo)}
     if not todo:
         stock = sorted(f for f in Path(os.environ["KICAD10_3DMODEL_DIR"]).glob("**/*.step") if o.only in f.name and f.stat().st_size < 4e6)
         named = set(Path(o.names).read_text().split()) if o.names else None
@@ -80,7 +93,7 @@ def main():
     with ThreadPoolExecutor(o.jobs) as pool:
         for b, (how, why) in zip(todo, pool.map(lambda b: case(o, reader, work, b), todo)):
             count[how] += 1
-            if how != "same": print(how, b.stem, why)
+            if how != "same": print(how, o.called.get(b, b.stem), why, flush=True)
     print(dict(count))
     return count["same"] != len(todo)
 

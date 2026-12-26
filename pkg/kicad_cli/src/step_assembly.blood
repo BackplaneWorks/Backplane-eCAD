@@ -3,9 +3,48 @@ namespace kicad_cli.step
 @derive(Copy)
 priv struct StepPart { pd: u64, rep: u64, axis: u64 }
 
+/// `src` without products of their own for shapes that another product shows as mapped items. Such an assembly already has
+/// them in their places, and KiCad takes only that.
+priv fn once_only(src: str) -> str {
+    if !src.contains("MAPPED_ITEM") { return src.clone() }
+    let r = records(src)
+    let (of_shape, reps): (Map<u64, u64>, Map<u64, u64>) = (Map.new(), Map.new())
+    let placed: Set<u64> = Set.new()
+    for rec in r.list {
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if rec.kind == "PRODUCT_DEFINITION_SHAPE" && a.len() > 2 { of_shape.insert(rec.id, v[a[2]].id) }
+        if rec.kind == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" && a.len() > 4 { let _ = placed.insert(v[a[4]].id) }
+        if rec.kind == "SHAPE_DEFINITION_REPRESENTATION" && a.len() > 1 { reps.insert(v[a[1]].id, v[a[0]].id) }
+    }
+    let shown: Set<u64> = Set.new()
+    for rec in r.list {
+        if !reps.contains(rec.id) { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if a.len() < 3 { continue }
+        for i in a[1] + 1..v[a[1]].after {
+            let (w, b) = r.arguments(v[i].id, "MAPPED_ITEM") ?? continue
+            if b.len() < 3 { continue }
+            let (x, c) = r.arguments(w[b[1]].id, "REPRESENTATION_MAP") ?? continue
+            if c.len() > 1 && x[c[1]].id != rec.id { let _ = shown.insert(x[c[1]].id) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for rec in r.list {
+        if rec.kind != "SHAPE_DEFINITION_REPRESENTATION" { continue }
+        let (v, a) = r.arguments(rec.id, rec.kind) ?? continue
+        if a.len() < 2 || !shown.contains(v[a[1]].id) || placed.contains(of_shape.lookup(v[a[0]].id) ?? 0) { continue }
+        out.push_str(src[from..rec.from])
+        from = rec.to
+    }
+    out.push_str(src[from..src.len()])
+    out.into_str_lossy()
+}
+
 // Copy a Part 21 DATA section into a disjoint identifier range. Hashes in
 // quoted values and comments are data, even inside a product name.
-priv fn import_step(mut w: StepWriter, src: str, world: u64) -> Vec<StepPart> {
+priv fn import_step(mut w: StepWriter, text: str, world: u64) -> Vec<StepPart> {
+    let src = once_only(text)
     let start = src.find("DATA;") ?? return []
     let i = start + 5
     let base = w.next_id
@@ -75,6 +114,10 @@ priv fn import_step(mut w: StepWriter, src: str, world: u64) -> Vec<StepPart> {
     for link in links {
         let pd = shapes.lookup(link.0) ?? 0
         if !(definitions.lookup(pd) ?? false) || (children.lookup(pd) ?? false) { continue }
+        // A product with its shape in several representations is one part all the same.
+        let there = false
+        for p in roots { if p.pd == pd { there = true } }
+        if there { continue }
         let axis = axes.lookup(link.1) ?? 0
         roots.push(StepPart { pd, rep: link.1, axis: if placements.lookup(axis) ?? false { axis } else { world } })
     }
@@ -267,6 +310,22 @@ priv fn finish_occurrences(mut w: StepWriter, h: StepHeader, instances: [(StepPa
         let _link = emit_raw(mut w,"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rel,#$shape)")
     }
     finish_step(mut w)
+}
+
+test "a STEP product with two representations is one part, and one shown as a mapped item none of its own" {
+    let head = "DATA;\n#1=PRODUCT_DEFINITION('a','',#90,#91);\n#2=PRODUCT_DEFINITION_SHAPE('','',#1);\n#3=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#20,#30),#40);\n#4=SHAPE_DEFINITION_REPRESENTATION(#2,#3);\n"
+    let two = "#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#21),#40);\n#6=SHAPE_DEFINITION_REPRESENTATION(#2,#5);\nENDSEC;"
+    assert import_step(mut writer_new(), "$head$two", 17).len() == 1
+    let other = "#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#21),#40);\n#7=PRODUCT_DEFINITION('b','',#90,#91);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n#6=SHAPE_DEFINITION_REPRESENTATION(#8,#5);\n"
+    assert import_step(mut writer_new(), "$head${other}ENDSEC;", 17).len() == 2
+    let mapped = "#30=MAPPED_ITEM('',#31,#32);\n#31=REPRESENTATION_MAP(#33,#5);\nENDSEC;"
+    let w = writer_new()
+    let roots = import_step(mut w, "$head$other$mapped", 17)
+    assert roots.len() == 1
+    let text = w.out.to_str() ?? ""
+    let n: u64 = 0
+    for line in text.lines() { if line.contains("SHAPE_DEFINITION_REPRESENTATION") { n += 1 } }
+    assert n == 1 && text.contains("MAPPED_ITEM")
 }
 
 test "STEP import offsets nested assemblies without rewriting literals or comments" {
