@@ -4,6 +4,7 @@
 //! `api_handler_board.cpp`, `api_handler_sch.cpp`). An action without a counterpart here is one
 //! that this editor does not have.
 use super::*;
+use crate::editors::line_modes::Lines;
 use crate::editors::tools::{self, Way};
 
 /// `ApiStatusCode`
@@ -180,6 +181,11 @@ const SCHEMATIC: &[(&str, Does)] = {
     use Does::*;
     &[
         ("EditorControl.saveCurrSheetCopyAs", Run(SaveCopy)),
+        ("InteractiveDrawingLineWireBus.switchPosture", Run(Posture)),
+        ("EditorControl.lineModeFree", Run(LineMode(Some(Lines::Free)))),
+        ("EditorControl.lineModeOrthonal", Run(LineMode(Some(Lines::Right)))),
+        ("EditorControl.lineMode45", Run(LineMode(Some(Lines::Eighth)))),
+        ("EditorControl.lineModeNext", Run(LineMode(None))),
         ("Align.alignLeft", Id("align.left")),
         ("Align.alignRight", Id("align.right")),
         ("Align.alignTop", Id("align.top")),
@@ -291,6 +297,10 @@ const BOARD: &[(&str, Does)] = {
     use Command::*;
     use Does::*;
     &[
+        ("EditorControl.lineModeFree", Run(LineMode(Some(Lines::Free)))),
+        ("EditorControl.lineModeOrthonal", Run(LineMode(Some(Lines::Right)))),
+        ("EditorControl.lineMode45", Run(LineMode(Some(Lines::Eighth)))),
+        ("EditorControl.lineModeNext", Run(LineMode(None))),
         ("AlignAndDistribute.alignLeft", Id("align.left")),
         ("AlignAndDistribute.alignRight", Id("align.right")),
         ("AlignAndDistribute.alignTop", Id("align.top")),

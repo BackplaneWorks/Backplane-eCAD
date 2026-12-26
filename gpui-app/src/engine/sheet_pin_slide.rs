@@ -111,7 +111,7 @@ pub struct Slider {
     pub at: XY,
     pub side: Side,
     sheet: u64,
-    frame: Frame,
+    pub(super) frame: Frame,
 }
 impl Slider {
     /// A quarter turn against the clock about `middle`, with KiCad's way out where that ends on the same edge
@@ -210,6 +210,19 @@ impl Doc {
         let sheet = self.owner(id)?;
         Ok((sheet, self.expression(self.get(sheet)?)?))
     }
+    /// Which way in x leads out of the sheet that has a pin at `at` on its left or right side.
+    pub(super) fn out_of_sheet(&self, at: XY) -> R<Option<f64>> {
+        if self.kind != KB_DOC_SCHEMATIC {
+            return Ok(None);
+        }
+        let pin = |k: usize| self.items[k].kind == KB_ITEM_SHEET_PIN && self.pieces.of[k] != 0 && same([mm(self.items[k].at_x), mm(self.items[k].at_y)], at);
+        let Some(id) = (0..self.items.len().min(self.pieces.of.len())).find(|k| pin(*k)).map(|k| self.pieces.of[k]) else { return Ok(None) };
+        Ok(self.sliders(&[id])?.first().and_then(|pin| match pin.side {
+            Left => Some(-1.),
+            Right => Some(1.),
+            _ => None,
+        }))
+    }
     /// The middle of the sheet that this pin is on.
     pub(super) fn middle_of_sheet(&self, id: u64) -> R<XY> {
         Ok(Frame::of(&self.sheet_with(id)?.1).ok_or("The sheet has no place")?.middle())
@@ -246,8 +259,9 @@ impl Doc {
     pub(super) fn pulled_pins(&self, ids: &[u64]) -> R<Pulled> {
         let pins = self.sliders(ids)?;
         let parts = self.parts(ids)?;
-        let together = sheet_drag::pulled(&parts, ids);
-        let alone = if ids.len() > 1 { ids.iter().map(|id| sheet_drag::pulled(&parts, &[*id])).collect() } else { vec![together.clone()] };
+        let pulled = |ids: &[u64]| sheet_drag::pulled(&parts, ids).slanting(self.free_wires);
+        let together = pulled(ids);
+        let alone = if ids.len() > 1 { ids.iter().map(|id| pulled(&[*id])).collect() } else { vec![together.clone()] };
         Ok(Pulled::of_pins(ids, Sliders { pins, together, alone }))
     }
     /// These pins pulled by `delta` with their wires.

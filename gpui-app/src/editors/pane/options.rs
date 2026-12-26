@@ -1,6 +1,6 @@
 //! Editing Options: how `R` and `F` work on a board, and what a click on a sheet starts.
 use super::*;
-use crate::editors::{editing::{self, Editing}, tools::Mirror};
+use crate::editors::{editing::{self, Editing}, line_modes::Lines, tools::Mirror};
 
 const STEP: &str = "R turns by, in degrees";
 const FLIP: &str = "F turns over";
@@ -22,7 +22,7 @@ impl Form {
     }
     pub(super) fn options(&self) -> Result<Editing, String> {
         let flip = if self.chosen(FLIP).is_some() { Mirror::Vertical } else { Mirror::Horizontal };
-        Ok(Editing { step: editing::step(self.typed(STEP)?)?, flip, start_wires: self.is(STARTS) })
+        Ok(Editing { step: editing::step(self.typed(STEP)?)?, flip, start_wires: self.is(STARTS), ..Editing::default() })
     }
     pub(super) fn options_said(&self) -> Result<String, String> {
         let o = self.options()?;
@@ -41,12 +41,40 @@ impl KicadBloodPane {
     pub(super) fn keep_options(&mut self) -> Result<(), String> {
         let Some(form) = &self.bulk else { return Ok(()) };
         let (new, said) = (form.options()?, form.options_said()?);
+        let new = Editing { sheet_lines: self.editing.sheet_lines, board_lines: self.editing.board_lines, ..new };
         self.editing = new;
         self.message = Some(match new.remember() {
             Ok(()) => said,
             Err(why) => format!("{said}, for now only: {why}"),
         });
         Ok(())
+    }
+    /// At what angles lines run in this editor from now on. `None` takes the next way.
+    pub(in crate::editors::pane) fn choose_lines(&mut self, to: Option<Lines>) -> Result<(), String> {
+        let sheet = self.mode() == EditorMode::Schematic;
+        if !sheet && self.mode() != EditorMode::Pcb {
+            return Err("Line modes are for schematics and boards".into());
+        }
+        let lines = if sheet { &mut self.editing.sheet_lines } else { &mut self.editing.board_lines };
+        *lines = to.unwrap_or(lines.next(sheet));
+        let said = lines.said();
+        self.fit_lines(false);
+        self.message = Some(match self.editing.remember() {
+            Ok(()) => said.into(),
+            Err(why) => format!("{said}, for now only: {why}"),
+        });
+        Ok(())
+    }
+    /// The tools and the sheet in hand go by the line mode. `aside`: Ctrl is held, which on a board frees lines meanwhile.
+    pub(in crate::editors::pane) fn fit_lines(&mut self, aside: bool) {
+        let (now, sheet) = (self.editing, self.mode() == EditorMode::Schematic);
+        let Ok(held) = self.sheet() else { return };
+        held.tools.keeps_wires = sheet;
+        held.tools.wires = now.sheet_lines;
+        held.tools.lines = if aside { Lines::Free } else { now.board_lines };
+        if sheet {
+            held.doc.slant_wires(now.sheet_lines == Lines::Free);
+        }
     }
 }
 
@@ -62,7 +90,7 @@ mod tests {
             f.lay_out_options(now);
             f
         };
-        for now in [Editing::default(), Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false }] {
+        for now in [Editing::default(), Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false, ..Editing::default() }] {
             assert_eq!(of(now).options(), Ok(now));
         }
         let mut f = of(Editing::default());

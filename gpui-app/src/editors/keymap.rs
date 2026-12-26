@@ -76,6 +76,8 @@ pub enum Command {
     TuneSkew,
     Via,
     Posture,
+    /// At what angles lines run, or the next of these.
+    LineMode(Option<super::line_modes::Lines>),
     Zone,
     FillZones,
     RuleArea,
@@ -286,6 +288,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, true, false, "s") if kind == Pcb => MagneticSnapToggle,
         (true, false, false, "u") => Units,
         (false, false, false, "space") => ResetOrigin,
+        (false, true, false, "space") if matches!(kind, Schematic | Pcb) => LineMode(None),
         (true, true, false, "r") if kind == Pcb => PlanView,
         (true, true, false, "b") if kind == Pcb => PlanCorridor,
         (true, true, false, "n") if kind == Pcb => PlanPlane,

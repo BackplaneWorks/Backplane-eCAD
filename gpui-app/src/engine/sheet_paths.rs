@@ -168,8 +168,10 @@ impl Pulled {
             let to = by.to(l.near);
             let here = all.near(l.far, to);
             let straight = same([l.far[0], 0.], [l.near[0], 0.]) || same([0., l.far[1]], [0., l.near[1]]);
-            let mut best = if straight { find(&here, l.far, to, l.flat(), true) } else { (0., plain([l.far, to])) };
-            if let Some(turned) = self.turned(l, by.by(l.near), &all, &here, best.0) {
+            let mut best = if self.free {
+                (0., plain([l.far, to]))
+            } else if straight { find(&here, l.far, to, l.flat(), true) } else { (0., plain([l.far, to])) };
+            if !self.free && let Some(turned) = self.turned(l, by.by(l.near), &all, &here, best.0) {
                 let (id, ends, path) = turned;
                 all.lines.iter_mut().filter(|o| o.0 == id).for_each(|o| o.1 = ends);
                 out.corners.retain(|c| c.0 != id);
@@ -185,7 +187,7 @@ impl Pulled {
         for i in order {
             let s = &self.stubs[i];
             let to = by.to(s.at);
-            let path = find(&all.near(s.at, to), s.at, to, sets_off(i), false).1;
+            let path = if self.free { plain([s.at, to]) } else { find(&all.near(s.at, to), s.at, to, sets_off(i), false).1 };
             all.lines.extend(path.windows(2).map(|w| (0, [w[0], w[1]])));
             out.stubs[i] = path;
         }

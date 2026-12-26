@@ -557,6 +557,7 @@ trait Session {
     fn owner(&self, id: u64) -> Result<u64, String>;
     fn pin_name(&self, id: u64) -> Result<String, String>;
     fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String>;
+    fn out_of_sheet(&self, at: XY) -> Result<Option<f64>, String>;
     fn unit_labels(&mut self, ids: &[u64]) -> Result<Vec<Vec<u64>>, String>;
     fn bus_nets(&mut self, id: u64, near: XY) -> Result<(XY, Vec<String>), String>;
     fn class_net(&mut self, id: u64) -> Result<Option<String>, String>;
@@ -706,6 +707,7 @@ trait Session {
     fn pivot(&mut self, ids: &[u64], turn: bool) -> Result<Pivot, String>;
     fn orientation(&mut self, ids: &[u64]) -> Result<f64, String>;
     fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String>;
+    fn slant_wires(&mut self, free: bool);
     fn zones(&mut self) -> Result<Vec<ZoneLine>, String>;
     fn merging(&mut self, ids: &[u64]) -> Result<Merging, String>;
     fn corners(&mut self, ids: &[u64], how: crate::editors::tools::Corner) -> Result<Tally, String>;
@@ -1160,6 +1162,11 @@ impl Document {
     /// The item that a piece belongs to, or the item itself.
     pub fn owner(&self, id: u64) -> Result<u64, String> {
         self.engine.owner(id)
+    }
+    /// Which way in x leads out of the sheet that has a pin here on its left or right side.
+    pub fn out_of_sheet(&mut self, at: XY) -> Result<Option<f64>, String> {
+        let _turn = self.turn()?;
+        self.engine.out_of_sheet(at)
     }
     /// The ends on a sheet that nothing is connected to, where a click starts a wire.
     pub fn free_ends(&mut self) -> Result<Vec<LooseEnd>, String> {
@@ -1897,6 +1904,10 @@ impl Document {
     pub fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String> {
         let _turn = self.turn()?;
         self.engine.drag_lead(held, to, way)
+    }
+    /// Whether wires that are dragged on a sheet slant from now on instead of bending.
+    pub fn slant_wires(&mut self, free: bool) {
+        self.engine.slant_wires(free);
     }
     /// What comes along when these are dragged on a sheet.
     pub fn pulled(&mut self, ids: &[u64]) -> Result<Pulled, String> {

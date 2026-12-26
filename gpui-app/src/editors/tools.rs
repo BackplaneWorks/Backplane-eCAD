@@ -4,6 +4,7 @@
 use super::corners::{Figure, Grip, Left, Oval, spread};
 use crate::engine::{Dragged, Drawn, Held, PinSpot, Pulled, Swing, dimensions::{self, Dimension, Kind}};
 use crate::canvas::{Item, Rect, Scene, Shape, XY};
+use crate::editors::line_modes::Lines;
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::rotation::{self, Rotation, Twist};
 use crate::editors::tune::{TuneSpec, Tuned};
@@ -662,6 +663,17 @@ pub struct Lead {
 }
 
 /// What the tools ask of the open document.
+/// Of the wire that is drawn at right angles: how its next two legs go, as KiCad's `computeBreakPoint` has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct NextLegs {
+    /// The first one goes across, not up or down, for as long as it has a length.
+    across: Option<bool>,
+    /// The last click fixed only the corner, so the leg from there to the click still gives way.
+    loose: bool,
+    /// It starts at a pin on the left or right side of a sheet, and this way in x is out of it.
+    out: Option<f64>,
+}
+
 pub trait Picker {
     /// Take up a route here. `None` when it cannot start.
     fn route_start(&mut self, _raw: XY, at: XY, layer: &str) -> Option<Start> {
@@ -723,6 +735,10 @@ pub trait Picker {
     fn hit(&mut self, at: XY) -> Option<u64>;
     /// Items wholly inside `area`, or touching it when `touching`.
     fn within(&mut self, area: Rect, touching: bool) -> Vec<u64>;
+    /// Which way in x leads out of the sheet that has a pin here on its left or right side.
+    fn out_of_sheet(&mut self, _at: XY) -> Option<f64> {
+        None
+    }
     /// Whether a wire or track clicked here has reached something to connect to.
     fn connects(&mut self, at: XY) -> bool;
 }
@@ -863,6 +879,10 @@ pub struct Tools {
     pub ghost: Vec<Item>,
     /// Straight run first, then the bend (`/` swaps).
     straight_first: bool,
+    leg: NextLegs,
+    /// At what angles lines and outlines run, and wires with everything drawn on a sheet.
+    pub lines: Lines,
+    pub wires: Lines,
     cursor: XY,
     /// A staggered stack goes on in any direction, not only in one of eight.
     pub any_way: bool,
@@ -927,6 +947,9 @@ impl Default for Tools {
             clip_angle: None,
             far: HashMap::new(),
             straight_first: true,
+            leg: NextLegs::default(),
+            lines: Lines::Free,
+            wires: Lines::Right,
             cursor: [0.; 2],
             any_way: false,
             seen: false,
@@ -1157,6 +1180,7 @@ impl Tools {
         self.once = false;
         self.start = None;
         self.phase = Phase::Idle;
+        self.leg = NextLegs::default();
         self.lead = None;
         self.pair_lead = None;
         self.tuned = None;
@@ -1183,6 +1207,7 @@ impl Tools {
         if self.busy() {
             self.leave_steps();
             self.phase = Phase::Idle;
+            self.leg = NextLegs::default();
             self.leave_once();
         } else if self.mode != Mode::Select {
             self.mode = Mode::Select;
@@ -1525,6 +1550,7 @@ impl Tools {
         match &mut self.phase {
             Phase::Path { points } => {
                 points.pop();
+                self.leg = NextLegs { out: self.leg.out, ..NextLegs::default() };
                 // The label stays on the wire, and comes loose with its last vertex.
                 if let Mode::Unfold { label, .. } = &mut self.mode {
                     *label = label.filter(|l| points[1.min(points.len())..].contains(l)).or(points.last().copied()).filter(|_| points.len() > 1);
@@ -1647,7 +1673,19 @@ impl Tools {
         Some((&self.net, *legs.first()?.points.first()?, head))
     }
     pub fn swap_posture(&mut self) {
-        self.straight_first = !self.straight_first;
+        if !self.keeps_wires {
+            self.straight_first = !self.straight_first;
+        } else if self.wiring() && matches!(self.phase, Phase::Path { .. }) {
+            // On a sheet only what is drawn right now bends the other way.
+            match self.wires {
+                Lines::Right => self.leg.across = self.leg.across.map(|a| !a),
+                _ => self.straight_first = !self.straight_first,
+            }
+        }
+    }
+    /// The tool draws wires, or lines on a sheet, which run the same way.
+    fn wiring(&self) -> bool {
+        matches!(self.mode, Mode::Wire { .. } | Mode::Unfold { .. }) || self.keeps_wires && self.mode == Mode::Graphic(GraphicKind::Line)
     }
 
     pub fn pair_sizes(&self) -> PairSizes {
@@ -1969,6 +2007,12 @@ impl Tools {
                 (*from, *to) = (at, at);
             }
         }
+        if let Phase::Path { points } = &self.phase && self.wiring() {
+            let points = self.fixed(points);
+            let from = *points.last().expect("a path has a start");
+            // Back at its start it may set off either way.
+            self.leg.across = if self.wires == Lines::Right && !same(from, at) { Some(self.goes_across(points, at)) } else { None };
+        }
     }
     pub fn moved(&mut self, at: XY, threshold: f64) {
         self.moved_to(at, at, threshold);
@@ -2085,12 +2129,24 @@ impl Tools {
                     self.mode = Mode::Unfold { net, at: from, label: Some(at) };
                 }
                 self.add_vertex(at);
+                // The label holds on to this place.
+                self.leg = NextLegs::default();
                 if doc.connects(at) { self.finish() } else { vec![] }
             }
             Mode::Wire { .. } => {
                 let started = matches!(self.phase, Phase::Path { .. });
                 self.add_vertex(at);
-                if started && doc.connects(at) { self.finish() } else { vec![] }
+                if !started {
+                    self.leg.out = doc.out_of_sheet(at);
+                }
+                if !started || !doc.connects(at) {
+                    return vec![];
+                }
+                if let Phase::Path { points } = &mut self.phase && points.last().is_some_and(|p| !same(*p, at)) {
+                    // Led out of a sheet, and back to a pin above or below.
+                    points.push(at);
+                }
+                self.finish()
             }
             Mode::Pair => self.pair_down(raw, doc),
             Mode::Tune => {
@@ -2141,6 +2197,8 @@ impl Tools {
             Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly) => {
                 let closes = matches!(&self.phase, Phase::Path { points } if points.len() > 2 && same(points[0], at));
                 if closes {
+                    // The last side runs as the others do.
+                    self.add_vertex(at);
                     return self.finish();
                 }
                 self.add_vertex(at);
@@ -2229,20 +2287,28 @@ impl Tools {
             Mode::Graphic(kind) => {
                 let Phase::Path { points } = &self.phase else {
                     self.phase = Phase::Path { points: vec![at] };
+                    self.leg = NextLegs::default();
                     return vec![];
                 };
                 let from = points[0];
+                if kind == GraphicKind::Line {
+                    self.add_vertex(at);
+                    let Phase::Path { points } = &self.phase else { return vec![] };
+                    // It carries on from its end, as KiCad's does, or from the last corner.
+                    let keep = points.len() - if self.leg.loose { 2 } else { 1 };
+                    let lines = self.ruled(&points[..=keep]);
+                    self.phase = Phase::Path { points: points[keep..].to_vec() };
+                    return lines;
+                }
                 if same(from, at) || kind == GraphicKind::Ellipse && (0..2).any(|i| (from[i] - at[i]).abs() < 1e-6) {
                     return vec![];
                 }
                 let shape = match kind {
                     GraphicKind::Ellipse => Graphic::Ellipse(Oval::between(from, at)),
-                    GraphicKind::Line => Graphic::Line(from, at),
                     GraphicKind::Rect => Graphic::Rect(from, at),
                     _ => Graphic::Circle(from, dist(from, at)),
                 };
-                // A line carries on from its end, as KiCad's does.
-                self.phase = if kind == GraphicKind::Line { Phase::Path { points: vec![at] } } else { Phase::Idle };
+                self.phase = Phase::Idle;
                 vec![Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape }]
             }
             Mode::Dimension(kind) => {
@@ -2251,6 +2317,7 @@ impl Tools {
                 if points.len() == 1 && same(points[0], at) {
                     return vec![];
                 }
+                let at = if points.len() == 1 { self.span_to(points[0], at) } else { at };
                 if points.len() < if kind.barred() { 2 } else { 1 } {
                     points.push(at);
                     self.phase = Phase::Path { points };
@@ -2341,6 +2408,7 @@ impl Tools {
                         other => Mode::Wire { bus: other == Starts::Bus },
                     });
                     self.once = true;
+                    self.leg = NextLegs { out: if self.wiring() { doc.out_of_sheet(from) } else { None }, ..NextLegs::default() };
                     self.phase = Phase::Path { points: vec![from] };
                     return vec![];
                 }
@@ -2443,19 +2511,66 @@ impl Tools {
         first.into_iter().chain(then).chain(last).collect()
     }
 
-    fn add_vertex(&mut self, at: XY) {
-        let ortho = matches!(self.mode, Mode::Wire { .. } | Mode::Unfold { .. });
-        let flip = self.straight_first;
-        if let Phase::Path { points } = &mut self.phase {
-            let last = *points.last().expect("a path has a start");
-            if ortho {
-                points.extend(elbow90(last, at, flip));
-            } else if !same(last, at) {
-                points.push(at);
-            }
-        } else {
-            self.phase = Phase::Path { points: vec![at] };
+    /// How outlines run. On a sheet KiCad knows only free ones and those with diagonals.
+    fn outlines(&self) -> Lines {
+        match self.wires {
+            _ if !self.keeps_wires => self.lines,
+            Lines::Free => Lines::Free,
+            _ => Lines::Eighth,
         }
+    }
+    /// What a click at `to` adds to these points.
+    fn ahead(&self, points: &[XY], to: XY) -> Vec<XY> {
+        let last = *points.last().expect("a path has a start");
+        match self.mode {
+            _ if self.wiring() => match (self.wires, self.leg.out) {
+                (Lines::Right | Lines::Eighth, Some(out)) if points.len() == 1 && same([last[0], 0.], [to[0], 0.]) => {
+                    // Not along the edge of the sheet, but one step beside it.
+                    elbow90(last, [to[0] + out * self.grid, to[1]], true)
+                }
+                (Lines::Right, _) => self.wires.wire(last, to, self.goes_across(points, to)),
+                _ => self.wires.wire(last, to, self.straight_first),
+            },
+            Mode::Graphic(GraphicKind::Line) => vec![self.lines.end(last, to)],
+            Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly) => self.outlines().outline(points, to),
+            _ if same(last, to) => vec![],
+            _ => vec![to],
+        }
+    }
+    /// The points that stay where they are, whatever comes next.
+    fn fixed<'a>(&self, points: &'a [XY]) -> &'a [XY] {
+        let loose = self.leg.loose && self.wires == Lines::Right && self.wiring() && points.len() > 1;
+        &points[..points.len() - usize::from(loose)]
+    }
+    /// Whether the leg from the last of these fixed points towards `to` goes across, and not up or down first.
+    fn goes_across(&self, points: &[XY], to: XY) -> bool {
+        let [x, y] = sub(to, *points.last().expect("a path has a start"));
+        if points.len() == 1 && self.leg.out.is_some() {
+            return true;
+        }
+        self.leg.across.filter(|across| (if *across { x } else { y }).abs() > 1e-6).unwrap_or(x.abs() >= y.abs())
+    }
+    /// The path with what a click at `to` makes of it.
+    fn through(&self, points: &[XY], to: XY) -> Vec<XY> {
+        let fixed = self.fixed(points);
+        fixed.iter().copied().chain(self.ahead(fixed, to)).collect()
+    }
+    fn add_vertex(&mut self, at: XY) {
+        let Phase::Path { points } = &self.phase else {
+            self.leg = NextLegs::default();
+            self.phase = Phase::Path { points: vec![at] };
+            return;
+        };
+        let (kept, path) = (self.fixed(points).len(), self.through(points, at));
+        if self.wiring() {
+            let loose = self.wires == Lines::Right && path.len() == kept + 2;
+            let across = loose.then(|| !self.goes_across(self.fixed(points), at));
+            self.leg = NextLegs { across, loose, out: self.leg.out };
+        }
+        self.phase = Phase::Path { points: path };
+    }
+    fn ruled(&self, points: &[XY]) -> Vec<Edit> {
+        points.windows(2).filter(|w| !same(w[0], w[1])).map(|w| Edit::Graphic { layer: self.layer.clone(), width: self.graphic_width, shape: Graphic::Line(w[0], w[1]) }).collect()
     }
 
     /// Where the entry on a bus at `at` ends, which is on the side of the cursor.
@@ -2471,6 +2586,7 @@ impl Tools {
         done
     }
     fn finished(&mut self) -> Vec<Edit> {
+        self.leg = NextLegs::default();
         if self.each.is_some() {
             self.cancel();
             return vec![];
@@ -2495,7 +2611,18 @@ impl Tools {
                 let points = simplify(&points);
                 if points.len() < 2 { vec![] } else { vec![Edit::Wire { points, bus: *bus }] }
             }
-            (Phase::Path { points }, Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly)) => {
+            (Phase::Path { points }, Mode::Graphic(GraphicKind::Line)) => self.ruled(&points),
+            (Phase::Path { mut points }, Mode::Zone | Mode::ZoneFrom { .. } | Mode::Graphic(GraphicKind::Poly)) => {
+                if points.len() > 1 && same(points[0], points[points.len() - 1]) {
+                    // Closed by a click on its start.
+                    points.pop();
+                } else if points.len() > 2 && self.outlines() != Lines::Free {
+                    // The last side keeps to the line mode, as seen from the start.
+                    let back: Vec<XY> = points.iter().skip(1).rev().chain(&points[..1]).copied().collect();
+                    let mut way = self.outlines().outline(&back, points[points.len() - 1]);
+                    way.pop();
+                    points.extend(way);
+                }
                 let points = simplify(&points);
                 if points.len() < 3 {
                     return vec![];
@@ -2557,13 +2684,17 @@ impl Tools {
         }
     }
 
+    /// The second point of a dimension, which KiCad turns to an eighth in either mode.
+    fn span_to(&self, from: XY, to: XY) -> XY {
+        if self.lines == Lines::Free { to } else { Lines::Eighth.end(from, to) }
+    }
     /// The dimension being drawn, with its next point at `to`.
     fn dimension(&self, to: XY) -> Option<Dimension> {
         let (Mode::Dimension(kind), Phase::Path { points }) = (&self.mode, &self.phase) else { return None };
         let new = self.dimensions.start(*kind, &self.layer, *points.first()?);
         Some(match points.get(1) {
             Some(end) => new.drawn(*end, Some(to)),
-            None => new.drawn(to, None),
+            None => new.drawn(self.span_to(*points.first()?, to), None),
         })
     }
     /// Whether a click means a point of something drawn rather than the grid.
@@ -2670,7 +2801,7 @@ impl Tools {
                     (Phase::Path { points }, Some(label)) => (points.clone(), *label),
                     _ => (vec![self.out_of(*at)], self.cursor),
                 };
-                path.extend(elbow90(*path.last().expect("it has a start"), self.cursor, self.straight_first));
+                path = self.through(&path, self.cursor);
                 path.insert(0, *at);
                 let mut out = run(&path, 0.1524, color("Wires"));
                 out.extend(self.ghost.iter().map(|i| Item { id: 0, shape: shifted(&i.shape, label), color: (i.color & !0xff) | 0xb0, ..*i }));
@@ -2853,7 +2984,7 @@ impl Tools {
                 let last = *path.last().expect("a path has a start");
                 match &self.mode {
                     Mode::Wire { bus } => {
-                        path.extend(elbow90(last, self.cursor, self.straight_first));
+                        path = self.through(&path, self.cursor);
                         let (layer, width) = if *bus { ("Buses", 0.3) } else { ("Wires", 0.1524) };
                         run(&path, width, color(layer))
                     }
@@ -2868,7 +2999,7 @@ impl Tools {
                     Mode::Plate(..) => boxed(normal(last, self.cursor), color(&self.layer)),
                     Mode::Graphic(GraphicKind::Poly) if self.fill_polygon && self.layer == NOTES => {
                         if !same(last, self.cursor) && !same(path[0], self.cursor) {
-                            path.push(self.cursor);
+                            path.extend(self.ahead(&path, self.cursor));
                         }
                         let ink = color(&self.layer);
                         if path.len() < 3 {
@@ -2952,7 +3083,7 @@ impl Tools {
                         run(&path, hair, HINT)
                     }
                     _ => {
-                        path.push(self.cursor);
+                        path = self.through(&path, self.cursor);
                         run(&path, self.graphic_width.max(hair), color(&self.layer))
                     }
                 }
@@ -3143,6 +3274,158 @@ mod tests {
     }
     const NONE: Mods = Mods { shift: false, ctrl: false };
 
+    #[test]
+    fn lines_run_as_their_mode_says() {
+        let drawn = |mode: Mode, lines: Lines, sheet: bool, at: &[XY]| {
+            let mut t = Tools { mode, lines, wires: lines, keeps_wires: sheet, ..Tools::default() };
+            let mut done: Vec<Edit> = at.iter().flat_map(|p| click(&mut t, *p, 1, NONE)).collect();
+            done.extend(t.finish());
+            done
+        };
+        let lines = |edits: Vec<Edit>| edits.into_iter().map(|e| match e {
+            Edit::Graphic { shape: Graphic::Line(a, b), .. } => [a, b],
+            e => panic!("{e:?}"),
+        }).collect::<Vec<_>>();
+        let line = || Mode::Graphic(GraphicKind::Line);
+        // On a board one straight line each, and the next goes on from where it ended.
+        assert_eq!(lines(drawn(line(), Lines::Free, false, &[[0., 0.], [10., 3.]])), [[[0., 0.], [10., 3.]]]);
+        assert_eq!(lines(drawn(line(), Lines::Right, false, &[[0., 0.], [10., 3.], [11., 8.]])), [[[0., 0.], [10., 0.]], [[10., 0.], [10., 8.]]]);
+        assert_eq!(lines(drawn(line(), Lines::Eighth, false, &[[0., 0.], [10., 6.]])), [[[0., 0.], [10., 10.]]]);
+        // On a sheet all the way, around a corner.
+        assert_eq!(lines(drawn(line(), Lines::Right, true, &[[0., 0.], [10., 3.]])), [[[0., 0.], [10., 0.]], [[10., 0.], [10., 3.]]]);
+        let wire = |lines| match &drawn(Mode::Wire { bus: false }, lines, true, &[[0., 0.], [10., 4.]])[..] {
+            [Edit::Wire { points, bus: false }] => points.clone(),
+            e => panic!("{e:?}"),
+        };
+        assert_eq!([Lines::Free, Lines::Right, Lines::Eighth].map(wire), [vec![[0., 0.], [10., 4.]], vec![[0., 0.], [10., 0.], [10., 4.]], vec![[0., 0.], [6., 0.], [10., 4.]]]);
+
+        // An outline keeps to it on its last side too, however it is closed.
+        let poly = |lines, sheet, at: &[XY]| match &drawn(Mode::Graphic(GraphicKind::Poly), lines, sheet, at)[..] {
+            [Edit::Graphic { shape: Graphic::Poly(points), .. }] => points.clone(),
+            e => panic!("{e:?}"),
+        };
+        let three = [[0., 0.], [10., 0.], [10., 8.], [4., 10.]];
+        let ways = |p: &[XY]| p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| ((a[0] - b[0]).abs(), (a[1] - b[1]).abs())).collect::<Vec<_>>();
+        assert_eq!(poly(Lines::Free, false, &three), three);
+        for closed in [false, true] {
+            let at: Vec<XY> = three.iter().copied().chain(closed.then_some(three[0])).collect();
+            for sheet in [false, true] {
+                let p = poly(Lines::Eighth, sheet, &at);
+                assert!(ways(&p).iter().all(|(x, y)| *x < 1e-6 || *y < 1e-6 || (x - y).abs() < 1e-6), "{p:?}");
+                assert!(three.iter().all(|q| p.contains(q)), "{p:?}");
+            }
+            let p = poly(Lines::Right, false, &at);
+            assert!(ways(&p).iter().all(|(x, y)| *x < 1e-6 || *y < 1e-6), "{p:?}");
+        }
+    }
+    /// A pin on the right side of a sheet at [0, 0], and one below it.
+    struct SheetPins;
+    impl Picker for SheetPins {
+        fn hit(&mut self, _: XY) -> Option<u64> { None }
+        fn within(&mut self, _: Rect, _: bool) -> Vec<u64> { vec![] }
+        fn connects(&mut self, at: XY) -> bool { same(at, [0., 10.]) }
+        fn out_of_sheet(&mut self, at: XY) -> Option<f64> { same([at[0], 0.], [0.; 2]).then_some(1.) }
+    }
+    fn wiring(lines: Lines) -> Tools {
+        let mut t = Tools { wires: lines, keeps_wires: true, grid: 1., ..Tools::default() };
+        t.set_mode(Mode::Wire { bus: false });
+        t
+    }
+    fn wire_of(edits: Vec<Edit>) -> Vec<XY> {
+        match &edits[..] {
+            [Edit::Wire { points, .. }] => points.clone(),
+            e => panic!("{e:?}"),
+        }
+    }
+    fn seen(t: &Tools) -> Vec<XY> {
+        let Phase::Path { points } = &t.phase else { panic!("nothing is drawn") };
+        t.through(points, t.cursor)
+    }
+    #[test]
+    fn a_wire_sets_off_the_way_it_is_drawn() {
+        let mut t = wiring(Lines::Right);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.moved([2., 8.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [0., 8.], [2., 8.]]);
+        // It keeps to that, though it is further across now.
+        t.moved([20., 8.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [0., 8.], [20., 8.]]);
+        // Until that leg has no length any more.
+        t.moved([20., 0.], 0.1);
+        t.moved([9., 12.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [9., 0.], [9., 12.]]);
+        t.swap_posture();
+        assert_eq!(seen(&t), [[0., 0.], [0., 12.], [9., 12.]]);
+    }
+    #[test]
+    fn a_click_fixes_the_corner_of_a_wire() {
+        let mut t = wiring(Lines::Right);
+        click(&mut t, [0., 0.], 1, NONE);
+        click(&mut t, [2., 8.], 1, NONE);
+        t.moved([9., 8.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [0., 8.], [9., 8.]]);
+        t.moved([9., 15.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [0., 8.], [9., 8.], [9., 15.]]);
+        assert_eq!(wire_of(click(&mut t, [9., 15.], 1, NONE).into_iter().chain(t.finish()).collect()), [[0., 0.], [0., 8.], [9., 8.], [9., 15.]]);
+        // What is clicked last is where it ends.
+        click(&mut t, [0., 0.], 1, NONE);
+        click(&mut t, [2., 8.], 1, NONE);
+        assert_eq!(wire_of(t.finish()), [[0., 0.], [0., 8.], [2., 8.]]);
+        // At 45 degrees both legs are fixed.
+        let mut t = wiring(Lines::Eighth);
+        click(&mut t, [0., 0.], 1, NONE);
+        click(&mut t, [10., 4.], 1, NONE);
+        t.moved([10., 9.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [6., 0.], [10., 4.], [10., 9.]]);
+        // Lines of a sheet go the same way, and each is drawn once.
+        let mut t = wiring(Lines::Right);
+        t.set_mode(Mode::Graphic(GraphicKind::Line));
+        let mut done: Vec<Edit> = [[0., 0.], [2., 8.], [9., 9.]].iter().flat_map(|p| click(&mut t, *p, 1, NONE)).collect();
+        done.extend(t.finish());
+        let ends: Vec<_> = done.iter().map(|e| if let Edit::Graphic { shape: Graphic::Line(a, b), .. } = e { [*a, *b] } else { panic!("{e:?}") }).collect();
+        assert_eq!(ends, [[[0., 0.], [0., 8.]], [[0., 8.], [9., 8.]], [[9., 8.], [9., 9.]]]);
+    }
+    #[test]
+    fn a_wire_leaves_a_sheet_sideways() {
+        let start = || {
+            let mut t = wiring(Lines::Right);
+            t.moved([0., 0.], 0.1);
+            t.down([0., 0.], [0., 0.], 1, NONE, &mut SheetPins);
+            t.up([0., 0.], &mut SheetPins);
+            t
+        };
+        let mut t = start();
+        t.moved([2., 8.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [2., 0.], [2., 8.]]);
+        t.moved([0., 8.], 0.1);
+        assert_eq!(seen(&t), [[0., 0.], [1., 0.], [1., 8.]]);
+        // At 45 degrees too, and free wires go where they are drawn.
+        t.wires = Lines::Eighth;
+        assert_eq!(seen(&t), [[0., 0.], [1., 0.], [1., 8.]]);
+        t.wires = Lines::Free;
+        assert_eq!(seen(&t), [[0., 0.], [0., 8.]]);
+        t.wires = Lines::Right;
+        // On to the pin below it.
+        t.moved([0., 10.], 0.1);
+        assert_eq!(wire_of(t.down([0., 10.], [0., 10.], 1, NONE, &mut SheetPins)), [[0., 0.], [1., 0.], [1., 10.], [0., 10.]]);
+        // Another start knows nothing of it.
+        click(&mut t, [5., 0.], 1, NONE);
+        t.moved([7., 8.], 0.1);
+        assert_eq!(seen(&t), [[5., 0.], [5., 8.], [7., 8.]]);
+    }
+    #[test]
+    fn a_wire_not_begun_has_no_posture() {
+        let mut t = wiring(Lines::Eighth);
+        t.swap_posture();
+        assert!(t.straight_first);
+        click(&mut t, [0., 0.], 1, NONE);
+        t.swap_posture();
+        assert!(!t.straight_first);
+        // A track does.
+        let mut t = Tools::default();
+        t.swap_posture();
+        assert!(!t.straight_first);
+    }
     #[test]
     fn click_shift_ctrl_and_empty_space_select() {
         let mut t = Tools::default();

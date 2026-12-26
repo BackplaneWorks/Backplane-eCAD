@@ -15,6 +15,7 @@ use super::schematic_dialogs::{
 use super::schematic_hierarchy::{self, Followed, HierarchyAction, HierarchyNavState, HierarchyTree};
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
+use super::line_modes::Lines;
 use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
@@ -418,6 +419,10 @@ impl Picker for Pick<'_> {
     }
     fn refuse(&mut self, why: &str) {
         keep_first_error(&mut self.error, || why.into());
+    }
+    fn out_of_sheet(&mut self, at: XY) -> Option<f64> {
+        let way = self.doc.out_of_sheet(at);
+        self.ok(way)
     }
     fn connects(&mut self, at: XY) -> bool {
         let found = self.doc.connects(at);
@@ -5234,7 +5239,7 @@ impl KicadBloodPane {
         self.ui.status_bar.takeover_banner = None;
         // Anything but a step or a look around gives up a turn by hand.
         let goes_on = matches!(command, Command::Rotate | Command::RotateBack | Command::RotateFreely | Command::ZoomIn | Command::ZoomOut | Command::Fit
-            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment);
+            | Command::FitSelection | Command::GridNext | Command::GridPrevious | Command::Units | Command::ResetOrigin | Command::Comment | Command::LineMode(_));
         if !goes_on && let Ok(sheet) = self.sheet() && sheet.tools.turning().is_some() {
             sheet.tools.cancel();
         }
@@ -5286,6 +5291,7 @@ impl KicadBloodPane {
                 self.message = Some("Units: inches".into());
             }
             GridNext => self.ui.status_bar.cycle_grid(),
+            LineMode(to) => self.choose_lines(to)?,
             GridPrevious => self.ui.status_bar.step_grid(false),
             GridFast1 | GridFast2 | GridFastCycle => {
                 let schematic = self.mode() == EditorMode::Schematic;
@@ -6057,6 +6063,7 @@ impl KicadBloodPane {
             return self.sync();
         }
         self.emit_marker_click_at(raw, cx);
+        self.fit_lines(mods.ctrl);
         let Ok((sheet, filter)) = self.picked() else { return };
         if let Some(gid) = sheet.entered_group
             && !sheet.tools.busy()
@@ -6110,7 +6117,7 @@ impl KicadBloodPane {
         }
         let schematic = self.mode() == EditorMode::Schematic;
         let Ok(sheet) = self.sheet() else { return };
-        sheet.tools.keeps_wires = schematic;
+        self.fit_lines(e.modifiers.secondary());
         self.see_start(raw, at, Mods { shift: e.modifiers.shift, ctrl: e.modifiers.secondary() }, e.pressed_button.is_none());
         let Ok(sheet) = self.sheet() else { return };
         sheet.tools.moved_to(raw, at, threshold);
@@ -7199,6 +7206,11 @@ fn palette(id: &str) -> Option<Entry> {
         "tool.measure" => Command::Measure,
         "tool.dimension" => Command::Dimension,
         "tool.mirror_vertical" => Command::FlipVertical,
+        "tool.posture" => Command::Posture,
+        "tool.lines_next" => Command::LineMode(None),
+        "tool.lines_free" => Command::LineMode(Some(Lines::Free)),
+        "tool.lines_right" => Command::LineMode(Some(Lines::Right)),
+        "tool.lines_eighth" => Command::LineMode(Some(Lines::Eighth)),
         "tool.properties" => Command::Properties,
         "tools.annotate" => return Some(Act(UiAction::Annotate)),
         "tools.update_pcb" => Command::UpdatePcb,

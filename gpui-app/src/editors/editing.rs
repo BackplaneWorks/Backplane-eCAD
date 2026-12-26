@@ -1,5 +1,6 @@
 //! How the person likes the editors to work, kept beside their choice of colours: KiCad's
 //! `editing.rotation_angle` and `editing.flip_left_right`.
+use super::line_modes::Lines;
 use super::tools::Mirror;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -13,10 +14,13 @@ pub struct Editing {
     pub flip: Mirror,
     /// A click on a free end on a sheet starts a wire: KiCad's `drawing.auto_start_wires`.
     pub start_wires: bool,
+    /// At what angles lines run on a sheet, `drawing.line_mode`, and on a board.
+    pub sheet_lines: Lines,
+    pub board_lines: Lines,
 }
 impl Default for Editing {
     fn default() -> Self {
-        Self { step: 90., flip: Mirror::Horizontal, start_wires: true }
+        Self { step: 90., flip: Mirror::Horizontal, start_wires: true, sheet_lines: Lines::Right, board_lines: Lines::Free }
     }
 }
 
@@ -71,7 +75,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("blood-editing-{}", std::process::id()));
         let file = folder.join("deep/editing.json");
         assert_eq!(Editing::read(&file), None);
-        let own = Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false };
+        let own = Editing { step: 22.5, flip: Mirror::Vertical, start_wires: false, sheet_lines: Lines::Eighth, board_lines: Lines::Right };
         own.write(&file).unwrap();
         assert_eq!(Editing::read(&file), Some(own));
         for (text, is) in [(r#"{"flip":"vertical"}"#, Some(Editing { flip: Mirror::Vertical, ..Editing::default() })), (r#"{"step":0}"#, Some(Editing::default())), ("{", None)] {

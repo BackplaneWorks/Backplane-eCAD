@@ -9,6 +9,7 @@ pub mod gerbview;
 pub mod keymap;
 pub(crate) mod lib_tables;
 pub mod library;
+pub mod line_modes;
 pub mod multiboard;
 pub mod multiboard_view;
 pub mod import_project;

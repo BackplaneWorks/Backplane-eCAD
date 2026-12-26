@@ -291,6 +291,8 @@ struct Doc {
     fonts: board_text::Fonts,
     looks: look::Looks,
     legacy_dots: Option<bool>,
+    /// Wires that are dragged slant instead of bending.
+    free_wires: bool,
     /// Closes the handle after the last view of it. A reader has none.
     open: Option<Shown>,
     locked: HashMap<u64, bool>,
@@ -1539,6 +1541,9 @@ impl Session for Doc {
     fn owner(&self, id: u64) -> R<u64> {
         Doc::owner(self, id)
     }
+    fn out_of_sheet(&self, at: XY) -> R<Option<f64>> {
+        Doc::out_of_sheet(self, at)
+    }
     fn free_ends(&mut self) -> R<Vec<loose_ends::LooseEnd>> {
         Doc::free_ends(self)
     }
@@ -2119,6 +2124,9 @@ impl Session for Doc {
     }
     fn zones(&mut self) -> R<Vec<figures::ZoneLine>> {
         Doc::zones(self)
+    }
+    fn slant_wires(&mut self, free: bool) {
+        self.free_wires = free;
     }
     fn pulled(&mut self, ids: &[u64]) -> R<sheet_drag::Pulled> {
         Doc::pulled(self, ids)
