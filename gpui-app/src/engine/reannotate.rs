@@ -19,6 +19,22 @@ pub struct Numbered {
     pub below: bool,
 }
 
+/// The settings of the project of a board or schematic, `Null` without one. A project that is there
+/// but cannot be read is an error, as its settings say what may be changed.
+pub fn project_settings(design: &Path) -> Result<serde_json::Value, String> {
+    let file = design.with_extension("kicad_pro");
+    let bad = |e: &dyn std::fmt::Display| format!("The project's settings cannot be read, so nothing was changed. {}: {e}", file.display());
+    let bytes = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::Value::Null),
+        read => read.map_err(|e| bad(&e))?,
+    };
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(|e| bad(&e))
+}
+/// Whether that project adds suffixes to the references on reused sheets.
+pub fn adds_suffixes(settings: &serde_json::Value) -> bool {
+    settings["schematic"]["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true)
+}
+
 /// The ways to go over a board, as KiCad lists them and as one sees them from the side the parts are on.
 pub const ORDERS: [&str; 8] = [
     "Rows from the top, left to right",
@@ -57,6 +73,8 @@ pub struct Renumber {
     pub scope: Scope,
     pub keep_locked: bool,
     /// Prefixes, whole references, or patterns that end in `*`.
+    /// A whole reference such as `R12` counts too. KiCad takes only prefixes and patterns, and
+    /// says nothing when one is given.
     pub keep: Vec<String>,
     /// Front and back.
     pub sides: [Side; 2],

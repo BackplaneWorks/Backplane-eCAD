@@ -871,6 +871,9 @@ impl KicadBloodPane {
         }
         let (kind, revision, path) = (form.kind, form.revision, form.path.clone());
         let zones = form.kind == Kind::Layers && form.lines.iter().any(|l| l.class == Class::Zone);
+        if kind == Kind::Numbers {
+            form.numbers.still(&path)?;
+        }
         let (edit, what) = form.edit()?;
         let sheet = self.sheet()?;
         if sheet.doc.path() != path || sheet.doc.revision() != revision || sheet.doc.behind()? {

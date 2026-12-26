@@ -663,15 +663,14 @@ struct Project {
     /// The height of new labels, in mm.
     text: f64,
 }
-fn settings(root: &Path) -> Project {
-    let read = fs::read_to_string(root.with_extension("kicad_pro")).ok();
-    let all: serde_json::Value = read.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+fn settings(root: &Path) -> R<Project> {
+    let all = reannotate::project_settings(root)?;
     let schematic = &all["schematic"];
-    Project {
+    Ok(Project {
         variables: text_vars::of_project(&all).into_iter().collect(),
-        suffixes: schematic["annotation"]["reused_sheet_suffixes"].as_bool().unwrap_or(false),
+        suffixes: reannotate::adds_suffixes(&all),
         text: schematic["drawing"]["default_text_size"].as_f64().filter(|v| *v > 0.).unwrap_or(50.) * 0.0254,
-    }
+    })
 }
 
 /// What the schematic at `root`, as it stands, would take over from `board`, the text of a board.
@@ -680,7 +679,7 @@ pub fn plan_back_annotation(root: &Path, board: &str, options: BackOptions) -> R
     let read = schematic(root)?;
     let (_, nodes) = read_netlist(&read.netlist, root.parent().unwrap_or(Path::new("")))?;
     let nodes = nodes.into_iter().map(|(pin, n)| (pin, n.net)).collect();
-    let made = plan(read.files, &read.tree, &board, &nodes, &settings(root), options);
+    let made = plan(read.files, &read.tree, &board, &nodes, &settings(root)?, options);
     Ok(SchematicUpdate { mark: read.mark, ..made })
 }
 

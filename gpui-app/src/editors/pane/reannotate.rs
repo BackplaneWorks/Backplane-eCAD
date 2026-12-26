@@ -1,6 +1,6 @@
 //! Geographical Reannotate: the form for `engine/reannotate.rs`.
 use super::*;
-use crate::engine::reannotate::{Numbered, ORDERS, Renumber, Renumbered, Scope, Side};
+use crate::engine::reannotate::{Numbered, ORDERS, Renumber, Renumbered, Scope, Side, adds_suffixes, project_settings};
 
 const ORDER: &str = "Go over the board in";
 const BY: &str = "By the place of";
@@ -23,13 +23,18 @@ pub(super) struct Numbers {
     schematic: bool,
     found: Renumbered,
 }
+fn suffixes(board: &Path) -> Result<bool, String> {
+    project_settings(board).map(|s| adds_suffixes(&s))
+}
 impl Numbers {
+    /// The project may have been written since the form was opened.
+    pub(super) fn still(&self, board: &Path) -> Result<(), String> {
+        if suffixes(board)? == self.suffixes { Ok(()) } else { Err("The project's setting for suffixes on reused sheets changed meanwhile. Close this and open it again".into()) }
+    }
     pub(super) fn read(doc: &mut crate::engine::Document) -> Result<Self, String> {
-        let settings = std::fs::read(doc.path().with_extension("kicad_pro")).ok();
-        let settings: serde_json::Value = settings.and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default();
         Ok(Self {
             parts: doc.numbered()?,
-            suffixes: settings["schematic"]["annotation"]["reused_sheet_suffixes"].as_bool() == Some(true),
+            suffixes: suffixes(doc.path())?,
             schematic: doc.path().with_extension("kicad_sch").is_file(),
             found: Default::default(),
         })
@@ -88,7 +93,7 @@ impl Form {
             grid: (grid * 1e6).round() as i64,
             scope: [Scope::All, Scope::Front, Scope::Back, Scope::Selected][self.at(PARTS)],
             keep_locked: self.is(LOCKED),
-            keep: self.typed(KEEP)?.split([',', ' ', '\t']).filter(|k| !k.is_empty()).map(String::from).collect(),
+            keep: self.typed(KEEP)?.split(|c: char| c == ',' || c.is_whitespace()).filter(|k| !k.is_empty()).map(String::from).collect(),
             sides: [side(SIDES[0].1)?, side(SIDES[1].1)?],
             suffixes: self.numbers.suffixes,
         })
@@ -171,6 +176,31 @@ mod tests {
     }
 
     #[test]
+    fn the_project_is_asked_again_before_the_change() {
+        let folder = std::env::temp_dir().join(format!("kb-numbers-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let board = folder.join("a.kicad_pcb");
+        let says = |text: &str| std::fs::write(board.with_extension("kicad_pro"), text).unwrap();
+        let on = r#"{"schematic":{"annotation":{"reused_sheet_suffixes":true}}}"#;
+        let opened = |suffixes| Numbers { suffixes, ..Default::default() };
+        // Without a project there are no suffixes.
+        assert_eq!(opened(false).still(&board), Ok(()));
+        says(on);
+        assert!(opened(false).still(&board).unwrap_err().contains("changed meanwhile"));
+        assert_eq!(opened(true).still(&board), Ok(()));
+        says(&format!("\u{feff}{on}"));
+        assert_eq!(opened(true).still(&board), Ok(()));
+        for broken in ["", "{\"schematic\":"] {
+            says(broken);
+            assert!(opened(false).still(&board).unwrap_err().contains("cannot be read"));
+        }
+        std::fs::remove_file(board.with_extension("kicad_pro")).unwrap();
+        std::fs::create_dir(board.with_extension("kicad_pro")).unwrap();
+        assert!(opened(false).still(&board).unwrap_err().contains("cannot be read"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn the_form_says_what_it_does_and_does_that() {
         let mut f = blank(Kind::Numbers);
         f.numbers = Numbers { parts: vec![part(1, "R7", 0, true), part(2, "R1", 5, true), part(3, "R2", 9, false), part(4, "MH", 1, true)], schematic: true, ..Default::default() };
@@ -195,7 +225,7 @@ mod tests {
             assert!(f.numbers.found.changes.is_empty());
             set(&mut f, name, &was);
         }
-        set(&mut f, KEEP, "MH, R");
+        set(&mut f, KEEP, "MH\r\nR");
         f.settle();
         assert_eq!(f.edit().unwrap_err(), "No part is meant");
     }
