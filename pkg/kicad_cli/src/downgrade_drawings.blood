@@ -13,6 +13,13 @@ const PLAIN_LINE: i64 = 1524
 
 priv fn sheet_length(s: str) -> i64 { kicad_sexpr.fixed(s, 4) ?? 0 }
 
+/// The radius of a rectangle's corners, which KiCad cuts off where it rounds all other lengths.
+priv fn corner_length(s: str) -> i64 { ((std.num.parse_f64(s) ?? 0.0) * 10000.0).to_i64() }
+
+test "a corner radius is cut off and not rounded" {
+    assert corner_length("0.7001") == 7000 && corner_length("0.6355") == 6354 && corner_length("0.7") == 7000 && corner_length("") == 0
+}
+
 /// The colour of a stroke or fill; the same for none and for one that is not set.
 priv fn color_text(t: kicad_sexpr.Tree) -> str {
     let c = t.find("color") ?? return "0 0 0 0"
@@ -92,11 +99,11 @@ priv fn Early.drawing(e: Early, t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> Ve
             if !out.is_empty() { return out }
         }
     }
-    let corner = kind == "rectangle" && sheet_length(bare.value("radius", 0)) > 0
+    let corner = kind == "rectangle" && corner_length(bare.value("radius", 0)) > 0
     if corner && e.v9 {
         let (a, z) = (kicad_plot.P { x: sheet_length(t.value("start", 0)), y: sheet_length(t.value("start", 1)) }, kicad_plot.P { x: sheet_length(t.value("end", 0)), y: sheet_length(t.value("end", 1)) })
         let (w, h) = (std.num.max(a.x - z.x, z.x - a.x), std.num.max(a.y - z.y, z.y - a.y))
-        let radius = std.num.min(sheet_length(t.value("radius", 0)), std.num.min(w, h) / 2)
+        let radius = std.num.min(corner_length(t.value("radius", 0)), std.num.min(w, h) / 2)
         if radius <= 0 { return [bare.without(["radius"])] }
         add(mut n, "Rounded rectangles")
         if e.omit { if hatched { add(mut n, "Hatched shape fills") }; return [] }

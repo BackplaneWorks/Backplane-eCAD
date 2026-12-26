@@ -1655,16 +1655,17 @@ pub fn smooth_corners(rings: Vec<Vec<Point>>, fillet: bool, distance: i64, max_e
             let ys = p.y.to_f64() + along * ya / la - yc
             let xe = p.x.to_f64() + along * xb / lb - xc
             let ye = p.y.to_f64() + along * yb / lb - yc
-            let span = std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, (xs * xe + ys * ye) / (radius * radius))))
-            let n = arc_segments(std.f64.round(radius).to_i64(), max_error, span)
+            // Points often fall on half a unit here, and the last bit of these decides which way they go.
+            let span = kicad_geom.exact.acos(std.f64.max(-1.0, std.f64.min(1.0, (xs * xe + ys * ye) / (radius * radius))))
+            let n = arc_segments(radius.to_i64(), max_error, span)
             let step = span / n.to_f64()
-            let from = std.f64.atan2(-ys, xs)
+            let from = kicad_geom.exact.atan2(-ys, xs)
             if xa * yb - ya * xb <= 0.0 { step = -step }
             let last = point(std.f64.round(xc + xs).to_i64(), std.f64.round(yc + ys).to_i64())
             out.push(last)
             for j in 0..n {
                 let angle = from + (j + 1).to_f64() * step
-                let q = point(std.f64.round(xc + std.f64.cos(angle) * radius).to_i64(), std.f64.round(yc - std.f64.sin(angle) * radius).to_i64())
+                let q = point(std.f64.round(xc + kicad_geom.exact.cos(angle) * radius).to_i64(), std.f64.round(yc - kicad_geom.exact.sin(angle) * radius).to_i64())
                 if q == last { continue }
                 out.push(q)
                 last = q
@@ -1673,6 +1674,12 @@ pub fn smooth_corners(rings: Vec<Vec<Point>>, fillet: bool, distance: i64, max_e
         if out.len() >= 3 { all.push(move out) }
     }
     all
+}
+
+test "a fillet point on half a unit goes where KiCad puts it" {
+    let rings: Vec<Vec<Point>> = [[point(-28576, 41051), point(36255, 41051), point(36255, 62886), point(-28576, 62886)]]
+    let out = smooth_corners(rings, true, 10917, 100)
+    assert out[0].contains(point(-23117, 61423)) && out[0].contains(point(-23118, 42514))
 }
 
 /// CornerListToPolygon with the error outside: a convex outline grown by
