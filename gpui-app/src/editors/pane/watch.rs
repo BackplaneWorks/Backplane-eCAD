@@ -15,7 +15,7 @@ const UNCHANGED: u8 = 2;
 const CONFLICT: u8 = 3;
 
 /// The window area and the camera of a view, and the layers and classes that are off in it.
-type Looks = ((Rect, (XY, f64)), std::collections::HashSet<i32>, u16);
+type Looks = ((Rect, Option<(XY, f64)>), std::collections::HashSet<i32>, u16);
 /// A file read again: for the pane that asked, and for each other one that shows it.
 type Again = (Read, Vec<Option<Read>>);
 
@@ -24,7 +24,7 @@ fn read_for(doc: Document, looks: Option<Looks>) -> Result<Read, String> {
     let mut read = Sheet::read(doc, None)?;
     if let Some(((frame, camera), hidden, veiled)) = looks {
         (read.1.hidden, read.1.veiled) = (hidden, veiled);
-        read.4 = Some(crate::canvas::Prepared::at(&read.1, frame, Some(camera)));
+        read.4 = Some(crate::canvas::Prepared::at(&read.1, frame, camera));
     }
     Ok(read)
 }
@@ -89,7 +89,7 @@ impl Outside {
 impl Sheet {
     /// Shows `read`, the same file read again, where this was. Gives what was here before.
     pub(super) fn take_over(&mut self, read: Read) -> Sheet {
-        let camera = self.view.camera();
+        let camera = (!self.view.is_fitted()).then(|| self.view.camera());
         let chosen: Vec<_> = self.uuids(&self.tools.ordered()).into_iter().flatten().collect();
         let mut old = std::mem::replace(self, Sheet::new(read));
         // With the layer, the grid and the sizes that the person has set.
@@ -101,7 +101,9 @@ impl Sheet {
         self.scene.veiled = old.scene.veiled;
         (self.tools.start, self.tools.laid, self.tools.figure) = (None, None, None);
         self.tools.selection = chosen.iter().filter_map(|u| self.doc.find(u).ok()).collect();
-        self.view.set_camera(camera.0, camera.1);
+        if let Some((center, scale)) = camera {
+            self.view.set_camera(center, scale);
+        }
         self.stale = true;
         old
     }
@@ -218,7 +220,7 @@ impl KicadBloodPane {
                 return Ok(None);
             }
             // Nobody else finds it before it is taken, as this can still be refused.
-            let doc = if newer && !lose { Document::open_shared(&file) } else { Document::open(&file) }?;
+            let doc = if newer && !lose { Document::join(&file) } else { Document::open(&file) }?;
             let read = read_for(doc, looks)?;
             // One that fails here is tried again by its pane, which then tells why.
             let others = theirs.into_iter().map(|looks| read_for(read.0.beside().ok()?, looks).ok()).collect();
@@ -329,7 +331,7 @@ impl KicadBloodPane {
         // Something else here has opened the file as it is now, which it then shares with the panes.
         let (read, others) = if sheet.doc.superseded() && read.0.0.superseded() {
             give_up(read);
-            match Document::open_shared(&path).and_then(|doc| Sheet::read(doc, None)) {
+            match Document::join(&path).and_then(|doc| Sheet::read(doc, None)) {
                 Ok(read) => (read, vec![]),
                 Err(e) => return Err(self.unreadable(&path, e, cx)),
             }
@@ -479,7 +481,7 @@ impl KicadBloodPane {
         let Some((mode, sheet)) = self.watched().find(|(_, s)| s.doc.path() == path && s.doc.handle() == was) else {
             return read.into_iter().for_each(|mut r| r.0.withdraw());
         };
-        match read.map_or_else(|| Document::open_shared(path).and_then(|doc| Sheet::read(doc, None)), Ok) {
+        match read.map_or_else(|| Document::join(path).and_then(|doc| Sheet::read(doc, None)), Ok) {
             Ok(read) => {
                 let mut old = sheet.take_over(read);
                 old.doc.withdraw();

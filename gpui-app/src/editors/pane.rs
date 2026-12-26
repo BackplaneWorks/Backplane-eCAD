@@ -1729,6 +1729,18 @@ impl KicadBloodPane {
                         }
                         Ok((mode, Loaded::Sheet(loaded))) => {
                             let new_path = loaded.0.path().to_path_buf();
+                            // Another pane went over to a newer file while this one was being drawn.
+                            let loaded = if loaded.0.superseded() {
+                                match Document::join(&new_path).and_then(|doc| Sheet::read(doc, None)) {
+                                    Ok(read) => Box::new(read),
+                                    Err(e) => {
+                                        errors.push(e);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                loaded
+                            };
                             if mode == EditorMode::Schematic {
                                 // Park any other open schematic sheet instead of refusing dirty edits.
                                 if let Some(old) = this.sheets.remove(&EditorMode::Schematic) {

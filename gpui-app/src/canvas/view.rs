@@ -147,9 +147,9 @@ impl Viewport {
         self.cursor = None;
         true
     }
-    /// The area of the window it was last drawn in, and its camera.
-    pub(crate) fn looks(&self) -> Option<(Rect, (XY, f64))> {
-        self.size_px().map(|_| (self.frame.get(), self.camera()))
+    /// The area of the window it was last drawn in, and its camera unless it is fitted.
+    pub(crate) fn looks(&self) -> Option<(Rect, Option<(XY, f64)>)> {
+        self.size_px().map(|_| (self.frame.get(), (!self.is_fitted()).then(|| self.camera())))
     }
     /// It shows a whole area, however large the canvas is.
     pub fn is_fitted(&self) -> bool {

@@ -1648,13 +1648,18 @@ fn a_file_read_again_is_drawn_where_the_view_looks() {
     let mut again = dots();
     again.hidden.insert(7);
     let mut view = Viewport::default();
-    view.adopt(Prepared::at(&again, frame, Some(camera)));
+    view.adopt(Prepared::at(&again, frame, camera));
     assert_eq!(view.looks(), last.looks());
     let first = view.cache.borrow().as_ref().unwrap().mesh.chunks[0].clone();
     ensure_mesh(None, &view, &view.cache, &again, frame);
     let cache = view.cache.take().unwrap();
     assert!(cache.stream.is_none() && cache.previous.is_none() && Arc::ptr_eq(&first, &cache.mesh.chunks[0]));
     assert!(Viewport::default().looks().is_none());
+    // A fitted view stays fitted, also when its size changes later.
+    last.fit(dots().bounds());
+    let (frame, camera) = last.looks().unwrap();
+    view.adopt(Prepared::at(&again, frame, camera));
+    assert!(camera.is_none() && view.is_fitted());
 }
 
 #[test]

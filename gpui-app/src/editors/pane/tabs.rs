@@ -679,23 +679,8 @@ impl KicadBloodPane {
     }
     /// Something was changed or saved in another pane, or by an agent.
     pub(super) fn look_again(&mut self, cx: &mut Context<Self>) {
-        let (mut errors, mut anew) = (vec![], false);
-        for sheet in self.sheets.values_mut().chain(self.parked_schematics.values_mut()) {
-            sheet.look = true;
-            // Someone else wrote the file: another program, or a view that only writes files.
-            if (sheet.doc.superseded() || sheet.doc.written_elsewhere()) && !sheet.doc.dirty() {
-                let path = sheet.doc.path().to_owned();
-                match Document::open_shared(&path).and_then(|doc| Sheet::read(doc, None)) {
-                    Ok(read) => {
-                        sheet.take_over(read).doc.withdraw();
-                        anew = true;
-                    }
-                    // `watch_files` tells of a file that cannot be read.
-                    Err(e) if sheet.doc.superseded() => errors.push(e),
-                    Err(_) => {}
-                }
-            }
-        }
+        // `watch_files` reads a file that someone else wrote, once no tool holds on to it.
+        self.sheets.values_mut().chain(self.parked_schematics.values_mut()).for_each(|s| s.look = true);
         // Saved under another name in another pane.
         let parked = std::mem::take(&mut self.parked_schematics);
         self.parked_schematics = parked.into_values().map(|s| (s.doc.path().to_owned(), s)).collect();
@@ -704,10 +689,7 @@ impl KicadBloodPane {
             let read = self.reread_tree();
             self.say(read);
         }
-        if !errors.is_empty() {
-            self.message = Some(errors.join("; "));
-        }
-        self.stale_3d |= anew || self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
+        self.stale_3d |= self.mode() == EditorMode::Viewer3D && self.sheets.get_mut(&EditorMode::Pcb).is_some_and(|s| s.doc.behind().unwrap_or(false));
         self.title(cx);
         self.sync();
         self.update_3d(cx);
