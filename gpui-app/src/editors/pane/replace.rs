@@ -103,6 +103,10 @@ fn aliases_on(own: &Sexpr, sheets: &[(PathBuf, Sexpr)], project: &Option<Vec<(St
     out
 }
 
+/// Whether there is something to replace in it. A lone `~` stands for an empty field.
+fn has_text(text: &str) -> bool {
+    !text.trim().is_empty() && text != "~"
+}
 /// A net's name as it is read. In the file a slash in it is `{slash}`.
 fn shown(raw: &str, net: bool) -> String {
     if net { raw.replace("{slash}", "/") } else { raw.to_owned() }
@@ -119,7 +123,7 @@ fn replaced(sheet: &Sexpr, old: &str, new: &str) -> Result<(Vec<Sexpr>, usize), 
         let before = count;
         texts(&mut now, &mut |what, net, atom| {
             let text = shown(&atom.text(), net);
-            if text.contains(old) {
+            if has_text(&text) && text.contains(old) {
                 let to = text.replace(old, new);
                 if net && to.trim().is_empty() {
                     blank = Some(format!("The {what} {text} would have no name left"));
@@ -199,7 +203,7 @@ impl KicadBloodPane {
                 texts(item, &mut |what, net, atom| {
                     let text = shown(&atom.text(), net);
                     nth += 1;
-                    if !text.trim().is_empty() && text != "~" {
+                    if has_text(&text) {
                         let line = Line::new(text, format!("{what}{GAP}{on}"), net, &aliases);
                         out.push(Line { of: (file.clone(), id.clone(), nth), ..line });
                     }
@@ -311,6 +315,11 @@ mod tests {
             r#"(symbol (property "Reference" "CK1") (property "Value" "A/B A/B"))"#,
         ]);
         assert_eq!(replaced(&sheet, "K/2", "Z").unwrap().1, 2);
+        // An empty field is not in the list, so it stays as it is.
+        let sheet_with_none = sexpr::parse(r#"(kicad_sch (text "A~B") (symbol (property "Reference" "R1") (property "Datasheet" "~") (property "Value" " ")))"#).unwrap();
+        let (items, n) = replaced(&sheet_with_none, "~", "X").unwrap();
+        assert_eq!((n, items.len(), items[0].compact().as_str()), (1, 1, r#"(text "AXB")"#));
+        assert_eq!(replaced(&sheet_with_none, " ", "X").unwrap().1, 0);
         assert!(replaced(&sheet, "D", " ").unwrap_err().contains("no name left"));
     }
     #[test]
