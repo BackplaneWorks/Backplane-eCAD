@@ -58,49 +58,338 @@ priv fn board_choice(mut src: str, name: str) -> str fails { kicad_cli.upgrade.N
     ""
 }
 
-priv fn at_instance(t: kicad_sexpr.Tree, ids: str, name: str) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
-    let .Some(all) = t.find("instances") else { return t.clone() }
-    for p in all.parts() {
-        if !p.is("project") { continue }
-        for q in p.parts() {
-            if !q.is("path") || q.arg(0) != ids { continue }
-            let .Some(v) = choice(q, name) else { continue }
-            if v.find("symbol_override").is_some() || v.find("pin_map_override").is_some() { fail refuse("alternate symbol or pin map in selected variant") }
-            let out = varied_fields(t, v)
-            for key in ["dnp", "exclude_from_sim", "in_bom", "on_board", "in_pos_files"] {
-                let .Some(value) = v.find(key) else { continue }
-                if out.find(key).is_none() { fail refuse("missing base attribute $key") }
-                out = out.with(key, value.clone())
-            }
-            return out
+/// The sheet files of a schematic as they are written, and where each is used.
+struct RawSheets { files: Vec<(str, kicad_sexpr.Tree)> = [], spots: Vec<RawSpot> = [], varied: Map<str, bool> }
+
+/// `up` is the place of the sheet above in `spots`, or its own for a root sheet. `id` is the sheet symbol there.
+struct RawSpot { ids: str, file: u64, up: u64, id: str }
+
+/// Reads the file `path` and all below it. What cannot be read is left to those who read the files again.
+fn RawSheets.read(mut r: RawSheets, path: str, ids: str, up: u64, id: str) needs { std.sys.Fs } {
+    if ids.len() > 37 * 40 { return }
+    let at = r.files.len()
+    for i in 0..r.files.len() { if r.files[i].0 == path { at = i } }
+    if at == r.files.len() {
+        let src = std.sys.Fs.read_text(path) catch { _ => return }
+        let tree = kicad_sexpr.tree(src) catch { _ => return }
+        for x in tree.parts() { if x.is("rule_area") { note_variants(x, mut r.varied) } }
+        r.files.push((path.clone(), move tree))
+    }
+    let tree = r.files[at].1.clone()
+    let here = if ids.is_empty() { "/${tree.value("uuid", 0)}" } else { ids.clone() }
+    let spot = r.spots.len()
+    r.spots.push(RawSpot { ids: here.clone(), file: at, up: if id.is_empty() { spot } else { up }, id: id.clone() })
+    let folder = kicad_cli.paths.parent(path)
+    for x in tree.parts() {
+        if !x.is("sheet") { continue }
+        for f in x.parts() {
+            if !f.is("property") || !has(["Sheetfile", "Sheet file"], f.arg(0)) { continue }
+            let below = x.value("uuid", 0)
+            r.read(kicad_cli.paths.normalize(kicad_cli.paths.join(folder, f.arg(1))), "$here/$below", spot, below)
         }
     }
-    t.clone()
 }
 
-// One physical file can represent several paths only when every baked value agrees.
-priv fn bake_sheets(mut h: Hierarchy, name: str) -> str fails { kicad_cli.upgrade.NoUpgrade } {
-    for i in 0..h.leaves.len() {
-        let items = h.leaves[i].tree.items()
-        for j in 0..items.len() {
-            let x = items[j].clone()
-            if x.is("rule_area") && (x.find("instances").is_some() || x.value("dnp", 0) == "yes" || x.value("exclude_from_sim", 0) == "yes" || x.value("in_bom", 0) == "no" || x.value("on_board", 0) == "no") { fail refuse("variant with rule area flags") }
-            if !x.is("symbol") && !x.is("sheet") { continue }
-            let first = true
-            for spot in h.spots {
-                if spot.leaf != i { continue }
-                let now = at_instance(x, spot.ids, name)?
-                if !first && items[j].pretty() != now.pretty() {
-                    let id = x.value("property", 1)
-                    return "Cannot export selected variant '$name': Shared ${x.head()} '$id' has different effective values between sheet instances."
+/// The use of `t` at the place `ids`, as far as it says something of its own there.
+priv fn use_at(t: kicad_sexpr.Tree, ids: str) -> Option<kicad_sexpr.Tree> {
+    let all = t.find("instances") ?? return .None
+    for p in all.parts() { if p.is("project") { for q in p.parts() { if q.is("path") && q.arg(0) == ids { return .Some(q.clone()) } } } }
+    .None
+}
+
+priv fn varied_at(t: kicad_sexpr.Tree, ids: str, name: str) -> Option<kicad_sexpr.Tree> { choice(use_at(t, ids) ?? return .None, name) }
+
+priv const FLAGS: [(str, str); 5] = [("dnp", "no"), ("exclude_from_sim", "no"), ("in_bom", "yes"), ("on_board", "yes"), ("in_pos_files", "yes")]
+
+/// `t` with the child `name` saying `value`, in place of the old one if there is any.
+priv fn saying(t: kicad_sexpr.Tree, name: str, move value: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    if t.find(name).is_some() { return t.with(name, value) }
+    let items = t.items().clone()
+    items.push(value)
+    .List(move items)
+}
+
+/// What a part says when a flag is not given.
+priv fn flag_of(t: kicad_sexpr.Tree, key: str, usual: str) -> str { let s = t.value(key, 0); if s.is_empty() { usual.clone() } else { s } }
+
+priv fn at_instance(t: kicad_sexpr.Tree, ids: str, name: str) -> kicad_sexpr.Tree {
+    let .Some(v) = varied_at(t, ids, name) else { return t.clone() }
+    let out = varied_fields(t, v)
+    for (key, usual) in FLAGS {
+        // KiCad leaves the board and position flags of a sheet as they are in every variant.
+        if t.is("sheet") && (key == "on_board" || key == "in_pos_files") { continue }
+        let .Some(value) = v.find(key) else { continue }
+        if flag_of(out, key, usual) != value.arg(0) { out = saying(out, key, value.clone()) }
+    }
+    out
+}
+
+/// The pins of a library symbol, in order, and how many units and body styles it has.
+priv fn shape_of_part(t: kicad_sexpr.Tree) -> (Vec<str>, u64, u64) {
+    let pins: Vec<str> = []
+    let units: u64 = 1
+    let bodies: u64 = 1
+    for u in t.parts() {
+        if !u.is("symbol") { continue }
+        let bits = u.arg(0).split("_")
+        if bits.len() < 3 { continue }
+        let (unit, body) = (std.num.parse_u64(bits[bits.len() - 2]) ?? 0, std.num.parse_u64(bits[bits.len() - 1]) ?? 0)
+        if unit > units { units = unit }
+        if body > bodies { bodies = body }
+        for x in u.parts() {
+            if !x.is("pin") { continue }
+            let kind = if x.arg(0) == "unconnected" { "no_connect" } else { x.arg(0) }
+            let at = x.find("at") ?? kicad_sexpr.Tree.List([])
+            pins.push("${x.value("number", 0)}\n$unit $body ${kicad_cli.upgrade.number(at.arg(0))} ${kicad_cli.upgrade.number(at.arg(1))} $kind")
+        }
+    }
+    if t.find("body_styles") is .Some(b) {
+        if b.arg(0) == "demorgan" { bodies = 2 } else if b.parts().len() > 1 { bodies = b.parts().len() - 1 }
+    }
+    pins.sort()
+    (pins, units, bodies)
+}
+
+/// Whether KiCad takes `other` in place of `base`: ValidateVariantSymbolCompatibility.
+priv fn fits(base: kicad_sexpr.Tree, other: kicad_sexpr.Tree) -> bool {
+    let (a, units, bodies) = shape_of_part(base)
+    let (b, more, styles) = shape_of_part(other)
+    if more < units || (bodies > 1 && styles < bodies) || a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The symbols in a sheet's own library.
+priv fn copies_in(t: kicad_sexpr.Tree) -> Map<str, kicad_sexpr.Tree> {
+    let out: Map<str, kicad_sexpr.Tree> = Map.new()
+    if t.find("lib_symbols") is .Some(all) { for x in all.parts() { if x.is("symbol") { out.insert(x.arg(0), x.clone()) } } }
+    move out
+}
+
+/// The library symbols that variants show and no sheet has. KiCad only looks in the libraries of the installation here.
+priv fn installed(id: str, folder: str, from: Option<eeschema.erc.LibraryHome>) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let home = from.clone() ?? return .None
+    let nick = id[0..id.find(":") ?? return .None].clone()
+    if (std.sys.Fs.read_text("$folder/sym-lib-table") ?? "").contains("(name \"$nick\")") {
+        let everywhere = std.sys.Fs.read_text(kicad_cli.erc.global_table(home, "sym-lib-table")) ?? ""
+        if everywhere.contains("(name \"$nick\")") { fail refuse("an alternate symbol from a library of two tables") }
+        return .None
+    }
+    eeschema.library.symbol(id, "", kicad_cli.erc.global_table(home, "sym-lib-table"), home.vars) catch { _ => fail refuse("an alternate symbol from a library that cannot be read") }
+}
+
+priv const OTHER_PART: str = "\u{1}"
+
+/// A part with its alternate symbol. Its library name only gets its number once all are known.
+priv fn with_other(x: kicad_sexpr.Tree, v: kicad_sexpr.Tree, id: str, other: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+    let out = x.items().clone()
+    for i in 0..out.len() {
+        if out[i].is("lib_id") { out[i] = kicad_sexpr.strings("lib_id", [id.clone()]) }
+        if !out[i].is("property") || out[i].arg(0) == "Reference" { continue }
+        let name = out[i].arg(0)
+        if v.parts().any({ f => f.is("field") && f.value("name", 0) == name }) { continue }
+        for f in other.parts() {
+            if !f.is("property") || f.arg(0) != name || f.arg(1).is_empty() { continue }
+            let row = out[i].items().clone()
+            row[2] = kicad_sexpr.quoted(f.arg(1))
+            out[i] = .List(move row)
+        }
+    }
+    for name in ["Footprint", "Datasheet", "Description"] {
+        let missing = !x.parts().any({ f => f.is("property") && f.arg(0) == name }) && !v.parts().any({ f => f.is("field") && f.value("name", 0) == name })
+        if missing && other.parts().any({ f => f.is("property") && f.arg(0) == name && !f.arg(1).is_empty() }) { fail refuse("an alternate symbol with a field that the symbol lacks") }
+    }
+    let row = kicad_sexpr.Tree.List(move out)
+    saying(row, "lib_name", kicad_sexpr.strings("lib_name", ["$OTHER_PART$id$OTHER_PART${library_of(x)}"]))
+}
+
+/// The pin map a variant gives a part. One that says nothing about it has that of the part.
+priv fn map_of(x: kicad_sexpr.Tree, v: Option<kicad_sexpr.Tree>) -> Option<kicad_sexpr.Tree> {
+    if v is .Some(own) { if own.find("pin_map_override") is .Some(m) { return .Some(m) } }
+    x.find("pin_map_override")
+}
+
+/// The pin map of a part at a place: that of its first unit if it says so.
+priv fn RawSheets.map_at(r: RawSheets, x: kicad_sexpr.Tree, spot: u64, name: str) -> Option<kicad_sexpr.Tree> {
+    let ids = r.spots[spot].ids.clone()
+    let m = map_of(x, varied_at(x, ids, name)) ?? return .None
+    if m.value("mode", 0) != "delegate" { return .Some(m) }
+    let ref = (use_at(x, ids) ?? return .None).value("reference", 0).lower()
+    for s in r.spots { for y in r.files[s.file].1.parts() {
+        if !y.is("symbol") || y.value("uuid", 0) == x.value("uuid", 0) { continue }
+        let there = use_at(y, s.ids) ?? continue
+        if there.value("unit", 0) != "1" || there.value("reference", 0).lower() != ref { continue }
+        let now = map_of(y, varied_at(y, s.ids, name)) ?? return .None
+        return if now.value("mode", 0) == "delegate" { .None } else { .Some(now) }
+    } }
+    .None
+}
+
+/// `t` without the alternate symbol and pin map of one variant, wherever it is used. The others keep the pin map `was` that they had from the part.
+priv fn settled(t: kicad_sexpr.Tree, name: str, was: Option<kicad_sexpr.Tree>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x.is("variant") {
+            if x.value("name", 0) == name { out.push(x.without(["symbol_override", "pin_map_override"])); continue }
+            let kept = x.clone()
+            if x.find("pin_map_override") is .None { if was is .Some(m) { kept = saying(x, "pin_map_override", m.clone()) } }
+            out.push(move kept)
+        }
+        else if x is .List(_) && has(["instances", "project", "path"], x.head()) { out.push(settled(x, name, was.clone())) } else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
+priv fn property_of(t: kicad_sexpr.Tree, names: [str]) -> str {
+    for f in t.parts() { if f.is("property") && has(names, f.arg(0)) { return f.arg(1) } }
+    ""
+}
+
+/// The sheet files as the variant `name` makes them, or why that cannot be: FlattenSchematicVariant. One physical file
+/// can represent several places only when every value agrees.
+fn RawSheets.bake(mut r: RawSheets, name: str, root: str, home: Option<eeschema.erc.LibraryHome>) -> str needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let kept: Vec<Vec<kicad_sexpr.Tree>> = []
+    let copies: Vec<Map<str, kicad_sexpr.Tree>> = []
+    for f in r.files { kept.push(f.1.items().clone()); copies.push(copies_in(f.1)) }
+    let others: Map<str, kicad_sexpr.Tree> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    let folder = kicad_cli.paths.parent(root)
+    for n in 0..r.spots.len() {
+        let s = r.spots[n].clone()
+        for turn in 0..2 {
+            // The parts of a sheet come first, then the sheet itself, which is in the file above.
+            if turn == 1 && s.up == n { continue }
+            let (file, ids) = if turn == 0 { (s.file, s.ids.clone()) } else { (r.spots[s.up].file, r.spots[s.up].ids.clone()) }
+            for j in 0..r.files[file].1.items().len() {
+                let x = r.files[file].1.items()[j].clone()
+                if turn == 0 && !x.is("symbol") { continue }
+                if turn == 1 && (!x.is("sheet") || x.value("uuid", 0) != s.id) { continue }
+                let now = at_instance(x, ids, name)
+                if turn == 0 {
+                    let v = varied_at(x, ids, name) ?? kicad_sexpr.Tree.List([])
+                    let id = v.value("symbol_override", 0)
+                    if !id.is_empty() && id != x.value("lib_id", 0) {
+                        let key = "$file $id"
+                        if !others.contains(key) {
+                            if copies[file].lookup(id) is .Some(c) { others.insert(key.clone(), c.clone()) }
+                            else if installed(id, folder, home)? is .Some(c) { others.insert(key.clone(), c.clone()) }
+                        }
+                        let base = copies[file].lookup(library_of(x))
+                        let good = false
+                        if others.lookup(key) is .Some(o) { if base is .Some(b) { if fits(b, o) { good = true; now = with_other(now, v, id, o)? } } }
+                        if !good { return "Cannot export selected variant '$name': Alternate symbol '$id' cannot be resolved and validated against the base symbol." }
+                    }
+                    if r.map_at(x, n, name) is .Some(m) { now = saying(now, "pin_map_override", m) } else { now = now.without(["pin_map_override"]) }
                 }
-                items[j] = move now
-                first = false
+                now = settled(now, name, x.find("pin_map_override"))
+                let key = "$file $j"
+                if seen.contains(key) && kept[file][j].pretty() != now.pretty() {
+                    let what = if turn == 0 { property_of(x, ["Reference"]) } else { property_of(x, ["Sheetname", "Sheet name"]) }
+                    return "Cannot export selected variant '$name': Shared ${x.head()} '$what' has different effective values between sheet instances."
+                }
+                seen.insert(key, true)
+                kept[file][j] = move now
             }
         }
-        h.leaves[i].tree = .List(move items)
     }
+    for i in 0..r.files.len() { r.files[i].1 = with_parts(kept[i].clone(), copies[i], others, i) }
+    r.areas(name, root)?
     ""
+}
+
+/// The sheet with the alternate symbols that its parts now show in its own library. KiCad lets go of the
+/// symbol that a changed part had, once no part and no variant names it.
+priv fn with_parts(move items: Vec<kicad_sexpr.Tree>, copies: Map<str, kicad_sexpr.Tree>, others: Map<str, kicad_sexpr.Tree>, file: u64) -> kicad_sexpr.Tree {
+    let more: Vec<kicad_sexpr.Tree> = []
+    let taken: Map<str, bool> = Map.new()
+    for name in copies.keys() { taken.insert(name.clone(), true) }
+    let left: Map<str, bool> = Map.new()
+    for i in 0..items.len() {
+        if !items[i].is("symbol") || !items[i].value("lib_name", 0).starts_with(OTHER_PART) { continue }
+        let mark = items[i].value("lib_name", 0)
+        let names = mark.split(OTHER_PART)
+        let id = names[1].clone()
+        let other = others.lookup("$file $id") ?? continue
+        let base = "${own_name(id)}__KiCad_variant"
+        let name = base.clone()
+        let k: u64 = 1
+        while taken.contains(name) { name = "${base}_$k"; k += 1 }
+        taken.insert(name.clone(), true)
+        more.push(renamed(other, name))
+        left.insert(names[2].clone(), true)
+        items[i] = items[i].with("lib_name", kicad_sexpr.strings("lib_name", [name]))
+    }
+    if more.is_empty() { return .List(move items) }
+    let used: Map<str, bool> = Map.new()
+    for x in items {
+        if !x.is("symbol") { continue }
+        used.insert(library_of(x), true)
+        for v in placed_variants(x) { used.insert(v.value("symbol_override", 0), true) }
+    }
+    for i in 0..items.len() {
+        if !items[i].is("lib_symbols") { continue }
+        let rows: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("lib_symbols")]
+        for x in items[i].parts() { if x.is("symbol") && (used.contains(x.arg(0)) || !left.contains(x.arg(0))) { rows.push(x.clone()) } }
+        for x in more { rows.push(x.clone()) }
+        items[i] = .List(move rows)
+    }
+    .List(move items)
+}
+
+/// A library symbol under another name.
+priv fn renamed(t: kicad_sexpr.Tree, name: str) -> kicad_sexpr.Tree {
+    let was = own_name(t.arg(0))
+    let out = t.items().clone()
+    out[1] = kicad_sexpr.quoted(name)
+    for i in 2..out.len() {
+        if !out[i].is("symbol") { continue }
+        let row = out[i].items().clone()
+        let old = out[i].arg(0)
+        if old.len() > was.len() { row[1] = kicad_sexpr.quoted("$name${old[was.len()..old.len()]}") }
+        out[i] = .List(move row)
+    }
+    .List(move out)
+}
+
+/// Gives the parts and sheets in rule areas the flags of those, which then have none.
+fn RawSheets.areas(mut r: RawSheets, name: str, root: str) needs { std.sys.Fs } fails { kicad_cli.upgrade.NoUpgrade } {
+    let texts: Map<str, str> = Map.new()
+    let marked: Map<u64, bool> = Map.new()
+    for i in 0..r.files.len() {
+        let items = r.files[i].1.items().clone()
+        let first = ""
+        let uses: u64 = 0
+        for s in r.spots { if s.file == i { uses += 1; if first.is_empty() { first = s.ids.clone() } } }
+        for j in 0..items.len() {
+            if !items[j].is("rule_area") { continue }
+            let now = at_instance(items[j], first, name).without(["instances"])
+            let set = false
+            for (key, usual) in FLAGS { if key != "in_pos_files" && flag_of(now, key, usual) != usual { set = true } }
+            if (set || items[j].find("instances").is_some()) && uses > 1 { fail refuse("variant with a rule area on a sheet used twice") }
+            if set { marked.insert(i, true) }
+            items[j] = move now
+        }
+        r.files[i].1 = .List(move items)
+        texts.insert(r.files[i].0.clone(), r.files[i].1.pretty())
+    }
+    if marked.is_empty() { return }
+    let flags = eeschema.erc.flags_in_areas(root, texts)
+    for i in marked.keys() {
+        let items = r.files[i].1.items().clone()
+        for j in 0..items.len() {
+            if items[j].is("rule_area") {
+                for (key, usual) in FLAGS { if flag_of(items[j], key, usual) != usual { items[j] = items[j].with(key, node(key, usual)) } }
+                continue
+            }
+            if !items[j].is("symbol") && !items[j].is("sheet") { continue }
+            let .Some(on) = flags.lookup(eeschema.erc.use_key(r.files[i].0, items[j].value("uuid", 0))) else { fail refuse("a part in a rule area that cannot be placed") }
+            for (key, usual, wants) in [("dnp", "no", on[0]), ("exclude_from_sim", "no", on[3]), ("in_bom", "yes", !on[1]), ("on_board", "yes", !on[2])] {
+                let said = if wants { "yes" } else { "no" }
+                if flag_of(items[j], key, usual) != said { items[j] = saying(items[j], key, node(key, said)) }
+            }
+        }
+        r.files[i].1 = .List(move items)
+    }
 }
 
 test "downgrade variant replaces footprint flags and existing fields only" {
@@ -118,15 +407,31 @@ test "downgrade variant replaces footprint flags and existing fields only" {
 test "downgrade variant selects the schematic instance path and keeps its reference" {
     let x = kicad_sexpr.tree(r#"(symbol (dnp no) (property "Reference" "U1") (instances (project "p"
         (path "/a" (variant (name "B") (dnp yes) (field (name "Reference") (value "U8")))))))"#)?
-    let v = at_instance(x, "/a", "B")?
+    let v = at_instance(x, "/a", "B")
     assert v.value("dnp", 0) == "yes" && v.value("property", 1) == "U1"
-    assert at_instance(x, "/b", "B")?.value("dnp", 0) == "no"
+    assert at_instance(x, "/b", "B").value("dnp", 0) == "no"
 }
 
 test "downgrade variant refuses incompatible values in a reused sheet" {
-    let tree = kicad_sexpr.tree(r#"(kicad_sch (symbol (dnp no) (property "Reference" "U1")
-        (instances (project "p" (path "/a" (variant (name "B") (dnp yes))) (path "/b")))))"#)?
-    let h = Hierarchy { omit: false, variant: true, usual: PLAIN_LINE, varied: Map.new(), project: "p", folder: "", lost: [], leaves: [Leaf { rel: "child", path: "child", tree: move tree, early: Map.new() }],
-        spots: [Spot { ids: "/a", page: "2", leaf: 0 }, Spot { ids: "/b", page: "3", leaf: 0 }] }
-    assert bake_sheets(mut h, "B")?.contains("Shared symbol 'U1' has different effective values")
+    let child = r#"(kicad_sch (uuid "c") (lib_symbols) (symbol (lib_id "D:R") (dnp no) (uuid "u") (property "Reference" "U1")
+        (instances (project "p" (path "/r/a" (variant (name "B") (dnp yes))) (path "/r/b")))))"#
+    let top = r#"(kicad_sch (uuid "r") (lib_symbols) (sheet (uuid "a") (property "Sheetfile" "c.kicad_sch")) (sheet (uuid "b") (property "Sheetfile" "c.kicad_sch")))"#
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/t.kicad_sch", std.bytes.of_str(top))?
+        std.sys.Fs.write("/p/c.kicad_sch", std.bytes.of_str(child))?
+        let r = RawSheets { varied: Map.new() }
+        r.read("/p/t.kicad_sch", "", 0, "")
+        assert r.spots.len() == 3 && r.files.len() == 2 && r.spots[2].ids == "/r/b"
+        assert r.bake("B", "/p/t.kicad_sch", .None)?.contains("Shared symbol 'U1' has different effective values")
+    }
+}
+
+priv fn one_pin(at: str) -> kicad_sexpr.Tree {
+    kicad_sexpr.tree("(symbol \"L:A\" (symbol \"A_1_1\" (pin passive line (at 0 $at 90) (number \"1\"))))") catch { _ => kicad_sexpr.atom("x") }
+}
+
+test "an alternate symbol has to have the same pins" {
+    assert fits(one_pin("2.54"), one_pin("2.540")) && !fits(one_pin("2.54"), one_pin("5.08"))
+    assert renamed(one_pin("1"), "B").pretty().contains("B_1_1")
 }

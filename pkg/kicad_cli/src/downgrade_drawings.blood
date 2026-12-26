@@ -201,8 +201,18 @@ priv fn baked_body(t: kicad_sexpr.Tree, name: str, style: str) -> kicad_sexpr.Tr
 /// The name a placed symbol has in the sheet's own library.
 priv fn library_of(x: kicad_sexpr.Tree) -> str { let s = x.value("lib_name", 0); if s.is_empty() { x.value("lib_id", 0) } else { s } }
 
+/// A placed symbol without the other symbols its variants show, which `n` counts. They need not be known here.
+priv fn without_others(t: kicad_sexpr.Tree, mut n: Map<str, u64>) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() {
+        if x.is("symbol_override") { add(mut n, "Alternate variant symbols"); continue }
+        if x is .List(_) && has(["instances", "project", "path", "variant"], x.head()) { out.push(without_others(x, mut n)) } else { out.push(x.clone()) }
+    }
+    .List(move out)
+}
+
 /// The sheet file `t` without what the target does not know. `n` counts it, by the names of `sheet_rules`.
-priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, variant: bool, mut n: Map<str, u64>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
+priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, mut n: Map<str, u64>) -> kicad_sexpr.Tree fails { kicad_cli.upgrade.NoUpgrade } {
     let on = Early { v9: v9, omit: omit, up: false, usual: usual }
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     if t.find("lib_symbols") is .Some(all) { for x in all.parts() { if x.is("symbol") { parts.insert(x.arg(0), x.clone()) } } }
@@ -212,7 +222,8 @@ priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, varia
     let used: Map<str, bool> = Map.new()
     let left: Map<str, bool> = Map.new()
     let first: Vec<kicad_sexpr.Tree> = []
-    for x in t.parts() {
+    for y in t.parts() {
+        let x = if y.is("symbol") { without_others(y, mut n) } else { y.clone() }
         if !v9 || !x.is("symbol") || has(["", "1", "2"], body_of(x)) { if x.is("symbol") { left.insert(library_of(x), true) }; first.push(x.clone()); continue }
         add(mut n, "Selected custom body styles")
         let style = body_of(x)
@@ -278,11 +289,9 @@ priv fn early_sheet(t: kicad_sexpr.Tree, v9: bool, omit: bool, usual: i64, varia
             for y in made { out.push(y.clone()) }
         } else if x.is("symbol") {
             let own = own_map(x) || placed_variants(x).any({ v => own_map(v) })
-            if own && variant { fail refuse("alternate symbol or pin map in selected variant") }
             if own || (parts.lookup(library_of(x)) is .Some(p) && mapped(p)) { add(mut n, "Pin-to-pad maps") }
             out.push(unmapped(x))
         } else if x.is("rule_area") {
-            if x.find("instances").is_some() && variant { fail refuse("variant with rule area flags") }
             if area_varies(x) { add(mut n, "Rule area variants") }
             out.push(x.without(["instances"]))
         } else { out.push(move x) }

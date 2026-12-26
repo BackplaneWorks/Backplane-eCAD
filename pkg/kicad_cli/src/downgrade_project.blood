@@ -312,7 +312,7 @@ priv fn plan_project(a: Ask, dir: str, stem: str, to: str, target: Target) -> Pl
     }
     if has_sheets {
         let losses: Vec<Loss> = []
-        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone() }, "$dir/$sch", target, mut losses)?
+        let done = lower_sheets(Ask { input: "", dry: a.dry, force: true, omit: a.omit, variant: a.variant.clone(), home: a.home.clone() }, "$dir/$sch", target, mut losses)?
         merge_losses(mut out.losses, losses)
         if !done.counted {
             out.said = "Could not read the schematic to check compatibility.\n"
@@ -394,8 +394,9 @@ priv fn save_project(dir: str, to: str, files: [(str, Vec<u8>)], late: str) -> s
 }
 
 /// Runs `project downgrade`.
-pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn run_project(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
+    if !a.variant.is_empty() { a.home = .Some(kicad_cli.erc.packaged_home()) }
     if !a.libraries.is_empty() { fail refuse("option --libraries") }
     let input = from_root(kicad_cli.paths.portable(a.input))
     if !(std.sys.Fs.exists(input) ?? false) { std.sys.Stdio.eprintln("Project file does not exist or is not accessible"); return BAD_INPUT }

@@ -44,8 +44,7 @@ for kind,files in (('pcb',fps),('sch',syms)):
     s=scene(kind,'std',sel[:1]); add(kind,s,['--force','LIB=nolib'],'no folder'); add(kind,s,['--force','LIB=lib/'],'slash'); add(kind,s,['--force'],'relative'); add(kind,s,['--force','LIB=lib/readme.txt'],'a file'); add(kind,s,['--force','--variant','x'],'variant'); add(kind,s,['--force','LIB=.'],'dot'); add(kind,s,['--force','LIB=lib','OUT=lib/out'+('/b.kicad_pcb' if kind=='pcb' else '')],'out inside'); add(kind,s,['--force','LIB=lib','OUT=occ'+('/b.kicad_pcb' if kind=='pcb' else '')],'taken'); add(kind,s,['--force','LIB=lib','OUT=deep/er'+('/b.kicad_pcb' if kind=='pcb' else '')],'deep')
     s=scene(kind,'alias',sel[:1],lambda s:(s/'way').symlink_to('lib'))
     for to in ('way','way/nested','way/a/b'): add(kind,s,['--force','LIB=lib','OUT='+to+('/b.kicad_pcb' if kind=='pcb' else '')],'out inside by a link')
-    if kind=='pcb':
-        add(kind,s,['--force','LIB=lib','OUT=new/er/'+'b'*250+'.kicad_pcb'],'a name too long to save')
+    add(kind,s,['--force','LIB=lib','OUT=new/er/'+('b'*250+'.kicad_pcb' if kind=='pcb' else 'b'*256)],'a name too long to save')
     s=scene(kind,'junk',sel[:1],lambda s:(s/('lib/j.kicad_mod' if kind=='pcb' else 'lib/j.kicad_sym')).write_text('(junk')); add(kind,s,['--force'],'junk library'); add(kind,s,['--dry-run'],'junk dry')
     s=scene(kind,'over',sel[:1],lambda s:(shutil.copytree(s/'lib',s/'pic_programmer.kicad_sch'))); add(kind,s,['--force','LIB=pic_programmer.kicad_sch'],'overlap')
 def tree(d):

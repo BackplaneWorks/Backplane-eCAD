@@ -23,6 +23,8 @@ pub struct Ask {
     pub report: str = ""
     pub json: str = ""
     pub variant: str = ""
+    /// Where the libraries of the installation are, for the alternate symbols of a variant.
+    pub home: Option<eeschema.erc.LibraryHome> = .None
     pub libraries: str = ""
     pub force: bool = false
     pub dry: bool = false
@@ -122,8 +124,9 @@ priv fn from_root(path: str) -> str needs { std.sys.Fs } {
     kicad_cli.paths.normalize(kicad_cli.paths.join(here, path))
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { kicad_cli.upgrade.NoUpgrade } {
     let a = ask(args[2..args.len()])?
+    if !a.variant.is_empty() { a.home = .Some(kicad_cli.erc.packaged_home()) }
     if !a.json.is_empty() { fail refuse("option --report-json") }
     let pcb = args[0] == "pcb"
     let input = kicad_cli.paths.portable(a.input)

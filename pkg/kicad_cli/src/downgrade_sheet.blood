@@ -10,7 +10,7 @@ struct Leaf { rel: str, path: str, tree: kicad_sexpr.Tree, early: Map<str, u64> 
 /// One place a sheet file is used at: the ids that lead to it, and its page number.
 struct Spot { ids: str, page: str, leaf: u64 }
 
-struct Hierarchy { omit: bool, variant: bool, usual: i64, varied: Map<str, bool>, lost: Vec<str>, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str }
+struct Hierarchy { omit: bool, given: Map<str, kicad_sexpr.Tree>, usual: i64, varied: Map<str, bool>, lost: Vec<str>, leaves: Vec<Leaf>, spots: Vec<Spot>, project: str, folder: str }
 
 /// What the lowering of one sheet file needs to know. `roots` are the ids of the root sheets. `here` is the first place of that file.
 struct Lower { v9: bool, omit: bool, roots: Vec<str>, project: str, here: str, known: Map<str, bool> }
@@ -311,10 +311,10 @@ priv fn Hierarchy.load(mut h: Hierarchy, path: str, up: str, page: str, aliases:
         }
         let src = std.sys.Fs.read_text(path) catch { _ => fail refuse("a sheet file that cannot be read") }
         if new_words(src, v9) { fail refuse("text the older version reads differently") }
-        let whole = kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
+        let whole = h.given.lookup(path) ?? kicad_sexpr.tree(src) catch { _ => fail refuse("a file that cannot be read") }
         for x in whole.parts() { if x.is("rule_area") { note_variants(x, mut h.varied) } }
         let early: Map<str, u64> = Map.new()
-        src = early_sheet(whole.without(["net_chain"]), v9, h.omit, h.usual, h.variant, mut early)?.pretty()
+        src = early_sheet(whole.without(["net_chain"]), v9, h.omit, h.usual, mut early)?.pretty()
         let new = kicad_cli.upgrade.upgrade_schematic(src, h.project, aliases, false)?
         let now = kicad_sexpr.tree(new) catch { _ => fail refuse("a file that cannot be read") }
         h.leaves.push(Leaf { rel: if path.starts_with(h.folder) { path[h.folder.len()..path.len()].clone() } else { "" }, path: path.clone(), tree: move now, early: move early })
@@ -578,7 +578,16 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     if v9 && !a.dry && !project.defined && names.len() > 1 && seen.len() > 1 {
         names = alias_order(path, names, aliases)?
     }
-    let h = Hierarchy { omit: a.omit, variant: !a.variant.is_empty(), usual: usual_line(project.json), varied: Map.new(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
+    let conflict = ""
+    let baked = RawSheets { varied: Map.new() }
+    if !a.variant.is_empty() && v9 {
+        baked.read(path, own, 0, "")
+        for o in others { baked.read(o.0, o.1, 0, "") }
+        conflict = baked.bake(a.variant, path, a.home)?
+    }
+    let given: Map<str, kicad_sexpr.Tree> = Map.new()
+    for f in baked.files { given.insert(f.0.clone(), f.1.clone()) }
+    let h = Hierarchy { omit: a.omit, given: move given, usual: usual_line(project.json), varied: baked.varied.clone(), lost: [], leaves: [], spots: [], project: stem.clone(), folder: folder }
     h.load(path, "", "1", aliases, v9)?
     if !own.is_empty() && own != h.spots[0].ids { fail refuse("a root sheet with an id of its own") }
     let roots: Vec<str> = [h.spots[0].ids.clone()]
@@ -603,7 +612,6 @@ priv fn lower_sheets(a: Ask, input: str, target: Target, mut losses: Vec<Loss>) 
     for name in h.varied.keys() { variants.insert(name.clone(), true) }
     if !a.variant.is_empty() {
         if !variants.contains(a.variant) { out.said.push("The schematic has no variant named '${a.variant}'."); out.code = BAD_ARGS; return out }
-        let conflict = bake_sheets(mut h, a.variant)?
         if !conflict.is_empty() { out.said.push(conflict); out.code = REFUSED; return out }
     }
     let brackets = member(project.json, "text_variables") is .Some(all) && sorted_json(all, 0).contains("[")
@@ -707,7 +715,7 @@ priv fn lower_schematic(a: Ask, input: str, output: str, target: Target, mut los
         }
     }
     let made = Made {}
-    if !made.create(from_root(output), true) { std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
+    if !made.create(from_root(output), true) { made.undo(); std.sys.Stdio.eprintln("Could not create the schematic output folder."); return REFUSED }
     let wrong = beside.save(mut made)
     if !wrong.is_empty() { made.undo(); std.sys.Stdio.eprintln(wrong); return REFUSED }
     for f in files {
