@@ -99,6 +99,7 @@ pub struct RenderOptions {
     pub focus: str = ""
     pub focus_bbox: str = ""
     pub margin_mm: f64 = 0.0
+    pub has_margin: bool = false
     pub zoom: f64 = 1.0
     pub has_zoom: bool = false
     pub has_pan: bool = false
@@ -140,15 +141,16 @@ priv fn parse_light(s: str) -> Option<Vec3> {
     let parts = t.split(",")
     if parts.len() == 1 {
         let v = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
-        if v < 0.0 || v > 1.0 { return .None }
-        return .Some(v3(v, v, v))
+        if v != v { return .None }
+        let c = std.f64.max(0.0, std.f64.min(1.0, v))
+        return .Some(v3(c, c, c))
     }
     if parts.len() != 3 { return .None }
     let r = std.num.parse_f64(parts[0].trim()) catch { _ => return .None }
     let g = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
     let b = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
-    if r < 0.0 || r > 1.0 || g < 0.0 || g > 1.0 || b < 0.0 || b > 1.0 { return .None }
-    .Some(v3(r, g, b))
+    if r != r || g != g || b != b { return .None }
+    .Some(v3(std.f64.max(0.0, std.f64.min(1.0, r)), std.f64.max(0.0, std.f64.min(1.0, g)), std.f64.max(0.0, std.f64.min(1.0, b))))
 }
 
 priv fn parse_bbox(s: str) -> Option<(f64, f64, f64, f64)> {
@@ -159,11 +161,12 @@ priv fn parse_bbox(s: str) -> Option<(f64, f64, f64, f64)> {
     let y0 = std.num.parse_f64(parts[1].trim()) catch { _ => return .None }
     let x1 = std.num.parse_f64(parts[2].trim()) catch { _ => return .None }
     let y1 = std.num.parse_f64(parts[3].trim()) catch { _ => return .None }
-    .Some((std.f64.min(x0, x1), std.f64.min(y0, y1), std.f64.max(x0, x1), std.f64.max(y0, y1)))
+    if !(x0 < x1 && y0 < y1) { return .None }
+    .Some((x0, y0, x1, y1))
 }
 
 priv fn split_opt(arg: str) -> (str, Option<str>) {
-    if arg.starts_with("--") {
+    if arg.starts_with("--") || (arg.starts_with("-") && arg.len() >= 3 && arg.byte(2) == '=') {
         if (try arg.find("=")).ok() is .Some(eq) {
             return (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
         }
@@ -226,11 +229,14 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
             o.focus = take_val(args, flag, inline, mut i)?
         } else if flag == "--focus-bbox" {
             let v = take_val(args, flag, inline, mut i)?
-            if parse_bbox(v).is_none() { return .Err("Invalid --focus-bbox '$v'") }
+            if parse_bbox(v).is_none() { return .Err("Expected focus box x0,y0,x1,y1 with x0 < x1 and y0 < y1.") }
             o.focus_bbox = move v
         } else if flag == "--margin-mm" {
             let v = take_val(args, flag, inline, mut i)?
-            o.margin_mm = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --margin-mm '$v'") }
+            let m = std.num.parse_f64(v.trim()) catch { _ => return .Err("Focus margin must be finite and non-negative.") }
+            if !(m >= 0.0) || m > 1.0e12 { return .Err("Focus margin must be finite and non-negative.") }
+            o.margin_mm = m
+            o.has_margin = true
         } else if flag == "--zoom" {
             let v = take_val(args, flag, inline, mut i)?
             let z = std.num.parse_f64(v.trim()) catch { _ => return .Err("Invalid --zoom '$v'") }
@@ -289,6 +295,7 @@ pub fn parse_args(args: [str]) -> Result<RenderOptions, str> {
     }
     if o.input.is_empty() { return .Err("Missing input file") }
     if (!o.focus.is_empty() && !o.focus_bbox.is_empty())
+        || (o.has_margin && o.focus.is_empty() && o.focus_bbox.is_empty())
         || ((!o.focus.is_empty() || !o.focus_bbox.is_empty()) && (o.has_zoom || o.has_pan || o.has_pivot)) {
         return .Err("Use --focus or --focus-bbox with optional --margin-mm, without zoom, pan or pivot.")
     }
@@ -853,7 +860,10 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     let stem = stem_of(o.input)
-    let out_template = if o.output.is_empty() { "${stem}.png" } else { o.output.clone() }
+    let out_template = o.output.clone()
+    for (k, v) in o.defined.entries() {
+        out_template = out_template.replace("$${$k}", v)
+    }
     let low_out = out_template.lower()
     if o.kind.is_empty() {
         if low_out.ends_with(".jpg") || low_out.ends_with(".jpeg") {
