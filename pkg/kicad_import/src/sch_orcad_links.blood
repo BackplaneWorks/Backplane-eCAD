@@ -366,7 +366,11 @@ fn OraLinks.join_on_sheets(mut g: OraLinks, m: eeschema.erc.Model) {
             }
         }
     }
-    for i in grown {
+    // KiCad has these in a set by their addresses. As good as always each has a bucket of its own there.
+    let apart: Vec<u64> = []
+    for n in 0..grown.len() { apart.push(n) }
+    for n in kicad_geom.hash_order(apart) {
+        let i = grown[n]
         if g.knots[i].absorbed.is_some() || g.knots[i].claims.is_empty() { continue }
         let k = g.knots[i].clone()
         k.resolve(m)
