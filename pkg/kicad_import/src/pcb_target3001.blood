@@ -1395,6 +1395,32 @@ fn T3001PcbBuilder.build_design_rules(mut tb: T3001PcbBuilder) {
     tb.b.dru = dru
 }
 
+fn T3001PcbBuilder.build_known_footprints(mut tb: T3001PcbBuilder) {
+    // Match pcb_io_target3001.cpp:68-85: seed Board.known with one front-side, unrotated copy per package name.
+    // KiCad flips back-side packages with FLIP_DIRECTION::LEFT_RIGHT before SetOrientation(0), which leaves
+    // upright default fields at 0° when the placed rotation is in (0, 180] and 180° otherwise.
+    let seen: Set<str> = Set.new()
+    for f in tb.b.foots {
+        if f.name.is_empty() || seen.contains(f.name) { continue }
+        seen.insert(f.name.clone())
+        let def = f.laid(tb.b.copper)
+        let rot = turned(f.angle)
+        if f.back && rot > 0.0 && rot <= 180.0 {
+            if !def.reference.free && def.reference.angle == 180.0 { def.reference.angle = 0.0 }
+            if !def.value.free && def.value.angle == 180.0 { def.value.angle = 0.0 }
+            if def.more.is_empty() {
+                for k in ["Datasheet", "Description"] {
+                    let w = hold_words("", B_FAB, pt(0, 0))
+                    w.mirror = true
+                    w.hidden = true
+                    def.more.push((k.clone(), move w))
+                }
+            }
+        }
+        tb.b.known.push(move def)
+    }
+}
+
 pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { Broken } {
     if !is_target3001_pcb(data) { fail broken("") }
     let proj = t3001_pcb_parse_project(path, move data)?
@@ -1419,5 +1445,6 @@ pub fn read_target3001_pcb(move data: Vec<u8>, path: str = "") -> Board fails { 
     tb.build_design_rules()
     if tb.has_unsupported { fail broken("") }
     t3001_shift_board(mut tb.b)
+    tb.build_known_footprints()
     move tb.b
 }
