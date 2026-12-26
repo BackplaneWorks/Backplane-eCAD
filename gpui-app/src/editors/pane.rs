@@ -101,6 +101,8 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/line_width.rs"]
+mod line_width;
 #[path = "pane/tune_steps.rs"]
 mod tune_steps;
 #[path = "pane/finish_route.rs"]
@@ -5678,6 +5680,9 @@ impl KicadBloodPane {
                 c => c,
             });
         }
+        if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.draws_lines()) {
+            command = command.map(|c| line_width::while_drawing(c, cmd));
+        }
         // Esc first ends what the person is doing, then the review.
         if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.drop_origin()) {
             return cx.notify();
@@ -5959,6 +5964,7 @@ impl KicadBloodPane {
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
             NextLayerPair => self.next_pair()?,
+            LineWidth { up } => self.step_line_width(up)?,
             BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
             AttemptFinish => _ = self.attempt_finish()?,
             RouteFromEnd => self.route_from_end()?,
@@ -8250,6 +8256,8 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "draw.thicker" => Command::LineWidth { up: true },
+        "draw.thinner" => Command::LineWidth { up: false },
         "tune.wider" => Command::BumpStep { spacing: true, up: true },
         "tune.narrower" => Command::BumpStep { spacing: true, up: false },
         "tune.higher" => Command::BumpStep { spacing: false, up: true },

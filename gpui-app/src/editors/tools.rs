@@ -890,6 +890,8 @@ pub struct Tools {
     grip: Option<Grip>,
     pub layer: String,
     pub graphic_width: f64,
+    /// The line width chosen for the dimension being drawn, and the layer it was chosen on.
+    dimension_width: Option<(String, f64)>,
     pub fill_polygon: bool,
     pub text_height: f64,
     /// The board's sizes for the layer that `graphic_width` and `text_height` were last set by.
@@ -975,6 +977,7 @@ impl Default for Tools {
             grip: None,
             layer: "F.Cu".into(),
             graphic_width: 0.1,
+            dimension_width: None,
             fill_polygon: false,
             text_height: 1.0,
             sized: None,
@@ -2489,6 +2492,9 @@ impl Tools {
                 }
                 let at = if points.len() == 1 { self.span_to(points[0], at) } else { at };
                 if points.len() < if kind.barred() { 2 } else { 1 } {
+                    if points.is_empty() {
+                        self.dimension_width = None;
+                    }
                     points.push(at);
                     self.phase = Phase::Path { points };
                     return vec![];
@@ -2927,10 +2933,32 @@ impl Tools {
     fn span_to(&self, from: XY, to: XY) -> XY {
         if self.lines == Lines::Free { to } else { Lines::Eighth.end(from, to) }
     }
+    /// Whether the tool draws lines whose width KiCad's keys change.
+    pub fn draws_lines(&self) -> bool {
+        matches!(self.mode, Mode::Graphic(_) | Mode::Plate(Plate::TextBox, _) | Mode::Dimension(_))
+    }
+    /// The width of those lines. A dimension has one from its first point on, and the next one
+    /// starts again with what the board says.
+    pub fn line_width(&mut self) -> Option<&mut f64> {
+        match (&self.mode, &self.phase) {
+            (Mode::Dimension(_), Phase::Path { points }) if !points.is_empty() => {
+                if self.dimension_width.as_ref().is_none_or(|(layer, _)| *layer != self.layer) {
+                    self.dimension_width = Some((self.layer.clone(), self.dimensions.sizes(&self.layer)[0]));
+                }
+                self.dimension_width.as_mut().map(|(_, width)| width)
+            }
+            (Mode::Dimension(_), _) => None,
+            _ if self.draws_lines() => Some(&mut self.graphic_width),
+            _ => None,
+        }
+    }
     /// The dimension being drawn, with its next point at `to`.
     fn dimension(&self, to: XY) -> Option<Dimension> {
         let (Mode::Dimension(kind), Phase::Path { points }) = (&self.mode, &self.phase) else { return None };
-        let new = self.dimensions.start(*kind, &self.layer, *points.first()?);
+        let mut new = self.dimensions.start(*kind, &self.layer, *points.first()?);
+        if let Some((_, width)) = self.dimension_width.as_ref().filter(|(layer, _)| *layer == self.layer) {
+            new.width = *width;
+        }
         Some(match points.get(1) {
             Some(end) => new.drawn(*end, Some(to)),
             None => new.drawn(self.span_to(*points.first()?, to), None),
@@ -4440,6 +4468,35 @@ mod tests {
         t.layer = "F.SilkS".into();
         t.follow_layer();
         assert_eq!((t.graphic_width, t.text_height, t.pen()), (0.1, 1., 0.1));
+    }
+
+    #[test]
+    fn a_dimension_has_its_own_line_width_from_its_first_point_on() {
+        let mut t = Tools { mode: Mode::Dimension(Kind::Leader), layer: "F.SilkS".into(), ..Tools::default() };
+        t.follow_layer();
+        assert!(t.draws_lines() && t.line_width().is_none());
+        let next = |t: &mut Tools, to| {
+            let Some(d) = t.dimension(to) else { panic!("no dimension") };
+            d.width
+        };
+        click(&mut t, [10., 10.], 1, Mods::default());
+        *t.line_width().unwrap() = 0.3;
+        assert_eq!((next(&mut t, [20., 10.]), t.graphic_width), (0.3, 0.1));
+        // Another layer has a width of its own.
+        t.layer = "F.Cu".into();
+        assert_eq!(next(&mut t, [20., 10.]), 0.2);
+        t.layer = "F.SilkS".into();
+        let made = click(&mut t, [20., 10.], 1, Mods::default());
+        assert!(matches!(&made[..], [Edit::Dimension { shape, .. }] if shape.width == 0.3), "{made:?}");
+        // The next one starts as the board says.
+        click(&mut t, [30., 10.], 1, Mods::default());
+        assert_eq!(next(&mut t, [40., 10.]), 0.1);
+
+        let mut t = Tools { mode: Mode::Graphic(GraphicKind::Line), graphic_width: 0.1, ..Tools::default() };
+        *t.line_width().unwrap() = 0.4;
+        assert_eq!(t.graphic_width, 0.4);
+        t.mode = Mode::Select;
+        assert!(!t.draws_lines() && t.line_width().is_none());
     }
 
     /// `R` and `F` on the way belong to putting it down.

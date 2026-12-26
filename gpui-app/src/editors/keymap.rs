@@ -175,6 +175,8 @@ pub enum Command {
     LayerToggle,
     /// The next preset of the two layers that `LayerToggle` goes between.
     NextLayerPair,
+    /// Of the lines being drawn: thicker, or thinner.
+    LineWidth { up: bool },
     /// Of the bumps that make a track longer.
     BumpStep { spacing: bool, up: bool },
     /// Of the track being drawn: on to the nearest open end, or go on from there.
