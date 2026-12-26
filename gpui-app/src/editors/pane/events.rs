@@ -70,6 +70,13 @@ impl KicadBloodPane {
     pub(super) fn tell_events(&mut self, cx: &App) {
         let frames = self.frames(cx);
         self.events.frames(frames.clone());
+        for (kind, mode) in [(1u8, EditorMode::Pcb), (2u8, EditorMode::Schematic)] {
+            if let Some(sheet) = self.sheets.get(&mode) {
+                let busy = sheet.tools.busy() || sheet.tools.turning().is_some();
+                let name = if busy { format!("{:?}", sheet.tools.mode()) } else { String::new() };
+                self.events.tool_state(kind, busy, &name);
+            }
+        }
         self.tell_edits();
         let mode = self.mode();
         let kind = match mode { EditorMode::Pcb => 1, EditorMode::Schematic => 2, _ => return };

@@ -114,11 +114,21 @@ impl Names {
 }
 
 #[derive(Default)]
+struct Activity {
+    tool_busy: bool,
+    tool_name: String,
+}
+
+#[derive(Default)]
 pub(super) struct State {
     /// Each with its number, the oldest first.
     events: VecDeque<(u64, Vec<u8>)>,
     last: u64,
     frames: Vec<(u64, Frame)>,
+    /// Per-pane last canvas input instant (`FrameInfo.canvas_input_ago_ms`).
+    pane_input: std::collections::HashMap<u64, Instant>,
+    /// Per-(pane, frame kind) interactive tool state (`FrameInfo.tool_busy`, `tool_name`).
+    tools: std::collections::HashMap<(u64, u8), Activity>,
     /// The open documents by the engine's number, and the last revision of each that was looked at.
     seen: Vec<(u64, u64)>,
     polled: Option<Instant>,
@@ -202,8 +212,27 @@ impl Queue {
     }
     /// The body of a `GetFramesResponse`.
     pub(super) fn frames(&self) -> Vec<u8> {
+        self.frames_at(Instant::now())
+    }
+    fn frames_at(&self, now: Instant) -> Vec<u8> {
         let state = self.state();
-        let mut out: Vec<u8> = state.frames.iter().flat_map(|(_, f)| field(1, &f.encode())).collect();
+        let mut out: Vec<u8> = state
+            .frames
+            .iter()
+            .flat_map(|(pane, f)| {
+                let mut bytes = f.encode();
+                let ago = state
+                    .pane_input
+                    .get(pane)
+                    .map_or(u64::MAX, |at| now.saturating_duration_since(*at).as_millis() as u64);
+                bytes.extend(count(14, ago));
+                if let Some(act) = state.tools.get(&(*pane, f.kind)) {
+                    bytes.extend(count(15, u64::from(act.tool_busy)));
+                    bytes.extend(text(16, &act.tool_name));
+                }
+                field(1, &bytes)
+            })
+            .collect();
         out.extend(text(7, &state.address));
         out.extend(state.progress());
         out
@@ -236,6 +265,20 @@ impl Teller {
     pub fn checks_done(&self, frame: Option<&Frame>, checks: &Checks) {
         self.queue.state().push(Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
         self.queue.rang.notify_all();
+    }
+    /// Record the latest monotonic canvas input timestamp for this pane (`FrameInfo.canvas_input_ago_ms`).
+    pub fn canvas_input(&self, at: Instant) {
+        self.queue.state().pane_input.insert(self.pane, at);
+    }
+    /// Record interactive tool state for `(this pane, kind)` (`FrameInfo.tool_busy`, `tool_name`).
+    pub fn tool_state(&self, kind: u8, busy: bool, name: &str) {
+        let mut state = self.queue.state();
+        let entry = state.tools.entry((self.pane, kind)).or_default();
+        entry.tool_busy = busy;
+        if entry.tool_name != name {
+            entry.tool_name.clear();
+            entry.tool_name.push_str(name);
+        }
     }
     /// These editors are open now, one of a kind. Tells what changed.
     pub fn frames(&self, now: Vec<Frame>) {
@@ -315,6 +358,9 @@ impl Teller {
 impl Drop for Teller {
     fn drop(&mut self) {
         self.frames(vec![]);
+        let mut state = self.queue.state();
+        state.pane_input.remove(&self.pane);
+        state.tools.retain(|(pane, _), _| *pane != self.pane);
     }
 }
 
@@ -524,5 +570,29 @@ mod tests {
         assert_eq!(crate::engine::agents::number(checks, 7), id);
         assert_eq!(crate::engine::agents::number(checks, 8), 1);
         assert_eq!(part(checks, 9).unwrap(), b"stopped");
+    }
+
+    #[test]
+    fn get_frames_reports_canvas_idle_aging_and_tool_state() {
+        let queue = Arc::new(Queue::default());
+        let pane = Teller::new(queue.clone());
+        pane.frames(vec![frame(1, "board", true)]);
+
+        // Fresh frame before any canvas input reports u64::MAX and tool_busy = false.
+        let t0 = Instant::now();
+        let fresh = part(&queue.frames_at(t0), 1).unwrap().to_vec();
+        assert_eq!(crate::engine::agents::number(&fresh, 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&fresh, 15), 0);
+        assert_eq!(part(&fresh, 16), None);
+
+        // After input + active tool, two polls at later instants age monotonically without repaint.
+        pane.canvas_input(t0);
+        pane.tool_state(1, true, "Route");
+        let poll1 = part(&queue.frames_at(t0 + Duration::from_millis(120)), 1).unwrap().to_vec();
+        let poll2 = part(&queue.frames_at(t0 + Duration::from_millis(650)), 1).unwrap().to_vec();
+        assert_eq!(crate::engine::agents::number(&poll1, 14), 120);
+        assert_eq!(crate::engine::agents::number(&poll2, 14), 650);
+        assert_eq!(crate::engine::agents::number(&poll1, 15), 1);
+        assert_eq!(part(&poll1, 16).unwrap(), b"Route");
     }
 }

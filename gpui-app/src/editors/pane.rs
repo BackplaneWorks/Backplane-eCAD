@@ -1754,10 +1754,6 @@ impl KicadBloodPane {
                     }
                     return cx.notify();
                 }
-                let project = path.with_extension("kicad_pro");
-                if project.is_file() && this.project.read(cx).project().is_none_or(|p| p.file != project) {
-                    this.project.update(cx, |p, cx| p.load(project, cx));
-                }
                 let mut errors = Vec::new();
                 let mut last = None;
                 for one in loaded {
@@ -1852,13 +1848,17 @@ impl KicadBloodPane {
                     }
                 }
                 if let Some(mode) = last {
+                    let project = path.with_extension("kicad_pro");
+                    if project.is_file() && this.project.read(cx).project().is_none_or(|p| p.file != project) {
+                        this.project.update(cx, |p, cx| p.load(project, cx));
+                    }
                     this.enter(mode, cx);
                     this.as_wanted(cx);
                     if this.sheets.contains_key(&mode) {
                         this.opening = Some((asked, read_ms, std::mem::take(&mut this.launching)));
                     }
                 }
-                if last.is_none() {
+                if last.is_none() && this.sheets.is_empty() && this.libraries.is_empty() {
                     this.ui.toolbar.project_title =
                         path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 }
@@ -3422,7 +3422,9 @@ impl KicadBloodPane {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.overlaid() {
-            self.last_canvas_input = Some(Instant::now());
+            let now = Instant::now();
+            self.last_canvas_input = Some(now);
+            self.events.canvas_input(now);
         }
         let k = &event.keystroke;
         let m = k.modifiers;
@@ -4325,7 +4327,9 @@ impl KicadBloodPane {
         .detach();
     }
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.last_canvas_input = Some(Instant::now());
+        let now = Instant::now();
+        self.last_canvas_input = Some(now);
+        self.events.canvas_input(now);
         self.focus.focus(window);
         cx.notify();
         if e.button != MouseButton::Left {
@@ -4357,7 +4361,11 @@ impl KicadBloodPane {
         self.sync();
     }
     fn mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.last_canvas_input = Some(Instant::now());
+        if e.pressed_button.is_some() {
+            let now = Instant::now();
+            self.last_canvas_input = Some(now);
+            self.events.canvas_input(now);
+        }
         let from = if matches!(e.pressed_button, Some(MouseButton::Middle | MouseButton::Right)) {
             self.panning.replace(e.position)
         } else {
@@ -4424,6 +4432,9 @@ impl KicadBloodPane {
         tools.start = if idle { pick.start_at(raw, at) } else { None };
     }
     fn mouse_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.last_canvas_input = Some(now);
+        self.events.canvas_input(now);
         if self.drop_plan() {
             self.sync();
             return cx.notify();
@@ -4498,7 +4509,9 @@ impl KicadBloodPane {
     }
     /// KiCad's defaults: the wheel zooms, Shift scrolls up and down, Ctrl sideways. A trackpad pans.
     fn scroll(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.last_canvas_input = Some(Instant::now());
+        let now = Instant::now();
+        self.last_canvas_input = Some(now);
+        self.events.canvas_input(now);
         let Ok(sheet) = self.sheet() else { return };
         let (dx, dy, wheel) = match e.delta {
             ScrollDelta::Lines(d) => (d.x as f64 * 40., d.y as f64 * 40., true),
