@@ -119,6 +119,17 @@ priv fn holds_footprints(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv fn save_new_bytes(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438)?
+    let written = try std.sys.Fs.write_all(fd, content)
+    if written.is_ok() { written = try std.sys.Fs.sync(fd, .Ordered) }
+    let closed = try std.sys.Fs.close(move fd)
+    if written.is_ok() { written = move closed }
+    if written.is_ok() { return }
+    std.sys.Fs.remove(path) ?? ()
+    written?
+}
+
 /// `sym upgrade [-o OUTPUT] [--force] LIBRARY`
 pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { NoUpgrade } {
     let (input, output, force) = library_args(args)?
@@ -140,7 +151,8 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         for e in entries {
             let dest = kicad_cli.paths.join(output, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym")
             let dest_norm = (try std.sys.Fs.resolve(dest)).ok() ?? kicad_cli.paths.normalize(dest)
-            if dest_norm == input_resolved || (std.sys.Fs.exists(dest) ?? false) || seen.contains(dest_norm) {
+            let absent = (try std.sys.Fs.exists(dest)) is .Ok(false)
+            if dest_norm == input_resolved || !absent || seen.contains(dest_norm) {
                 std.sys.Stdio.eprintln("Output path must not conflict with existing path")
                 return 4
             }
@@ -148,8 +160,14 @@ pub fn run_symbols(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             planned.push((dest, eeschema.symbol_format.write([e.clone()])))
         }
         std.sys.Stdio.write_out(std.bytes.of_str("Saving symbol library in updated format\n")) catch { _ => () }
+        let created: Vec<str> = []
         for (dest, one) in planned {
-            kicad_cli.paths.save_bytes(dest, std.bytes.of_str(one)) catch { _ => { std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }; return 2 } }
+            save_new_bytes(dest, std.bytes.of_str(one)) catch { _ => {
+                for p in created { std.sys.Fs.remove(p) ?? () }
+                std.sys.Stdio.write_out(std.bytes.of_str("Unable to save library\n")) catch { _ => () }
+                return 2
+            } }
+            created.push(dest.clone())
         }
         return 0
     }
@@ -310,6 +328,12 @@ test "sym upgrade to a folder refuses source alias, existing targets, and duplic
         let rc_ok = run_symbols(["-o", "/d4", "/d4/one.kicad_sym"]) catch { _ => 99 }
         assert rc_ok == 0
         assert std.sys.Fs.read_text("/d4/one.kicad_sym")? == src_ok
+        assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
+
+        // Exclusive create refuses to overwrite an existing file directly.
+        let exists_err = false
+        save_new_bytes("/d4/Only.kicad_sym", std.bytes.of_str("overwrite")) catch { _ => { exists_err = true } }
+        assert exists_err
         assert (std.sys.Fs.read_text("/d4/Only.kicad_sym")?).contains("(symbol \"Only\"")
     }
 }
