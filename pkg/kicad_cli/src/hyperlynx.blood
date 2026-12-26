@@ -686,10 +686,10 @@ test "hyperlynx ignores trailing text only after a complete board" {
     }
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let out_path = ""
     let board_path = ""
-    let vars: Map<str, str> = Map.new()
+    let defined: Vec<(str, str)> = []
     let i: u64 = 3
     while i < args.len() {
         let a = args[i]
@@ -702,13 +702,13 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
         } else if (a == "-D" || a == "--define-var") && i + 1 < args.len() {
             let kv = args[i + 1]
             if (try kv.find("=")).ok() is .Some(eq) {
-                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+                defined.push((kv[0..eq].clone(), kv[eq + 1..kv.len()].clone()))
             }
             i += 2
         } else if a.starts_with("--define-var=") {
             let kv = a[13..a.len()]
             if (try kv.find("=")).ok() is .Some(eq) {
-                vars.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+                defined.push((kv[0..eq].clone(), kv[eq + 1..kv.len()].clone()))
             }
             i += 1
         } else if a.starts_with("-") {
@@ -721,13 +721,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
     }
     if board_path.is_empty() {
         std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
-        return 2
+        return 3
     }
     let leaf = kicad_cli.paths.leaf(board_path)
-    if out_path.is_empty() {
-        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
-        out_path = "${stem}.hyp"
-    }
     let abs_board = if kicad_cli.paths.absolute(board_path) {
         kicad_cli.paths.normalize(board_path)
     } else {
@@ -736,8 +732,20 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
     }
     let src = std.sys.Fs.read_text(board_path) catch { _ => {
         std.sys.Stdio.eprintln("Board file does not exist or is not accessible")
-        return 2
+        return 3
     } }
+    if out_path.is_empty() {
+        let stem = if leaf.ends_with(".kicad_pcb") { leaf[0..leaf.len() - 10].clone() } else { leaf.clone() }
+        out_path = "${stem}.hyp"
+    } else {
+        out_path = kicad_cli.board_vars.output_path_with(out_path, src, board_path, defined.view_of())
+    }
+    if (try std.path.parent(out_path)).ok() is .Some(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch { _ => {
+            std.sys.Stdio.eprintln("Failed to create output directory")
+            return 4
+        } }
+    }
     let project = if board_path.ends_with(".kicad_pcb") { std.sys.Fs.read_text("${board_path[0..board_path.len() - 10]}.kicad_pro") ?? "" } else { "" }
     let (board, nodes) = load_board(mut src, leaf, project) catch { _ => {
         std.sys.Stdio.eprintln("Failed to load board")
@@ -748,7 +756,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, st
     let hyp = export_board(board, abs_board, outline, has_setup(src, nodes), loose_in_order(src, nodes, board))
     let ok = kicad_cli.paths.publish(out_path, hyp)
     if !ok {
-        std.sys.Stdio.eprintln("Failed to write Hyperlynx file '${out_path}'")
+        std.sys.Stdio.eprintln("Failed to write Hyperlynx file '${out_path}'.")
         return 4
     }
     std.sys.Stdio.write_out("Wrote Hyperlynx file to '${out_path}'.\n") ?? ()
@@ -820,4 +828,21 @@ test "hyperlynx writes items as KiCad orders and loads them" {
         assert !hyp.contains("EmptyNet")
     }
     assert fmt1(271.45) == "271.4" && fmt1(195.55) == "195.6" && fmt1(0.25) == "0.2"
+}
+
+test "hyperlynx run expands -D and PROJECTNAME in -o and refuses blocked dir" {
+    let text = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (gr_rect (start 0 0) (end 25.4 25.4) (layer \"Edge.Cuts\"))\n)\n"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture(), std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/demo.kicad_pcb", std.bytes.of_str(text)) catch { _ => assert false }
+        std.sys.Fs.write("/blocked", std.bytes.of_str("x")) catch { _ => assert false }
+
+        assert run(["pcb", "export", "hyperlynx", "-o", "/$${PROJECTNAME}.hyp", "/demo.kicad_pcb"]) == 0
+        assert (try std.sys.Fs.read_text("/demo.hyp")).ok().is_some()
+
+        assert run(["pcb", "export", "hyperlynx", "-D", "TAG=custom", "-o", "/$${TAG}.hyp", "/demo.kicad_pcb"]) == 0
+        assert (try std.sys.Fs.read_text("/custom.hyp")).ok().is_some()
+
+        assert run(["pcb", "export", "hyperlynx", "-D", "DIR=/blocked", "-o", "$${DIR}/out.hyp", "/demo.kicad_pcb"]) == 4
+        assert run(["pcb", "export", "hyperlynx", "-o", "/missing.hyp", "/nope.kicad_pcb"]) == 3
+    }
 }
