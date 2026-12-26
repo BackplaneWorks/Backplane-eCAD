@@ -12,7 +12,9 @@ is checked by kicad-cli's design rule check of the saved board.
 Two planes that overlap are poured in one go here. KiCad pours one by one and
 leaves them too close to each other, so those are judged alone: its check must
 find no error between them, nor between one and anything but a zone that was on
-the board before. Neither server refills those."""
+the board before. Neither server refills those. Boards from before 20250210 and
+later ones both belong here: KiCad reads the copper of the older ones as thinner
+than it is, unless the zone says otherwise."""
 import json, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -252,16 +254,17 @@ def compare(server, board):
     return len(bad)
 
 
-def overlapping(server, board):
+def overlapping(server, board, second="F.Cu"):
+    """Two planes over one another on F.Cu, or one there and one on `second`."""
     text = Path(board).read_text()
     pads = nets_of(text)
     a, b = sorted(pads, key=lambda n: (-len(pads[n]), n))[:2]
-    xy = [tuple(map(float, m)) for m in re.findall(r"\n\t\(footprint .*?\n\t\t\(at ([-\d.]+) ([-\d.]+)", text, re.S)]
+    xy = [tuple(map(float, m)) for m in re.findall(r"\n\t\(footprint .*?\n\t\t\((?:at|transform\s+\(translate) ([-\d.]+) ([-\d.]+)", text, re.S)]
     x, y = sorted(xy)[len(xy) // 2]
     box = lambda dx: [[[x - 6 + dx, y - 6], [x + 6 + dx, y - 6], [x + 6 + dx, y + 6], [x - 6 + dx, y + 6]]]
     plan = dict(format=1, revision=1, groups=[dict(id="g-1", name="g-1", nets=[a, b])], corridors=[],
                 planes=[dict(id="p-1", layer="F.Cu", net=a, outline=box(0), priority=19, status="approved"),
-                        dict(id="p-2", layer="F.Cu", net=b, outline=box(4), priority=18, status="approved")])
+                        dict(id="p-2", layer=second, net=b, outline=box(4), priority=18, status="approved")])
     with tempfile.TemporaryDirectory(prefix="planes-") as root:
         copy = Path(root) / Path(board).name
         for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru"):
@@ -282,8 +285,9 @@ def overlapping(server, board):
             for v in checked(path)["violations"]:
                 said = [i["description"] for i in v["items"]]
                 if v["severity"] != "error" or v["type"] in SPOT or not any("'plan:" in t for t in said): continue
-                if all("'plan:" in t or "Zone '" not in t for t in said): bad.append((v["type"], v["description"], said))
-    print(f"{Path(board).stem}: overlapping planes {[round(z, 2) for z in zones]} mm2,", "clear of each other and the rest" if not bad else f"ERRORS {bad[:3]}")
+                if all("'plan:" in t or not t.startswith("Zone ") for t in said): bad.append((v["type"], v["description"], said))
+    version = re.search(r"\(version (\d+)", text)[1]
+    print(f"{Path(board).stem} ({version}): planes on F.Cu and {second} {[round(z, 2) for z in zones]} mm2,", "clear of each other and the rest" if not bad else f"ERRORS {bad[:3]}")
     return len(bad) + (len(zones) != 2) + (zones[0] <= 0)
 
 
@@ -295,4 +299,4 @@ if __name__ == "__main__":
             verify_only(sys.argv[1], board)
         sys.exit(0)
     with ThreadPoolExecutor(3) as pool:
-        sys.exit(1 if sum(pool.map(lambda b: compare(sys.argv[1], b) + overlapping(sys.argv[1], b), sys.argv[2:])) else 0)
+        sys.exit(1 if sum(pool.map(lambda b: compare(sys.argv[1], b) + sum(overlapping(sys.argv[1], b, l) for l in ("F.Cu", "B.Cu")), sys.argv[2:])) else 0)

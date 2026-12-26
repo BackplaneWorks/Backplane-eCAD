@@ -259,3 +259,26 @@ test "teardrop workers preserve parse errors in board order" {
         assert delta.drops_changed && delta.section.len() == 1
     }
 }
+
+test "copper put into a zone of a file from before 20250210 is marked whole, and what stays is widened" {
+    let z = r#"(zone (net "A") (layers "F.Cu" "B.Cu") (uuid "abc") (min_thickness 0.2) (fill yes)
+        (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)))
+        (filled_polygon (layer "B.Cu") (island yes) (pts (xy 4 4) (xy 6 4) (xy 6 6) (xy 4 6))))"#
+    let new: Vec<Pour> = [Pour { points: pcbnew.polygon.rectangle(10, 10, 20, 20) }]
+    let drawn = single(z, "F.Cu")?.pours
+    let old = refilled(z, "abc", [("F.Cu", new.clone())], 20241229)?
+    assert old.contains("(min_thickness 0.2) (filled_areas_thickness no)")
+    assert single(old, "F.Cu")?.pours == new
+    // The other layer had a pen of 0.2 mm around it, which it now has as copper.
+    let back = single(old, "B.Cu")?.pours
+    assert back.len() == 1 && back[0].island
+    let lo = back[0].points[0]
+    for p in back[0].points { lo.x = std.num.min(lo.x, p.x); lo.y = std.num.min(lo.y, p.y) }
+    assert lo.x == 3900000 && lo.y == 3900000
+    // The same copper again is still marked.
+    assert refilled(z, "abc", [("F.Cu", drawn.clone())], 20241229)?.contains("(filled_areas_thickness no)")
+    // Nothing is widened twice, and today's files need no word.
+    let again = refilled(old, "abc", [("F.Cu", drawn.clone())], 20241229)?
+    assert single(again, "B.Cu")?.pours == back
+    assert refilled(z, "abc", [("F.Cu", new.clone())], 20250210)? == patch(z, "abc", "F.Cu", new.clone())?
+}

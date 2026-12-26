@@ -1,0 +1,27 @@
+namespace kicad_ipc
+
+test "planes of a plan keep their copper on boards from before 20250210 and on later ones" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, pcbnew.ems.Card.None } {
+        let row = std.json.Value.parse(r#"{"id":"p-1","layer":"F.Cu","net":"A","priority":2,"outline":[[[1,1],[9,1],[9,9],[1,9]]]}"#)?
+        let pours: Vec<Vec<pcbnew.zone_io.Pour>> = []
+        for version in ["20241229", "20250210", "20261031"] {
+            let text = r#"(kicad_pcb (version VERSION) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+                (net 0 "") (net 1 "A") (net 2 "B")
+                (gr_rect (start 0 0) (end 10 10) (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+                (segment (start 1 5) (end 9 5) (width 0.2) (layer "F.Cu") (net "B") (uuid "00000000-0000-4000-8000-000000000002")))"#.replace("VERSION", version)
+            let path = "/b$version.kicad_pcb"
+            std.sys.write_text(path, text)?
+            let s = server("")
+            assert preload(mut s, path).is_none()
+            let id = "00000000-0000-4000-8000-000000000003"
+            let made = pour_new(s.docs[0], "", [(id.clone(), "F.Cu", plan_zone(row, id, std.json.object().finish()))])?
+            assert made.len() == 1
+            let .Some(item) = made[0].value else { assert false; return }
+            let zone = item.fields.lookup("sexpr") ?? ""
+            // KiCad widens the copper of the older file without this word.
+            assert zone.contains("(filled_areas_thickness no)") == (version == "20241229")
+            pours.push(pcbnew.zone_io.single(zone, "F.Cu")?.pours.clone())
+        }
+        assert pours[0].len() == 2 && pours[0] == pours[1] && pours[1] == pours[2]
+    }
+}
