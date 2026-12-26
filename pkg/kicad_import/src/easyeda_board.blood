@@ -241,9 +241,9 @@ fn Easy.easy_text(mut e: Easy, mut f: Foot, r: [str], on_board: bool) fails { Br
     if valued { f.value = w; return }
     // KiCad makes a hidden text and never puts it anywhere.
     if at_field(r, 12) == "none" { return }
-    // KiCad measures letters for the part's outline; that is left to it.
+    // KiCad measures outline fonts or text variables for the part's courtyard; defer those.
     w.free = !on_board
-    if !on_board && YARD_LAYERS.any({ k => k == layer }) { fail broken("") }
+    if !on_board && YARD_LAYERS.any({ k => k == layer }) && (!w.face.is_empty() || w.text.contains("$${")) { fail broken("") }
     f.texts.push(w)
 }
 
@@ -428,6 +428,18 @@ fn Foot.add_yard(mut f: Foot) {
     }
     for p in f.pads { if p.layers.both(on).count() > 0 { let q = p.clone(); q.at = g.outside(g.seen_from(p.at)); r.pad(q) } }
     for z in f.zones { if z.layers.both(on).count() > 0 { for ring in z.rings { for p in ring.points() { let q = g.outside(p); r.meet(q.x, q.y) } } } }
+    if f.texts.any({ w => on.has(w.layer) && !w.hidden && !w.text.is_empty() }) {
+        let font = kicad_plot.Font.new()
+        for w in f.texts {
+            if !on.has(w.layer) || w.hidden || w.text.is_empty() { continue }
+            let pen = kicad_plot.text_pen(w.pen, w.wide, w.high, w.bold, 0)
+            let box = font.text_box(w.label(w.at), pen, true)
+            for p in [pt(box.x, box.y), pt(box.x + box.w, box.y), pt(box.x + box.w, box.y + box.h), pt(box.x, box.y + box.h)] {
+                let q = if w.angle == 0.0 { p } else { kicad_plot.spin_about(p, w.at, w.angle) }
+                r.meet(q.x, q.y)
+            }
+        }
+    }
     f.drawn.push(Drawn { layer: F_YARD, form: Form.Box, a: pt(r.x0 - 250000, r.y0 - 250000), m: pt(0, 0), b: pt(r.x1 + 250000, r.y1 + 250000), width: 50000, pen: 1 })
 }
 

@@ -159,8 +159,8 @@ fn read_part3(paper: Paper, lib: str, name: str) -> Foot fails { Broken } {
             "OBJ" => { if word3(v, "path").starts_with("blob:") { fail broken("") } }
             "STRING" => {
                 let w = free_text(label3(v, word3(v, "text")))
-                // KiCad measures letters for the part's outline; that is left to it.
-                if YARD_LAYERS.any({ k => k == w.layer }) { fail broken("") }
+                // KiCad measures outline fonts or text variables for the part's courtyard; defer those.
+                if YARD_LAYERS.any({ k => k == w.layer }) && (!w.face.is_empty() || w.text.contains("$${")) { fail broken("") }
                 w.free = true
                 f.texts.push(w)
             }
