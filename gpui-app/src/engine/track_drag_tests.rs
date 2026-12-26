@@ -523,7 +523,7 @@ fn a_new_route_takes_the_older_one_away() {
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let was = doc.text().unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: points.clone() };
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: points.clone(), arcs: vec![] };
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         let all: Vec<_> = tree.all("segment").collect();
@@ -551,7 +551,7 @@ fn a_new_route_leaves_a_tuning_pattern_alone() {
         std::fs::write(&path, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) {old} {made})"#)).unwrap();
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]] };
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[10., 10.], [12., 12.], [18., 12.], [20., 10.]], arcs: vec![] };
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).unwrap();
         assert_eq!(sexpr::parse(&doc.text().unwrap()).unwrap().all("segment").count(), left, "{made}");
     }
@@ -577,7 +577,7 @@ fn redrawing_keeps_nets_whole() {
         let far = next.filter_map(|o| { let (s, e) = (o.xy("start")?, o.xy("end")?); if s == b { Some(e) } else { (e == b).then_some(s) } }).next();
         let beside = [a[0] + d[0] / 2. - d[1] * 0.2, a[1] + d[1] / 2. + d[0] * 0.2];
         for (how, points) in [("over", [Some(a), Some(b), far]), ("beside", [Some(a), Some(beside), far.or(Some(b))])] {
-            let leg = crate::editors::tools::Leg { layer: n.get("layer").unwrap().arg(0), points: points.into_iter().flatten().collect() };
+            let leg = crate::editors::tools::Leg { layer: n.get("layer").unwrap().arg(0), points: points.into_iter().flatten().collect(), arcs: vec![] };
             let width = n.get("width").unwrap().num(0).unwrap();
             if doc.apply(&Edit::Route { legs: vec![leg.clone()], vias: vec![], spans: vec![], width, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: true }).is_err() {
                 *count.entry("refused").or_default() += 1;
@@ -618,7 +618,7 @@ fn a_new_route_clears_the_dead_end_it_leaves() {
         let mut doc = Document::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let was = doc.text().unwrap();
-        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[15., 5.], [15., 10.]] };
+        let leg = crate::editors::tools::Leg { layer: "F.Cu".into(), points: vec![[15., 5.], [15., 10.]], arcs: vec![] };
         doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops, shove: true }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         assert_eq!(tree.all("segment").count(), left, "{more} {keep_loops}");

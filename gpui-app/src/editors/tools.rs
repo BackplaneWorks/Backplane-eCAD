@@ -7,6 +7,7 @@ use crate::canvas::{Item, Rect, Scene, Shape, XY};
 use crate::editors::line_modes::Lines;
 use crate::editors::pair::{self, PairLead, PairLeg, PairSizes, PairStart, Two};
 use crate::editors::rotation::{self, Rotation, Twist};
+use crate::editors::track_corners::{Bend, Corners, Curve};
 use crate::editors::tune::{TuneSpec, Tuned};
 use crate::editors::via_stacks::Stack;
 use crate::engine::via_stacks::Footing;
@@ -30,6 +31,9 @@ pub enum LabelKind {
 pub struct Leg {
     pub layer: String,
     pub points: Vec<XY>,
+    /// Those between two of the points that follow each other. The rest is straight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<Curve>,
 }
 
 /// A via that does not go all the way through, with the layers at its ends and its own size.
@@ -670,6 +674,8 @@ pub struct Lead {
     /// It ends on copper of its own net.
     pub joined: bool,
     pub pushed: Vec<Pushed>,
+    /// Between two of the points, or the last corner and the first of them.
+    pub arc: Option<Curve>,
 }
 
 /// What the tools ask of the open document.
@@ -689,9 +695,10 @@ pub trait Picker {
     fn route_start(&mut self, _raw: XY, at: XY, layer: &str) -> Option<Start> {
         Some(Start { at, layer: layer.into(), ..Start::default() })
     }
-    fn route_lead(&mut self, _tools: &Tools, _raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
+    fn route_lead(&mut self, tools: &Tools, _raw: XY, from: XY, to: XY, straight_first: bool) -> Lead {
         let joined = self.connects(to);
-        Lead { points: elbow45(from, to, straight_first), clear: true, joined, pushed: vec![] }
+        let (points, arc) = tools.bend(straight_first).trace(from, to);
+        Lead { points, clear: true, joined, pushed: vec![], arc }
     }
     /// What tuning the track here comes to.
     fn tune_lead(&mut self, _tools: &Tools, _raw: XY) -> Option<Tuned> {
@@ -911,6 +918,8 @@ pub struct Tools {
     /// When true, dragging in Select mode draws a freehand lasso polygon instead of a rectangle.
     pub lasso: bool,
     pub way: Way,
+    /// Of single tracks.
+    pub corners: Corners,
     /// A dragged track of a differential pair leaves the other half where it is.
     pub alone: bool,
     pub keep_loops: bool,
@@ -990,6 +999,7 @@ impl Default for Tools {
             flipped: false,
             lasso: false,
             way: Way::default(),
+            corners: Corners::default(),
             alone: false,
             keep_loops: false,
             net: String::new(),
@@ -1956,7 +1966,10 @@ impl Tools {
             return lead.points.clone();
         }
         let from = *legs.last().and_then(|l| l.points.last()).expect("a route has a start");
-        elbow45(from, self.cursor, self.straight_first)
+        self.bend(self.straight_first).trace(from, self.cursor).0
+    }
+    pub fn bend(&self, straight: bool) -> Bend {
+        Bend { straight, corners: self.corners }
     }
 
     /// Work out the way from the last corner to the cursor. `raw` is the pointer off the grid.
@@ -1995,7 +2008,9 @@ impl Tools {
         let run = |p: &[XY]| p.windows(2).map(|w| dist(w[0], w[1])).fold(0., |a, b| a + b);
         let mut tail = vec![*legs.last()?.points.last()?];
         tail.extend(self.route_tail(legs));
-        Some((&self.net, run(&tail) + legs.iter().map(|l| run(&l.points)).sum::<f64>()))
+        // An arc is longer than the straight way between its ends.
+        let more = self.lead.as_ref().and_then(|l| l.arc).map_or(0., |a| super::track_corners::long(a) - dist(a[0], a[2]));
+        Some((&self.net, run(&tail) + more + legs.iter().map(Leg::long).sum::<f64>()))
     }
 
     /// `V`: while routing, a via at the cursor and on to the other layer of the pair.
@@ -2042,8 +2057,8 @@ impl Tools {
             return doc.refuse("A via does not fit here");
         }
         if let Phase::Routing { legs, vias, spans } = &mut self.phase {
-            legs.last_mut().expect("a route has a leg").points.extend(lead.points);
-            legs.push(Leg { layer: next.clone(), points: vec![at] });
+            legs.last_mut().expect("a route has a leg").follow(lead);
+            legs.push(Leg { layer: next.clone(), points: vec![at], arcs: vec![] });
             vias.push(at);
             spans.push(span);
         }
@@ -2092,7 +2107,7 @@ impl Tools {
             return vec![];
         }
         if let Phase::Routing { legs, .. } = &mut self.phase {
-            legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+            legs.last_mut().expect("a route has a leg").follow(lead);
         }
         let net = self.net.clone();
         let made = self.finish();
@@ -2126,7 +2141,7 @@ impl Tools {
                 // The track goes on from the last via.
                 self.mode = Mode::Route;
                 self.layer = stack.ends[1].clone();
-                let leg = Leg { layer: self.layer.clone(), points: stack.hops.last().copied().into_iter().collect() };
+                let leg = Leg { layer: self.layer.clone(), points: stack.hops.last().copied().into_iter().collect(), arcs: vec![] };
                 self.net = net.clone();
                 self.phase = Phase::Routing { legs: vec![leg], vias: vec![], spans: vec![] };
             }
@@ -2344,7 +2359,7 @@ impl Tools {
                     }
                     let joined = lead.joined;
                     if let Phase::Routing { legs, .. } = &mut self.phase {
-                        legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+                        legs.last_mut().expect("a route has a leg").follow(lead);
                     }
                     if joined {
                         return self.finish();
@@ -2361,7 +2376,7 @@ impl Tools {
                     self.rules.micro = start.micro.unwrap_or(self.rules.micro);
                     self.net = start.net;
                     self.layer = start.layer.clone();
-                    let leg = Leg { layer: start.layer, points: vec![start.at] };
+                    let leg = Leg { layer: start.layer, points: vec![start.at], arcs: vec![] };
                     self.phase = Phase::Routing { legs: vec![leg], vias: vec![], spans: vec![] };
                     self.guide(raw, doc);
                 }
@@ -2817,7 +2832,7 @@ impl Tools {
                     self.lead = Some(lead);
                     return vec![];
                 }
-                legs.last_mut().expect("a route has a leg").points.extend(lead.points);
+                legs.last_mut().expect("a route has a leg").follow(lead);
             },
             Phase::Pairing { .. } if self.pair_lead.as_ref().is_some_and(|l| !l.traces[0].is_empty()) => {
                 let done = self.pair_down(self.cursor, doc);
@@ -2900,7 +2915,7 @@ impl Tools {
                     return vec![];
                 }
                 let halves = [0, 1].map(|i| Half {
-                    legs: legs.iter().zip(&drawn).map(|(l, t)| Leg { layer: l.layer.clone(), points: t[i].clone() }).collect(),
+                    legs: legs.iter().zip(&drawn).map(|(l, t)| Leg { layer: l.layer.clone(), points: t[i].clone(), arcs: vec![] }).collect(),
                     vias: vias.iter().map(|v| v[i]).collect(),
                     spans: if spans.iter().any(Option::is_some) { spans.clone() } else { vec![] },
                 });
@@ -2909,7 +2924,7 @@ impl Tools {
             }
             (Phase::Routing { mut legs, vias, spans }, _) => {
                 for leg in &mut legs {
-                    leg.points = simplify(&leg.points);
+                    leg.tidy();
                 }
                 legs.retain(|l| l.points.len() > 1);
                 if legs.is_empty() && vias.is_empty() {
@@ -3236,14 +3251,19 @@ impl Tools {
             Phase::Routing { legs, vias, spans } => {
                 let last = legs.last().expect("a route has a leg");
                 let mut out = Vec::new();
+                let bent = |points: &[XY], mid: &dyn Fn(XY, XY) -> Option<XY>, color: u32| -> Vec<Item> {
+                    let w = self.track_width();
+                    points.windows(2).map(|p| item(color, mid(p[0], p[1]).map_or(Shape::Line(p[0], p[1], w), |m| super::library::arc_through(p[0], m, p[1], w)))).collect()
+                };
                 for leg in legs {
-                    out.extend(run(&leg.points, self.track_width(), color(&leg.layer)));
+                    out.extend(bent(&leg.points, &|a, b| leg.mid(a, b), color(&leg.layer)));
                 }
                 let mut tail = vec![*last.points.last().expect("a leg has a start")];
                 tail.extend(self.route_tail(legs));
                 let blocked = self.lead.as_ref().is_some_and(|l| !l.clear);
                 let shade = if blocked { 0xffe14dff } else { (color(&last.layer) & !0xff) | 0xd0 };
-                out.extend(run(&tail, self.track_width(), shade));
+                let arc = self.lead.as_ref().and_then(|l| l.arc);
+                out.extend(bent(&tail, &|a, b| arc.filter(|r| same(r[0], a) && same(r[2], b)).map(|r| r[1]), shade));
                 out.extend(self.lead.iter().flat_map(|l| &l.pushed).map(giving_way));
                 for (&at, span) in vias.iter().zip(spans) {
                     out.extend(barrel(at, span.as_ref()));
@@ -4289,8 +4309,8 @@ mod tests {
         let made = click(&mut t, [20., 4.], 1, NONE);
         let [Edit::Route { legs, vias, .. }] = &made[..] else { panic!("{made:?}") };
         assert_eq!(vias, &[[10., 4.]]);
-        assert_eq!(legs[0], Leg { layer: "F.Cu".into(), points: vec![[0., 0.], [6., 0.], [10., 4.]] });
-        assert_eq!(legs[1], Leg { layer: "B.Cu".into(), points: vec![[10., 4.], [20., 4.]] });
+        assert_eq!(legs[0], Leg { layer: "F.Cu".into(), points: vec![[0., 0.], [6., 0.], [10., 4.]], arcs: vec![] });
+        assert_eq!(legs[1], Leg { layer: "B.Cu".into(), points: vec![[10., 4.], [20., 4.]], arcs: vec![] });
     }
 
     #[test]

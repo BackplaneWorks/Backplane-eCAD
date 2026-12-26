@@ -16,6 +16,7 @@ use super::schematic_hierarchy::{self, Followed, HierarchyAction, HierarchyNavSt
 use super::shared::{self, Shared};
 use super::symbol_browser::{self, SymbolBrowserAction, SymbolBrowserState};
 use super::line_modes::Lines;
+use super::track_corners::Corners;
 use super::tools::{Becomes, Helper, PutOn, Edit, GraphicKind, Plate, Keepout, LabelKind, Lead, Mirror, Mode, Mods, Picker, Start, Starts, Tools, elbow45};
 use crate::canvas::{self, Rect, Scene, Viewport, XY};
 use crate::editors::tune::Tuned;
@@ -101,6 +102,8 @@ mod net_classes;
 mod relabel;
 #[path = "pane/sheet_tools.rs"]
 mod sheet_tools;
+#[path = "pane/corner_modes.rs"]
+mod corner_modes;
 #[path = "pane/line_width.rs"]
 mod line_width;
 #[path = "pane/tune_steps.rs"]
@@ -397,11 +400,12 @@ impl Picker for Pick<'_> {
         let sizes = [tools.track_width(), r.via_size, r.via_drill];
         let reach = self.tolerance.min(0.25);
         let layer = tools.leg_layer().to_owned();
-        match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, straight_first, tools.way, reach) {
+        match self.doc.route_lead(&tools.net, &layer, sizes, from, to, raw, tools.bend(straight_first), tools.way, reach) {
             Ok(lead) => lead,
             Err(e) => {
                 self.error = Some(e);
-                Lead { points: elbow45(from, to, straight_first), ..Lead::default() }
+                let (points, arc) = tools.bend(straight_first).trace(from, to);
+                Lead { points, arc, ..Lead::default() }
             }
         }
     }
@@ -5764,6 +5768,9 @@ impl KicadBloodPane {
         if kind == Kind::Pcb && self.sheet().is_ok_and(|s| s.tools.draws_lines()) {
             command = command.map(|c| line_width::while_drawing(c, cmd));
         }
+        if kind == Kind::Pcb && drawing && self.sheet().is_ok_and(|s| matches!(s.tools.mode(), Mode::Route | Mode::Pair)) {
+            command = corner_modes::while_routing(&k.key, cmd, m.shift, m.alt).or(command);
+        }
         // Esc first ends what the person is doing, then the review.
         if command == Some(Command::Cancel) && drawing && (self.step_back_axis() || self.drop_origin()) {
             return cx.notify();
@@ -6045,6 +6052,7 @@ impl KicadBloodPane {
             MirrorAbout => self.take_axis()?,
             StartingWidth => self.turn_starting_width()?,
             NextLayerPair => self.next_pair()?,
+            TrackCorners(to) => self.bend_tracks(to)?,
             LineWidth { up } => self.step_line_width(up)?,
             BumpStep { spacing, up } => self.step_bumps(spacing, up)?,
             AttemptFinish => _ = self.attempt_finish()?,
@@ -8347,6 +8355,11 @@ fn palette(id: &str) -> Option<Entry> {
         "edit.mirror_down" => Command::MirrorDown,
         "edit.mirror_about" => Command::MirrorAbout,
         "route.starting_width" => Command::StartingWidth,
+        "route.corners_next" => Command::TrackCorners(None),
+        "route.corners_45" => Command::TrackCorners(Some(Corners::Sharp45)),
+        "route.corners_round_45" => Command::TrackCorners(Some(Corners::Round45)),
+        "route.corners_90" => Command::TrackCorners(Some(Corners::Sharp90)),
+        "route.corners_round_90" => Command::TrackCorners(Some(Corners::Round90)),
         "draw.thicker" => Command::LineWidth { up: true },
         "draw.thinner" => Command::LineWidth { up: false },
         "tune.wider" => Command::BumpStep { spacing: true, up: true },
@@ -10020,6 +10033,8 @@ mod tests {
             if let Some(key) = command.shortcut.strip_prefix("Alt+").filter(|_| {
                 !command.id.starts_with("via.")
                     && !command.id.starts_with("edit.")
+                    // Only while the tool that draws tracks is in hand.
+                    && !command.id.starts_with("route.corners")
                     && command.id != "view.toggle_net_highlight"
             }) {
                 let (Some(Entry::Act(UiAction::SwitchMode(mode))) | Some(Entry::Run(Command::Page(mode)))) = entry else {
@@ -10027,6 +10042,12 @@ mod tests {
                 };
                 assert_eq!(keymap::command(Kind::Pcb, key, false, false, true), Some(Command::Page(mode)));
             }
+        }
+        for command in ui::default_commands().iter().filter(|c| c.id.starts_with("route.corners")) {
+            let parts: Vec<&str> = command.shortcut.split('+').collect();
+            let (key, held) = parts.split_last().unwrap();
+            let found = corner_modes::while_routing(&key.to_lowercase(), held.contains(&"Ctrl"), held.contains(&"Shift"), held.contains(&"Alt"));
+            assert!(matches!((palette(&command.id), found), (Some(Entry::Run(a)), Some(b)) if a == b), "{}", command.id);
         }
         assert_eq!(keymap::command(Kind::Pcb, "`", false, false, true), Some(Command::ToggleNetHighlight));
         assert_eq!(keymap::command(Kind::Pcb, "~", false, false, false), Some(Command::ClearHighlight));

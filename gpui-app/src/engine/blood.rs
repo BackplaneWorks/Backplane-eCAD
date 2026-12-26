@@ -1241,6 +1241,7 @@ fn arc(a: XY, b: XY, c: XY, w: f64) -> Shape {
 }
 
 use crate::editors::sexpr;
+use crate::editors::track_corners::Bend;
 use crate::editors::via_stacks::Stack;
 
 fn kind_name(t: Raw) -> &'static str {
@@ -1502,9 +1503,9 @@ impl Session for Doc {
         self.drag_lead(held, to, way)
     }
     fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: routing::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: f64,
     ) -> R<Lead> {
-        self.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+        self.route_lead(net, layer, sizes, from, to, raw, bend, way, reach)
     }
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> R<Option<Tuned>> {
         self.tune_lead(path, at, layer, reach, spec)

@@ -169,7 +169,7 @@ fn draw(name: &str, hidden: f64, backwards: bool, way_on: Way) {
             }
             let onto_vias = lead.end.is_some_and(|e| far(e[0], ends[0]) > 1e-3);
             let vias = [0, 1].map(|i| if onto_vias { vec![lead.end.unwrap()[i]] } else { vec![] });
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone() }], vias: vias[i].clone(), spans: vec![] });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: layer.clone(), points: lead.traces[i].clone(), arcs: vec![] }], vias: vias[i].clone(), spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way_on == Way::Shove }).unwrap_or_else(|e| panic!("{p}: {e}"));
             done += 1;
             pushing += usize::from(!lead.pushed.is_empty());
@@ -219,7 +219,7 @@ fn one_pair_is_drawn_through_these_places() {
             break;
         }
         if lead.end.is_some() {
-            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone() }], vias: vec![], spans: vec![] });
+            let halves = [0, 1].map(|i| Half { legs: vec![Leg { layer: s.layer.clone(), points: lead.traces[i].clone(), arcs: vec![] }], vias: vec![], spans: vec![] });
             doc.apply(&Edit::RoutePair { halves, width: z.width, via_size: z.via, via_drill: z.drill, keep_loops: false, shove: way == Way::Shove }).unwrap();
             let out = PathBuf::from(std::env::var_os("KICAD_TEST_OUT").unwrap());
             std::fs::write(out.join("one.kicad_pcb"), doc.text().unwrap()).unwrap();
@@ -279,7 +279,7 @@ fn a_pair_goes_through_micro_vias() {
     let lead = ask(&mut doc, &micro, Way::Walk);
     assert!(lead.clear && lead.end == Some([p, n]) && lead.pushed.is_empty());
     let edit = |lead: &PairLead, span: Option<&Span>, shove| Edit::RoutePair {
-        halves: [0, 1].map(|i| Half { legs: vec![Leg { layer: "F.Cu".into(), points: lead.traces[i].clone() }], vias: vec![lead.end.unwrap()[i]], spans: span.map(|s| Some(s.clone())).into_iter().collect() }),
+        halves: [0, 1].map(|i| Half { legs: vec![Leg { layer: "F.Cu".into(), points: lead.traces[i].clone(), arcs: vec![] }], vias: vec![lead.end.unwrap()[i]], spans: span.map(|s| Some(s.clone())).into_iter().collect() }),
         width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove,
     };
     for shove in [false, true] {

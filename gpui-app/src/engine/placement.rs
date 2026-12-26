@@ -132,10 +132,11 @@ impl Doc {
         }
         let net = nets.pop_first().unwrap();
         let mut path = Vec::new();
-        let mut add = |a: XY, b: XY, w: f64, bits: u64| -> R<()> {
+        // The same as it is written, and which of it are arcs.
+        let (mut drawn, mut mids) = (vec![], vec![]);
+        let copper_run = |a: XY, b: XY, w: f64, bits: u64| -> R<Value> {
             let coord = |p: XY| -> R<Value> { Ok(json!({"x":units(p[0])?,"y":units(p[1])?})) };
-            path.push(json!({"a":coord(a)?,"b":coord(b)?,"trace":{"net":1,"width":units(w)?,"layers":bits}}));
-            Ok(())
+            Ok(json!({"a":coord(a)?,"b":coord(b)?,"trace":{"net":1,"width":units(w)?,"layers":bits}}))
         };
         for (i, leg) in legs.iter().enumerate() {
             let l = copper
@@ -151,7 +152,14 @@ impl Doc {
             }
             for p in leg.points.windows(2) {
                 if units(p[0][0])? != units(p[1][0])? || units(p[0][1])? != units(p[1][1])? {
-                    add(p[0], p[1], width, 1u64 << l.id)?;
+                    let mid = leg.mid(p[0], p[1]);
+                    // Asked about in short pieces, and written as one arc.
+                    let (line, extra) = mid.map_or((p.to_vec(), 0.), |m| crate::editors::track_corners::chords([p[0], m, p[1]]));
+                    for q in line.windows(2) {
+                        path.push(copper_run(q[0], q[1], width + extra, 1u64 << l.id)?);
+                    }
+                    drawn.push(copper_run(p[0], p[1], width, 1u64 << l.id)?);
+                    mids.push(mid);
                 }
             }
         }
@@ -162,11 +170,14 @@ impl Doc {
         for (i, &v) in vias.iter().enumerate() {
             match spans.get(i).and_then(Option::as_ref) {
                 Some(span) => partial.push((v, span)),
-                None => add(v, v, size, mask)?,
+                None => {
+                    path.push(copper_run(v, v, size, mask)?);
+                    drawn.push(copper_run(v, v, size, mask)?);
+                    mids.push(None);
+                }
             }
         }
         // They stand in the route as copper on their layers. What they are is written below.
-        let whole = path.len();
         for (at, span) in &partial {
             path.push(self.span_copper(*at, span)?);
         }
@@ -189,10 +200,10 @@ impl Doc {
         {
             return Err("Blood found an obstacle on this route".into());
         }
-        let ids: Vec<_> = path[..whole].iter().map(|_| uuid().text()).collect();
+        let ids: Vec<_> = drawn.iter().map(|_| uuid().text()).collect();
         let additions = preview(
             "route.additions",
-            &json!({"world":[],"path":path[..whole],"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
+            &json!({"world":[],"path":drawn,"layers":layers,"ids":ids,"names":[{"net":1,"name":net}],"drill":units(drill)?}),
         )?;
         let records = additions
             .as_array()
@@ -201,13 +212,19 @@ impl Doc {
         let mut nodes = records
             .iter()
             .zip(ids)
-            .map(|(r, id)| {
-                let s = sexpr::parse(r["sexpr"].as_str().ok_or("Missing route item")?)
+            .zip(mids)
+            .map(|((r, id), mid)| {
+                let mut s = sexpr::parse(r["sexpr"].as_str().ok_or("Missing route item")?)
                     .map_err(|e| e.to_string())?;
                 if !matches!(s.key(), "segment" | "via")
                     || s.get("uuid").is_none_or(|u| u.arg(0) != id)
                 {
                     return Err("Mismatched route addition".into());
+                }
+                if let Some(mid) = mid {
+                    let after = s.items().iter().position(|i| i.key() == "start").ok_or("Mismatched route addition")? + 1;
+                    s.items_mut()[0] = sexpr::atom("arc");
+                    s.items_mut().insert(after, super::routing::place("mid", mid));
                 }
                 Ok(s)
             })
@@ -800,6 +817,7 @@ fn insert_and_reopen() {
         let leg = Leg {
             layer: "F.Cu".into(),
             points: vec![a, mid, b],
+            arcs: vec![],
         };
         match board.apply_actor(
             "route-agent",

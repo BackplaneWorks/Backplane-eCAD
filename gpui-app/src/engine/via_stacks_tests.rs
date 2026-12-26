@@ -140,7 +140,7 @@ fn a_stack_out_of_micro_vias_and_one_in_a_route() {
 
     let before = doc.text().unwrap();
     let span = Stack { ends: ["F.Cu".into(), "In3.Cu".into()], size: 0.3, drill: 0.1, ..Stack::default() }.span();
-    let leg = |layer: &str, points: &[XY]| Leg { layer: layer.into(), points: points.to_vec() };
+    let leg = |layer: &str, points: &[XY]| Leg { layer: layer.into(), points: points.to_vec(), arcs: vec![] };
     let legs = vec![leg("F.Cu", &[[10., 10.], [14., 10.]]), leg("In3.Cu", &[[14., 10.], [18., 10.]])];
     doc.apply(&Edit::Route { legs, vias: vec![[14., 10.]], spans: vec![Some(span)], width: 0.2, via_size: 0.6, via_drill: 0.3, keep_loops: false, shove: false }).unwrap();
     let n = generated(&mut doc);

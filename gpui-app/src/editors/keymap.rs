@@ -177,6 +177,8 @@ pub enum Command {
     NextLayerPair,
     /// Of the lines being drawn: thicker, or thinner.
     LineWidth { up: bool },
+    /// How tracks bend: this way, or the next one there is.
+    TrackCorners(Option<super::track_corners::Corners>),
     /// Of the bumps that make a track longer.
     BumpStep { spacing: bool, up: bool },
     /// Of the track being drawn: on to the nearest open end, or go on from there.

@@ -62,7 +62,7 @@ fn routes(way: Way, name: &str) {
             pushed += usize::from(!lead.pushed.is_empty());
             let mut points = vec![s.at];
             points.extend(lead.points);
-            let leg = Leg { layer: "F.Cu".into(), points };
+            let leg = Leg { layer: "F.Cu".into(), points, arcs: vec![] };
             let edit = Edit::Route {
                 legs: vec![leg],
                 vias: vec![],
@@ -141,7 +141,7 @@ fn neighbours_give_way() {
             continue;
         }
         tried += 1;
-        let legs = vec![Leg { layer: layer.clone(), points: vec![a, p, q, b] }];
+        let legs = vec![Leg { layer: layer.clone(), points: vec![a, p, q, b], arcs: vec![] }];
         let began = Instant::now();
         let drawn = doc.apply(&Edit::Route { legs, vias: vec![], spans: vec![], width, via_size: sizes[1], via_drill: sizes[2], keep_loops: false, shove: true });
         slow.push(began.elapsed().as_secs_f64() * 1e3);
@@ -176,7 +176,7 @@ fn route_loop_switch_preserves_the_original_track_when_off() {
             continue;
         }
         let edit = |keep_loops| Edit::Route {
-            legs: vec![Leg { layer: layer.clone(), points: vec![a, b] }],
+            legs: vec![Leg { layer: layer.clone(), points: vec![a, b], arcs: vec![] }],
             vias: vec![],
             spans: vec![],
             width: n.get("width").unwrap().num(0).unwrap(),
@@ -230,4 +230,48 @@ fn a_route_joins_a_track_on_the_grid() {
     assert_eq!(doc.route_start_on([24.0024, 13.98], Some([24., 14.]), "F.Cu", 0.2).unwrap().at, [24., 14.]);
     // An end of a track goes before the grid.
     assert_eq!(doc.route_start_on([27.95, 14.], Some([27.5, 14.]), "F.Cu", 0.2).unwrap().at, [28., 14.]);
+}
+
+/// A quarter turn of 2 mm with foreign round copper right outside or inside of it, 0.2 mm being asked for.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_round_corner_keeps_its_distance_and_is_written_as_an_arc() {
+    use crate::editors::track_corners::{Bend, Corners};
+    // With both sides as long as each other this goes across first.
+    let bend = Bend { straight: false, corners: Corners::Round90 };
+    let file = std::env::temp_dir().join(format!("round-{}.kicad_pcb", std::process::id()));
+    // The other way round it goes down instead of up.
+    for down in [1., -1.] {
+        let open = |far: f64, deg: f64| {
+            // The centre is at 20, 20 +- 2; the arc ends at 22.
+            let (a, c) = (deg.to_radians(), [20., 20. + 2. * down]);
+            let pad = [c[0] + far * a.cos(), c[1] - down * far * a.sin()];
+            std::fs::write(&file, format!(r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)) (segment (start 15 20) (end 20 20) (width 0.2) (layer "F.Cu") (net "A") (uuid "22222222-2222-4222-8222-222222222201")) (via (at {} {}) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net "B") (uuid "22222222-2222-4222-8222-222222222202")))"#, pad[0], pad[1])).unwrap();
+            Document::open(&file).unwrap()
+        };
+        let to = [22., 20. + 2. * down];
+        for deg in [39.375, 45., 50.] {
+            for (far, fits) in [(2.545, false), (2.553, true), (1.455, false), (1.447, true)] {
+                let mut doc = open(far, deg);
+                doc.route_start([20., 20.], "F.Cu", 0.01).unwrap();
+                let lead = doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], [20., 20.], to, to, bend, Way::Free, 0.01).unwrap();
+                // It turns the other way when that is what fits.
+                let first = lead.arc.is_some_and(|a| (a[1][1] - 20.).abs() < 1.);
+                assert_eq!(lead.clear && first, fits, "{far} {deg} {down} {lead:?}");
+            }
+        }
+        let mut doc = open(3., 45.);
+        doc.route_start([20., 20.], "F.Cu", 0.01).unwrap();
+        let mut leg = Leg::new("F.Cu", vec![[20., 20.]]);
+        leg.follow(doc.route_lead("A", "F.Cu", [0.2, 0.6, 0.3], [20., 20.], to, to, bend, Way::Shove, 0.01).unwrap());
+        let made = doc.apply(&Edit::Route { legs: vec![leg], vias: vec![], spans: vec![], width: 0.2, via_size: 0.6, via_drill: 0.3, shove: true, keep_loops: false }).unwrap();
+        assert_eq!(made.len(), 1);
+        let arc = doc.filed(made[0]).unwrap();
+        assert_eq!(arc.key, "arc");
+        let text = doc.text().unwrap();
+        assert!(text.contains("(arc") && !text.contains("(width 0.2006"), "{text}");
+        doc.undo().unwrap();
+        assert!(!doc.text().unwrap().contains("(arc"));
+    }
+    std::fs::remove_file(&file).unwrap();
 }

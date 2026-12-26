@@ -7,6 +7,7 @@ use crate::editors::sexpr::{Sexpr, num};
 #[cfg(test)]
 use crate::editors::tools::Leg;
 use crate::editors::tools::{Lead, Pushed, Span, Start, Way};
+use crate::editors::track_corners::{Bend, Curve, chords};
 use serde_json::json;
 use std::path::Path as FilePath;
 
@@ -259,6 +260,21 @@ impl Doc {
             })
             .collect()
     }
+    /// The way on from `from`, its arc in short pieces.
+    fn bent(&self, from: XY, (points, arc): &(Vec<XY>, Option<Curve>), width: f64, mask: u64) -> R<Vec<Value>> {
+        let line: Vec<XY> = std::iter::once(from).chain(points.iter().copied()).collect();
+        let mut out = vec![];
+        for w in line.windows(2) {
+            match arc.filter(|a| away(a[0], w[0]) < 1e-6 && away(a[2], w[1]) < 1e-6) {
+                Some(arc) => {
+                    let (pieces, extra) = chords(arc);
+                    out.extend(self.legs(&pieces, width + extra, mask)?);
+                }
+                None => out.extend(self.legs(w, width, mask)?),
+            }
+        }
+        Ok(out)
+    }
     pub(super) fn clear(&mut self, net: &str, path: &[Value], drill: f64) -> R<bool> {
         Ok(path.is_empty() || self.ask_route("route.board_hits", net, path, drill)?.as_array().is_some_and(|a| a.is_empty()))
     }
@@ -272,49 +288,43 @@ impl Doc {
     /// The way from `from` to `to`, or onto copper of its own net within `reach` of `raw`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: f64,
     ) -> R<Lead> {
         let mask = self.mask(layer)?;
         let joint = self.joint(raw, Some(to), Some(layer), reach, Some(net))?.map(|j| j.1).filter(|p| away(*p, from) > 1e-6);
         let to = joint.unwrap_or(to);
-        let lead = |points: Vec<XY>, clear, pushed| Lead { points, clear, joined: joint.is_some(), pushed };
-        let elbow = |straight| -> Vec<XY> {
-            let mut run = vec![from];
-            run.extend(crate::editors::tools::elbow45(from, to, straight));
-            run
-        };
+        let lead = |(points, arc), clear, pushed| Lead { points, arc, clear, joined: joint.is_some(), pushed };
         if away(from, to) < 1e-6 {
-            return Ok(lead(vec![], true, vec![]));
+            return Ok(lead((vec![], None), true, vec![]));
         }
-        for turn in [straight, !straight] {
-            let run = elbow(turn);
-            if self.clear(net, &self.legs(&run, sizes.width, mask)?, sizes.drill)? {
-                return Ok(lead(run[1..].to_vec(), true, vec![]));
+        for turn in [bend, bend.turned()] {
+            let run = turn.trace(from, to);
+            if self.clear(net, &self.bent(from, &run, sizes.width, mask)?, sizes.drill)? {
+                return Ok(lead(run, true, vec![]));
             }
         }
-        let direct = elbow(straight);
         match way {
             Way::Free => {}
             Way::Walk | Way::Shove => {
-                for turn in [straight, !straight] {
+                for turn in [bend, bend.turned()] {
                     if way == Way::Walk {
                         break;
                     }
-                    let run = elbow(turn);
-                    let path = self.legs(&run, sizes.width, mask)?;
+                    let run = turn.trace(from, to);
+                    let path = self.bent(from, &run, sizes.width, mask)?;
                     if let Some(pushed) = self.push_aside(&[(net, &path)], sizes.drill, &[])? {
-                        return Ok(lead(run[1..].to_vec(), true, pushed));
+                        return Ok(lead(run, true, pushed));
                     }
                 }
                 // Round what does not give way.
                 let whole = self.legs(&[from, to], sizes.width, mask)?;
                 let points = self.walk(net, &whole, sizes.drill, None)?;
                 if let Some(points) = points.filter(|p| p.last().is_some_and(|l| away(*l, to) < 2e-6)) {
-                    return Ok(lead(points, true, vec![]));
+                    return Ok(lead((points, None), true, vec![]));
                 }
             }
         }
-        Ok(lead(direct[1..].to_vec(), false, vec![]))
+        Ok(lead(bend.trace(from, to), false, vec![]))
     }
     pub(super) fn push_aside(&mut self, halves: &[Path], drill: f64, going: &[String]) -> R<Option<Vec<Pushed>>> {
         let found = self.ask_shove(halves, drill, going)?;
@@ -520,11 +530,11 @@ impl Document {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: [f64; 3], from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: [f64; 3], from: XY, to: XY, raw: XY, bend: impl Into<Bend>, way: Way, reach: f64,
     ) -> Result<Lead, String> {
         let _turn = agents::person();
         let sizes = Sizes { width: sizes[0], via: sizes[1], drill: sizes[2] };
-        self.engine.route_lead(net, layer, sizes, from, to, raw, straight, way, reach)
+        self.engine.route_lead(net, layer, sizes, from, to, raw, bend.into(), way, reach)
     }
     /// A via of `sizes` that goes all the way through, or else `span`.
     pub fn via_fits(&mut self, net: &str, at: XY, sizes: [f64; 3], span: Option<&Span>) -> Result<bool, String> {

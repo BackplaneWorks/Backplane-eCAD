@@ -324,6 +324,7 @@ pub(crate) fn ask(name: &str, input: &serde_json::Value) -> Result<serde_json::V
 }
 pub(crate) use blood::pictures::LibraryPictures;
 use serde_json::Value;
+use crate::editors::track_corners::Bend;
 use crate::editors::via_stacks::Stack;
 
 type Properties = Vec<(String, String, bool)>;
@@ -530,7 +531,7 @@ trait Session {
     fn drag_lead(&mut self, held: &Held, to: XY, way: Way) -> Result<Dragged, String>;
     #[allow(clippy::too_many_arguments)]
     fn route_lead(
-        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, straight: bool, way: Way, reach: f64,
+        &mut self, net: &str, layer: &str, sizes: blood::Sizes, from: XY, to: XY, raw: XY, bend: Bend, way: Way, reach: f64,
     ) -> Result<Lead, String>;
     fn tune_lead(&mut self, path: &Path, at: XY, layer: &str, reach: f64, spec: &TuneSpec) -> Result<Option<Tuned>, String>;
     fn pair_start(&mut self, path: &Path, at: XY, layer: &str, reach: f64) -> Result<PairStart, String>;
