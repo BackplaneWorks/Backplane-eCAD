@@ -116,6 +116,10 @@ struct OpenCommit {
     doc_type: u64,
     filename: String,
     project_path: String,
+    /// Attached document handles that owned this commit at `BeginCommit` time.
+    /// Used on confirmed `kb_ipc_detach` so detaching an unrelated sibling or child
+    /// never clears a still-attached root's commit.
+    docs: Vec<u64>,
 }
 
 struct Desk {
@@ -123,7 +127,7 @@ struct Desk {
     /// The client name that means the person. No one else can know it.
     person: String,
     docs: Vec<Entry>,
-    closed: Vec<(u64, PathBuf)>,
+    closed: Vec<u64>,
     open_commits: Vec<OpenCommit>,
 }
 static DESK: Mutex<Desk> = Mutex::new(Desk {
@@ -139,7 +143,7 @@ pub(crate) fn has_any_open_commit() -> bool {
     !lock(&DESK).open_commits.is_empty()
 }
 
-fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
+fn commit_direct_match(c: &OpenCommit, path: &Path) -> bool {
     // KiCad `DocumentType`: DOCTYPE_SCHEMATIC = 1, DOCTYPE_PCB = 3.
     let want = match path.extension().and_then(|e| e.to_str()) {
         Some("kicad_pcb") => 3,
@@ -151,25 +155,40 @@ fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
     }
     let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
     if c.filename.is_empty() {
-        return true;
+        return if !c.project_path.is_empty() {
+            let dir = canonical_path(Path::new(&c.project_path))
+                .unwrap_or_else(|_| PathBuf::from(&c.project_path));
+            canon.starts_with(&dir)
+        } else {
+            true
+        };
     }
     let p = Path::new(&c.filename);
-    let direct = if p.is_absolute() {
+    if p.is_absolute() {
         canonical_path(p).unwrap_or_else(|_| p.to_path_buf()) == canon
     } else if !c.project_path.is_empty() {
         let full = Path::new(&c.project_path).join(p);
         canonical_path(&full).unwrap_or(full) == canon
     } else {
         canon.file_name() == p.file_name()
-    };
-    if direct {
+    }
+}
+
+fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
+    if commit_direct_match(c, path) {
         return true;
     }
-    if want == 1 {
+    // Schematic commits span their hierarchy, so closing any sheet in the same project
+    // directory is also blocked while the root commit is open.
+    if path.extension().and_then(|e| e.to_str()) == Some("kicad_sch") && (c.doc_type == 0 || c.doc_type == 1) {
+        let canon = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
         let dir = if !c.project_path.is_empty() {
             Some(PathBuf::from(&c.project_path))
         } else {
-            p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf)
+            Path::new(&c.filename)
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
         };
         if let Some(d) = dir {
             let cd = canonical_path(&d).unwrap_or(d);
@@ -177,6 +196,16 @@ fn commit_matches_path(c: &OpenCommit, path: &Path) -> bool {
         }
     }
     false
+}
+
+fn clear_detached_commit(desk: &mut Desk, doc: u64) {
+    desk.open_commits.retain_mut(|c| {
+        if c.docs.is_empty() {
+            return true;
+        }
+        c.docs.retain(|d| *d != doc);
+        !c.docs.is_empty()
+    });
 }
 
 /// True when any agent holds an open `BeginCommit` covering `path` (including schematic hierarchies).
@@ -221,12 +250,21 @@ fn record_commit_lifecycle(request: &[u8], reply: &[u8]) {
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .unwrap_or_default()
                 .to_owned();
-            lock(&DESK).open_commits.push(OpenCommit {
+            let mut commit = OpenCommit {
                 id: id.to_owned(),
                 doc_type,
                 filename,
                 project_path,
-            });
+                docs: Vec::new(),
+            };
+            let mut desk = lock(&DESK);
+            commit.docs = desk
+                .docs
+                .iter()
+                .filter(|d| matches!(d.state, State::Attached) && commit_direct_match(&commit, &d.path))
+                .map(|d| d.doc)
+                .collect();
+            desk.open_commits.push(commit);
         }
         Some("kiapi.common.commands.EndCommit") if status == 1 || status == 7 => {
             if let Some(id) = part(request, 2)
@@ -289,9 +327,8 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
 }
 pub(super) fn withdraw(doc: u64) {
     let mut desk = lock(&DESK);
-    if let Some(d) = desk.docs.iter().find(|d| d.doc == doc && matches!(d.state, State::Attached)) {
-        let path = d.path.clone();
-        desk.closed.push((doc, path));
+    if desk.docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached)) {
+        desk.closed.push(doc);
     }
     desk.docs.retain(|d| d.doc != doc);
 }
@@ -302,13 +339,12 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
     let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else { return };
     let attached = matches!(d.state, State::Attached);
     let moved = attached && d.path != path;
-    let old_path = d.path.clone();
     if moved || !attached {
         d.state = State::Waiting;
     }
     (d.path, d.stamp, d.compare) = (path, stamp, true);
     if moved {
-        desk.closed.push((doc, old_path));
+        desk.closed.push(doc);
     }
 }
 pub(super) fn saved_stamp(doc: u64) -> Option<Stamp> {
@@ -563,12 +599,12 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         }
         (desk.server, desk.closed.clone())
     };
-    let detach = |(doc, path): (u64, PathBuf)| {
+    let detach = |doc: u64| {
         let done = unsafe { a.kb_ipc_detach(server, doc) } != KB_E_BUSY;
         if done {
             let mut desk = lock(&DESK);
-            desk.closed.retain(|(d, _)| *d != doc);
-            desk.open_commits.retain(|c| !commit_matches_path(c, &path));
+            desk.closed.retain(|d| *d != doc);
+            clear_detached_commit(&mut desk, doc);
         }
         done
     };
@@ -603,7 +639,7 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
             }
             let mut desk = lock(&DESK);
             let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else {
-                desk.closed.push((doc, path));
+                desk.closed.push(doc);
                 continue;
             };
             d.state = State::Attached;
@@ -620,9 +656,9 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         if now.is_none() || now != d.stamp {
             d.state = State::Changed;
             d.claims.clear();
-            desk.closed.push((doc, path.clone()));
+            desk.closed.push(doc);
             drop(desk);
-            if !detach((doc, path)) {
+            if !detach(doc) {
                 return Ok(false);
             }
         }
@@ -1187,6 +1223,59 @@ mod takeover_tests {
         // AS_OK removes the commit.
         record_commit_lifecycle(&end_req, &ok_reply("kiapi.common.commands.EndCommitResponse", &[]));
         assert!(!has_open_commit(&board));
+
+        // Detaching an unrelated sibling schematic (or a child) must NOT clear root's open commit;
+        // detaching the owner handle itself clears it.
+        let sch_b = dir.path().join("other.kicad_sch");
+        std::fs::write(&sch_b, "").unwrap();
+        let (h_a, h_b) = (900_001, 900_002);
+        {
+            let mut desk = lock(&DESK);
+            desk.docs.push(Entry {
+                doc: h_a,
+                path: canonical_path(&sch).unwrap(),
+                stamp: None,
+                compare: false,
+                state: State::Attached,
+                claims: vec![],
+                merges: vec![],
+                pending_review: None,
+            });
+            desk.docs.push(Entry {
+                doc: h_b,
+                path: canonical_path(&sch_b).unwrap(),
+                stamp: None,
+                compare: false,
+                state: State::Attached,
+                claims: vec![],
+                merges: vec![],
+                pending_review: None,
+            });
+        }
+        let sch_spec = [
+            vec![8, 1],
+            field(3, &field(2, b"sheet.kicad_sch")),
+            field(5, &field(2, dir.path().to_str().unwrap().as_bytes())),
+        ]
+        .concat();
+        let sch_begin = call(
+            "agent:tx",
+            "kiapi.common.commands.BeginCommit",
+            &field(1, &field(1, &sch_spec)),
+        );
+        let sch_cid = field(1, b"tx-sch-owner-1");
+        record_commit_lifecycle(
+            &sch_begin,
+            &ok_reply("kiapi.common.commands.BeginCommitResponse", &field(1, &sch_cid)),
+        );
+        assert!(has_open_commit(&sch));
+        // Detaching sibling B leaves A's commit intact.
+        clear_detached_commit(&mut lock(&DESK), h_b);
+        assert!(has_open_commit(&sch));
+        // Detaching owner A clears A's commit.
+        clear_detached_commit(&mut lock(&DESK), h_a);
+        assert!(!has_open_commit(&sch));
+        lock(&DESK).docs.retain(|d| d.doc != h_a && d.doc != h_b);
     }
 }
 
