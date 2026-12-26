@@ -35,6 +35,13 @@ fn renamed(request: &[u8], name: &str) -> Vec<u8> {
     let any = [field(1, format!("type.googleapis.com/{name}").as_bytes()), field(2, body)].concat();
     [field(1, part(request, 1).unwrap_or_default()), field(2, &any)].concat()
 }
+/// The board a request names: its path when the folder is told too, else its name, or nothing.
+fn board(request: &[u8]) -> String {
+    let spec = part(request, 2).and_then(|any| part(any, 2)).and_then(|body| part(body, 1)).unwrap_or_default();
+    let text = |from: &[u8], n| part(from, n).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
+    let (name, dir) = (text(spec, 4), part(spec, 5).map(|p| text(p, 2)).unwrap_or_default());
+    if name.is_empty() || dir.is_empty() { name } else { std::path::Path::new(&dir).join(name).display().to_string() }
+}
 /// `OK` of a reply's status.
 fn good(reply: &[u8]) -> bool {
     let mut status = 0;
@@ -48,8 +55,8 @@ pub(super) fn serve(request: &[u8], probe: Vec<u8>, client: &IpcClient, engine: 
     if plan::documents(&probe).is_none() {
         return Ok(Some(probe));
     }
-    let ask = |cmd: &str| client.call_with(IpcCommand::Raw { cmd: cmd.into(), params: json!({}) }, IpcContext::default(), Duration::from_secs(10));
-    let refused = |why: String| Ok(Some(action::refusal(&probe, 3, &why)));
+    let ask = |cmd: &str| client.call_with(IpcCommand::Raw { cmd: cmd.into(), params: json!({"board": board(request)}) }, IpcContext::default(), Duration::from_secs(10));
+    let refused = |why: String| Ok(Some(action::refusal(&probe, if why.starts_with("KiCad is busy") { 7 } else { 3 }, &why)));
     match kind(request) {
         Some(SET) => {
             if let Err(why) = ask("em.idle") { return refused(why) }
@@ -84,6 +91,14 @@ mod tests {
 
     fn request(name: &str, body: &[u8]) -> Vec<u8> {
         renamed(&[field(1, b"token"), field(2, &field(2, body))].concat(), name)
+    }
+
+    #[test]
+    fn a_request_names_its_board() {
+        let spec = [field(4, b"a.kicad_pcb"), field(5, &[field(1, b"a"), field(2, b"/x")].concat())].concat();
+        assert_eq!(board(&request(SET, &field(1, &spec))), std::path::Path::new("/x").join("a.kicad_pcb").display().to_string());
+        assert_eq!(board(&request(SET, &field(1, &field(4, b"a.kicad_pcb")))), "a.kicad_pcb");
+        assert_eq!(board(&request(SET, b"")), "");
     }
 
     #[test]

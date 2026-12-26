@@ -174,8 +174,10 @@ pub(crate) struct EmSim {
     pub(super) theme: Theme,
     pub(super) focus: FocusHandle,
     board: PathBuf,
-    /// The pane it was opened from, which speaks for it to the hosts.
+    /// The pane it was last opened from, whose selection it takes and which speaks for it to the hosts.
     pub(super) pane: WeakEntity<KicadBloodPane>,
+    /// The one that holds all panes, for when that one is closed.
+    main: WeakEntity<KicadBloodPane>,
     events: Teller,
     /// The file beside the board, or nothing when it cannot be read.
     pub(super) setup: Option<Value>,
@@ -195,6 +197,8 @@ pub(crate) struct EmSim {
     unsaved: bool,
     /// It has a scope or a selection that is not in the file yet, as KiCad writes those with the next run.
     ahead: bool,
+    /// The file as it was before a host asked for other settings.
+    before: Value,
     pub(super) side: Side,
     pub(super) page: Page,
     pub(super) signals: [bool; 8],
@@ -267,6 +271,14 @@ fn remember(config: &Path, solver: &Value) -> Result<(), String> {
     }
     write(&path, &format!("{all:#}\n"))
 }
+/// What a host can set, where the file has it otherwise than before.
+fn take_over(setup: &mut Value, before: &Value, after: &Value) {
+    let ports = |v: &Value| v["ports"].as_array().cloned().unwrap_or_default();
+    if ports(before) != ports(after) { setup["ports"] = json!(ports(after)) }
+    for key in ["solver", "use_global_solver_settings"] {
+        if before[key] != after[key] { setup[key] = after[key].clone() }
+    }
+}
 /// What to ask for a run: the external program is not started from here, as its path comes with the
 /// project. What takes its place is the engine's own solver, if the settings allow another one.
 fn runnable(mut q: Question, solver: &Value) -> Result<(Question, bool), String> {
@@ -291,15 +303,15 @@ pub(super) fn device(run: &Run, model: Option<&Model>) -> String {
 }
 
 impl EmSim {
-    fn new(board: PathBuf, pane: WeakEntity<KicadBloodPane>, events: Teller, theme: Theme, cx: &mut Context<Self>) -> Self {
+    fn new(board: PathBuf, [pane, main]: [WeakEntity<KicadBloodPane>; 2], events: Teller, theme: Theme, cx: &mut Context<Self>) -> Self {
         let (setup, log) = match read_setup(&sidecar(&board)) {
             Ok(setup) => (Some(setup), vec!["Ready.".to_owned()]),
             Err(e) => (None, vec![format!("ERROR: {e}")]),
         };
         let wrong = setup.is_none();
         Self {
-            theme, focus: cx.focus_handle(), board, pane, events, setup, chosen: vec![], model: None, result: None, curves: Arc::default(), bands: Arc::default(),
-            asked: 0, reading: false, run_next: false, save_next: false, running: None, unsaved: false, ahead: false,
+            theme, focus: cx.focus_handle(), board, pane, main, events, setup, chosen: vec![], model: None, result: None, curves: Arc::default(), bands: Arc::default(),
+            asked: 0, reading: false, run_next: false, save_next: false, running: None, unsaved: false, ahead: false, before: Value::Null,
             side: Side::Setup, page: Page::S, signals: [true, true, false, false, true, true, true, true], shown: Shown::default(), side_open: true, console_open: true,
             picked: None, status: log[0].clone(), log, wrong, form: None, cursor: None, scrolls: Default::default(),
         }
@@ -347,7 +359,8 @@ impl EmSim {
         cx.notify();
         if self.is_running() { return }
         let board = self.board.clone();
-        let found = self.pane.update(cx, |p, cx| p.em_board(&board, chosen, cx)).unwrap_or_else(|_| Err("The editor is closed".into()));
+        let pane = self.pane.upgrade().or_else(|| self.main.upgrade());
+        let found = pane.map_or_else(|| Err("The editor is closed".into()), |p| p.update(cx, |p, cx| p.em_board(&board, chosen, cx)));
         let text = match found {
             Ok((text, picked)) => {
                 if let (Some((ids, nets)), Some(setup)) = (picked, self.setup.as_mut()) {
@@ -687,6 +700,19 @@ impl EmSim {
         }
     }
 
+    /// A host changed settings in the file. The scope and selection here stay, saved or not.
+    fn settings_came(&mut self, cx: &mut Context<Self>) {
+        let before = std::mem::take(&mut self.before);
+        let after = match read_setup(&self.path()) {
+            Ok(after) => after,
+            Err(e) => return self.say(e, true),
+        };
+        let setup = self.setup.get_or_insert_with(|| after.clone());
+        take_over(setup, &before, &after);
+        if self.ahead { self.store() }
+        self.sync(false, cx);
+    }
+
     pub(super) fn key(&mut self, e: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         let (key, cmd) = (e.keystroke.key.as_str(), m.secondary());
@@ -755,6 +781,11 @@ fn summary(c: &Curves) -> String {
     out + &format!(", |Z11| = {:.2} Ohm", c.ohm[0][mid])
 }
 
+/// Whether pane `id` tells the hosts of a simulator of pane `of`: that one does, or the main one when it is closed.
+fn speaks<T: PartialEq>(id: T, main: T, of: T, open: bool) -> bool {
+    if open { id == of } else { id == main }
+}
+
 type Chosen = (Vec<String>, Vec<String>);
 impl KicadBloodPane {
     /// The board's text as it is now, and when `chosen` the uuids and nets of what is selected.
@@ -785,11 +816,18 @@ impl KicadBloodPane {
         let only = only && !board.tools.ordered().is_empty();
         let had = self.em_sims().into_iter().find(|v| v.read(cx).board == path);
         let view = had.unwrap_or_else(|| {
-            let (pane, events, theme) = (cx.weak_entity(), self.events.beside(), self.theme);
-            let view = cx.new(|cx| EmSim::new(path, pane, events, theme, cx));
+            let (panes, events, theme) = ([cx.weak_entity(), self.group.main.clone()], self.events.beside(), self.theme);
+            let view = cx.new(|cx| EmSim::new(path, panes, events, theme, cx));
             cx.observe(&view, |_, _, cx| cx.notify()).detach();
             view
         });
+        // Another pane may show the same board, with a selection of its own.
+        let (pane, before) = (cx.weak_entity(), view.read(cx).pane.clone());
+        view.update(cx, |v, _| v.pane = pane);
+        if before.entity_id() != self.id() && let Some(before) = before.upgrade() {
+            // Its hosts hear of the window from this pane now.
+            App::notify(cx, before.entity_id());
+        }
         self.refocus = false;
         self.group.put(self.id(), false, crate::editors::split::Leaf::Guest(Rc::new(view.clone())), cx);
         let group = self.group.clone();
@@ -809,13 +847,20 @@ impl KicadBloodPane {
     }
     /// What the hosts are told of it, as KiCad tells of its window.
     pub(super) fn em_frame(&self, cx: &App) -> Option<Frame> {
-        self.em_sims().iter().any(|v| v.read(cx).pane.entity_id() == self.id()).then(EmSim::frame)
+        let open: Vec<_> = self.group.editors().iter().map(|p| p.entity_id()).collect();
+        self.em_sims().iter().any(|v| {
+            let of = v.read(cx).pane.entity_id();
+            speaks(self.id(), self.group.main.entity_id(), of, open.contains(&of))
+        }).then(EmSim::frame)
     }
-    /// `em.show` opens it and answers with its frame. `em.idle` is refused while one runs, and `em.changed`
-    /// says that a setup was written anew.
+    /// `em.show` opens it and answers with its frame. `em.idle` is refused while one runs, and changes no
+    /// file, as the engine may refuse the new settings yet. `em.changed` says that it wrote them.
     pub(super) fn em_request(&mut self, request: IpcEnvelope, window: &mut Window, cx: &mut Context<Self>) {
-        let IpcCommand::Raw { cmd, .. } = &request.command else { unreachable!() };
-        let found = self.em_sims();
+        let IpcCommand::Raw { cmd, params } = &request.command else { unreachable!() };
+        // A board goes by its path or its name. Without one all are meant.
+        let board = Path::new(params["board"].as_str().unwrap_or_default());
+        let meant = |b: &Path| board.as_os_str().is_empty() || b == board || b.file_name() == Some(board.as_os_str());
+        let found: Vec<_> = self.em_sims().into_iter().filter(|v| meant(&v.read(cx).board)).collect();
         match cmd.as_str() {
             "em.show" => {
                 let Some(place) = self.pane_with(EditorMode::Pcb, cx) else { return request.reply_err("No board is open") };
@@ -825,15 +870,16 @@ impl KicadBloodPane {
                 self.em_show(request, window, cx);
             }
             "em.idle" if found.iter().any(|v| v.read(cx).is_running()) => request.reply_err("Settings require a saved board and an idle simulator"),
+            // A form would put the old settings back, and an edit on its way to the file would write over them.
+            "em.idle" if found.iter().any(|v| { let v = v.read(cx); v.form.is_some() || v.run_next || v.save_next }) => request.reply_err(actions::OCCUPIED),
             "em.changed" => {
                 request.reply_ok(json!({}));
                 cx.defer(move |cx| for v in &found {
-                    v.update(cx, |v, cx| { let path = v.path(); v.read_from(&path, cx) });
+                    v.update(cx, |v, cx| v.settings_came(cx));
                 });
             }
             _ => {
-                // The new settings go on top of what the window has, and the engine reads that from the file.
-                for v in &found { v.update(cx, |v, _| if v.ahead { v.store() }) }
+                for v in found { v.update(cx, |v, _| v.before = read_setup(&v.path()).unwrap_or_default()) }
                 request.reply_ok(json!({}));
             }
         }
@@ -895,6 +941,27 @@ mod tests {
         let setup: Value = serde_json::from_str(&own.setup).unwrap();
         assert!(instead && setup["scope"] == 1 && setup["solver"]["backend"] == 1 && setup["solver"]["freq_points"] == 7 && setup["use_global_solver_settings"] == false);
         assert!(runnable(q, &json!({"backend": 3, "gpu_auto_fallback": false})).is_err());
+    }
+
+    #[test]
+    fn a_hosts_settings_leave_the_scope_alone() {
+        let mut here = json!({"scope": 1, "ports": [], "solver": {"freq_points": 201}, "use_global_solver_settings": true});
+        // There was no file, and the one that came has the whole board as its scope.
+        let after = json!({"scope": 0, "ports": [], "solver": {"freq_points": 101}, "use_global_solver_settings": false});
+        take_over(&mut here, &json!({}), &after);
+        assert_eq!(here, json!({"scope": 1, "ports": [], "solver": {"freq_points": 101}, "use_global_solver_settings": false}));
+        // Ports that the file had already do not come back, and new ones do.
+        let old = json!({"ports": [{"id": 1}], "solver": {"freq_points": 101}});
+        take_over(&mut here, &old, &json!({"ports": [{"id": 1}], "solver": {"freq_points": 51}}));
+        assert_eq!((&here["ports"], &here["solver"]["freq_points"]), (&json!([]), &json!(51)));
+        take_over(&mut here, &old, &json!({"ports": [{"id": 2}]}));
+        assert_eq!(here["ports"], json!([{"id": 2}]));
+    }
+
+    #[test]
+    fn one_pane_speaks_for_a_simulator() {
+        let who = |of, open| [0, 1, 2].into_iter().filter(|id| speaks(*id, 0, of, open)).collect::<Vec<_>>();
+        assert_eq!((who(2, true), who(2, false), who(0, true)), (vec![2], vec![0], vec![0]));
     }
 
     #[test]

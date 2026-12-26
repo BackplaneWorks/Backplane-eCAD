@@ -81,6 +81,20 @@ test "chosen nets bring the ground with them" {
     assert n.tracks.is_empty() && n.barrels.len() == 1 && n.pours.len() == 1 && n.ports.is_empty()
 }
 
+test "a chosen footprint stands for its pads" {
+    let part = r#"	(footprint "x" (layer "F.Cu") (uuid "b0000000-0000-0000-0000-000000000001") (at 12 12) (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+		(pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "RF") (uuid "b0000000-0000-0000-0000-000000000002"))
+		(pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "GND") (uuid "b0000000-0000-0000-0000-000000000003")))
+"#
+    let at = BOARD.find("\t(segment") ?? 0
+    let b = pcbnew.board.parse("${BOARD[0..at]}$part${BOARD[at..BOARD.len()]}")?
+    let live: Vec<u64> = []
+    for i in 0..b.items.len() { if b.items[i].kind == .Footprint { live.push(i) } }
+    let kept = extract(b, "", Setup { scope: .Items, items: ["b0000000-0000-0000-0000-000000000001"] }, [])
+    let m = extract(b, "", Setup { scope: .Items }, live)
+    assert live.len() == 1 && kept.lands.len() == 2 && m.lands.len() == 2 && m.tracks.is_empty() && m.lands[1].reference == "R1"
+}
+
 test "settings are refused with KiCad's words" {
     assert refused(Patch {}) == ""
     assert refused(Patch { backend: .Some("fpga") }) == "Unknown openEMS option: fpga"

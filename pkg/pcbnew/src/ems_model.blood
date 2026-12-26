@@ -348,7 +348,7 @@ priv fn add_item(mut m: Model, mut r: Reach, b: pcbnew.board.Board, i: u64) {
         .Via => add_via(mut m, mut r, b, i)
         .Pad => add_pad(mut m, mut r, b, i)
         .Zone => add_zone(mut m, mut r, b, i, true)
-        .Footprint => { for j in 0..b.items.len() { if b.items[j].kind == .Pad && b.items[j].fp == b.items[i].sub { add_pad(mut m, mut r, b, j) } } }
+        .Footprint => { for j in 0..b.items.len() { if b.items[j].kind == .Pad && b.items[j].fp != pcbnew.board.NONE && b.fps[b.items[j].fp].item == i { add_pad(mut m, mut r, b, j) } } }
         _ => {}
     }
 }
