@@ -129,10 +129,24 @@ priv fn load_companion(board_path: str) -> Result<CompanionDoc, str> needs { std
     }
     if !parsed.is_object() { return .Err("Invalid Backplane companion metadata $path: root must be a JSON object") }
     let doc = CompanionDoc {}
-    let is_meta = (parsed.get_view("format") is .Some(f) && (f.as_str() ?? "") == "backplane-kicad-metadata")
-    let ver = if parsed.get_view("version") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
-    if is_meta {
-        if ver != 1 && ver != 2 { return .Err("Unsupported Backplane companion metadata version $ver: $path") }
+    let is_meta = false
+    if parsed.get_view("format") is .Some(f) {
+        if (f.as_str() ?? "") != "backplane-kicad-metadata" {
+            return .Err("Unsupported Backplane companion metadata format: $path")
+        }
+        is_meta = true
+    }
+    let has_items = parsed.get_view("items").is_some()
+    let has_ext = parsed.get_view("extensions").is_some()
+    if has_items && has_ext {
+        return .Err("Ambiguous Backplane companion metadata $path: both 'items' and 'extensions' present")
+    }
+    if is_meta || has_items || has_ext {
+        let ver = if is_meta {
+            let v = if parsed.get_view("version") is .Some(vn) { vn.as_i64() ?? 0 } else { 0 }
+            if v != 1 && v != 2 { return .Err("Unsupported Backplane companion metadata version $v: $path") }
+            v
+        } else if has_ext { 2 } else { 1 }
         let container_key = if ver == 2 { "extensions" } else { "items" }
         let .Some(cont) = parsed.get_view(container_key) else {
             return .Err("Invalid Backplane companion metadata $path: missing '$container_key'")
@@ -1658,6 +1672,27 @@ test "companion metadata preserves v1/v2 extensions, unknown keys, flat format, 
         let b4 = "/badroot.kicad_pcb"
         std.sys.write_text("${b4}.backplane.json", r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":[1]}}"#)?
         assert load_companion(b4).is_err()
+
+        // 4. Untagged extensions.root (as in routes_tests.blood) preserves board_structure across viewer toggle
+        let b5 = "/untagged.kicad_pcb"
+        let untagged = r#"{"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"rigid","name":"rigid","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"r1","name":"r1","stack_id":"rigid","shape":{"outline":[[0,0],[20000000,0],[20000000,10000000],[0,10000000]],"holes":[]}}],"boundaries":[],"region_seeds":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${b5}.backplane.json", untagged)?
+        let .Ok(c5) = load_companion(b5) else { assert false; return }
+        assert c5.version == 2 && c5.board_structure.contains("\"rigid\"")
+        c5.viewer_construction_view = true
+        c5.has_viewer_state = true
+        assert write_companion(b5, c5).is_ok()
+        let saved5 = std.json.Value.parse(std.sys.Fs.read_text("${b5}.backplane.json")?)?
+        let bs5 = (((saved5.get_view("extensions") ?? std.json.Value.Null).get_view("root") ?? std.json.Value.Null).get_view("board_structure") ?? std.json.Value.Null).to_owned()
+        assert bs5.is_object() && (try pcbnew.structure.parse(bs5)).is_ok()
+
+        // 5. Foreign format and ambiguous dual items+extensions are refused unchanged
+        let b6 = "/foreign.kicad_pcb"
+        std.sys.write_text("${b6}.backplane.json", r#"{"format":"other-tool","data":1}"#)?
+        assert load_companion(b6).is_err()
+        let b7 = "/mixed.kicad_pcb"
+        std.sys.write_text("${b7}.backplane.json", r#"{"format":"backplane-kicad-metadata","version":2,"items":{"root":{}},"extensions":{"root":{}}}"#)?
+        assert load_companion(b7).is_err()
     }
 }
 
