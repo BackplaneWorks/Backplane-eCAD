@@ -68,8 +68,8 @@ def compare(job):
         b.mkdir()
         k_rc, k_err, k_data = run_one(ORACLE, board, a)
         b_rc, b_err, b_data = run_one(cli, board, b)
-        if k_rc != 0 and b_rc != 0 and k_data is None and b_data is None:
-            return ("BOTH_ERR", board, f"rc={k_rc}/{b_rc}")
+        if k_rc != 0 and k_rc == b_rc and k_data is None and b_data is None:
+            return ("BOTH_ERR", board, f"rc={k_rc}")
         if k_rc != b_rc:
             return ("DIFF", board, f"rc oracle={k_rc} blood={b_rc} k_err={k_err[:80]!r} b_err={b_err[:80]!r}")
         if (k_data is None) != (b_data is None):

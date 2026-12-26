@@ -520,6 +520,47 @@ priv fn grow_2d_nm(mut bmin: Vec3, mut bmax: Vec3, x_nm: f64, y_nm: f64, pad_nm:
     grow_v3(mut bmin, mut bmax, v3(x1, front_y, z1))
 }
 
+priv fn norm_rad(a: f64) -> f64 {
+    let two_pi = 6.283185307179586
+    let r = a - two_pi * std.f64.floor(a / two_pi)
+    if r < 0.0 { r + two_pi } else { r }
+}
+
+/// Expand bounds with a 3-point circular arc, including any cardinal (0/90/180/270 deg) extrema on the sweep.
+priv fn grow_arc_nm(mut bmin: Vec3, mut bmax: Vec3, ac: kicad_cli.model.GrArc, back_y: f64, front_y: f64) {
+    let hw = ac.width_nm.to_f64() * 0.5
+    let (x1, y1) = (ac.x1.to_f64(), ac.y1.to_f64())
+    let (mx, my) = (ac.mx.to_f64(), ac.my.to_f64())
+    let (x2, y2) = (ac.x2.to_f64(), ac.y2.to_f64())
+    grow_2d_nm(mut bmin, mut bmax, x1, y1, hw, back_y, front_y)
+    grow_2d_nm(mut bmin, mut bmax, mx, my, hw, back_y, front_y)
+    grow_2d_nm(mut bmin, mut bmax, x2, y2, hw, back_y, front_y)
+    let (cx, cy) = if ac.centre is .Some(c) {
+        (c.x.to_f64(), c.y.to_f64())
+    } else {
+        let d = 2.0 * (x1 * (my - y2) + mx * (y2 - y1) + x2 * (y1 - my))
+        if std.f64.abs(d) < 1e-6 { return }
+        let a2 = x1 * x1 + y1 * y1
+        let b2 = mx * mx + my * my
+        let c2 = x2 * x2 + y2 * y2
+        ((a2 * (my - y2) + b2 * (y2 - y1) + c2 * (y1 - my)) / d,
+         (a2 * (x2 - mx) + b2 * (x1 - x2) + c2 * (mx - x1)) / d)
+    }
+    let r = std.f64.hypot(x1 - cx, y1 - cy)
+    if r <= 0.0 { return }
+    let a1 = norm_rad(std.f64.atan2(y1 - cy, x1 - cx))
+    let am = norm_rad(std.f64.atan2(my - cy, mx - cx))
+    let a2 = norm_rad(std.f64.atan2(y2 - cy, x2 - cx))
+    let ccw_m = norm_rad(am - a1)
+    let ccw_2 = norm_rad(a2 - a1)
+    let ccw = ccw_m <= ccw_2
+    let cardinals: [(f64, f64, f64); 4] = [(0.0, cx + r, cy), (1.5707963267948966, cx, cy + r), (3.141592653589793, cx - r, cy), (4.71238898038469, cx, cy - r)]
+    for (ang, px, py) in cardinals {
+        let on_arc = if ccw { norm_rad(ang - a1) <= ccw_2 } else { norm_rad(a1 - ang) <= norm_rad(a1 - a2) }
+        if on_arc { grow_2d_nm(mut bmin, mut bmax, px, py, hw, back_y, front_y) }
+    }
+}
+
 /// World-space bounding box of one focused footprint (2D pads/graphics/zones at board surface + 3D model vertices),
 /// matching KiCad 17.4's `FOOTPRINT::GetBoundingBox(false)` + `raytrace.ExpandItemBounds`.
 priv fn footprint_focus_bounds(
@@ -555,10 +596,7 @@ priv fn footprint_focus_bounds(
             grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
         }
         for ac in pad.custom_arcs {
-            let hw = ac.width_nm.to_f64() * 0.5
-            grow_2d_nm(mut bmin, mut bmax, ac.x1.to_f64(), ac.y1.to_f64(), hw, back_y, front_y)
-            grow_2d_nm(mut bmin, mut bmax, ac.mx.to_f64(), ac.my.to_f64(), hw, back_y, front_y)
-            grow_2d_nm(mut bmin, mut bmax, ac.x2.to_f64(), ac.y2.to_f64(), hw, back_y, front_y)
+            grow_arc_nm(mut bmin, mut bmax, ac, back_y, front_y)
         }
     }
     for ln in fp.lines {
@@ -567,10 +605,7 @@ priv fn footprint_focus_bounds(
         grow_2d_nm(mut bmin, mut bmax, ln.x2.to_f64(), ln.y2.to_f64(), hw, back_y, front_y)
     }
     for ac in fp.arcs {
-        let hw = ac.width_nm.to_f64() * 0.5
-        grow_2d_nm(mut bmin, mut bmax, ac.x1.to_f64(), ac.y1.to_f64(), hw, back_y, front_y)
-        grow_2d_nm(mut bmin, mut bmax, ac.mx.to_f64(), ac.my.to_f64(), hw, back_y, front_y)
-        grow_2d_nm(mut bmin, mut bmax, ac.x2.to_f64(), ac.y2.to_f64(), hw, back_y, front_y)
+        grow_arc_nm(mut bmin, mut bmax, ac, back_y, front_y)
     }
     for cv in fp.curves {
         let hw = cv.width_nm.to_f64() * 0.5
@@ -1147,4 +1182,12 @@ test "footprint_focus_bounds includes pads, graphics, and 3D model vertices" {
     let (mmin, mmax) = footprint_focus_bounds(scene, board.footprints[0], -0.0008, 0.0008)
     assert std.f64.abs(mmin.x - 0.005) < 1e-6 && std.f64.abs(mmax.x - 0.040) < 1e-6
     assert std.f64.abs(mmax.y - 0.015) < 1e-6 && std.f64.abs(mmax.z - 0.025) < 1e-6
+
+    // Arc whose 0-deg / 90-deg cardinal extrema extend beyond start, mid, and end:
+    // circle center (0, 0), radius 10 mm, start (-6, 8) -> mid (7.071, 7.071) -> end (8, -6) sweeps past (0, 10) and (10, 0).
+    let arc_src = "(kicad_pcb (version 20240108) (generator \"pcbnew\")\n  (general (thickness 1.6))\n  (layers (0 \"F.Cu\" signal) (44 \"Edge.Cuts\" user) (49 \"F.Fab\" user))\n  (gr_rect (start -20 -20) (end 20 20) (layer \"Edge.Cuts\") (width 0.1))\n  (footprint \"ArcPart\" (layer \"F.Cu\") (at 0 0 0)\n    (property \"Reference\" \"A1\" (at 0 0 0) (layer \"F.SilkS\"))\n    (fp_arc (start -6 8) (mid 7.071068 7.071068) (end 8 -6) (layer \"F.Fab\") (stroke (width 0)))\n  )\n)\n"
+    let ab = kicad_cli.model.checked_board(arc_src, "arc") catch { _ => { assert false; return } }
+    let (amin, amax) = footprint_focus_bounds(empty_scene, ab.footprints[0], -0.0008, 0.0008)
+    assert std.f64.abs(amax.x - 0.010) < 1e-5 && std.f64.abs(amax.z - 0.010) < 1e-5
+    assert std.f64.abs(amin.x - (-0.006)) < 1e-5 && std.f64.abs(amin.z - (-0.006)) < 1e-5
 }
