@@ -119,5 +119,30 @@ for i in range(N):
     put(f'{k}-{SEED}-{i}', '\n'.join(l))
 if not files: sys.exit('nothing to compare')
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
+if SEED == 1 and not ONLY:
+    # Verify KiCad can reopen Blood's saved output for layerless and missing-pcbDesign boards.
+    reopen_cases = [
+        ('bare.PCB', 'ACCEL_ASCII "x"\n(pcbDesign "a")\n', []),
+        ('no_design.PCB', 'ACCEL_ASCII "x"\n(library "l")\n', ['--format', 'pcad']),
+    ]
+    rdir = T + 'reopen/'
+    os.makedirs(rdir, exist_ok=True)
+    reopen_ok = True
+    for rname, rbody, extra in reopen_cases:
+        src = rdir + rname
+        out = rdir + rname + '.kicad_pcb'
+        rpt = rdir + rname + '.drc.rpt'
+        open(src, 'w').write(rbody)
+        ri = subprocess.run([sys.argv[1], 'pcb', 'import', *extra, src, '-o', out],
+                            env=dict(os.environ, BLOOD_KICAD_BRIDGE='/nonexistent'), capture_output=True, text=True)
+        if ri.returncode != 0:
+            print(f'reopen {rname}: import failed rc={ri.returncode} {ri.stderr.strip()}')
+            reopen_ok = False; bad = 1; continue
+        rd = subprocess.run([sys.argv[2], 'pcb', 'drc', out, '-o', rpt], capture_output=True, text=True)
+        if rd.returncode != 0:
+            print(f'reopen {rname}: KiCad drc failed rc={rd.returncode} {rd.stderr.strip()}')
+            reopen_ok = False; bad = 1
+    if reopen_ok:
+        print('reopen: bare.PCB and no_design.PCB ok')
 if not bad: shutil.rmtree(T)
 sys.exit(bad)
