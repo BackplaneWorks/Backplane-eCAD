@@ -90,7 +90,7 @@ pub struct ErcDrcPanelState {
     /// The document's revision that was checked. None until a check has finished.
     pub checked: Option<u64>,
     /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
-    pub checked_deps: Vec<(std::path::PathBuf, Option<(u64, u64)>)>,
+    pub(crate) checked_deps: Vec<(std::path::PathBuf, Option<(u64, u64)>, Option<crate::engine::Stamp>)>,
     /// The document has changed since then.
     pub outdated: bool,
 }

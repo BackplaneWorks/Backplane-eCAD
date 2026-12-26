@@ -238,8 +238,9 @@ fn sibling_snapshot_uses_the_live_copy() {
     let temp = tempfile::tempdir().unwrap();
     let root = r#"(kicad_sch (sheet (property "Sheetfile" "../daughter/daughter.kicad_sch")))"#;
     let mut seen = HashSet::new();
+    let mut disk_stamps = HashMap::new();
     let text = fs::read_to_string(&live).unwrap() + "\n";
-    sheets((&live, &text), &HashMap::new(), &base, temp.path(), root, &mut seen).unwrap();
+    sheets((&live, &text), &HashMap::new(), &mut disk_stamps, &base, temp.path(), root, &mut seen).unwrap();
     assert!(seen.contains(&live));
     let staged = snapshot_path(temp.path(), &live).unwrap();
     assert_eq!(fs::read_to_string(staged).unwrap(), text);
@@ -286,6 +287,7 @@ fn normalize_sheet_path(path: &Path) -> PathBuf {
 fn sheets(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
     src: &Path,
     scratch: &Path,
     text: &str,
@@ -298,7 +300,7 @@ fn sheets(
             .find(|f| matches!(f.arg(0).as_str(), "Sheetfile" | "Sheet file" | "Sheet File"))
             .ok_or("Missing sheet filename")?;
         let name = field.arg(1);
-        snapshot_sheet(live, open_sheets, src, scratch, &name, seen)?;
+        snapshot_sheet(live, open_sheets, disk_stamps, src, scratch, &name, seen)?;
     }
     Ok(())
 }
@@ -306,6 +308,7 @@ fn sheets(
 fn snapshot_sheet(
     live: (&Path, &str),
     open_sheets: &HashMap<PathBuf, String>,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
     src: &Path,
     scratch: &Path,
     name: &str,
@@ -335,6 +338,7 @@ fn snapshot_sheet(
     } else if let Some(open) = open_sheets.get(&actual) {
         open.clone()
     } else {
+        disk_stamps.insert(actual.clone(), Stamp::of(&source));
         fs::read_to_string(&source).map_err(|e| format!("{}: {e}", source.display()))?
     };
     fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -342,6 +346,7 @@ fn snapshot_sheet(
     sheets(
         live,
         open_sheets,
+        disk_stamps,
         source.parent().unwrap(),
         scratch,
         &child,
@@ -350,9 +355,9 @@ fn snapshot_sheet(
     Ok(())
 }
 
-/// `(path, Some((handle, revision)))` for an open sheet consumed by a check, or `(path, None)`
-/// for a consumed sheet that was disk-only at check start.
-pub type SheetStamp = (PathBuf, Option<(u64, u64)>);
+/// `(path, Some((handle, revision)), None)` for an open sheet consumed by a check, or
+/// `(path, None, pre_read_disk_stamp)` for a consumed sheet that was disk-only at check start.
+pub(crate) type SheetStamp = (PathBuf, Option<(u64, u64)>, Option<Stamp>);
 
 /// Walk referenced child sheets in memory (no scratch staging) to identify which sheets belong to
 /// a root's hierarchy, including any additional `schematic.top_level_sheets` in `.kicad_pro`.
@@ -360,10 +365,11 @@ fn collect_hierarchy_paths(
     root_path: &Path,
     root_text: &str,
     open_sheets: &HashMap<PathBuf, String>,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
     seen: &mut HashSet<PathBuf>,
 ) {
     let Some(base) = root_path.parent() else { return };
-    collect_sheet_paths(base, root_text, open_sheets, seen);
+    collect_sheet_paths(base, root_text, open_sheets, disk_stamps, seen);
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
         && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
@@ -380,12 +386,14 @@ fn collect_hierarchy_paths(
                 let source = base.join(p);
                 let actual = normalize_sheet_path(&source);
                 if seen.insert(actual.clone()) {
-                    let child = open_sheets
-                        .get(&actual)
-                        .cloned()
-                        .or_else(|| fs::read_to_string(&source).ok());
+                    let child = if let Some(open) = open_sheets.get(&actual) {
+                        Some(open.clone())
+                    } else {
+                        disk_stamps.insert(actual.clone(), Stamp::of(&source));
+                        fs::read_to_string(&source).ok()
+                    };
                     if let Some(child) = child {
-                        collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, seen);
+                        collect_sheet_paths(source.parent().unwrap_or(base), &child, open_sheets, disk_stamps, seen);
                     }
                 }
             }
@@ -397,6 +405,7 @@ fn collect_sheet_paths(
     src: &Path,
     text: &str,
     open_sheets: &HashMap<PathBuf, String>,
+    disk_stamps: &mut HashMap<PathBuf, Option<Stamp>>,
     seen: &mut HashSet<PathBuf>,
 ) {
     let Ok(tree) = parse(text) else { return };
@@ -421,12 +430,14 @@ fn collect_sheet_paths(
         if !seen.insert(actual.clone()) {
             continue;
         }
-        let child = open_sheets
-            .get(&actual)
-            .cloned()
-            .or_else(|| fs::read_to_string(&source).ok());
+        let child = if let Some(open) = open_sheets.get(&actual) {
+            Some(open.clone())
+        } else {
+            disk_stamps.insert(actual.clone(), Stamp::of(&source));
+            fs::read_to_string(&source).ok()
+        };
         if let Some(child) = child {
-            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, seen);
+            collect_sheet_paths(source.parent().unwrap_or(src), &child, open_sheets, disk_stamps, seen);
         }
     }
 }
@@ -434,32 +445,43 @@ fn collect_sheet_paths(
 fn consumed_sheet_stamps(
     live: &Path,
     open_stamps: &HashMap<PathBuf, (u64, u64)>,
+    disk_stamps: &HashMap<PathBuf, Option<Stamp>>,
     seen: &HashSet<PathBuf>,
 ) -> Vec<SheetStamp> {
     let mut out: Vec<SheetStamp> = seen
         .iter()
         .filter(|p| p.as_path() != live)
-        .map(|p| (p.clone(), open_stamps.get(p).copied()))
+        .map(|p| {
+            if let Some(&hr) = open_stamps.get(p) {
+                (p.clone(), Some(hr), None)
+            } else {
+                let disk = disk_stamps.get(p).copied().flatten().or_else(|| Stamp::of(p));
+                (p.clone(), None, disk)
+            }
+        })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
 /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new handle,
-/// or (if previously disk-only) been opened and edited since the check began.
-pub fn deps_outdated(deps: &[SheetStamp]) -> bool {
-    deps.iter().any(|(path, stamp)| {
-        let now = super::opened_at(path, |o| {
-            o.origin
-                .upgrade()
-                .and_then(|orig| Some((orig.handle(), orig.revision().ok()?)))
-        });
-        match (stamp, now) {
-            (Some(was), Some(cur)) => cur != *was,
-            (Some(_), None) => true,
-            (None, Some((_, cur_rev))) => cur_rev > 0,
-            (None, None) => false,
-        }
+/// or (if previously disk-only) changed on disk or been opened and edited since the check began.
+pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
+    if deps.is_empty() {
+        return false;
+    }
+    let mut open_now: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    for o in super::lock_opened().iter().rev() {
+        let Some(orig) = o.origin.upgrade() else { continue };
+        let Ok(rev) = orig.revision() else { continue };
+        let key = normalize_sheet_path(&o.place.path());
+        open_now.entry(key).or_insert((orig.handle(), rev));
+    }
+    deps.iter().any(|(path, open_was, disk_was)| match (open_was, open_now.get(path)) {
+        (Some(was), Some(cur)) => cur != was,
+        (Some(_), None) => true,
+        (None, Some((_, cur_rev))) => *cur_rev > 0 || Stamp::of(path) != *disk_was,
+        (None, None) => Stamp::of(path) != *disk_was,
     })
 }
 
@@ -491,7 +513,7 @@ pub struct Report {
     within: Option<(String, String)>,
     project_dir: Option<PathBuf>,
     /// Dependency stamps of consumed sibling/child/top-level sheets for outdatedness checks.
-    pub consumed_deps: Vec<SheetStamp>,
+    pub(crate) consumed_deps: Vec<SheetStamp>,
 }
 
 /// The project of a copy, by its name and the UUID of its root.
@@ -847,8 +869,8 @@ impl Document {
         self.changed_since(report.revision) || Self::deps_outdated(&report.consumed_deps)
     }
     /// Whether any consumed sheet dependency has changed, disappeared, been replaced by a new
-    /// handle, or (if previously disk-only) been opened and edited since the check began.
-    pub fn deps_outdated(deps: &[SheetStamp]) -> bool {
+    /// handle, or (if previously disk-only) changed on disk or been opened and edited since the check began.
+    pub(crate) fn deps_outdated(deps: &[SheetStamp]) -> bool {
         deps_outdated(deps)
     }
     pub fn changed_since(&self, revision: u64) -> bool {
@@ -926,14 +948,22 @@ fn push_versioned_share_kicad(out: &mut Vec<PathBuf>, root: &Path) {
 
 /// KiCad's settings and data folders, which hold the library tables.
 pub(super) fn home() -> Option<(PathBuf, PathBuf)> {
-    home_for(HostOs::current(), &|name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })
+    home_for(
+        HostOs::current(),
+        &|name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        },
+        &kicad_blood_sys::runtime_dirs(),
+    )
 }
 
-fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+fn home_for(
+    os: HostOs,
+    var: &dyn Fn(&str) -> Option<PathBuf>,
+    runtime: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
     let mut settings_roots: Vec<PathBuf> = Vec::new();
     if let Some(cfg) = var("KICAD_CONFIG_HOME") {
         settings_roots.push(cfg);
@@ -994,7 +1024,7 @@ fn home_for(os: HostOs, var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<(PathBu
         HostOs::MacOs => HostPlatform::MacOs,
         HostOs::Windows => HostPlatform::Windows,
     };
-    for dir in kicad_blood_sys::runtime_dirs() {
+    for dir in runtime {
         data_candidates.push(dir.join("share/kicad"));
         data_candidates.push(dir.join("../share/kicad"));
     }
@@ -1121,13 +1151,14 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     // Unsaved text of a sub-sheet goes to the CLI, whose snapshot proves that the root uses it.
     let schematic = path.extension().is_some_and(|e| e == "kicad_sch");
     let exclusions = ProjectExclusions::load_for(path);
+    let mut disk_stamps = HashMap::new();
     if schematic
         && root == live
         && let Some(data) = blood_erc(path, &text, &open_sheets)
     {
         let mut seen = HashSet::from([root.clone()]);
-        collect_hierarchy_paths(path, &text, &open_sheets, &mut seen);
-        let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &seen);
+        collect_hierarchy_paths(path, &text, &open_sheets, &mut disk_stamps, &mut seen);
+        let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &seen);
         return Ok(Report {
             data,
             text,
@@ -1146,6 +1177,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     } else if let Some(open) = open_sheets.get(&root) {
         Some(open.clone())
     } else {
+        disk_stamps.insert(root.clone(), Stamp::of(path));
         Some(fs::read_to_string(path).map_err(|e| e.to_string())?)
     };
     let source = root_text.as_deref().unwrap_or(&text);
@@ -1186,20 +1218,22 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         let sch = path.with_extension("kicad_sch");
         let sch_canon = normalize_sheet_path(&sch);
         if open_sheets.contains_key(&sch_canon) || sch.is_file() {
-            let sch_text = open_sheets
-                .get(&sch_canon)
-                .cloned()
-                .map_or_else(|| fs::read_to_string(&sch).map_err(|e| format!("{}: {e}", sch.display())), Ok)?;
+            let sch_text = if let Some(open) = open_sheets.get(&sch_canon) {
+                open.clone()
+            } else {
+                disk_stamps.insert(sch_canon.clone(), Stamp::of(&sch));
+                fs::read_to_string(&sch).map_err(|e| format!("{}: {e}", sch.display()))?
+            };
             persist(&input.with_extension("kicad_sch"), sch_text.as_bytes()).map_err(|e| e.to_string())?;
             let mut seen = HashSet::from([sch_canon.clone()]);
-            sheets((&sch_canon, &sch_text), &open_sheets, base, &scratch, &sch_text, &mut seen)?;
+            sheets((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, base, &scratch, &sch_text, &mut seen)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
                 && let Ok(settings) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && let Some(tops) = settings["schematic"]["top_level_sheets"].as_array()
             {
                 for top in tops {
                     if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, base, &scratch, name, &mut seen)?;
+                        snapshot_sheet((&sch_canon, &sch_text), &open_sheets, &mut disk_stamps, base, &scratch, name, &mut seen)?;
                     }
                 }
             }
@@ -1220,7 +1254,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     }
     if args[0] == "sch" {
         let mut seen = HashSet::from([root.clone()]);
-        sheets((&live, &text), &open_sheets, base, &scratch, source, &mut seen)?;
+        sheets((&live, &text), &open_sheets, &mut disk_stamps, base, &scratch, source, &mut seen)?;
         // Only the primary project's settings supply additional top sheets.
         // Reuse the child walker so shared descendants and live edits survive.
         if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
@@ -1229,7 +1263,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         {
             for top in tops {
                 if let Some(name) = top["filename"].as_str().filter(|s| !s.is_empty()) {
-                    snapshot_sheet((&live, &text), &open_sheets, base, &scratch, name, &mut seen)?;
+                    snapshot_sheet((&live, &text), &open_sheets, &mut disk_stamps, base, &scratch, name, &mut seen)?;
                 }
             }
         }
@@ -1241,7 +1275,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             let mut child_open = open_sheets.clone();
             child_open.insert(live.clone(), text.clone());
             if let Some(data) = blood_erc(path, source, &child_open) {
-                let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &consumed_seen);
+                let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &consumed_seen);
                 return Ok(Report {
                     data,
                     root: false,
@@ -1261,6 +1295,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("BACKPLANE_KICAD_CLI").filter(|v| !v.is_empty()))
         .or_else(|| managed_cli().map(Into::into))
+        .or_else(|| kicad_blood_sys::program("blood-kicad-cli").map(Into::into))
         .unwrap_or_else(|| "kicad-cli".into());
     let mut cmd = Command::new(cli);
     #[cfg(windows)]
@@ -1276,7 +1311,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
         .arg(&report)
         .arg(&input);
     let output = progress::output(&mut cmd, stop)
-        .map_err(|e| if stop.asked() { e } else { format!("Cannot run kicad-cli (set KICAD_CLI): {e}") })?;
+        .map_err(|e| if stop.asked() { e } else { format!("Cannot run kicad-cli or blood-kicad-cli (set KICAD_CLI): {e}") })?;
     if !output.status.success() {
         return Err(format!(
             "KiCad {} {}: {} {}",
@@ -1291,7 +1326,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
     if data["coordinate_units"] != "mm" {
         return Err("Expected KiCad report coordinates in mm".into());
     }
-    let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &consumed_seen);
+    let consumed_deps = consumed_sheet_stamps(&live, &open_stamps, &disk_stamps, &consumed_seen);
     Ok(Report {
         data,
         root: root == live,
@@ -1588,11 +1623,15 @@ fn home_for_discovers_macos_and_windows_kicad_folders() {
     fs::create_dir_all(mac_data.join("symbols")).unwrap();
     fs::create_dir_all(mac_data.join("footprints")).unwrap();
 
-    let (cfg, data) = home_for(HostOs::MacOs, &|k| match k {
-        "HOME" => Some(mac_home.clone()),
-        "KICAD_CLI" => Some(mac_cli.clone()),
-        _ => None,
-    })
+    let (cfg, data) = home_for(
+        HostOs::MacOs,
+        &|k| match k {
+            "HOME" => Some(mac_home.clone()),
+            "KICAD_CLI" => Some(mac_cli.clone()),
+            _ => None,
+        },
+        &[],
+    )
     .expect("macOS home_for should resolve Library/Preferences and SharedSupport");
     assert_eq!(cfg, mac_cfg);
     assert_eq!(data, mac_data);
@@ -1613,11 +1652,15 @@ fn home_for_discovers_macos_and_windows_kicad_folders() {
         fs::create_dir_all(d.join("footprints")).unwrap();
     }
 
-    let (cfg, data) = home_for(HostOs::Windows, &|k| match k {
-        "APPDATA" => Some(win_appdata.clone()),
-        "ProgramFiles" => Some(win_pf.clone()),
-        _ => None,
-    })
+    let (cfg, data) = home_for(
+        HostOs::Windows,
+        &|k| match k {
+            "APPDATA" => Some(win_appdata.clone()),
+            "ProgramFiles" => Some(win_pf.clone()),
+            _ => None,
+        },
+        &[],
+    )
     .expect("Windows home_for should resolve APPDATA and highest ProgramFiles KiCad");
     assert_eq!(cfg, win_cfg_new);
     assert_eq!(data, win_data_new);
@@ -1846,7 +1889,8 @@ fn snapshot_sheet_prefers_open_sheets_including_unsaved_new_children() {
 
     let root_canon = normalize_sheet_path(&root_path);
     let mut seen = HashSet::from([root_canon.clone()]);
-    sheets((&root_canon, root_text), &open_sheets, &base, &scratch, root_text, &mut seen).unwrap();
+    let mut disk_stamps = HashMap::new();
+    sheets((&root_canon, root_text), &open_sheets, &mut disk_stamps, &base, &scratch, root_text, &mut seen).unwrap();
 
     let staged_child = snapshot_path(&scratch, &child_path).unwrap();
     let staged_new = snapshot_path(&scratch, &new_child_path).unwrap();
@@ -1891,13 +1935,21 @@ fn consumed_sheet_stamps_includes_top_level_sheets_and_disk_only_children() {
         (other_key.clone(), (12, 7)),
     ]);
     let mut seen = HashSet::from([root_key.clone()]);
-    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut seen);
-    let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &seen);
-    assert!(consumed.contains(&(child_key.clone(), Some((10, 3)))));
-    assert!(consumed.contains(&(top2_key.clone(), Some((11, 2)))));
-    assert!(consumed.contains(&(disk_child_key.clone(), None)));
-    assert!(!consumed.iter().any(|(p, _)| *p == other_key || *p == root_key));
-    // An open sheet that disappeared from opened_at is outdated; a disk-only sheet that stayed closed is not.
-    assert!(deps_outdated(&[(child_key, Some((10, 3)))]));
-    assert!(!deps_outdated(&[(disk_child_key, None)]));
+    let mut disk_stamps = HashMap::new();
+    collect_hierarchy_paths(&root_a, root_text, &open_sheets, &mut disk_stamps, &mut seen);
+    let consumed = consumed_sheet_stamps(&root_key, &open_stamps, &disk_stamps, &seen);
+    let disk_stamp = Stamp::of(&disk_child_a);
+    assert!(disk_stamp.is_some());
+    assert!(consumed.contains(&(child_key.clone(), Some((10, 3)), None)));
+    assert!(consumed.contains(&(top2_key.clone(), Some((11, 2)), None)));
+    assert!(consumed.contains(&(disk_child_key.clone(), None, disk_stamp)));
+    assert!(!consumed.iter().any(|(p, _, _)| *p == other_key || *p == root_key));
+    // An open sheet that disappeared from opened_at is outdated; an unchanged disk-only sheet is not.
+    assert!(deps_outdated(&[(child_key, Some((10, 3)), None)]));
+    assert!(!deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    // Modifying or deleting the disk-only child marks it outdated even while closed.
+    fs::write(&disk_child_a, "(kicad_sch (edited))").unwrap();
+    assert!(deps_outdated(&[(disk_child_key.clone(), None, disk_stamp)]));
+    fs::remove_file(&disk_child_a).unwrap();
+    assert!(deps_outdated(&[(disk_child_key, None, disk_stamp)]));
 }
