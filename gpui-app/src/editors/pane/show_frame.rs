@@ -509,9 +509,12 @@ impl KicadBloodPane {
         }
         let nets = &answer.found.nets;
         if planning {
-            let was = (sheet.tools.selection.clone(), sheet.scene.selected.clone(), sheet.children.clone(), sheet.scene.highlighted.clone(), sheet.scene.lit_nets.clone());
+            let order = sheet.tools.ordered();
+            let was = (sheet.scene.selected.clone(), sheet.children.clone(), sheet.scene.highlighted.clone(), sheet.scene.lit_nets.clone());
             let bounds = sheet.point_out(items, nets);
-            (sheet.tools.selection, sheet.scene.selected, sheet.children, sheet.scene.highlighted, sheet.scene.lit_nets) = was;
+            (sheet.scene.selected, sheet.children, sheet.scene.highlighted, sheet.scene.lit_nets) = was;
+            // With its order: pack, align and swap go by what was selected first.
+            sheet.tools.choose(&order);
             sheet.look_at(look, bounds?, 1.);
             return Ok(answer);
         }
@@ -672,6 +675,16 @@ mod tests {
         assert!(!may(r#"(sheet (property "Sheetname" "child"))"#, "/child/OUT"));
         assert!(!may(&r1.replace("R1", "R2"), "/child/OUT"));
         assert!(!may(&r1.replace(r#"(number "1")"#, r#"(number "3")"#), "/child/OUT"));
+    }
+
+    #[test]
+    fn a_selection_put_back_keeps_its_order() {
+        let mut tools = crate::editors::tools::Tools::default();
+        tools.choose(&[2, 1]);
+        let order = tools.ordered();
+        tools.choose(&[1]);
+        tools.choose(&order);
+        assert_eq!(tools.ordered(), [2, 1]);
     }
 
     #[test]
