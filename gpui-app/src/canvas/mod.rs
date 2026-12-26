@@ -18,11 +18,12 @@ mod view;
 use gpui::{ContentMask, IntoElement, Styled, canvas};
 pub use view::{CrosshairMode, FrameStats, Rect, Viewport, XY};
 
-/// Per-endpoint copper layer bitmask and owning item ID for one ratsnest airwire.
+/// Per-endpoint copper layer bitmask, owning item ID, and pad piece ID (`0` if not a pad) for one ratsnest airwire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AirwireMeta {
     pub layers: [u64; 2],
     pub owners: [u64; 2],
+    pub pads: [u64; 2],
 }
 
 /// Ratsnest layer filter (`pcbnew.Control.ratsnestModeCycle`); global on/off is `class::RATSNEST` veil.

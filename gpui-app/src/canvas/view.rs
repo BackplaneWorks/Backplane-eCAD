@@ -335,6 +335,22 @@ impl Viewport {
         self.scale = scale;
         true
     }
+    /// Fit a dragged world rectangle into the viewport (`common.Control.zoomTool`), recording zoom history.
+    /// Returns `false` for zero-area rectangles or before layout has measured the viewport.
+    pub fn zoom_to_rect(&mut self, rect: Rect) -> bool {
+        let [l, u, r, d] = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
+        let (bw, bh) = (r - l, d - u);
+        if !bw.is_finite() || !bh.is_finite() || bw <= 1e-6 || bh <= 1e-6 {
+            return false;
+        }
+        let Some([w, h]) = self.size_px() else { return false };
+        let scale = (w / bw).min(h / bh).clamp(0.001, 100000.);
+        self.record_zoom();
+        self.auto_fit = None;
+        self.center = [(l + r) * 0.5, (u + d) * 0.5];
+        self.scale = scale;
+        true
+    }
     pub fn fit(&mut self, bounds: Rect) {
         if bounds.iter().all(|v| v.is_finite()) {
             if self.size_px().is_some() {
@@ -528,6 +544,12 @@ mod tests {
         assert!(v.redo_zoom());
         assert_eq!(v.camera(), ([25., 35.], 20.));
         assert!(!v.redo_zoom());
+        // Zoom to dragged rectangle: zero-area ignored, valid rect fits and records history.
+        assert!(!v.zoom_to_rect([10., 10., 10., 20.]));
+        assert!(v.zoom_to_rect([0., 0., 40., 20.]));
+        assert_eq!(v.camera(), ([20., 10.], 20.));
+        assert!(v.undo_zoom());
+        assert_eq!(v.camera(), ([25., 35.], 20.));
     }
 }
 

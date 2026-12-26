@@ -68,15 +68,38 @@ impl Doc {
     }
 
     pub(super) fn unrouted(&mut self) -> R<Vec<Unrouted>> {
+        let mut pad_by_shape: HashMap<u32, u64> = HashMap::new();
+        if let Some(scene) = self.scene.as_ref() {
+            for &(shape_idx, piece_id) in scene.pieces.iter() {
+                if super::is_pad(piece_id) {
+                    pad_by_shape.insert(shape_idx, piece_id);
+                }
+            }
+        }
         let mut digests: HashMap<&str, Digest> = HashMap::new();
-        self.each_copper(|net, item, _, t| {
-            let d = digests.entry(net).or_insert(Digest(0));
-            d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
-            d.add(item.id);
-            d.shape(&item.shape);
-        })?;
+        let mut shape_idx = 0u32;
+        if let Some(scene) = self.scene.as_ref()
+            && self.kind == KB_DOC_BOARD
+            && self.owners.len() == scene.items().len()
+        {
+            let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+            for (idx, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
+                let t = self.items[owner as usize];
+                if t.net_len > 0 && copper_layers.contains(&item.layer) && !item.shape.is_text() {
+                    let net = self.text_at(t.net_off, t.net_len)?;
+                    let pad_id = pad_by_shape.get(&(idx as u32)).copied().unwrap_or(0);
+                    let d = digests.entry(net).or_insert(Digest(0));
+                    d.add((item.layer as u32 as u64) << 32 | t.kind as u64);
+                    d.add(item.id);
+                    d.add(pad_id);
+                    d.shape(&item.shape);
+                }
+            }
+            shape_idx = scene.items().len() as u32;
+        }
+        let _ = shape_idx;
         let mut known: Known = HashMap::with_capacity(digests.len());
-        let mut changed: HashMap<&str, Vec<(Copper, u64, i32)>> = HashMap::new();
+        let mut changed: HashMap<&str, Vec<(Copper, u64, u64, i32)>> = HashMap::new();
         for (net, d) in &digests {
             match self.airwires.get(*net) {
                 Some(old) if old.0 == d.0 => drop(known.insert((*net).into(), old.clone())),
@@ -84,33 +107,47 @@ impl Doc {
             }
         }
         if !changed.is_empty() {
-            self.each_copper(|net, item, owner, t| {
-                if let Some(copper) = changed.get_mut(net) {
-                    copper.push((Copper::new(item, owner, t.kind), item.id, item.layer));
+            if let Some(scene) = self.scene.as_ref()
+                && self.kind == KB_DOC_BOARD
+                && self.owners.len() == scene.items().len()
+            {
+                let copper_layers: HashSet<i32> = self.layers.iter().filter(|l| l.copper).map(|l| l.id).collect();
+                for (idx, (item, &owner)) in scene.items().iter().zip(&self.owners).enumerate() {
+                    let t = self.items[owner as usize];
+                    if t.net_len > 0 && copper_layers.contains(&item.layer) && !item.shape.is_text() {
+                        let net = self.text_at(t.net_off, t.net_len)?;
+                        if let Some(copper) = changed.get_mut(net) {
+                            let pad_id = pad_by_shape.get(&(idx as u32)).copied().unwrap_or(0);
+                            copper.push((Copper::new(item, owner, t.kind), item.id, pad_id, item.layer));
+                        }
+                    }
                 }
-            })?;
+            }
             // The largest first, so that no thread is left alone with it.
-            let mut work: Vec<(&str, Vec<(Copper, u64, i32)>)> = changed.into_iter().collect();
+            let mut work: Vec<(&str, Vec<(Copper, u64, u64, i32)>)> = changed.into_iter().collect();
             work.sort_by_key(|w| w.1.len());
             let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(work.len().div_ceil(16));
             let work = std::sync::Mutex::new(work);
             let found = std::sync::Mutex::new(vec![]);
             let run = || loop {
                 let Some((net, entries)) = work.lock().unwrap().pop() else { break };
-                let copper: Vec<Copper> = entries.iter().map(|(c, _, _)| c.clone()).collect();
+                let copper: Vec<Copper> = entries.iter().map(|(c, _, _, _)| c.clone()).collect();
                 let raw_pieces = pieces(&copper);
                 // Keep per-island endpoint metadata separate so two disconnected islands at
                 // identical XY (e.g. F.Cu and B.Cu SMD pads without a via) never merge layers.
-                let mut island_maps: Vec<HashMap<[u64; 2], (u64, u64)>> = Vec::with_capacity(raw_pieces.len());
+                let mut island_maps: Vec<HashMap<[u64; 2], (u64, u64, u64)>> = Vec::with_capacity(raw_pieces.len());
                 let mut groups: Vec<Vec<XY>> = Vec::with_capacity(raw_pieces.len());
                 for (members, ends) in raw_pieces {
-                    let mut map: HashMap<[u64; 2], (u64, u64)> = HashMap::new();
+                    let mut map: HashMap<[u64; 2], (u64, u64, u64)> = HashMap::new();
                     for idx in members {
-                        let (c, item_id, layer) = &entries[idx];
+                        let (c, item_id, pad_id, layer) = &entries[idx];
                         let bit = if (0..64).contains(layer) { 1u64 << *layer } else { 0 };
                         for pt in c.ends() {
-                            let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id));
+                            let e = map.entry(pt.map(f64::to_bits)).or_insert((0, *item_id, *pad_id));
                             e.0 |= bit;
+                            if e.2 == 0 && *pad_id != 0 {
+                                e.2 = *pad_id;
+                            }
                         }
                     }
                     island_maps.push(map);
@@ -121,9 +158,9 @@ impl Doc {
                 let mut meta = Vec::with_capacity(joined.len());
                 for ([a, b], [ia, ib]) in joined {
                     lines.push([a, b]);
-                    let (la, oa) = island_maps[ia].get(&a.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0));
-                    let (lb, ob) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0));
-                    meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob] });
+                    let (la, oa, pa) = island_maps[ia].get(&a.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
+                    let (lb, ob, pb) = island_maps[ib].get(&b.map(f64::to_bits)).copied().unwrap_or((u64::MAX, 0, 0));
+                    meta.push(crate::canvas::AirwireMeta { layers: [la, lb], owners: [oa, ob], pads: [pa, pb] });
                 }
                 found.lock().unwrap().push((net, lines, meta));
             };

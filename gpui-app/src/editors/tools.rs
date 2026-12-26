@@ -612,6 +612,8 @@ pub enum Mode {
     Dimension(Kind),
     /// Interactive click-to-delete tool (`common.Interactive.deleteTool`).
     Delete,
+    /// Interactive drag-to-zoom-area tool (`common.Control.zoomTool`).
+    ZoomArea,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -809,6 +811,8 @@ pub(super) enum Phase {
     Lead { spots: Vec<PinSpot>, step: f64 },
     Marquee { from: XY, to: XY, mods: Mods },
     Lasso { points: Vec<XY>, mods: Mods },
+    /// Drag-to-zoom-area box (`common.Control.zoomTool`).
+    ZoomBox { from: XY, to: XY },
     /// `picked`: started by the key, so a click drops it; otherwise a button release does.
     Carry { from: XY, to: XY, drag: bool, picked: bool, copy: bool },
     /// A corner or a side of the selected zone or drawing.
@@ -927,6 +931,8 @@ pub struct Tools {
     each: Option<Each>,
     /// The selection in the order in which it was chosen, as of the last press.
     chosen_in: Vec<u64>,
+    /// Completed drag rectangle from `Mode::ZoomArea`, consumed by the pane.
+    zoom_rect: Option<Rect>,
 }
 
 /// Things that are carried one after another, each with its position and its name.
@@ -992,6 +998,7 @@ impl Default for Tools {
             seen: false,
             each: None,
             chosen_in: vec![],
+            zoom_rect: None,
         }
     }
 }
@@ -1190,7 +1197,12 @@ impl Tools {
     }
     /// Only choosing items: a press or a marquee, or two points being measured.
     pub fn selecting(&self) -> bool {
-        self.mode == Mode::Measure || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. } | Phase::Lasso { .. })
+        matches!(self.mode, Mode::Measure | Mode::ZoomArea)
+            || matches!(self.phase, Phase::Pressed { .. } | Phase::Marquee { .. } | Phase::Lasso { .. } | Phase::ZoomBox { .. })
+    }
+    /// Take the world rectangle completed by `Mode::ZoomArea`, if any.
+    pub fn take_zoom_rect(&mut self) -> Option<Rect> {
+        self.zoom_rect.take()
     }
     /// New lines and texts get the sizes that the board has for their layer, until the person
     /// chooses others.
@@ -2134,6 +2146,7 @@ impl Tools {
                 };
             }
             Phase::Marquee { to, .. } => *to = raw,
+            Phase::ZoomBox { to, .. } => *to = raw,
             Phase::Lasso { points, .. } => {
                 if points.last().is_none_or(|&p| dist(p, raw) > threshold * 0.5) {
                     points.push(raw);
@@ -2430,6 +2443,10 @@ impl Tools {
                 };
                 vec![]
             }
+            Mode::ZoomArea => {
+                self.phase = Phase::ZoomBox { from: raw, to: raw };
+                vec![]
+            }
             Mode::Delete => {
                 if let Some(hit) = doc.hit(raw) {
                     let ids = doc.whole(vec![hit]);
@@ -2520,6 +2537,15 @@ impl Tools {
                     return vec![];
                 }
                 self.select(with, mods);
+                vec![]
+            }
+            Phase::ZoomBox { from, to } => {
+                self.phase = Phase::Idle;
+                let area = normal(from, to);
+                if (area[2] - area[0]) > 1e-6 && (area[3] - area[1]) > 1e-6 {
+                    self.zoom_rect = Some(area);
+                    self.mode = Mode::Select;
+                }
                 vec![]
             }
             Phase::Marquee { from, to, mods } => {
@@ -2974,6 +3000,7 @@ impl Tools {
                 out.extend(self.handles(to.map(|to| (*grip, to)), 5. * hair));
                 out
             }
+            Phase::ZoomBox { from, to } => boxed(normal(*from, *to), HINT),
             Phase::Marquee { from, to, .. } => {
                 boxed(normal(*from, *to), if (to[0] < from[0]) ^ self.flipped { 0x81c995ff } else { HINT })
             }
@@ -4375,5 +4402,22 @@ mod tests {
         t.rotate(90., None, None, &mut Fake);
         let done = t.down([5., 5.], [5., 5.], 1, none, &mut Fake);
         assert!(matches!(&done[..], [Edit::Paste { .. }, Edit::Rotate { center: [5., 5.], degrees, .. }] if (degrees - 60.).abs() < 1e-9), "{done:?}");
+    }
+
+    #[test]
+    fn zoom_area_tool_drags_rect_and_ignores_zero_area_click() {
+        let mut t = Tools::default();
+        t.set_mode(Mode::ZoomArea);
+        // Zero-area click stays in ZoomArea and produces no zoom rect.
+        t.down([5., 5.], [5., 5.], 1, Mods::default(), &mut Fake);
+        t.up([5., 5.], &mut Fake);
+        assert_eq!(t.take_zoom_rect(), None);
+        assert_eq!(*t.mode(), Mode::ZoomArea);
+        // Non-zero drag captures normalized rect and exits to Mode::Select.
+        t.down([20., 15.], [20., 15.], 1, Mods::default(), &mut Fake);
+        t.moved_to([10., 5.], [10., 5.], 0.1);
+        t.up([10., 5.], &mut Fake);
+        assert_eq!(t.take_zoom_rect(), Some([10., 5., 20., 15.]));
+        assert_eq!(*t.mode(), Mode::Select);
     }
 }

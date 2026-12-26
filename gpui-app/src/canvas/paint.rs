@@ -895,15 +895,16 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                 let vis_mask = visible_copper_mask(scene);
                 let visible_only = scene.ratsnest_mode == super::RatsnestMode::Visible;
                 for (i, &w) in scene.airwires.iter().enumerate() {
-                    let meta = scene
-                        .airwire_meta
-                        .get(i)
-                        .copied()
-                        .unwrap_or(super::AirwireMeta { layers: [u64::MAX; 2], owners: [0; 2] });
+                    let meta = scene.airwire_meta.get(i).copied().unwrap_or(super::AirwireMeta {
+                        layers: [u64::MAX; 2],
+                        owners: [0; 2],
+                        pads: [0; 2],
+                    });
                     let visible_ok = !visible_only
                         || (meta.layers[0] & vis_mask != 0 && meta.layers[1] & vis_mask != 0);
                     let toggled = has_local
-                        && meta.owners.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id));
+                        && (meta.pads.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id))
+                            || meta.owners.iter().any(|id| *id != 0 && scene.local_ratsnest_ids.contains(id)));
                     if visible_ok && (show_global ^ toggled) {
                         wire(w, 0xe6fbffd8, 1.2, scene.curved_ratsnest);
                     }
@@ -2134,8 +2135,8 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     ]);
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
     scene.airwire_meta = std::sync::Arc::from([
-        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] }, // F.Cu <-> B.Cu
-        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [3, 4] }, // F.Cu <-> F.Cu
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] }, // R1.1 (F.Cu) <-> U2.1 (B.Cu)
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001] }, // R1.2 (F.Cu) <-> U4.1 (F.Cu)
     ]);
     let t = Transform { scale: 1., offset: [0., 0.], flipped: false };
     let count_wires = |s: &Scene| {
@@ -2158,34 +2159,40 @@ fn ratsnest_mode_cycle_and_local_ratsnest_filter() {
     scene.active_layer = Some(0);
     // Remove the F.Cu<->F.Cu wire to check F.Cu<->B.Cu alone drops out under HighContrast::Hidden.
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]]]);
-    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] }]);
+    scene.airwire_meta = std::sync::Arc::from([AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] }]);
     assert_eq!(count_wires(&scene), 0);
-    // Local ratsnest: on global All, toggling owner 1 hides edge [1,2] while keeping unrelated [3,4].
+    // Local ratsnest: on global All, toggling pad R1.1 (1001) hides ONLY R1.1's edge while keeping R1.2 (1002).
     scene.high_contrast = HighContrastMode::Normal;
     scene.ratsnest_mode = RatsnestMode::All;
     scene.airwires = std::sync::Arc::from([[[10., 10.], [30., 10.]], [[40., 10.], [50., 10.]]]);
     scene.airwire_meta = std::sync::Arc::from([
-        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2] },
-        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [3, 4] },
+        AirwireMeta { layers: [1 << 0, 1 << 2], owners: [1, 2], pads: [1001, 2001] },
+        AirwireMeta { layers: [1 << 0, 1 << 0], owners: [1, 4], pads: [1002, 4001] },
     ]);
-    scene.local_ratsnest_ids.insert(1);
-    assert_eq!(count_wires(&scene), 1); // [3,4] still shown!
-    scene.local_ratsnest_ids.insert(3);
+    scene.local_ratsnest_ids.insert(1001);
+    assert_eq!(count_wires(&scene), 1); // R1.2 still shown!
+    scene.local_ratsnest_ids.insert(1002);
     assert_eq!(count_wires(&scene), 0); // Both hidden!
-    // When global ratsnest is veiled (off), toggling owner 1 shows ONLY [1,2].
+    // Toggling footprint body R1 (1) hides BOTH R1.1 and R1.2 at once.
+    scene.local_ratsnest_ids.clear();
+    scene.local_ratsnest_ids.insert(1);
+    assert_eq!(count_wires(&scene), 0);
+    // When global ratsnest is veiled (off), toggling pad R1.1 (1001) shows ONLY R1.1's edge.
     scene.veiled |= class::RATSNEST;
     scene.local_ratsnest_ids.clear();
     assert_eq!(count_wires(&scene), 0);
-    // Visibility gate applies after XOR (p1798298310): toggling owner 1 with B.Cu hidden in Visible
+    scene.local_ratsnest_ids.insert(1001);
+    assert_eq!(count_wires(&scene), 1);
+    // Visibility gate applies after XOR (p1798298310): toggling pad 1001 with B.Cu hidden in Visible
     // must NOT draw the hidden F.Cu->B.Cu edge whether global ratsnest is on or off.
     scene.ratsnest_mode = RatsnestMode::Visible;
     scene.hidden.insert(2);
     scene.veiled &= !class::RATSNEST;
     scene.local_ratsnest_ids.clear();
-    scene.local_ratsnest_ids.insert(1);
-    assert_eq!(count_wires(&scene), 1); // Only [3,4] (F.Cu<->F.Cu) draws, not hidden [1,2].
+    scene.local_ratsnest_ids.insert(1001);
+    assert_eq!(count_wires(&scene), 1); // Only R1.2 (F.Cu<->F.Cu) draws, not hidden R1.1.
     scene.veiled |= class::RATSNEST;
-    assert_eq!(count_wires(&scene), 0); // Global off + owner 1 toggled still hidden by Visible gate.
+    assert_eq!(count_wires(&scene), 0); // Global off + pad 1001 toggled still hidden by Visible gate.
 }
 
 #[test]
