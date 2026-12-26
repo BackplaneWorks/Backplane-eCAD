@@ -174,14 +174,18 @@ def materials(ours, theirs):
 
 
 def areas(path):
-    out, seen = {}, set()
+    """The surface of each material. A triangle drawn again in the same place, either way round, counts once."""
+    parts = {}
     for key, tri in shapes(tree(open(path).read())):
-        # KiCad writes the faces of some STEP parts twice in one place.
-        same = (key, len(tri), *np.round(tri.reshape(-1, 3).min(0), 3), *np.round(tri.reshape(-1, 3).max(0), 3), *np.round(tri.sum(axis=(0, 1)), 1))
-        if same in seen:
-            continue
-        seen.add(same)
-        out[key] = out.get(key, 0) + float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum() / 2)
+        parts.setdefault(key, []).append(tri.reshape(-1, 3, 3))
+    out = {}
+    for key, tris in parts.items():
+        tri = np.concatenate(tris)
+        size = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1) / 2
+        # Of triangles in one place: the same middle, size and reach.
+        place = np.column_stack([tri.mean(axis=1), size, tri.max(axis=1) - tri.min(axis=1)])
+        _, first = np.unique(np.round(place, 3), axis=0, return_index=True)
+        out[key] = float(size[first].sum())
     # Colours a rounding apart are one material.
     for key in sorted(out):
         for other in out:

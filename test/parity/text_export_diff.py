@@ -3,7 +3,7 @@
 
 usage: text_export_diff.py CLI FORMAT[,FORMAT...] BOARD.kicad_pcb... [--options] [--keep DIR]
 FORMAT is gencad, stats, hyperlynx, specctra or idf. `--options` runs every option of the format too. Only dates
-and the part value KiCad picks by where its parts lie in memory (GenCAD's DEVICE of several equal parts) are left out.
+and the part value and footprint name KiCad picks by where its parts lie in memory (GenCAD's DEVICE of several equal parts) are left out.
 """
 import os, re, subprocess, sys, tempfile
 from collections import Counter
@@ -21,9 +21,9 @@ DATES = [rb'"date": "[^"]*"', rb"- Date: .*", rb"\d{4}[-/]\d\d[-/]\d\d[T .]\d\d[
 def lines(data, fmt):
     for d in DATES: data = re.sub(d, b"DATE", data)
     if fmt == "gencad":
-        # Of equal footprints, KiCad gives a device the value of any one.
+        # Of equal footprints, KiCad gives a device the value and footprint name of any one.
         shared = Counter(re.findall(rb'^DEVICE "DEV_.*$', data, re.M))
-        data = re.sub(rb'^(DEVICE "DEV_.*)\nPART ".*"$', lambda m: m[1] + b"\nPART ANY" if shared[m[1]] > 2 else m[0], data, flags=re.M)
+        data = re.sub(rb'^(DEVICE "DEV_.*)\nPART ".*"\nPACKAGE ".*"$', lambda m: m[1] + b"\nPART ANY\nPACKAGE ANY" if shared[m[1]] > 2 else m[0], data, flags=re.M)
     return data.split(b"\n")
 
 def export(cli, fmt, opts, board, dest):
