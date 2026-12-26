@@ -207,9 +207,13 @@ fn BoardPlot.solid_pads(mut b: BoardPlot, w: SolidWish, k: u64, mut holes: Vec<P
         let at = b.parts[k].world(b.d.spot(i, "at"))
         let one = PadSolid { part: k, number: b.d.word(i, 0), net: net.clone(), at }
         for l in w.layers {
-            if !is_copper(l) || !pad.on.has(l) || !b.has_copper(k, x, l)? { continue }
+            // A pad on silkscreen, as in old libraries, is a sheet of its land there and still copper to KiCad.
+            let land = if l == F_SILK { F_CU } else if l == B_SILK { B_CU } else { l }
+            // One without plating is there even where the hole takes all of it.
+            let bare = land != l && kind == "np_thru_hole"
+            if !is_copper(land) || !pad.on.has(l) || !bare && !b.has_copper(k, x, land)? { continue }
             let area = PolySet.new()
-            b.pad_spread(k, x, l, 0, b.error, mut area)?
+            b.pad_spread(k, x, land, 0, b.error, mut area)?
             if edge { area = area.with(.Intersect, w.outline) }
             if !area.polys.is_empty() { one.lands.push((l, area.simplified())) }
         }

@@ -6,19 +6,25 @@ priv const ROUND: f64 = 6.283185307179586
 @derive(Copy)
 priv struct Dot { x: f64, y: f64, z: f64, t: f64 = 0.0 }
 
-/// How many straight pieces an arc becomes. OpenCASCADE takes 24 for a whole circle.
-fn pieces_of(sweep: f64) -> u64 {
-    let n = std.f64.ceil(std.f64.abs(sweep) / (ROUND / 24.0) - 0.000001).to_i64()
+/// How far a straight piece may lie from its arc: half of what KiCad asks OpenCASCADE for.
+priv const OFF: f64 = 0.07
+/// How often OpenCASCADE cuts the edges of a face finer that get into each other's way.
+priv const ROUNDS: u64 = 5
+
+/// How many straight pieces an arc becomes. OpenCASCADE takes 24 for a whole circle, and more where they would lie too far off.
+fn pieces_of(sweep: f64, r: f64, off: f64) -> u64 {
+    let step = std.f64.min(ROUND / 24.0, 2.0 * std.f64.acos(std.f64.max(0.0, 1.0 - off / r)))
+    let n = std.f64.ceil(std.f64.abs(sweep) / step - 0.000001).to_i64()
     if n < 1 { 1 } else { n.to_u64() }
 }
 
 /// The spots along an edge from its start to its end, both with it.
-priv fn walked(s: kicad_geom.stack.Shape, k: u64) -> Vec<Dot> {
+priv fn walked(s: kicad_geom.stack.Shape, k: u64, off: f64) -> Vec<Dot> {
     let e = s.edges[k]
     let (a, b) = (s.spots[e.a], s.spots[e.b])
     let out = [Dot { x: a.x, y: a.y, z: a.z }]
     if e.side.turn != 0 {
-        let n = pieces_of(kicad_geom.stack.sweep(e.side))
+        let n = pieces_of(kicad_geom.stack.sweep(e.side), e.side.r, off)
         for i in 1..n {
             let (x, y) = kicad_geom.stack.along(e.side, i.to_f64() / n.to_f64())
             out.push(Dot { x, y, z: a.z })
@@ -26,6 +32,81 @@ priv fn walked(s: kicad_geom.stack.Shape, k: u64) -> Vec<Dot> {
     }
     out.push(Dot { x: b.x, y: b.y, z: b.z })
     out
+}
+
+@derive(Copy)
+priv struct Piece { ax: f64, ay: f64, bx: f64, by: f64, edge: u64 }
+
+priv fn Piece.left(p: Piece, x: f64, y: f64) -> f64 { (p.bx - p.ax) * (y - p.ay) - (p.by - p.ay) * (x - p.ax) }
+
+priv fn Piece.crosses(p: Piece, q: Piece) -> bool {
+    if std.f64.max(p.ay, p.by) < std.f64.min(q.ay, q.by) || std.f64.max(q.ay, q.by) < std.f64.min(p.ay, p.by) { return false }
+    let (a, b) = (p.left(q.ax, q.ay), p.left(q.bx, q.by))
+    let (c, d) = (q.left(p.ax, p.ay), q.left(p.bx, p.by))
+    (a > 0.0 && b < 0.0 || a < 0.0 && b > 0.0) && (c > 0.0 && d < 0.0 || c < 0.0 && d > 0.0)
+}
+
+/// The edges of a level face whose straight pieces cross those of another edge, though the arcs do not.
+priv fn in_the_way(f: kicad_geom.stack.Face, walks: [Vec<Dot>]) -> Vec<u64> {
+    let all: Vec<Piece> = []
+    let round = false
+    for ring in f.loops { for (k, _ahead) in ring {
+        if walks[k].len() > 2 { round = true }
+        for i in 1..walks[k].len() {
+            let (p, q) = (walks[k][i - 1], walks[k][i])
+            all.push(if p.x <= q.x { Piece { ax: p.x, ay: p.y, bx: q.x, by: q.y, edge: k } } else { Piece { ax: q.x, ay: q.y, bx: p.x, by: p.y, edge: k } })
+        }
+    } }
+    let out: Vec<u64> = []
+    if !round { return out }
+    all.sort_by(|p, q| nm_of(p.ax).cmp(nm_of(q.ax)))
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            if all[j].ax > all[i].bx + 0.000001 { break }
+            if all[i].edge == all[j].edge || !all[i].crosses(all[j]) { continue }
+            out.push(all[i].edge)
+            out.push(all[j].edge)
+        }
+    }
+    out
+}
+
+/// Every edge in straight pieces. Edges of a level face that cross then are cut finer, by a third of the distance each time.
+priv fn all_walks(s: kicad_geom.stack.Shape) -> Vec<Vec<Dot>> {
+    let walks: Vec<Vec<Dot>> = []
+    for k in 0..s.edges.len() { walks.push(walked(s, k, OFF)) }
+    let off: Vec<f64> = Vec.filled(s.edges.len(), OFF)
+    for f in s.faces {
+        if !f.flat { continue }
+        for _ in 0..ROUNDS {
+            let again = in_the_way(f, walks)
+            if again.is_empty() { break }
+            again.sort()
+            for i in 0..again.len() {
+                let k = again[i]
+                if i > 0 && again[i - 1] == k { continue }
+                off[k] = off[k] / 3.0
+                walks[k] = walked(s, k, off[k])
+            }
+        }
+    }
+    walks
+}
+
+/// Whether rings go round nothing: they are narrower than the two nanometres that points are rounded by.
+priv fn is_sliver(rings: [Vec<pcbnew.geom.P>]) -> bool {
+    let (area, long) = (0.0f64, 0.0f64)
+    for k in 0..rings.len() {
+        let ring = rings[k]
+        let own = 0.0f64
+        for i in 0..ring.len() {
+            let (p, q, o) = (ring[i], ring[(i + 1) % ring.len()], ring[0])
+            own += (p.x - o.x).to_f64() * (q.y - o.y).to_f64() - (q.x - o.x).to_f64() * (p.y - o.y).to_f64()
+            long += std.f64.hypot((q.x - p.x).to_f64(), (q.y - p.y).to_f64())
+        }
+        area += if k == 0 { std.f64.abs(own) } else { -std.f64.abs(own) }
+    }
+    std.f64.abs(area) <= long * 2.0
 }
 
 priv struct Drawing { spots: Vec<f32> = [], turns: Vec<f32> = [], corners: Vec<u32> = [] }
@@ -43,8 +124,9 @@ priv enum Plane { Level(f64, bool), Wall(f64, f64, f64, f64) }
 
 /// `as_is` has the corners as the faces beside it have them: here they are whole nanometres.
 priv fn Drawing.flat(mut d: Drawing, move rings: Vec<Vec<pcbnew.geom.P>>, as_is: Map<(i64, i64), Dot>, on: Plane) -> bool {
+    let nothing = is_sliver(rings)
     let cut = pcbnew.triangles.cut_set([move rings])
-    if !cut.whole { return false }
+    if !cut.whole { return nothing }
     for m in cut.meshes {
         let first = (d.spots.len() / 3).to_u32()
         for p in m.spots {
@@ -149,8 +231,7 @@ pub fn meshes(all: [Product], stem: str) -> Option<Vec<(str, Vec<kicad_cli.model
     let out: Vec<(str, Vec<kicad_cli.models3d_glb.GlbPrim>)> = []
     for p in all {
         let s = p.shape
-        let walks: Vec<Vec<Dot>> = []
-        for k in 0..s.edges.len() { walks.push(walked(s, k)) }
+        let walks = all_walks(s)
         let prims: Vec<kicad_cli.models3d_glb.GlbPrim> = []
         for f in s.faces {
             let d = Drawing {}
@@ -182,4 +263,38 @@ pub fn meshes(all: [Product], stem: str) -> Option<Vec<(str, Vec<kicad_cli.model
         out.push(("${stem}_${p.tail}", move prims))
     }
     .Some(out)
+}
+
+test "large circles are cut finer, as far as KiCad's" {
+    // Circles of 7.75, 8.25, 12.25 and 23.75 mm as KiCad has them, and one that is drawn finer.
+    for (r, n) in [(0.75f64, 24u64), (7.75, 24), (8.25, 25), (12.25, 30), (19.75, 38)] { assert pieces_of(ROUND, r, OFF) == n }
+    assert pieces_of(ROUND, 12.55, OFF / 3.0) == 52
+}
+
+test "a narrow ring stays open where the pieces of its circles would cross" {
+    let s = kicad_geom.stack.Shape {}
+    // The inner circle is of two arcs, so that its corners lie elsewhere than those of the outer one.
+    let (x, y) = (11.98 * std.f64.cos(0.1), 11.98 * std.f64.sin(0.1))
+    let a = kicad_geom.arcs.Side { ax: x, ay: y, bx: -x, by: -y, cx: 0.0, cy: 0.0, r: 11.98, turn: 1 }
+    let b = kicad_geom.arcs.Side { ax: -x, ay: -y, bx: x, by: y, cx: 0.0, cy: 0.0, r: 11.98, turn: 1 }
+    kicad_geom.stack.sheet([[kicad_geom.arcs.hoop(0.0, 0.0, 12.0)], [a, b]], 0.0, mut s)
+    let .Some(all) = meshes([Product { tail: "silkscreen", look: Look { rgb: [1.0, 1.0, 1.0] }, shape: move s }], "a") else { assert false; return }
+    let one = all[0].1[0]
+    let area = 0.0f64
+    for i in 0..one.indices.len() / 3 {
+        let (p, q, r) = (one.indices[3 * i].to_u64() * 3, one.indices[3 * i + 1].to_u64() * 3, one.indices[3 * i + 2].to_u64() * 3)
+        let (ux, uy) = ((one.positions[q] - one.positions[p]).to_f64() * 1000.0, (one.positions[q + 2] - one.positions[p + 2]).to_f64() * 1000.0)
+        let (vx, vy) = ((one.positions[r] - one.positions[p]).to_f64() * 1000.0, (one.positions[r + 2] - one.positions[p + 2]).to_f64() * 1000.0)
+        area += std.f64.abs(ux * vy - uy * vx) / 2.0
+    }
+    assert area > 1.0 && area < 2.5
+}
+
+test "a wall without a width is left out" {
+    let d = Drawing {}
+    let ring: Vec<pcbnew.geom.P> = [pcbnew.geom.P { x: 0, y: -35000 }, pcbnew.geom.P { x: 0, y: -35000 }, pcbnew.geom.P { x: 0, y: 0 }, pcbnew.geom.P { x: 0, y: 0 }]
+    let rings: Vec<Vec<pcbnew.geom.P>> = [move ring]
+    let as_is: Map<(i64, i64), Dot> = Map.new()
+    let done = d.flat(move rings, as_is, Plane.Wall(0.0, 0.0, 1.0, 0.0))
+    assert done && d.corners.is_empty()
 }

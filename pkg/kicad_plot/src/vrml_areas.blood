@@ -75,8 +75,9 @@ fn VrmlAreas.well(mut v: VrmlAreas, mut holes: PolySet, hole: [P], wall: [P]) {
 }
 
 /// The edges of the board and whether they are sound, or the box KiCad takes where they do not close, without the cutouts of its parts.
-pub fn BoardPlot.edges_or_box(mut b: BoardPlot) -> (PolySet, bool) fails { Unsupported } {
-    let own = b.edge_polys()?
+/// With `arcs` cutouts that cross are not sound, as where KiCad keeps the arcs.
+pub fn BoardPlot.edges_or_box(mut b: BoardPlot, arcs: bool = false) -> (PolySet, bool) fails { Unsupported } {
+    let own = b.edge_polys(false, arcs)?
     if !own.polys.is_empty() { return (own, true) }
     let r = b.whole_area(true, true)?
     if r.w == 0 || r.h == 0 { r = b.whole_area(true, false)? }

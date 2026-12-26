@@ -354,7 +354,7 @@ fn BoardPlot.edge_text(b: BoardPlot) -> str {
     out.into_str_lossy()
 }
 
-fn BoardPlot.edge_polys(b: BoardPlot, laid: bool = false) -> PolySet fails { Unsupported } {
+fn BoardPlot.edge_polys(b: BoardPlot, laid: bool = false, arcs: bool = false) -> PolySet fails { Unsupported } {
     let board = pcbnew.board.parse(b.edge_text()) catch { _ => fail Unsupported { what: "outline of this board" } }
     let ids: Vec<u64> = []
     for i in 0..board.items.len() {
@@ -362,7 +362,7 @@ fn BoardPlot.edge_polys(b: BoardPlot, laid: bool = false) -> PolySet fails { Uns
     }
     if laid { for i in ids { lay_edge(mut board, i)? } }
     if only_slots(board, ids) { return PolySet.new() }
-    let .Some(rings) = pcbnew.outline.sound(board, ids) else { return PolySet.new() }
+    let .Some(rings) = pcbnew.outline.sound(board, ids, arcs) else { return PolySet.new() }
     nested(rings)
 }
 
