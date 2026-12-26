@@ -269,6 +269,7 @@ pub struct GerbLayer {
     pub path: PathBuf,
     pub name: String,
     pub function: String,
+    pub is_drill: bool,
     pub color_rgb: u32,
     pub visible: bool,
     pub primitives: Vec<GerbPrimitive>,
@@ -1218,10 +1219,10 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 i += 1;
             }
             if cmd.is_empty() || cmd.starts_with("G04") || cmd == "M02" || cmd == "M00" {
-                if has_star && !cmd.is_empty() {
-                    saw_gerber_cmd = true;
-                }
                 if cmd == "M02" || cmd == "M00" {
+                    if has_star {
+                        saw_gerber_cmd = true;
+                    }
                     flush_step_repeat(&mut step_repeat, &mut prims, &mut metas);
                 }
                 continue;
@@ -1241,16 +1242,16 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                 let gcode: u32 = after_g[..dlen].parse().unwrap_or(999);
                 rest = &after_g[dlen..];
                 match gcode {
-                    1 => { saw_gerber_cmd = true; interp = Interp::Linear; }
-                    2 => { saw_gerber_cmd = true; interp = Interp::Cw; }
-                    3 => { saw_gerber_cmd = true; interp = Interp::Ccw; }
+                    1 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Linear; }
+                    2 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Cw; }
+                    3 => { if has_star { saw_gerber_cmd = true; } interp = Interp::Ccw; }
                     36 => {
-                        saw_gerber_cmd = true;
+                        if has_star { saw_gerber_cmd = true; }
                         in_region = true;
                         region_pts.clear();
                     }
                     37 => {
-                        saw_gerber_cmd = true;
+                        if has_star { saw_gerber_cmd = true; }
                         if region_pts.len() >= 3 {
                             let pts = region_pts.iter().map(|p| [p[0], -p[1]]).collect();
                             prims.push(GerbPrimitive::Polygon { pts, clear });
@@ -1259,11 +1260,11 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
                         region_pts.clear();
                         in_region = false;
                     }
-                    54 | 55 => saw_gerber_cmd = true,
-                    70 => { saw_gerber_cmd = true; unit_scale = 25.4; }
-                    71 => { saw_gerber_cmd = true; unit_scale = 1.0; }
-                    74 => { saw_gerber_cmd = true; multi_quad = false; }
-                    75 => { saw_gerber_cmd = true; multi_quad = true; }
+                    54 | 55 => if has_star { saw_gerber_cmd = true; },
+                    70 => { if has_star { saw_gerber_cmd = true; } unit_scale = 25.4; }
+                    71 => { if has_star { saw_gerber_cmd = true; } unit_scale = 1.0; }
+                    74 => { if has_star { saw_gerber_cmd = true; } multi_quad = false; }
+                    75 => { if has_star { saw_gerber_cmd = true; } multi_quad = true; }
                     _ => {}
                 }
             }
@@ -1408,6 +1409,7 @@ pub fn parse_gerber(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         path,
         name,
         function,
+        is_drill: false,
         color_rgb,
         visible: true,
         primitives: prims,
@@ -1639,9 +1641,8 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
     let mut metas: Vec<GerbMeta> = Vec::new();
     let mut saw_m48 = false;
     let mut saw_tool = false;
-    let mut saw_unit = false;
     let mut saw_pct = false;
-    let mut saw_m30 = false;
+    let mut saw_m30_after_pct = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1658,7 +1659,9 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper == "M30" {
-            saw_m30 = true;
+            if saw_pct {
+                saw_m30_after_pct = true;
+            }
             continue;
         }
         if let Some(rest) = upper.strip_prefix(";FILE_FORMAT=") {
@@ -1675,7 +1678,6 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper.starts_with("METRIC") {
-            saw_unit = true;
             unit_scale = 1.0;
             if !explicit_format {
                 int_digits = 3;
@@ -1692,7 +1694,6 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
             continue;
         }
         if upper.starts_with("INCH") {
-            saw_unit = true;
             unit_scale = 25.4;
             if !explicit_format {
                 int_digits = 2;
@@ -1772,9 +1773,8 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         }
     }
 
-    let recognized = !prims.is_empty()
-        || (saw_m48 && (saw_tool || saw_unit || saw_pct || saw_m30))
-        || (saw_tool && (saw_unit || saw_pct || saw_m30));
+    let recognized = (saw_tool && !prims.is_empty())
+        || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct);
     if !recognized {
         return Err("not a recognized Excellon drill file".into());
     }
@@ -1788,6 +1788,7 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
         path,
         name,
         function: "Drill".into(),
+        is_drill: true,
         color_rgb: 0xf2f4f8,
         visible: true,
         primitives: prims,
@@ -1799,16 +1800,38 @@ pub fn parse_excellon(path: PathBuf, text: &str) -> Result<GerbLayer, String> {
 }
 
 fn looks_like_excellon(text: &str) -> bool {
-    if text.contains("%FS") || text.contains("%AD") || text.contains("D01*") || text.contains("D02*") || text.contains("D03*") {
-        return false;
-    }
     let mut saw_m48 = false;
+    let mut saw_pct = false;
     let mut saw_tool = false;
     let mut saw_unit = false;
-    for raw_line in text.lines().take(256) {
-        let upper = raw_line.trim().to_ascii_uppercase();
-        if upper == "M48" || upper.starts_with("FMAT") {
+    let mut saw_coord_after_tool = false;
+    let mut saw_m30_after_pct = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        let code = trimmed.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.contains("%FS")
+            || code.contains("%AD")
+            || code.contains("D01*")
+            || code.contains("D02*")
+            || code.contains("D03*")
+        {
+            return false;
+        }
+        let upper = code.to_ascii_uppercase();
+        if upper == "%" {
+            saw_pct = true;
+        } else if upper == "M48" || upper.starts_with("FMAT") {
             saw_m48 = true;
+        } else if upper == "M30" {
+            if saw_pct {
+                saw_m30_after_pct = true;
+            }
         } else if upper.starts_with("METRIC") || upper.starts_with("INCH") {
             saw_unit = true;
         } else if let Some(after_t) = upper.strip_prefix('T') {
@@ -1816,9 +1839,13 @@ fn looks_like_excellon(text: &str) -> bool {
             if dlen > 0 && !upper.ends_with('*') {
                 saw_tool = true;
             }
+        } else if saw_tool && !upper.ends_with('*') && (upper.contains('X') || upper.contains('Y')) {
+            saw_coord_after_tool = true;
         }
     }
-    saw_m48 || (saw_tool && saw_unit)
+    (saw_tool && saw_coord_after_tool)
+        || (saw_m48 && saw_pct && saw_tool && saw_m30_after_pct)
+        || (saw_m48 && saw_tool && saw_unit)
 }
 
 /// Loads one Gerber, Excellon drill, or `.gbrjob` multi-layer job file from disk.
@@ -1893,10 +1920,24 @@ pub fn load_gerber_path(path: &Path) -> Result<Vec<GerbLayer>, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if ext == "drl" || ext == "xln" || looks_like_excellon(&text) {
-        Ok(vec![parse_excellon(path.to_path_buf(), &text)?])
+    if looks_like_excellon(&text) {
+        match parse_excellon(path.to_path_buf(), &text) {
+            Ok(layer) => Ok(vec![layer]),
+            Err(ex_err) => parse_gerber(path.to_path_buf(), &text)
+                .map(|l| vec![l])
+                .map_err(|_| ex_err),
+        }
     } else {
-        Ok(vec![parse_gerber(path.to_path_buf(), &text)?])
+        match parse_gerber(path.to_path_buf(), &text) {
+            Ok(layer) => Ok(vec![layer]),
+            Err(gb_err) => {
+                if ext == "drl" || ext == "xln" {
+                    parse_excellon(path.to_path_buf(), &text).map(|l| vec![l])
+                } else {
+                    Err(gb_err)
+                }
+            }
+        }
     }
 }
 
@@ -2295,13 +2336,7 @@ pub fn gerber_to_kicad_layer(function: &str, filename: &str) -> &'static str {
 
 /// Returns true when a [`GerbLayer`] represents an Excellon drill layer.
 pub fn is_drill_layer(layer: &GerbLayer) -> bool {
-    let f = layer.function.to_ascii_lowercase();
-    let n = layer.name.to_ascii_lowercase();
-    f == "drill"
-        || f.contains("plated")
-        || n.ends_with(".drl")
-        || n.ends_with(".xln")
-        || n.ends_with(".exc")
+    layer.is_drill || layer.function.to_ascii_lowercase().contains("plated")
 }
 
 /// Exports visible Gerber and Excellon drill layers to a KiCad `.kicad_pcb` S-expression document.
@@ -3878,6 +3913,7 @@ M30
                 path: PathBuf::from("a.gtl"),
                 name: "a".into(),
                 function: String::new(),
+                is_drill: false,
                 color_rgb: 0xc83434,
                 visible: true,
                 bounds: Some(want),
@@ -4660,5 +4696,45 @@ M02*
         assert_eq!(reloaded_txt.len(), 1);
         assert!(is_drill_layer(&reloaded_txt[0]));
         assert!(!reloaded_txt[0].primitives.is_empty());
+
+        // Lone unterminated G01 and lone G04 comment fail parse_gerber.
+        assert!(parse_gerber(PathBuf::from("a.gbr"), "G01").is_err());
+        assert!(parse_gerber(PathBuf::from("a.gbr"), "G04 hello*\n").is_err());
+
+        // Excellon with `; example D01*` and >256 comment lines still autodetects as Excellon.
+        let mut commented = String::from("; example D01*\n");
+        for _ in 0..270 {
+            commented.push_str("; note\n");
+        }
+        commented.push_str(SAMPLE_EXCELLON);
+        let commented_path = tmp.path().join("commented.txt");
+        std::fs::write(&commented_path, &commented).unwrap();
+        let commented_layers = load_gerber_path(&commented_path).unwrap();
+        assert_eq!(commented_layers.len(), 1);
+        assert!(is_drill_layer(&commented_layers[0]));
+        assert!(!commented_layers[0].primitives.is_empty());
+
+        // Valid Gerber named copper.drl loads as Gerber, stays !is_drill_layer across F5,
+        // and exports as F.Cu artwork with no GerbView:Drill.
+        let gerber_drl = tmp.path().join("copper.drl");
+        std::fs::write(&gerber_drl, SAMPLE_GERBER).unwrap();
+        let gerber_drl_layers = load_gerber_path(&gerber_drl).unwrap();
+        assert_eq!(gerber_drl_layers.len(), 1);
+        assert!(!is_drill_layer(&gerber_drl_layers[0]));
+        let reloaded_gdrl = reload_gerber_layers(&gerber_drl, &[], &gerber_drl_layers).unwrap();
+        assert!(!is_drill_layer(&reloaded_gdrl[0]));
+        let (pcb_text, exported_n) = export_to_kicad_pcb(&reloaded_gdrl);
+        assert!(exported_n > 0);
+        assert!(pcb_text.contains("(layer \"F.Cu\")"));
+        assert!(!pcb_text.contains("GerbView:Drill"));
+
+        // M48 / % / M30 with no tool fails; % / T01 / X100Y200 / M30 without .drl suffix succeeds.
+        assert!(parse_excellon(PathBuf::from("notool.drl"), "M48\n%\nM30\n").is_err());
+        let minimal_drl = tmp.path().join("minimal.txt");
+        std::fs::write(&minimal_drl, "%\nT01\nX100Y200\nM30\n").unwrap();
+        let minimal_layers = load_gerber_path(&minimal_drl).unwrap();
+        assert_eq!(minimal_layers.len(), 1);
+        assert!(is_drill_layer(&minimal_layers[0]));
+        assert!(!minimal_layers[0].primitives.is_empty());
     }
 }
