@@ -211,7 +211,8 @@ priv fn drag_command(mut s: Session, commit: bool, input: str, mut out: [u8], mu
 priv fn inherit_drag_nets(doc: kicad_doc.Document, mut delta: pcbnew.coedit.OperationDelta) -> bool {
     let nets: Map<i64,str> = Map.new()
     for e in delta.deltas {
-        if e.op != .Delete { continue }
+        // A via that leaves a pad lays a track where there was none.
+        if e.op != .Delete && e.kind != "move_via" { continue }
         let .Some(old) = kicad_doc.item(doc,e.uuid) else { return false }
         let text = old.fields.lookup("sexpr") ?? ""
         let nodes = kicad_sexpr.parse(text) ?? return false
@@ -381,6 +382,39 @@ test "route.drag shove previews only what it can commit" {
             assert after.split(r#"(net "")"#).len() == board.split(r#"(net "")"#).len()
             assert c_undo(doc,actor) == OK
         }
+        assert c_serialize(doc,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(board.clone())
+        assert c_close(doc) == OK
+    }
+}
+
+test "route.drag of a via that only adds a track commits with net numbers" {
+    let board = r#"(kicad_pcb (version 20241229) (net 0 "") (net 7 "A")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (segment (start 5.03 5.03) (end 5 5) (width 0.25) (layer "F.Cu") (net 7) (uuid "10000000-0000-4000-8000-000000000001"))
+        (via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 7) (uuid "10000000-0000-4000-8000-000000000002")))"#
+    for shove in [false,true] {
+        let doc: u64 = 0
+        let tx: u64 = 0
+        let size: u64 = 0
+        let buf = [0u8; 4096]
+        assert c_open_bytes(board,mut doc) == OK
+        let actor: [u8] = "person"
+        let label: [u8] = "Drag"
+        let preview: [u8] = "route.drag.preview"
+        let apply: [u8] = "route.drag.commit"
+        assert c_begin(doc,actor,label,mut tx) == OK
+        let request = "{\"base_seq\":0,\"tx\":$tx,\"seed\":\"10000000-0000-4000-8000-000000000002\",\"shove\":$shove,\"x\":4800000,\"y\":5000000}"
+        assert c_doc_engine_dispatch(doc,preview,request,mut buf,mut size) == OK
+        let shown = utf8(buf[0..size]) ?? ""
+        let reply = std.json.decode<DragReply>(shown)?
+        assert reply.removed.is_empty() && reply.segments.len() == 1
+        assert c_doc_engine_dispatch(doc,apply,request,mut buf,mut size) == OK
+        assert utf8(buf[0..size]) == .Some(shown)
+        assert c_serialize(doc,mut buf,mut size) == OK
+        // The table, the old track, the new one and the via.
+        assert (utf8(buf[0..size]) ?? "").split("(net 7").len() == 5
+        assert c_undo(doc,actor) == OK
         assert c_serialize(doc,mut buf,mut size) == OK
         assert utf8(buf[0..size]) == .Some(board.clone())
         assert c_close(doc) == OK
