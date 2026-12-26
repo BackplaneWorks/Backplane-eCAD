@@ -18,7 +18,7 @@ test "drag follows diagonal flanks through reversed segments and commits in one 
     assert kicad_doc.render(doc)? == text
 }
 
-test "drag across thin copper stops at first contact even with a clear destination" {
+test "drag passes over thin copper to a clear place and stops short of a blocked one" {
     let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (segment (start 0 2) (end 1 2) (width 0.2) (layer "F.Cu") (net "A") (uuid "a"))
@@ -28,19 +28,27 @@ test "drag across thin copper stops at first contact even with a clear destinati
     let idx = board_index(b,clearance())
     let pts = b.geo.pts.len()
     let prims = b.geo.prims.len()
-    let .Some(plan) = drag_segment(mut b,idx,1,pt(7000000,2000000)) else { assert false; return }
-    assert plan.changed[1].a == pt(2750000,2000000) && plan.changed[1].b == pt(2750000,8000000)
+    let .Some(over) = drag_segment(mut b,idx,1,pt(7000000,2000000)) else { assert false; return }
+    assert over.changed[1].a == pt(7000000,2000000) && over.changed[1].b == pt(7000000,8000000)
+    let .Some(plan) = drag_segment(mut b,idx,1,pt(3000000,2000000)) else { assert false; return }
+    // PNS takes half a micrometre off a clearance.
+    assert plan.changed[1].a == pt(2750500,2000000) && plan.changed[1].b == pt(2750500,8000000)
     assert b.geo.pts.len() == pts && b.geo.prims.len() == prims
-    assert board_hits(mut b,idx,plan.changed).is_empty()
 }
 
-test "drag rejects locked flanks and same-net taps" {
+test "drag leads back to a locked neighbour and never drops a branch" {
     let locked = pcbnew.board.parse(chain_board().replace("(end 2 3)","(end 2 3) (locked yes)"))?
     let idx = board_index(locked,clearance())
-    assert drag_segment(mut locked,idx,1,pt(4000000,4200000)).is_none()
+    let .Some(plan) = drag_segment(mut locked,idx,1,pt(4000000,4200000)) else { assert false; return }
+    assert !plan.removed.contains(locked.items[0].uuid)
+    assert plan.changed[0].a == pt(3000000,4000000) && plan.changed[0].b == pt(3200000,4200000)
+    assert plan.changed[1].b == pt(4800000,4200000) && plan.changed[2].b == pt(6000000,3000000)
+    assert drag_segment(mut locked,idx,0,pt(4000000,4200000)).is_none()
+    // KiCad moves the track away from under the branch.
     let branch = pcbnew.board.parse(chain_board().replace("(layers",r#"(segment (start 4 4) (end 4 2) (width 0.25) (layer "F.Cu") (net "A") (uuid "tap")) (layers"#))?
     let tree = board_index(branch,clearance())
-    assert drag_segment(mut branch,tree,2,pt(4000000,4200000)).is_none()
+    let .Some(near) = drag_segment(mut branch,tree,2,pt(4000000,4200000)) else { assert false; return }
+    assert near.changed[1].a.y == 4125000 && near.changed[1].b.y == 4125000
 }
 
 test "retracting a diagonal cannot remove a tap halfway down the flank" {
@@ -48,7 +56,7 @@ test "retracting a diagonal cannot remove a tap halfway down the flank" {
     let b = pcbnew.board.parse(text)?
     let idx = board_index(b,clearance())
     let .Some(plan) = drag_segment(mut b,idx,2,pt(4000000,3100000)) else { assert false; return }
-    assert plan.changed[1].a.y > 3500000 && plan.changed[1].a.y < 4000000
+    assert plan.changed[1].a.y == 3375000
 }
 
 test "drag moves a reversed diagonal on its two axis-aligned flanks" {
@@ -61,8 +69,9 @@ test "drag moves a reversed diagonal on its two axis-aligned flanks" {
     let .Some(plan) = drag_segment(mut b,idx,1,pt(3000000,4000001)) else { assert false; return }
     assert plan.changed[1].a == pt(5000000,6000001) && plan.changed[1].b == pt(999999,2000000)
     assert plan.changed[0].a == pt(5000000,8000000) && plan.changed[2].b == pt(0,2000000)
-    let .Some(stop) = drag_segment(mut b,idx,1,pt(0,6000000)) else { assert false; return }
-    assert stop.changed[1].b == pt(1,2000000)
+    // Further out than its neighbours reach, the line goes round the other way.
+    let .Some(far) = drag_segment(mut b,idx,1,pt(0,6000000)) else { assert false; return }
+    assert far.changed.len() == 3 && far.changed[1].a == pt(2000000,8000000) && far.changed[1].b == pt(0,6000000)
 }
 
 test "opposite diagonal flanks keep both bends on the same integer intercept" {
@@ -77,50 +86,58 @@ test "opposite diagonal flanks keep both bends on the same integer intercept" {
     assert drag_segment(mut b,idx,1,pt(3000001,4000000)).is_none()
 }
 
-test "drag translates a loose track without leaving stubs and undoes once" {
+test "drag leaves the ends of a lone track where they are and undoes once" {
     let src = r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (segment (start 5 4) (end 3 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "10000000-0000-4000-8000-000000000001")))"#
     let b = pcbnew.board.parse(src)?
     let idx = board_index(b,clearance())
     let .Some(plan) = drag_segment(mut b,idx,0,pt(9000000,4300000)) else { assert false; return }
-    assert plan.changed.len() == 1 && plan.original.len() == 1
-    assert plan.changed[0].a == pt(5000000,4300000) && plan.changed[0].b == pt(3000000,4300000)
+    let shape = [pt(5000000,4000000),pt(4700000,4300000),pt(3300000,4300000),pt(3000000,4000000)]
+    assert vertices(plan.changed) == shape && plan.original.len() == 1
     let reg = pcbnew.coedit.LeaseRegistry.new()
-    let .Some(d) = selection_delta(b,plan,"drag",0,["20000000-0000-4000-8000-000000000001"],reg) else { assert false; return }
+    let .Some(d) = selection_delta(b,plan,"drag",0,fresh_ids(3),reg) else { assert false; return }
     let doc = kicad_doc.open(src)?
     assert commit_route(mut doc.doc,[],d,0) == "OK"
-    assert kicad_doc.count(doc.doc) == 1
+    assert kicad_doc.count(doc.doc) == 3
     assert kicad_doc.undo(mut doc.doc,"drag")
     assert kicad_doc.render(doc)? == src
     let masked = pcbnew.board.parse(src.replace(r#"(layer "F.Cu")"#,r#"(layers "F.Cu" "F.Mask")"#))?
     let mask_idx = board_index(masked,clearance())
     let .Some(open) = drag_segment(mut masked,mask_idx,0,pt(9000000,4300000)) else { assert false; return }
-    assert open.changed[0].trace.exposed && open.changed[0].b == plan.changed[0].b
+    assert open.changed[0].trace.exposed && vertices(open.changed) == shape
     let held = pcbnew.board.parse(src.replace("(layers",r#"(via (at 3 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A") (uuid "via")) (layers"#))?
     let tree = board_index(held,clearance())
-    assert drag_segment(mut held,tree,1,pt(9000000,4300000)).is_none()
+    let .Some(on_via) = drag_segment(mut held,tree,1,pt(9000000,4300000)) else { assert false; return }
+    assert vertices(on_via.changed) == shape
 }
 
-test "drag at either loose end keeps the opposite terminal and slides the bend" {
+test "drag of an outer track keeps both ends of the line and slides the bend" {
     let src = r#"(kicad_pcb (version 20261031)
         (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
         (segment (start 3 4) (end 2 3) (width 0.25) (layer "F.Cu") (net "A") (uuid "first"))
         (segment (start 3 4) (end 5 4) (width 0.25) (layer "F.Cu") (net "A") (uuid "second")))"#
+    let shape = [pt(2000000,3000000),pt(3300000,4300000),pt(4700000,4300000),pt(5000000,4000000)]
     for reverse in [false,true] {
         let text = if reverse { src.replace("(start 3 4) (end 5 4)","(start 5 4) (end 3 4)") } else { src.clone() }
         let snap = snapshot(pcbnew.board.parse(text)?)
         let .Some(plan) = preview_segment_drag(mut snap,1,pt(6000000,4300000),"","") else { assert false; return }
-        assert plan.changed.len() == 2 && plan.original.len() == 2
-        let loose = pt(5000000,4300000)
-        let bend = pt(3300000,4300000)
-        let fixed = pt(2000000,3000000)
-        if reverse {
-            assert plan.changed[0].a == loose && plan.changed[0].b == bend
-            assert plan.changed[1].a == bend && plan.changed[1].b == fixed
-        } else {
-            assert plan.changed[0].a == fixed && plan.changed[0].b == bend
-            assert plan.changed[1].a == bend && plan.changed[1].b == loose
-        }
+        assert plan.original.len() == 2
+        assert vertices(if reverse { reverse_line(plan.changed) } else { plan.changed.clone() }) == shape
     }
+}
+
+test "drag ends the line at an arc and leaves tracks it does not touch alone" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20261031)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (arc (start 3 3) (mid 3.585786 4.414214) (end 5 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "arc"))
+        (segment (start 5 5) (end 9 5) (width 0.25) (layer "F.Cu") (net "A") (uuid "seed"))
+        (segment (start 9 5) (end 11 7) (width 0.25) (layer "F.Cu") (net "A") (uuid "flank"))
+        (segment (start 11 7) (end 11 9) (width 0.25) (layer "F.Cu") (net "A") (uuid "far")))"#)?
+    let idx = board_index(b,clearance())
+    let seed = 0u64
+    for i in 0..b.items.len() { if b.items[i].uuid == "seed" { seed = i } }
+    let .Some(plan) = drag_segment(mut b,idx,seed,pt(7000000,4000000)) else { assert false; return }
+    assert plan.removed.len() == 2 && !plan.removed.contains("arc") && !plan.removed.contains("far")
+    assert vertices(plan.changed) == [pt(5000000,5000000),pt(6000000,4000000),pt(8000000,4000000),pt(11000000,7000000)]
 }

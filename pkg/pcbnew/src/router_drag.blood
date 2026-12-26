@@ -1,154 +1,393 @@
 namespace pcbnew.router;
 
-// Express each flank in primitive lattice steps. A step along a diagonal
-// perpendicular to a diagonal seed changes the line intercept by two nm.
-priv fn drag_step(p: Point,fixed: Point) -> Option<Point> {
-    let x = p.x-fixed.x
-    let y = p.y-fixed.y
-    let n = std.num.max(abs_nm(x),abs_nm(y))
-    if n == 0 || (x != 0 && y != 0 && abs_nm(x) != abs_nm(y)) { return .None }
-    .Some(Point { x:x/n,y:y/n })
+// DIRECTION_45, clockwise from east as octant() counts. -1 has no direction.
+const WAYS: [(i64,i64); 8] = [(1,0),(1,1),(0,1),(-1,1),(-1,0),(-1,-1),(0,-1),(1,-1)]
+
+priv fn heading(a: Point,b: Point,t: Trace) -> i64 { if a == b { -1 } else { octant(leg(a,b,t)) } }
+
+priv fn ray(p: Point,way: i64) -> (Point,Point) {
+    let v = WAYS[((way+8)%8).to_u64()]
+    (p,shift(p,v.0,v.1))
 }
 
-priv fn drag_dot(v: Point,n: Point) -> i64 { v.x*n.x+v.y*n.y }
-
-// Intersect the translated line with the flank. Preserve the side of
-// the fixed terminal even when a pointer event jumps past it.
-priv fn drag_bend(p: Point,fixed: Point,step: Point,n: Point,d: i64) -> Option<Point> {
-    let count = d/drag_dot(step,n)
-    let q = shift(p,count*step.x,count*step.y)
-    if q.x < -2147483648 || q.x > 2147483647 || q.y < -2147483648 || q.y > 2147483647 { return .None }
-    if p != fixed && drag_dot(q,step) <= drag_dot(fixed,step) { return .None }
-    .Some(q)
+/// 45 degrees apart, or opposite.
+priv fn gentle(a: i64,b: i64) -> bool {
+    let d = abs_nm(a-b)
+    d == 1 || d == 7 || d == 4
 }
 
-// The middle segment sweeps a convex trapezoid. Its two sides
-// include all new flank copper. The fixed portions of the flanks may
-// have existing violations. Only test the changing length for taps.
-priv fn drag_clear(mut b: pcbnew.board.Board,idx: BoardIndex,chain: Vec<u64>,s: Segment,old: Segment,sweep: bool) -> bool {
-    let first = b.geo.pts.len()
-    if sweep {
-        b.geo.pts.push(plane(s.a))
-        b.geo.pts.push(plane(s.b))
-        b.geo.pts.push(plane(old.b))
-        b.geo.pts.push(plane(old.a))
-    } else if s.a == old.a {
-        b.geo.pts.push(plane(old.b))
-        b.geo.pts.push(plane(s.b))
-    } else {
-        b.geo.pts.push(plane(old.a))
-        b.geo.pts.push(plane(s.a))
+priv fn turn(u: Point,v: Point) -> f64 { u.x.to_f64()*v.y.to_f64()-u.y.to_f64()*v.x.to_f64() }
+
+priv fn between(a: Point,b: Point) -> Point { Point { x:b.x-a.x,y:b.y-a.y } }
+
+// SEG::IntersectLines. Two names of one line meet halfway.
+priv fn rays_meet(a: (Point,Point),b: (Point,Point)) -> Option<Point> {
+    let u = between(a.0,a.1)
+    if turn(u,between(b.0,b.1)) == 0.0 {
+        if turn(u,between(a.0,b.0)) != 0.0 { return .None }
+        return .Some(Point { x:(a.0.x+b.0.x)/2,y:(a.0.y+b.0.y)/2 })
     }
-    let id = b.geo.seal(first,(s.trace.width+1)/2,sweep,sweep)
-    let test_prim = b.geo.prims[id]
-    let slot = b.items.len()
-    let ok = true
-    if !idx.compiled.is_empty() {
-        // Location-dependent rules apply to the proposed stroke itself.
-        let stroke = b.geo.seg(plane(s.a),plane(s.b),(s.trace.width+1)/2)
-        push_candidate(mut b,s,stroke,0,.Through)
-        ok = candidate_allowed(b,idx.compiled[0],slot)
-    }
-    for j in live_entries(idx,rect_of(test_prim.bb,idx.reach)) {
-        let e = idx.entries[j]
-        if !e.tracks || (e.layers & s.trace.layers) == 0 || chain.contains(e.item) { continue }
-        let same = e.net == s.trace.net
-        let gap = if !idx.compiled.is_empty() { candidate_gap(b,idx.compiled[0],slot,e,0) }
-                  else if same || e.free_pad { -1 } else { e.gap }
-        // A third conductor contacting the moving segment could lose its
-        // connection. Do not drag that junction as a simple two-way bend.
-        let tap = same && e.kind == .Clearance && b.items[e.item].kind != .Zone
-        if gap < 0 && !tap { continue }
-        if e.exact {
-            if strikes(b,test_prim,e,0) { ok = false; break }
-            continue
+    lines_cross(a.0,a.1,b.0,b.1)
+}
+
+priv fn steps_in(v: Point,unit: Point) -> f64 {
+    if unit.x != 0 { (v.x/unit.x).to_f64() } else if unit.y != 0 { (v.y/unit.y).to_f64() } else { 0.0 }
+}
+
+// SEG::Intersect of two tracks, ends included. Where they share a stretch
+// the answer is its middle.
+priv fn legs_meet(a: Point,b: Point,c: Point,d: Point) -> Option<Point> {
+    let left = std.num.max(std.num.min(a.x,b.x),std.num.min(c.x,d.x))
+    let right = std.num.min(std.num.max(a.x,b.x),std.num.max(c.x,d.x))
+    let top = std.num.max(std.num.min(a.y,b.y),std.num.min(c.y,d.y))
+    let low = std.num.min(std.num.max(a.y,b.y),std.num.max(c.y,d.y))
+    if left > right || top > low { return .None }
+    let e = between(a,b)
+    let f = between(c,d)
+    let u = unit_step(e)
+    let v = unit_step(f)
+    let gap = between(a,c)
+    let det = turn(v,u)
+    if det == 0.0 {
+        if turn(u,gap) != 0.0 { return .None }
+        if abs_nm(e.x) >= abs_nm(e.y) {
+            let x = (left+right)/2
+            return .Some(Point { x,y: if e.x == 0 { a.y } else { a.y+((x-a.x).to_f64()*e.y.to_f64()/e.x.to_f64()).round().to_i64() } })
         }
-        let other = b.geo.prims[e.prim]
-        if e.kind == .Edge && pcbnew.board.has(b.items[e.item].layers,pcbnew.board.EDGE) { other.r = 0 }
-        let hit = pcbnew.geom.prim_gap(b.geo,test_prim,other,std.num.max(0,gap))
-        if hit.d <= 0.0 || hit.d < gap.to_f64() { ok = false; break }
+        let y = (top+low)/2
+        return .Some(Point { x: a.x+((y-a.y).to_f64()*e.x.to_f64()/e.y.to_f64()).round().to_i64(),y })
     }
-    if !idx.compiled.is_empty() {
-        let _ = try b.items.pop()
-        let _ = try b.geo.prims.pop()
-    }
-    let _ = try b.geo.prims.pop()
-    b.geo.pts.truncate(first)
-    ok
+    let along = turn(u,gap)/det
+    let other = turn(v,gap)/det
+    if along < 0.0 || along > steps_in(f,v) || other < 0.0 || other > steps_in(e,u) { return .None }
+    .Some(shift(c,(along*v.x.to_f64()).round().to_i64(),(along*v.y.to_f64()).round().to_i64()))
 }
 
-// Return one atomic selection replacement against the original board.
-// Reuse the same seed slot and index across successive cursor positions.
+priv fn nearest_on(p: Point,a: Point,b: Point) -> Point {
+    let d = between(a,b)
+    let size = d.x.to_f64()*d.x.to_f64()+d.y.to_f64()*d.y.to_f64()
+    let q = between(a,p)
+    let k = d.x.to_f64()*q.x.to_f64()+d.y.to_f64()*q.y.to_f64()
+    if size == 0.0 || k < 0.0 { return a }
+    if k > size { return b }
+    shift(a,(k/size*d.x.to_f64()).round().to_i64(),(k/size*d.y.to_f64()).round().to_i64())
+}
+
+priv fn apart_squared(p: Point,a: Point,b: Point) -> f64 {
+    let v = between(nearest_on(p,a,b),p)
+    v.x.to_f64()*v.x.to_f64()+v.y.to_f64()*v.y.to_f64()
+}
+
+/// Whether the line passes the point, to the nanometre.
+priv fn passes(line: Vec<Point>,p: Point) -> bool {
+    for i in 1..line.len() { if apart_squared(p,line[i-1],line[i]) <= 1.0 { return true } }
+    false
+}
+
+// SHAPE_LINE_CHAIN::Simplify: unlike simplify_points, a line that doubles
+// back keeps its far end.
+priv fn drop_straight(line: Vec<Point>) -> Vec<Point> {
+    let n = line.len()
+    if n < 3 { return line.clone() }
+    let out: Vec<Point> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(line[i])
+        if i+2 == n { break }
+        let end = i+2
+        while end < n {
+            let on = true
+            for k in i+1..end { if apart_squared(line[k],line[i],line[end]) > 1.0 { on = false; break } }
+            if !on { break }
+            end += 1
+        }
+        i = if end == i+2 { i+1 } else { end-1 }
+    }
+    if out[out.len()-1] != line[n-1] { out.push(line[n-1]) }
+    move out
+}
+
+// What the ends of the assembled line are held by.
+@derive(Copy)
+priv struct Holds { arc_before: bool = false, arc_after: bool = false, arcs: bool = false }
+
+// Close to the line of the parallel track after next, the drag lands on it.
+priv fn smooth_target(line: Vec<Point>,at: u64,cursor: Point,t: Trace) -> Point {
+    let way = heading(line[at],line[at+1],t)
+    let target = cursor
+    let best = t.width/4+1
+    let consider: Vec<u64> = []
+    if at >= 2 { consider.push(at-2) }
+    if at+3 < line.len() { consider.push(at+2) }
+    for k in consider {
+        if heading(line[k],line[k+1],t) != way { continue }
+        let v = between(line[k],line[k+1])
+        let far = (turn(v,between(line[k],cursor)).abs()/(v.x.to_f64()*v.x.to_f64()+v.y.to_f64()*v.y.to_f64()).sqrt()).to_i64()
+        if far < best { best = far; target = line[k] }
+    }
+    target
+}
+
+// LINE::dragSegment45. The track slides under the cursor. Its neighbours
+// follow along their own lines, and an end of the line stays where it is:
+// also a loose one, as the editor passes no loose ends for a single track.
+priv fn slide(line: Vec<Point>,at: u64,cursor: Point,t: Trace,holds: Holds) -> Option<Vec<Point>> {
+    let way = heading(line[at],line[at+1],t)
+    if way < 0 { return .None }
+    let first = at == 0
+    let last = at+2 == line.len()
+    let a = line[at]
+    let b = line[at+1]
+    // The neighbour's far end, or the end itself where there is none.
+    let before = if first { a } else { line[at-1] }
+    let after = if last { b } else { line[at+2] }
+    let incoming = heading(before,a,t)
+    let outgoing = heading(b,after,t)
+    if incoming == way || incoming < 0 { before = a; incoming = way+7 }
+    if outgoing == way || outgoing < 0 { after = b; outgoing = way+1 }
+    let left = if first && !holds.arc_before { [ray(a,way+1),ray(a,way+7)] }
+        else if gentle(incoming%8,way) { [ray(before,way+7),ray(before,way+1)] }
+        else { [ray(a,incoming),ray(a,incoming)] }
+    let right = if last && !holds.arc_after { [ray(b,way+1),ray(b,way+7)] }
+        else if gentle(outgoing%8,way) { [ray(after,way+7),ray(after,way+1)] }
+        else { [ray(b,outgoing),ray(b,outgoing)] }
+    let moved = ray(smooth_target(line,at,cursor,t),way)
+    let best: Vec<Point> = []
+    let shortest = 2147483647i64
+    for l in left {
+        for r in right {
+            let .Some(p) = rays_meet(moved,l) else { continue }
+            let .Some(q) = rays_meet(moved,r) else { continue }
+            let path: Vec<Point> = []
+            let corner = legs_meet(before,p,b,after)
+            if corner.is_none() { corner = legs_meet(q,after,before,a) }
+            if corner.is_none() { corner = legs_meet(before,p,q,after) }
+            let way_points: Vec<Point> = if corner is .Some(c) { [before,c,after] } else { [before,p,q,after] }
+            let size = 0.0
+            for v in way_points {
+                if !path.is_empty() {
+                    let from = path[path.len()-1]
+                    if from == v { continue }
+                    let d = between(from,v)
+                    size += (d.x.to_f64()*d.x.to_f64()+d.y.to_f64()*d.y.to_f64()).sqrt()
+                }
+                path.push(v)
+            }
+            if size.to_i64() < shortest { shortest = size.to_i64(); best = move path }
+        }
+    }
+    if best.is_empty() { return .None }
+    let out: Vec<Point> = []
+    for i in 0..at { out.push(line[i]) }
+    for p in best { out.push(p) }
+    for i in at+2..line.len() { out.push(line[i]) }
+    let clean: Vec<Point> = []
+    for p in out { if clean.is_empty() || clean[clean.len()-1] != p { clean.push(p) } }
+    .Some(drop_straight(clean))
+}
+
+priv fn bad_corner(line: Vec<Point>,i: u64,t: Trace) -> bool {
+    i > 0 && i+1 < line.len() && line_cost([line[i-1],line[i],line[i+1]],t) > 10
+}
+
+// DRAGGER::bestAnchorForPoint: the point of the line the optimizer keeps.
+priv fn drag_anchor(line: Vec<Point>,cursor: Point,t: Trace) -> Point {
+    let spot = line[0]
+    let best = std.f64.INFINITY
+    for i in 1..line.len() {
+        let d = apart_squared(cursor,line[i-1],line[i]).sqrt().floor()
+        if d < best { best = d; spot = nearest_on(cursor,line[i-1],line[i]) }
+    }
+    let at = line.len()
+    for i in 0..line.len() { if line[i] == cursor { return cursor } }
+    for i in 0..line.len() { if line[i] == spot { at = i; break } }
+    if at == line.len() || !bad_corner(line,at,t) { return spot }
+    for k in 1..line.len() {
+        let pick: Option<Point> = .None
+        if at+k < line.len() && !bad_corner(line,at+k,t) { pick = .Some(line[at+k]) }
+        if at >= k && !bad_corner(line,at-k,t) {
+            let p = line[at-k]
+            let .Some(q) = pick else { return p }
+            return if apart_squared(cursor,p,p) < apart_squared(cursor,q,q) { p } else { q }
+        }
+        if pick is .Some(q) { return q }
+    }
+    spot
+}
+
+priv fn split_at(line: Vec<Point>,p: Point) -> Vec<Point> {
+    for q in line { if q == p { return line.clone() } }
+    for limit in [1.0f64,4.0] {
+        for i in 1..line.len() {
+            if apart_squared(p,line[i-1],line[i]) >= limit { continue }
+            let out: Vec<Point> = []
+            for k in 0..i { out.push(line[k]) }
+            out.push(p)
+            for k in i..line.len() { out.push(line[k]) }
+            return move out
+        }
+    }
+    line.clone()
+}
+
+// LINE::ChangedArea, grown by the width.
+priv fn changed_area(now: Vec<Point>,was: Vec<Point>,cursor: Point,t: Trace) -> Bounds {
+    let a = drop_straight(now)
+    let b = drop_straight(was)
+    let n = std.num.min(a.len(),b.len())
+    let start = n
+    for i in 0..n {
+        if a[i] == b[i] || (i+1 < n && apart_squared(b[i],a[i],a[i+1]) <= 1.0) { continue }
+        start = i
+        break
+    }
+    let ends = (a.len(),b.len())
+    for i in 0..n {
+        if a[a.len()-1-i] == b[b.len()-1-i] { continue }
+        ends = (a.len()-i,b.len()-i)
+        break
+    }
+    let area: Option<Bounds> = .None
+    for i in start..ends.0 { area = .Some(if area is .Some(r) { merge(r,bounds(a[i],a[i],t.width)) } else { bounds(a[i],a[i],t.width) }) }
+    for i in start..ends.1 { area = .Some(if area is .Some(r) { merge(r,bounds(b[i],b[i],t.width)) } else { bounds(b[i],b[i],t.width) }) }
+    area ?? bounds(cursor,cursor,0)
+}
+
+priv fn has_leg(line: Vec<Segment>,s: Segment) -> bool {
+    for x in line { if x.a == s.a && x.b == s.b { return true } }
+    false
+}
+
+priv fn copper_at(mut b: pcbnew.board.Board,p: Point,e: Obstacle) -> bool {
+    let n = b.geo.pts.len()
+    let i = b.geo.seg(plane(p),plane(p),0)
+    let gap = pcbnew.geom.prim_gap(b.geo,b.geo.prims[i],b.geo.prims[e.prim],0)
+    let _ = try b.geo.prims.pop()
+    b.geo.pts.truncate(n)
+    gap.d <= 0.0
+}
+
+// Connected as the ratsnest sees it: an end or centre of the one lies on
+// the copper of the other. Copper that merely touches is not enough.
+priv fn joined(mut b: pcbnew.board.Board,s: Segment,e: Obstacle) -> bool {
+    let it = b.items[e.item]
+    let half = s.trace.width.to_f64()/2.0
+    if apart_squared(Point { x:it.at.x,y:it.at.y },s.a,s.b) <= half*half { return true }
+    if (it.kind == .Track || it.kind == .Arc) &&
+        apart_squared(Point { x:it.end.x,y:it.end.y },s.a,s.b) <= half*half { return true }
+    copper_at(mut b,s.a,e) || copper_at(mut b,s.b,e)
+}
+
+// A branch or pad on a track that moves away would lose its connection.
+// KiCad lets that happen. Here the drag stops before it.
+priv fn drops_branch(mut b: pcbnew.board.Board,idx: BoardIndex,old: Vec<Segment>,now: Vec<Segment>,chain: Set<u64>) -> bool {
+    for s in old {
+        if has_leg(now,s) { continue }
+        for j in live_entries(idx,rect_of(pcbnew.geom.Box2 { x0:std.num.min(s.a.x,s.b.x),y0:std.num.min(s.a.y,s.b.y),
+                x1:std.num.max(s.a.x,s.b.x),y1:std.num.max(s.a.y,s.b.y) },s.trace.width)) {
+            let e = idx.entries[j]
+            if e.kind != .Clearance || e.net != s.trace.net || (e.layers & s.trace.layers) == 0 ||
+                chain.contains(e.item) || b.items[e.item].kind == .Zone { continue }
+            if !joined(mut b,s,e) { continue }
+            let kept = false
+            for x in now { if joined(mut b,x,e) { kept = true; break } }
+            if !kept { return true }
+        }
+    }
+    false
+}
+
+/// Drag one straight track as the editor does with "Drag 45 Degree Mode":
+/// one replacement of its line against the original board. Tracks the drag
+/// leaves alone keep their ids. Reuse the seed slot and index for the next
+/// cursor position. Where the line would hit other copper, it stops short.
 pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: Point) -> Option<LineChanges> {
     if seed >= b.items.len() { return .None }
     let it = b.items[seed]
-    if it.kind != .Track || it.net == 0 || it.width <= 0 { return .None }
+    if it.kind != .Track || it.net == 0 || it.width <= 0 || it.locked || it.at == it.end { return .None }
     if cursor.x < -2147483648 || cursor.x > 2147483647 || cursor.y < -2147483648 || cursor.y > 2147483647 { return .None }
-    let origin = Point { x:it.at.x,y:it.at.y }
-    let .Some(dir) = drag_step(Point { x:it.end.x,y:it.end.y },origin) else { return .None }
-    let normal = Point { x:-dir.y,y:dir.x }
-    let offset = drag_dot(cursor,normal)-drag_dot(origin,normal)
-    if offset == 0 { return .None }
+    let trace = track_trace(it)
     let seen: Set<u64> = Set.new()
     let _ = seen.insert(seed)
     let left = follow_line(b,idx,seed,true,mut seen)
     let right = follow_line(b,idx,seed,false,mut seen)
-    // A missing flank can also mean a pad, via or branch. drag_clear
-    // checks the entire swept seed, including its original contacts.
-    let links: Vec<Link> = []
-    if !left.is_empty() { links.push(left[0]) }
-    let center = links.len()
-    links.push(Link { item:seed,reverse:false })
-    if !right.is_empty() { links.push(right[0]) }
-    let trace = track_trace(it)
-    let result = LineChanges { considered:1,optimized:1 }
-    let chain: Vec<u64> = []
-    for link in links {
-        chain.push(link.item)
+    if right.is_empty() && !left.is_empty() {
+        // A closed loop opens at the start of the dragged track.
+        let round: Set<u64> = Set.new()
+        let _ = round.insert(seed)
+        let all = follow_line(b,idx,seed,false,mut round)
+        if all.len() == left.len() { right = move all; left = [] }
+    }
+    let holds = Holds {}
+    let chain: Vec<Link> = []
+    let before: Vec<Link> = []
+    for link in left {
+        if b.items[link.item].kind == .Arc { holds.arcs = true; holds.arc_before = before.is_empty(); break }
+        before.push(link)
+    }
+    for i in 0..before.len() { chain.push(before[before.len()-1-i]) }
+    let at = chain.len()
+    chain.push(Link { item:seed,reverse:false })
+    for link in right {
+        if b.items[link.item].kind == .Arc { holds.arcs = true; holds.arc_after = chain.len() == at+1; break }
+        chain.push(link)
+    }
+    let old: Vec<Segment> = []
+    let around = Clearing { occupied:[],gone:Set.new(),any_width:true }
+    for link in chain {
         let item = b.items[link.item]
-        if item.kind != .Track || item.locked || item.uuid.is_empty() || track_trace(item) != trace { return .None }
-        if !route_member_allowed(b,item.uuid) { return .None }
         let a = if link.reverse { item.end } else { item.at }
         let z = if link.reverse { item.at } else { item.end }
-        result.removed.push(item.uuid.clone())
-        result.original.push(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },trace })
+        old.push(Segment { a:Point { x:a.x,y:a.y },b:Point { x:z.x,y:z.y },trace })
+        let _ = around.gone.insert(link.item)
     }
-    let start = result.original[0].a
-    let end = result.original[links.len()-1].b
-    let mid = result.original[center]
-    if start == end { return .None }
-    // KiCad dragSegment45 uses a perpendicular guide at each loose
-    // end. Its original point stands in for the absent fixed terminal.
-    let incoming = if left.is_empty() { normal } else { drag_step(mid.a,start) ?? return .None }
-    let outgoing = if right.is_empty() { normal } else { drag_step(mid.b,end) ?? return .None }
-    let u = abs_nm(drag_dot(incoming,normal))
-    let v = abs_nm(drag_dot(outgoing,normal))
-    if u == 0 || v == 0 { return .None }
-    // Intercepts reachable from both flanks are multiples of 1 or 2.
-    // Round toward the original line to avoid overshooting the cursor.
-    let unit = std.num.max(u,v)
+    let line = vertices(old)
+    // From the track's own line to the cursor, in steps of a nanometre.
+    let u = between(line[at],line[at+1])
+    let k = (u.x.to_f64()*(cursor.x-line[at].x).to_f64()+u.y.to_f64()*(cursor.y-line[at].y).to_f64()) /
+        (u.x.to_f64()*u.x.to_f64()+u.y.to_f64()*u.y.to_f64())
+    let home = shift(line[at],(k*u.x.to_f64()).round().to_i64(),(k*u.y.to_f64()).round().to_i64())
+    let away = between(home,cursor)
     let lo: i64 = 0
-    let hi = abs_nm(offset)/unit
+    let hi = std.num.max(abs_nm(away.x),abs_nm(away.y))
+    if hi == 0 { return .None }
+    let most = hi
     let step = hi
+    let found: Vec<Point> = []
+    let target = home
     while lo < hi {
-        let d = if offset < 0 { -step*unit } else { step*unit }
-        let candidate: Vec<Segment> = []
-        if drag_bend(mid.a,start,incoming,normal,d) is .Some(a) {
-            if drag_bend(mid.b,end,outgoing,normal,d) is .Some(z) {
-                if drag_dot(z,dir) > drag_dot(a,dir) {
-                    if !left.is_empty() { candidate.push(Segment { a:start,b:a,trace }) }
-                    candidate.push(Segment { a,b:z,trace })
-                    if !right.is_empty() { candidate.push(Segment { a:z,b:end,trace }) }
-                }
-            }
+        let share = step.to_f64()/most.to_f64()
+        let p = if step == most { cursor } else { shift(home,(share*away.x.to_f64()).round().to_i64(),(share*away.y.to_f64()).round().to_i64()) }
+        let good = false
+        if slide(line,at,p,trace,holds) is .Some(way) {
+            let legs = as_line(way,trace)
+            let fresh: Vec<Segment> = []
+            for s in legs { if !has_leg(old,s) { fresh.push(s) } }
+            good = !legs.is_empty() && clear_path(mut b,idx,fresh,mut around) && !drops_branch(mut b,idx,old,legs,around.gone)
+            if good { found = way.clone(); target = p }
         }
-        let clear = !candidate.is_empty()
-        for i in 0..candidate.len() {
-            if !drag_clear(mut b,idx,chain,candidate[i],result.original[i],i == center) { clear = false; break }
-        }
-        if clear { lo = step; result.changed = move candidate } else { hi = step-1 }
+        if good { lo = step } else { hi = step-1 }
         step = lo+(hi-lo+1)/2
     }
     if lo == 0 { return .None }
+    // DRAGGER::optimizeAndUpdateDraggedLine
+    let keep = drag_anchor(found,target,trace)
+    let ready = split_at(found,keep)
+    if !holds.arcs {
+        let hold = Hold { area:changed_area(ready,line,target,trace),keep }
+        let merged = merge_full(mut b,idx,ready,trace,false,mut around,.Some(hold))
+        if !drops_branch(mut b,idx,old,as_line(merged,trace),around.gone) { ready = move merged }
+    }
+    let legs = as_line(merge_straight(ready),trace)
+    let result = LineChanges { considered:1,optimized:1 }
+    for i in 0..old.len() {
+        if has_leg(legs,old[i]) { continue }
+        let item = b.items[chain[i].item]
+        if item.uuid.is_empty() || !route_member_allowed(b,item.uuid) { return .None }
+        result.removed.push(item.uuid.clone())
+        result.original.push(old[i])
+    }
+    for s in legs { if !has_leg(old,s) { result.changed.push(s) } }
+    if result.changed.is_empty() { return .None }
     .Some(move result)
 }

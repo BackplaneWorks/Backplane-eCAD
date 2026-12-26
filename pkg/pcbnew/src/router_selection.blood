@@ -279,7 +279,9 @@ priv fn rejected(legs: [Segment],blocked: Set<Leg>) -> bool {
 
 // What a search has learned of the copper around the line. `occupied` holds
 // the new tracks of the lines before it and `gone` the tracks they replace.
-priv struct Clearing { occupied: Vec<Segment>, gone: Set<u64>, checked: Set<Leg> = Set.new(), blocked: Set<Leg> = Set.new() }
+priv struct Clearing { occupied: Vec<Segment>, gone: Set<u64>, checked: Set<Leg> = Set.new(), blocked: Set<Leg> = Set.new(),
+    // A dragged track keeps the width it has, whatever the rules say of it.
+    any_width: bool = false }
 
 priv fn points_clear(mut b: pcbnew.board.Board,idx: BoardIndex,p: Vec<Point>,t: Trace,mut around: Clearing) -> bool {
     clear_path(mut b,idx,as_line(p,t),mut around)
@@ -296,11 +298,36 @@ priv fn only_obtuse(line: Vec<Point>,n: u64,after: u64,way: Vec<Point>,t: Trace)
     true
 }
 
+// A drag only tidies up where it changed the line, and leaves the point
+// under the cursor on it.
+@derive(Copy)
+priv struct Hold { area: Bounds, keep: Point }
+
+priv fn within(r: Bounds,p: Point) -> bool { p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom }
+
+// AREA_CONSTRAINT and PRESERVE_VERTEX_CONSTRAINT. A track that leads out of
+// the area may be cut short on its own line.
+priv fn hold_allows(hold: Hold,line: Vec<Point>,n: u64,after: u64,way: Vec<Point>) -> bool {
+    let a = within(hold.area,line[n])
+    let z = within(hold.area,line[after])
+    if !a || !z {
+        if way.len() < 2 { return false }
+        let ok = if !a && z && within(hold.area,line[n+1]) { turn(between(way[0],way[1]),between(line[n],line[n+1])) == 0.0 }
+            else if a && !z && within(hold.area,line[after-1]) { turn(between(way[way.len()-2],way[way.len()-1]),between(line[after-1],line[after])) == 0.0 }
+            else { false }
+        if !ok { return false }
+    }
+    for i in n..after {
+        if apart_squared(hold.keep,line[i],line[i+1]) <= 1.0 { return passes(way,hold.keep) }
+    }
+    true
+}
+
 // OPTIMIZER::mergeFull: replace ever shorter windows by one of two elbows
 // while that lowers the corner cost of the whole line. The window is at
 // most all segments but one, and starts from the count before simplifying.
 priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point>,t: Trace,strict: bool,
-                   mut around: Clearing) -> Vec<Point> {
+                   mut around: Clearing,hold: Option<Hold> = .None) -> Vec<Point> {
     let line = simplify_points(original)
     let step = original.len()-2
     // Bounds the work on lines of many hundreds of tracks. What was merged
@@ -320,7 +347,8 @@ priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point
             for k in 0..2 {
                 let way = initial_trace(line[n],line[after],k == 1)
                 let next: Vec<Point> = []
-                if (!strict || only_obtuse(line,n,after,way,t)) && points_clear(mut b,idx,way,t,mut around) {
+                let allowed = if hold is .Some(h) { hold_allows(h,line,n,after,way) } else { true }
+                if allowed && (!strict || only_obtuse(line,n,after,way,t)) && points_clear(mut b,idx,way,t,mut around) {
                     for i in 0..n { next.push(line[i]) }
                     for p in way { next.push(p) }
                     for i in after+1..line.len() { next.push(line[i]) }
@@ -528,7 +556,7 @@ priv fn clear_path(mut b: pcbnew.board.Board,idx: BoardIndex,path: Vec<Segment>,
 }
 
 priv fn leg_clear(mut b: pcbnew.board.Board,idx: BoardIndex,s: Segment,around: Clearing) -> bool {
-    let .Some(hits) = blockers(mut b,idx,s) else { return false }
+    let .Some(hits) = query_blockers(mut b,idx,s,false,0,!around.any_width) else { return false }
     for hit in hits {
         let e = idx.entries[hit.0]
         if (e.net > 0 && e.net == s.trace.net) || around.gone.contains(e.item) { continue }

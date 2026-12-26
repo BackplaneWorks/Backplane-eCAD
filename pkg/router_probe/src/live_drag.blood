@@ -1,0 +1,62 @@
+namespace router_probe.live_drag;
+
+@derive(std.Json)
+priv struct Move { seed: str, x: i64, y: i64 }
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+// live_drag push BOARD QUERIES.json: lays the path of each query, one after
+// the other, making room for it, and prints the board. What gave way goes
+// to stderr.
+priv fn push(board: str,queries: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let src = std.sys.Fs.read_text(board) ?? ""
+    let .Ok(list) = try std.json.decode<Vec<str>>(std.sys.Fs.read_text(queries) ?? "") else { return 2 }
+    for k in 0..list.len() {
+        let input = list[k].clone()
+        let .Ok(b) = try pcbnew.board.parse(src) else { return 3 }
+        let snap = pcbnew.router.snapshot(move b)
+        let .Ok(reply) = try pcbnew.router.snapshot_preview(mut snap,false,input.replace("[\"IDS\"]","[]")) else { return 4 }
+        let .Ok(plan) = try std.json.decode<pcbnew.router.BoardShove>(reply ?? "") else { std.sys.Stdio.eprintln("$k refused"); continue }
+        let ids: Vec<str> = []
+        for i in 0..plan.ids_required { ids.push("f0000000-0000-4000-8000-0000${100+k}00${100+i}") }
+        let .Some(d) = pcbnew.router.plan_board_shove(mut snap,"push",0,input.replace("[\"IDS\"]",std.json.encode(ids)),pcbnew.coedit.LeaseRegistry.new()) else {
+            std.sys.Stdio.eprintln("$k refused")
+            continue
+        }
+        let .Ok(doc) = try kicad_doc.open(src) else { return 5 }
+        if pcbnew.router.commit_route(mut doc.doc,[],d,1) != "OK" { return 6 }
+        src = kicad_doc.render(doc) ?? ""
+        std.sys.Stdio.eprintln("$k reshaped ${plan.reshaped.len()} replaced ${plan.replaced.len()}")
+    }
+    say(src)
+    0
+}
+
+// live_drag BOARD MOVES.json: prints what each drag, on its own from the
+// board as it is, leaves of the dragged track's net. live_drag.py compares
+// that with what KiCad's editor saves.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "push" { return push(args[1],args[2]) }
+        if args.len() != 2 { return 1 }
+        let src = std.sys.Fs.read_text(args[0]) ?? ""
+        let .Ok(moves) = try std.json.decode<Vec<Move>>(std.sys.Fs.read_text(args[1]) ?? "") else { return 2 }
+        let .Ok(board) = try pcbnew.board.parse(src) else { return 3 }
+        let slots: Map<str,u64> = Map.new()
+        for i in 0..board.items.len() { slots.insert(board.items[i].uuid.clone(),i) }
+        let snap = pcbnew.router.snapshot(board)
+        let k = 0u64
+        for m in moves {
+            let .Some(seed) = slots.lookup(m.seed) else { return 4 }
+            let plan = pcbnew.router.preview_segment_drag(mut snap,seed,pcbnew.router.Point { x:m.x,y:m.y },"","")
+            if plan is .Some(p) {
+                say("$k moved")
+                for id in p.removed { say("$k - $id") }
+                for s in p.changed { say("$k + ${s.a.x} ${s.a.y} ${s.b.x} ${s.b.y} ${s.trace.width}") }
+            } else { say("$k same") }
+            k += 1
+        }
+    }
+    0
+}
