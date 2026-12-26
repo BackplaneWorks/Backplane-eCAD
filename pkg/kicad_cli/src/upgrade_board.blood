@@ -87,16 +87,25 @@ priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
     let out: Vec<kicad_sexpr.Tree> = []
     let seen: Map<str, bool> = Map.new()
     let duplicated = false
+    let count: u64 = 0
+    let insulation: u64 = 0
     for x in t.parts() {
         if is_list(x, "castellated_pads") { continue }
         if !is_list(x, "layer") { out.push(x.clone()); continue }
+        // parseBoardStackup caps the item count and stops at a repeated board
+        // layer. Unknown layer names are numbered dielectrics, even on repeat.
+        if duplicated || count >= 128 { continue }
         let name = x.arg(0)
-        if !name.starts_with("dielectric") {
-            if seen.lookup(name) is .Some(_) { duplicated = true }
+        let id = pcbnew.board.layer_id(name)
+        if id != pcbnew.board.NO_LAYER && pcbnew.board.layer_name(id) == name {
+            if seen.contains(name) { duplicated = true; continue }
             seen.insert(name.clone(), true)
+            count += 1
+            out.push(told_stuff(x))
+            continue
         }
-        if duplicated { continue }
-        if !name.starts_with("dielectric") { out.push(told_stuff(x)); continue }
+        count += 1
+        insulation += 1
         // Each dielectric can be a pile of sublayers.
         let layer: Vec<kicad_sexpr.Tree> = []
         let part: Vec<kicad_sexpr.Tree> = [kicad_sexpr.atom("part")]
@@ -110,6 +119,7 @@ priv fn stackup(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree fails { NoUpgrade } {
             } else { part.push(y.clone()) }
         }
         dielectric(part, first, mut layer)
+        if layer.len() > 1 { layer[1] = kicad_sexpr.quoted("dielectric $insulation") }
         out.push(.List(move layer))
     }
     missing(.List(move out), ["layer"], [kicad_sexpr.strings("copper_finish", ["None"]), node("dielectric_constraints", "no")])
@@ -457,8 +467,35 @@ priv fn generated(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
 }
 
 priv fn pad(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
-    if t.arg(1) != "thru_hole" || t.find("remove_unused_layers") is .Some(_) { return t.clone() }
-    after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
+    let out = if t.arg(1) == "thru_hole" && t.find("remove_unused_layers") is .None {
+        after(t, ["at", "size", "rect_delta", "drill", "property", "layers"], [node("remove_unused_layers", "no")])
+    } else { t.clone() }
+    // PCB_IO_KICAD_SEXPR writes connectivity and die data before local overrides.
+    let fields: [str] = ["net", "pinfunction", "pintype", "die_length", "die_delay",
+        "solder_mask_margin", "solder_paste_margin", "solder_paste_margin_ratio", "clearance",
+        "zone_connect", "thermal_bridge_width", "thermal_bridge_angle", "thermal_gap"]
+    let slots: Vec<u64> = []
+    let prev: u64 = 0
+    let sorted = true
+    let parts = out.parts()
+    for i in 0..parts.len() {
+        if parts[i] is .Atom(_) { continue }
+        let name = parts[i].head()
+        for j in 0..fields.len() {
+            if name != fields[j] { continue }
+            if j < prev { sorted = false }
+            slots.push(i)
+            prev = j
+            break
+        }
+    }
+    if sorted { return out }
+    let values: Vec<kicad_sexpr.Tree> = []
+    for i in slots { values.push(parts[i].clone()) }
+    let ordered = arranged(values, fields, [])
+    let rows = opened(move out)
+    for i in 0..slots.len() { rows[slots[i]] = ordered[i].clone() }
+    .List(move rows)
 }
 
 /// The text style KiCad takes when a file gives none.
@@ -1012,7 +1049,7 @@ priv fn turned_table(t: kicad_sexpr.Tree) -> bool {
         if t.find("start") is .None { return false }
         let a = std.f64.abs(number(t.value("angle", 0)))
         let q = a - (a / 90.0).to_i64().to_f64() * 90.0
-        return q > 0.0001 && (90.0 - q) > 0.0001
+        return q != 0.0
     }
     for x in t.parts() { if x is .List(_) { let h = x.head(); if (h == "footprint" || h == "table" || h == "cells" || h == "table_cell") && turned_table(x) { return true } } }
     false
@@ -1538,4 +1575,23 @@ test "duplicated stackup layers stop at first repeat and cardinal table angles p
     assert !turned_table(kicad_sexpr.tree("(table_cell \"x\" (start 0 0) (end 1 1) (angle -180))")?)
     assert !turned_table(kicad_sexpr.tree("(table_cell \"x\" (start 0 0) (end 1 1) (angle 90))")?)
     assert turned_table(kicad_sexpr.tree("(table_cell \"x\" (start 0 0) (end 1 1) (angle 33))")?)
+    assert turned_table(kicad_sexpr.tree("(table_cell \"x\" (start 0 0) (end 1 1) (angle 89.99999))")?)
+}
+
+
+test "pad net and pin data precede local mask and paste margins" {
+    let p = pad(kicad_sexpr.tree(r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")
+        (solder_mask_margin 0.2) (net 1 "Net1") (solder_paste_margin 0.1) (pinfunction "A"))"#)?)
+    assert p.parts()[7].head() == "net"
+    assert p.parts()[8].head() == "pinfunction"
+    assert p.parts()[9].head() == "solder_mask_margin"
+    assert p.parts()[10].head() == "solder_paste_margin"
+}
+
+test "only canonical board layers can terminate a duplicated stackup" {
+    let s = stackup(kicad_sexpr.tree(r#"(stackup (layer "F.Cu") (layer "core") (layer "In1.Cu")
+        (layer "core") (layer "B.Cu"))"#)?)?
+    assert s.parts()[2].arg(0) == "dielectric 1"
+    assert s.parts()[4].arg(0) == "dielectric 2"
+    assert s.parts()[5].arg(0) == "B.Cu"
 }
