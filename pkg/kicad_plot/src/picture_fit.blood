@@ -219,6 +219,42 @@ pub fn resized(move p: LoosePicture, w: u64, h: u64) -> LoosePicture {
     LoosePicture { k: out, said: [] }
 }
 
+/// wxImage.Rescale as it comes, for a picture that gets smaller both ways: every new pixel is the old one under its middle, or the
+/// mean of a block of them when the old size is a whole number of times the new one.
+pub fn made_smaller(k: Pixels, w: u64, h: u64) -> Pixels {
+    let clear = !k.alpha.is_empty()
+    let out = Pixels { w, h, rgb: Vec.with_capacity(w * h * 3), alpha: Vec.with_capacity(if clear { w * h } else { 0 }) }
+    if w == 0 || h == 0 { return out }
+    if k.w % w != 0 || k.h % h != 0 {
+        let (over, down) = ((k.w << 16) / w, (k.h << 16) / h)
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y * down + down / 2 >> 16) * k.w + (x * over + over / 2 >> 16)
+                for c in 0..3 { out.rgb.push(k.rgb[at * 3 + c]) }
+                if clear { out.alpha.push(k.alpha[at]) }
+            }
+        }
+        return out
+    }
+    let (wide, high) = (k.w / w, k.h / h)
+    for y in 0..h {
+        for x in 0..w {
+            // The colour of a clear pixel is left out, though the pixel is counted.
+            let sums: [u64; 4] = [0; 4]
+            for j in 0..high {
+                for i in 0..wide {
+                    let at = (y * high + j) * k.w + x * wide + i
+                    if clear { sums[3] += k.alpha[at].to_u64(); if k.alpha[at] == 0 { continue } }
+                    for c in 0..3 { sums[c] += k.rgb[at * 3 + c].to_u64() }
+                }
+            }
+            for c in 0..3 { out.rgb.push((sums[c] / (wide * high)).to_u8()) }
+            if clear { out.alpha.push((sums[3] / (wide * high)).to_u8()) }
+        }
+    }
+    out
+}
+
 /// The picture turned over: left to right, top to bottom, or both.
 pub fn turned_over(move p: LoosePicture, across: bool, down: bool) -> LoosePicture {
     let k = p.k.clone()
@@ -279,4 +315,14 @@ test "runs and masks of a BMP" {
     let Some(r) = read_bmp(small_bmp(masks, 2, 1, 16, 3, 0, [0, 0xf8, 0xff, 7])) else { assert false; return }
     assert r.k.rgb == [248, 0, 0, 0, 252, 248]
     assert read_bmp(small_bmp(four, 5, 2, 8, 1, 3, [2, 1])).is_none()
+}
+
+test "a picture made smaller takes the pixels under its middles, or the mean of whole blocks" {
+    let k = Pixels { w: 5, h: 1, rgb: [], alpha: [] }
+    for v in [10u8, 20, 30, 40, 50] { for _ in 0..3 { k.rgb.push(v) } }
+    assert made_smaller(k, 2, 1).rgb == [20, 20, 20, 40, 40, 40]
+    let two = Pixels { w: 4, h: 1, rgb: [10, 10, 10, 20, 20, 20, 9, 9, 9, 200, 200, 200], alpha: [255, 255, 255, 0] }
+    let small = made_smaller(two, 2, 1)
+    // The clear pixel gives no colour, but it is counted.
+    assert small.rgb == [15, 15, 15, 4, 4, 4] && small.alpha == [255, 127]
 }

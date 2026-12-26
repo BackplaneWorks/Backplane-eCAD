@@ -104,7 +104,8 @@ fn eased_ring(ring: [P], room: i64) -> Vec<P> {
     out
 }
 
-fn PolySet.eased(s: PolySet, room: i64) -> PolySet {
+/// Without the corners that lie within `room` of the line between those kept.
+pub fn PolySet.eased(s: PolySet, room: i64) -> PolySet {
     let out = PolySet.new()
     for poly in s.polys {
         let one: Vec<Vec<P>> = []

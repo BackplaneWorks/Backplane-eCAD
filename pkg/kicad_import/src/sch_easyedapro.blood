@@ -489,10 +489,8 @@ fn epro_parse_symbol(
         } else if kind == "OBJ" {
             let o = epro_object(r, Map.new())?
             if o.mime.is_empty() || o.data.is_empty() { continue }
-            // KiCad makes areas of one color of any other picture.
-            if o.mime != "image/svg+xml" { fail broken("") }
             let list = unit_shapes.remove(0) ?? []
-            for sh in epro_vectors(o, o.flipped)? { list.push(sh.clone()) }
+            for sh in (if o.mime == "image/svg+xml" { epro_vectors(o, o.flipped)? } else { epro_areas(o)? }) { list.push(sh.clone()) }
             unit_shapes.insert(0, move list)
         } else if kind == "PIN" {
             let pid = row_text(r, 1)?
@@ -742,20 +740,24 @@ fn epro_chain(points: [(i64, i64)]) -> Vec<(i64, i64)> {
 /// A picture: its place, its size, and what it is made of.
 struct EproObject { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0, turn: f64 = 0.0, flipped: bool = false, mime: str = "", data: str = "" }
 
+/// What a picture's address holds, itself or by the name of a stored file.
+fn epro_content(mut o: EproObject, address: str, blobs: Map<str, str>) {
+    let url = address.clone()
+    if url.split(":")[0] == "blob" { let parts = url.split(":"); url = blobs.lookup(parts[parts.len() - 1]) ?? "" }
+    if url.split(":")[0] != "data" || !url.contains(":") { return }
+    let rest = url[5..url.len()].clone()
+    let head = rest.split(",")[0].clone()
+    o.mime = head.split(";")[0].clone()
+    o.data = if head.len() < rest.len() { rest[head.len() + 1..rest.len()].clone() } else { "" }
+}
+
 fn epro_object(r: std.json.Value, blobs: Map<str, str>) -> EproObject fails { Broken } {
     let o = EproObject {}
     if row_is_number(r, 3)? {
         o.x = row_real(r, 3)?; o.y = row_real(r, 4)?; o.w = row_real(r, 5)?; o.h = row_real(r, 6)?
         o.turn = row_real(r, 7)?
         o.flipped = row_int(r, 8)? != 0
-        let url = row_text(r, 9)?
-        if url.split(":")[0] == "blob" { let parts = url.split(":"); url = blobs.lookup(parts[parts.len() - 1]) ?? "" }
-        if url.split(":")[0] == "data" && url.contains(":") {
-            let rest = url[5..url.len()].clone()
-            let head = rest.split(",")[0].clone()
-            o.mime = head.split(";")[0].clone()
-            o.data = if head.len() < rest.len() { rest[head.len() + 1..rest.len()].clone() } else { "" }
-        }
+        epro_content(mut o, row_text(r, 9)?, blobs)
     } else if row_word(r, 3)? is .Some(kind) {
         o.mime = kind.split(";")[0].clone()
         o.x = row_real(r, 4)?; o.y = row_real(r, 5)?; o.w = row_real(r, 6)?; o.h = row_real(r, 7)?
@@ -777,6 +779,13 @@ fn epro_vectors(o: EproObject, upside_down: bool) -> Vec<kicad_sexpr.Tree> fails
     svg_to_lib_symbol_shapes(text, epro_in_mm(o.x), -epro_in_mm(o.y), epro_in_mm(o.w), epro_in_mm(o.h), upside_down).0
 }
 
+/// The areas of any other picture in a symbol, which KiCad does not turn or mirror.
+fn epro_areas(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for s in picture_areas(o.mime, o.data, pt(epro_scale(o.x) / 100, -epro_scale(o.y) / 100), epro_scale(o.w) / 100, epro_scale(o.h) / 100)? { out.push(es_lib_axes(s)) }
+    out
+}
+
 /// What KiCad draws on the sheet for a picture.
 fn epro_sheet_picture(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let out: Vec<kicad_sexpr.Tree> = []
@@ -793,8 +802,6 @@ fn epro_sheet_picture(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
         }
         return out
     }
-    // KiCad draws a mirrored picture anew.
-    if o.flipped { fail broken("") }
     let file = std.enc.base64_decode_vec(o.data, std.enc.Base64.Standard) catch { _ => fail broken("") }
     let f = pb_facts(file) ?? fail broken("")
     if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
@@ -804,7 +811,8 @@ fn epro_sheet_picture(o: EproObject) -> Vec<kicad_sexpr.Tree> fails { Broken } {
     let scale = w.to_f64() / wide.to_f64()
     let (across, down) = (nearest(wide.to_f64() * scale), nearest(nearest(f.1.to_f64() * (254000.0 / f.2.to_f64())).to_f64() * scale))
     if n % 2 == 1 { let k = across; across = down; down = k }
-    let item = es_tree(image_item(middle, scale, file, ((4 - n) % 4 * 90).to_u64()))?.items()
+    let (drawn, turn) = es_posed(file, steps)?
+    let item = es_tree(image_item(middle, scale, drawn, turn))?.items()
     item.push(kicad_sexpr.atoms("room", ["$across", "$down"]))
     out.push(.List(move item))
     out

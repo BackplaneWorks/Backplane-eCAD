@@ -1,0 +1,100 @@
+namespace kicad_import
+
+// A bitmap inside a symbol, which KiCad turns into areas of one color each (ConvertImageToLibShapes).
+
+/// What wxWidgets loads of a picture that a file says is of this kind; nothing when it does not load it.
+fn picture_of_kind(kind: str, file: Vec<u8>) -> Option<kicad_plot.Pixels> fails { Broken } {
+    let starts: Vec<u8> = match kind {
+        "image/png" => [137, 80, 78, 71],
+        "image/jpeg" => [255, 216],
+        "image/x-bmp" => ['B', 'M'],
+        // These are not the names that wxWidgets has for them.
+        "image/jpg" | "image/bmp" => { return .None },
+        _ => fail broken(""),
+    }
+    if file.len() < 8 { return .None }
+    for i in 0..starts.len() { if file[i] != starts[i] { return .None } }
+    .Some((kicad_plot.read_loose(file) ?? fail broken("")).k)
+}
+
+/// The areas of a picture of this size at `at`, with the axes of a sheet.
+fn picture_areas(kind: str, data: str, at: kicad_plot.P, wide: i64, high: i64) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    areas_of_file(kind, std.enc.base64_decode_vec(data, std.enc.Base64.Standard) catch { _ => fail broken("") }, at, wide, high)?
+}
+
+fn areas_of_file(kind: str, file: Vec<u8>, at: kicad_plot.P, wide: i64, high: i64) -> Vec<kicad_sexpr.Tree> fails { Broken } {
+    let out: Vec<kicad_sexpr.Tree> = []
+    let k = picture_of_kind(kind, file)? ?? return out
+    let dots = k.w * k.h
+    if dots > 30000 {
+        let less = std.f64.sqrt(30000.0 / dots.to_f64())
+        let (w, h) = ((k.w.to_f64() * less).to_u64(), (k.h.to_f64() * less).to_u64())
+        // Too thin for wxWidgets.
+        if w == 0 || h == 0 { fail broken("") }
+        k = kicad_plot.made_smaller(k, w, h)
+    }
+    let (over, down) = (wide.to_f64() / k.w.to_f64(), high.to_f64() / k.h.to_f64())
+    let across: Vec<i64> = []
+    for x in 0..k.w + 1 { across.push((x.to_f64() * over).to_i64()) }
+    let places: Map<u64, u64> = Map.new()
+    let areas: Vec<(u64, kicad_plot.PolySet)> = []
+    for y in 0..k.h {
+        let (top, low) = ((y.to_f64() * down).to_i64(), ((y + 1).to_f64() * down).to_i64())
+        for x in 0..k.w {
+            let i = y * k.w + x
+            let color = if k.alpha.is_empty() { 255u64 } else { k.alpha[i].to_u64() / 32 * 32 }
+            if color == 0 { continue }
+            for c in 0..3 { color = color * 256 + k.rgb[i * 3 + c].to_u64() / 32 * 32 }
+            let n = places.lookup(color) ?? areas.len()
+            if n == areas.len() { places.insert(color, n); areas.push((color, kicad_plot.PolySet.new())) }
+            areas[n].1.polys.push([[pt(across[x], top), pt(across[x + 1], top), pt(across[x + 1], low), pt(across[x], low)]])
+        }
+    }
+    for (color, area) in areas {
+        let paint = "(color ${color >> 16 & 255} ${color >> 8 & 255} ${color & 255} ${epro_alpha_str((color >> 24).to_f64() / 255.0)})"
+        for poly in area.clone().simplified().eased(0).fractured().polys {
+            if poly.is_empty() { continue }
+            let way: Vec<kicad_plot.P> = []
+            for p in poly[0] { way.push(pt(p.x + at.x, p.y + at.y)) }
+            out.push(es_tree(es_poly(way, "(stroke (width -0.0001) (type default)) (fill (type color) $paint)"))?)
+        }
+    }
+    out
+}
+
+fn areas_sample(w: u64, h: u64, move rgb: Vec<u8>, move alpha: Vec<u8>) -> Vec<u8> {
+    kicad_plot.picture_file(kicad_plot.LoosePicture { k: kicad_plot.Pixels { w, h, rgb, alpha }, said: [] })
+}
+
+test "a bitmap in a symbol becomes one area for each color that touches" {
+    // Red, red, blue; the last is partly clear.
+    let data = areas_sample(3, 1, [255, 0, 0, 230, 9, 9, 0, 0, 255], [255, 255, 130])
+    let all = areas_of_file("image/png", data.clone(), pt(100, 200), 300, 50)?
+    assert all.len() == 2
+    assert all[0].pretty().contains("(color 224 0 0 0.8784313725)") && all[1].pretty().contains("(color 0 0 224 0.5019607843)")
+    let spots = (all[1].find("pts") ?? fail broken("")).items()
+    assert spots.len() == 5
+    for p in spots { if p.is("xy") { assert p.arg(0) is "0.03" | "0.04" } }
+    assert (all[0].find("stroke") ?? fail broken("")).value("width", 0) == "-0.0001"
+}
+
+test "a picture under a wrong name is not drawn, and one of an unknown kind is left to KiCad" {
+    let data = areas_sample(1, 1, [1, 2, 3], [])
+    assert areas_of_file("image/jpeg", data.clone(), pt(0, 0), 10, 10)?.is_empty()
+    assert areas_of_file("image/bmp", data.clone(), pt(0, 0), 10, 10)?.is_empty()
+    assert (try areas_of_file("image/gif", data.clone(), pt(0, 0), 10, 10)).is_err()
+}
+
+test "how opaque a color is has ten digits that count" {
+    assert epro_alpha_str(1.0) == "1" && epro_alpha_str(0.0) == "0" && epro_alpha_str(0.5) == "0.5"
+    assert epro_alpha_str(127.0 / 255.0) == "0.4980392157" && epro_alpha_str(2.0 / 255.0) == "0.007843137255"
+}
+
+test "a mirrored picture is written anew, a turned one keeps its file" {
+    let file = kicad_plot.picture_file(kicad_plot.LoosePicture { k: kicad_plot.Pixels { w: 2, h: 1, rgb: [255, 0, 0, 0, 0, 255], alpha: [] }, said: [] })
+    let (same, turned) = es_posed(file.clone(), [.Turn(1, pt(0, 0))])?
+    assert same == file && turned == 270
+    let (other, _) = es_posed(file.clone(), [.Mirror(true, false)])?
+    let k = kicad_plot.read_loose(other) ?? fail broken("")
+    assert k.k.rgb == [0, 0, 255, 255, 0, 0]
+}

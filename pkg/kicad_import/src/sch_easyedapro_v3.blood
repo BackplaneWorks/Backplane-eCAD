@@ -330,6 +330,19 @@ fn epro3_parse_symbol(
                     for s in svg_shapes { sh.push(s.clone()) }
                     unit_shapes.insert(0, move sh)
                 }
+            } else {
+                let o = EproObject { x: sx_e, y: -sy_e, w: w_e, h: h_e }
+                epro_content(mut o, content, blobs)
+                if o.mime.is_empty() || o.data.is_empty() { continue }
+                if o.mime == "image/svg+xml" { fail broken("") }
+                let sh = unit_shapes.lookup(0) ?? []
+                for s in epro_areas(o)? {
+                    for p in (s.find("pts") ?? fail broken("")).items() {
+                        if p.is("xy") { epro_grow(mut has_bb, mut bx0, mut by0, mut bx1, mut by1, kicad_sexpr.fixed(p.arg(0), 6) ?? 0, -(kicad_sexpr.fixed(p.arg(1), 6) ?? 0)) }
+                    }
+                    sh.push(s.clone())
+                }
+                unit_shapes.insert(0, move sh)
             }
         } else if r.kind == "PIN" {
             let by_id = pin_rows_by_unit.lookup(row_unit) ?? Map.new()
@@ -557,9 +570,10 @@ fn epro3_parse_sheet(
     fp_titles: Map<str, str>,
     mut looks: Map<str, kicad_sexpr.Tree>,
     lib_name: str,
+    blobs: Map<str, str>,
     mut heard: EsHeard,
     last: bool,
-) -> SchSheet {
+) -> SchSheet fails { Broken } {
     let items: Vec<kicad_sexpr.Tree> = []
     let (has_bb, sbx0, sby0, sbx1, sby1) = (false, 0i64, 0i64, 0i64, 0i64)
 
@@ -668,6 +682,16 @@ fn epro3_parse_sheet(
                 epro_at(tx, ty, deg),
                 epro_effects_tree(f, false),
             ]))
+        } else if r.kind == "OBJ" {
+            // The sheet's y runs down here, up in the older format.
+            let o = EproObject {
+                x: real3(v, "startX", real3(v, "x")), y: -real3(v, "startY", real3(v, "y")),
+                w: real3(v, "width"), h: real3(v, "height"),
+                turn: real3(v, "rotation"), flipped: flag3(v, "isMirror"),
+            }
+            epro_content(mut o, word3(v, "content"), blobs)
+            for far in [o.x, o.y, o.w, o.h] { let _ = epro_far(far)? }
+            for x in epro_sheet_picture(o)? { items.push(x.clone()) }
         }
     }
 
@@ -1185,7 +1209,7 @@ pub fn read_sch_easyeda_pro_v3(name: str, data: [u8], mut heard: EsHeard) -> Sch
         let page_uuid = sch_pages[si].2.clone()
         let page_name = sch_pages[si].3.clone()
         let pidx = places.lookup("SCH_PAGE $page_uuid") ?? continue
-        let page = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone(), mut heard, si + 1 == sch_pages.len())
+        let page = epro3_parse_sheet(papers[pidx], sym_map, dev_attrs_map, dev_lib_names, fp_titles, mut design.looks, lib_name.clone(), blobs, mut heard, si + 1 == sch_pages.len())?
         if !root_assigned {
             root_items = page.items.clone()
             root_order = page.library_order.clone()

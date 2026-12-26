@@ -311,9 +311,9 @@ fn es_graphic(a: [str], zero: Zero) -> str fails { Broken } {
             let (start, size) = (es_pair(a, 6)?, es_pair(a, 8)?)
             let out = ""
             if es_picture(es_at(a, 10)?) is .Some((kind, data)) {
-                // KiCad makes areas of one color of any other picture.
-                if kind != "image/svg+xml" { fail broken("") }
-                for s in es_vectors(data, zero.at(start.x, start.y), size)? { out.push(s.pretty()) }
+                let at = zero.at(start.x, start.y)
+                let shapes = if kind == "image/svg+xml" { es_vectors(data, at, size)? } else { picture_areas(kind, data, at, mils_of(size.x), mils_of(size.y))? }
+                for s in shapes { out.push(s.pretty()) }
             }
             out
         }
@@ -533,6 +533,22 @@ fn es_reshaped(t: kicad_sexpr.Tree, steps: [EsStep]) -> kicad_sexpr.Tree {
     .List(move xs)
 }
 
+/// The file of a picture after `steps`, and its angle. KiCad mirrors the pixels as they lie in the file,
+/// which it then writes anew, and turns the angle the other way.
+fn es_posed(file: Vec<u8>, steps: [EsStep]) -> (Vec<u8>, u64) fails { Broken } {
+    let (turns, across, down, anew) = (0i64, false, false, false)
+    for s in steps {
+        if s is .Turn(n, _) { turns -= n }
+        if s is .Mirror(x, y) {
+            if x { across = !across; turns = -turns; anew = true }
+            if y { down = !down; turns = -turns; anew = true }
+        }
+    }
+    let turn = ((turns % 4 + 4) % 4 * 90).to_u64()
+    if !anew { return (file.clone(), turn) }
+    (kicad_plot.picture_file(kicad_plot.turned_over(kicad_plot.read_loose(file) ?? fail broken(""), across, down)), turn)
+}
+
 /// A picture on the sheet.
 fn EsPage.picture(mut page: EsPage, a: [str]) fails { Broken } {
     let zero = es_sheet()
@@ -558,15 +574,10 @@ fn EsPage.picture(mut page: EsPage, a: [str]) fails { Broken } {
     let file = std.enc.base64_decode_vec(data, std.enc.Base64.Standard) catch { _ => fail broken("") }
     let f = pb_facts(file) ?? fail broken("")
     if f.0 <= 0 || f.1 <= 0 || f.2 <= 0 { fail broken("") }
-    let turns: i64 = 0
-    for s in steps {
-        if s is .Turn(n, _) { turns += n }
-        // KiCad draws a mirrored picture anew.
-        if s is .Mirror(x, y) { if x || y { fail broken("") } }
-    }
     let wide = nearest(f.0.to_f64() * (254000.0 / f.2.to_f64()))
     let center = pt(at.x + mils_of(size.x) / 2, at.y + mils_of(size.y) / 2)
-    page.items.push(es_tree(image_item(es_stepped(center, steps), mils_of(size.x).to_f64() / wide.to_f64(), file, ((4 - turns % 4) % 4 * 90).to_u64()))?)
+    let (drawn, turn) = es_posed(file, steps)?
+    page.items.push(es_tree(image_item(es_stepped(center, steps), mils_of(size.x).to_f64() / wide.to_f64(), drawn, turn))?)
 }
 
 

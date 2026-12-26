@@ -1075,17 +1075,17 @@ fn svg_stroke(width: f64, scale: f64, dash: str, color: SvgColor) -> kicad_sexpr
     .List(move items)
 }
 
+/// How opaque a color is, with ten digits that count, as KiCad writes it.
 fn epro_alpha_str(a: f64) -> str {
-    let clamped = std.f64.max(0.0, std.f64.min(1.0, a))
-    if std.f64.abs(clamped - 1.0) < 0.0001 { return "1" }
-    if clamped < 0.0001 { return "0" }
-    let scaled = svg_round(clamped * 10000.0)
-    let int_part = scaled / 10000
-    let frac = scaled % 10000
-    let fs = "$frac"
-    while fs.len() < 4 { fs = "0$fs" }
-    while fs.len() > 1 && fs.ends_with("0") { fs = fs[0..fs.len() - 1].clone() }
-    "$int_part.$fs"
+    if a >= 1.0 { return "1" }
+    if a < 0.0001 { return "0" }
+    let (places, up) = (10u64, 10000000000.0f64)
+    while a * up < 1000000000.0 { up *= 10.0; places += 1 }
+    let digits = "${std.f64.round(a * up).to_i64()}"
+    while digits.len() < places { digits = "0$digits" }
+    if digits.len() > places { return "1" }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    "0.$digits"
 }
 
 /// Decode a base64-encoded SVG payload into UTF-8 text.
