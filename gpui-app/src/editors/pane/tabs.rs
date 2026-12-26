@@ -39,6 +39,14 @@ pub(super) struct Tabs {
     shown: HashMap<PathBuf, Option<String>>,
 }
 impl Tabs {
+    /// Open schematic tabs as `(file, instance_path)` for instance-aware hierarchy ownership checks.
+    pub(super) fn schematic_tabs(&self) -> Vec<(&Path, Option<&str>)> {
+        self.all
+            .iter()
+            .filter(|t| t.mode == EditorMode::Schematic)
+            .map(|t| (t.path.as_path(), t.instance.as_deref()))
+            .collect()
+    }
     /// `open` are all libraries that are open.
     fn show_library(&mut self, mode: EditorMode, path: &Path, open: &[PathBuf]) {
         if self.all.get(self.at).is_some_and(|t| t.is(mode, path, None)) {

@@ -1096,20 +1096,57 @@ fn normalize_host_marker_nm(mode: EditorMode, x_nm: i64, y_nm: i64) -> ([i64; 2]
     ([x, y], [x as f64 / 1e6, y as f64 / 1e6])
 }
 
+/// Return true if `sheet` contains any schematic item (or sheet pin) with the given UUID.
+fn sexpr_has_item_uuid(sheet: &super::sexpr::Sexpr, uuid: &str) -> bool {
+    for child in sheet.items().iter().skip(1) {
+        let key = child.key();
+        if matches!(
+            key,
+            "version" | "generator" | "generator_version" | "uuid" | "paper" | "title_block" | "lib_symbols" | "sheet_instances" | "symbol_instances"
+        ) {
+            continue;
+        }
+        if child.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid)) {
+            return true;
+        }
+        if key == "sheet"
+            && child
+                .all("pin")
+                .any(|pin| pin.get("uuid").is_some_and(|u| u.arg(0).eq_ignore_ascii_case(uuid)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Infer a schematic host marker's KIID `sheet_path` in item order then hierarchy order
-/// (`api_handler_sch.cpp:3480–3495`), independent of which sheet is currently displayed.
+/// (`api_handler_sch.cpp:3480–3495`), independent of which sheet is currently displayed
+/// and decoupled from geometry extraction.
 fn infer_schematic_sheet_path(
     items: &[String],
     tree_copies: &[(String, &super::sexpr::Sexpr)],
 ) -> Option<String> {
     for uuid in items {
         for (copy_path, sexpr) in tree_copies {
-            if sexpr_item_bounds(sexpr, uuid).is_some() {
+            if sexpr_has_item_uuid(sexpr, uuid) {
                 return Some(copy_path.clone());
             }
         }
     }
     None
+}
+
+/// True when a schematic tab `(file, instance)` belongs to `tree` (mirroring `tabs.rs:369–383`).
+fn schematic_tab_in_tree(
+    tree: &super::schematic_hierarchy::HierarchyTree,
+    file: &Path,
+    instance: Option<&str>,
+) -> bool {
+    (is_file(file, &tree.root_file) && matches!(instance, None | Some("/")))
+        || tree.nodes.iter().any(|n| {
+            is_file(&n.file, file) && instance.is_none_or(|inst| inst == n.instance_path)
+        })
 }
 
 /// Retain only host marker sets whose canonical board or schematic root is still open in some pane.
@@ -1177,6 +1214,11 @@ fn sexpr_item_bounds(sheet: &super::sexpr::Sexpr, uuid: &str) -> Option<canvas::
                 if let Some(node) = child.get(tag) && let Some(p) = parse_xy_pair(node) {
                     merge_pt(&mut bounds, p);
                 }
+            }
+            if let Some(center) = child.get("center") && let Some([cx, cy]) = parse_xy_pair(center) {
+                let r = child.get("radius").and_then(|n| n.num(0)).unwrap_or(0.0).abs();
+                merge_pt(&mut bounds, [cx - r, cy - r]);
+                merge_pt(&mut bounds, [cx + r, cy + r]);
             }
             if let Some(at) = child.get("at") && let Some([x, y]) = parse_xy_pair(at) {
                 merge_pt(&mut bounds, [x, y]);
@@ -2073,19 +2115,29 @@ impl KicadBloodPane {
                             };
                             if mode == EditorMode::Schematic {
                                 let has_open_sheet_in_tree = |pane: &Self| {
-                                    let open = pane
-                                        .sheets
-                                        .get(&EditorMode::Schematic)
-                                        .into_iter()
-                                        .chain(pane.parked_schematics.values())
-                                        .map(|s| s.doc.path())
-                                        .collect::<Vec<_>>();
-                                    if open.iter().any(|p| is_file(p, &new_path)) {
+                                    let open_tabs = pane.tabs.schematic_tabs();
+                                    let open: Vec<(&Path, Option<&str>)> = if !open_tabs.is_empty() {
+                                        open_tabs
+                                    } else {
+                                        pane.sheets
+                                            .get(&EditorMode::Schematic)
+                                            .into_iter()
+                                            .map(|s| {
+                                                let inst = (!pane.hierarchy.active_path.is_empty())
+                                                    .then_some(pane.hierarchy.active_path.as_str());
+                                                (s.doc.path(), inst)
+                                            })
+                                            .chain(pane.parked_schematics.values().map(|s| (s.doc.path(), None)))
+                                            .collect()
+                                    };
+                                    if open.iter().any(|(p, inst)| {
+                                        is_file(p, &new_path) && matches!(*inst, None | Some("/"))
+                                    }) {
                                         return true;
                                     }
                                     pane.hierarchy.trees().any(|t| {
                                         (is_file(&t.root_file, &new_path) || !t.find_by_file(&new_path).is_empty())
-                                            && open.iter().any(|p| is_file(&t.root_file, p) || !t.find_by_file(p).is_empty())
+                                            && open.iter().any(|(p, inst)| schematic_tab_in_tree(t, p, *inst))
                                     })
                                 };
                                 let reopened_fresh = !has_open_sheet_in_tree(this)
@@ -3012,17 +3064,25 @@ impl KicadBloodPane {
             let p = sheet.doc.path().to_path_buf();
             keys.push(HostMarkerKey::Pcb(p.canonicalize().unwrap_or(p)));
         }
-        let open_sch: Vec<&Path> = self
-            .sheets
-            .get(&EditorMode::Schematic)
-            .into_iter()
-            .chain(self.parked_schematics.values())
-            .map(|s| s.doc.path())
-            .collect();
-        for p in open_sch {
+        let open_tabs = self.tabs.schematic_tabs();
+        let open_sch: Vec<(&Path, Option<&str>)> = if !open_tabs.is_empty() {
+            open_tabs
+        } else {
+            self.sheets
+                .get(&EditorMode::Schematic)
+                .into_iter()
+                .map(|s| {
+                    let inst = (!self.hierarchy.active_path.is_empty())
+                        .then_some(self.hierarchy.active_path.as_str());
+                    (s.doc.path(), inst)
+                })
+                .chain(self.parked_schematics.values().map(|s| (s.doc.path(), None)))
+                .collect()
+        };
+        for (p, inst) in open_sch {
             let mut matched = false;
             for tree in self.hierarchy.trees() {
-                if is_file(&tree.root_file, p) || !tree.find_by_file(p).is_empty() {
+                if schematic_tab_in_tree(tree, p, inst) {
                     let root = tree.root_file.canonicalize().unwrap_or_else(|_| tree.root_file.clone());
                     keys.push(HostMarkerKey::Schematic(root));
                     matched = true;
@@ -8470,6 +8530,8 @@ mod run_checks_idle_tests {
                 (wire (pts (xy 10 20) (xy 30 40)) (uuid "22222222-2222-2222-2222-222222222222"))
                 (sheet (at 100 200) (size 20 10) (uuid "33333333-3333-3333-3333-333333333333")
                     (pin "VCC" input (at 100 205 180) (uuid "44444444-4444-4444-4444-444444444444")))
+                (circle (center 12 8) (radius 2) (uuid "55555555-5555-5555-5555-555555555555"))
+                (custom_item (uuid "66666666-6666-6666-6666-666666666666"))
             )"#,
         )
         .unwrap();
@@ -8477,6 +8539,39 @@ mod run_checks_idle_tests {
         assert_eq!(sexpr_item_bounds(&sch, "22222222-2222-2222-2222-222222222222"), Some([10.0, 20.0, 30.0, 40.0]));
         assert_eq!(sexpr_item_bounds(&sch, "33333333-3333-3333-3333-333333333333"), Some([100.0, 200.0, 120.0, 210.0]));
         assert_eq!(sexpr_item_bounds(&sch, "44444444-4444-4444-4444-444444444444"), Some([100.0, 205.0, 100.0, 205.0]));
+        assert_eq!(sexpr_item_bounds(&sch, "55555555-5555-5555-5555-555555555555"), Some([10.0, 6.0, 14.0, 10.0]));
+        // Sheet inference decouples UUID membership from geometry extraction.
+        assert_eq!(sexpr_item_bounds(&sch, "66666666-6666-6666-6666-666666666666"), None);
+        assert!(super::sexpr_has_item_uuid(&sch, "66666666-6666-6666-6666-666666666666"));
+
+        // Shared Common.kicad_sch under A (/uuidA) and B (/uuidB): tab instance distinguishes owning tree.
+        let tmp = tempfile::tempdir().unwrap();
+        let common = tmp.path().join("Common.kicad_sch");
+        std::fs::write(&common, "(kicad_sch (version 20231120) (uuid \"cccc0000-0000-0000-0000-000000000000\"))\n").unwrap();
+        let a_path = tmp.path().join("A.kicad_sch");
+        let b_path = tmp.path().join("B.kicad_sch");
+        let write_root = |path: &std::path::Path, root_id: &str, sheet_id: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    "(kicad_sch (version 20231120) (uuid \"{root_id}\")\n\
+                     (sheet (at 0 0) (size 10 10) (uuid \"{sheet_id}\")\n\
+                       (property \"Sheetname\" \"Common\")\n\
+                       (property \"Sheetfile\" \"Common.kicad_sch\")))\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_root(&a_path, "aaaa0000-0000-0000-0000-000000000000", "11110000-0000-0000-0000-000000000001");
+        write_root(&b_path, "bbbb0000-0000-0000-0000-000000000000", "22220000-0000-0000-0000-000000000002");
+        let tree_a = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&a_path).unwrap();
+        let tree_b = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&b_path).unwrap();
+        let inst_a = tree_a.nodes.iter().find(|n| n.depth == 1).unwrap().instance_path.clone();
+        let inst_b = tree_b.nodes.iter().find(|n| n.depth == 1).unwrap().instance_path.clone();
+        assert_ne!(inst_a, inst_b);
+        assert!(!super::schematic_tab_in_tree(&tree_a, &common, Some(&inst_b)));
+        assert!(super::schematic_tab_in_tree(&tree_b, &common, Some(&inst_b)));
+        assert!(super::schematic_tab_in_tree(&tree_a, &common, Some(&inst_a)));
 
         // Schematic at_nm rounds to 100 nm IU; PCB stays exact.
         assert_eq!(
