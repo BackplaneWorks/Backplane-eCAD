@@ -224,7 +224,9 @@ pub fn no_schematic(path: str) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio }
 /// What KiCad says when it doesn't open the schematic at `path`, line by line; nothing when it does.
 pub fn why_no_schematic(path: str, missing: str) -> Vec<str> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) { return [missing.clone()] }
-    if path.ends_with(".kicad_sch") && !starts_as_schematic(std.sys.Fs.read_text(path) ?? "") { return ["Failed to load schematic"] }
+    // KiCad opens a file that is not UTF-8, and we cannot; so nothing is wrong with it here.
+    let text = std.sys.Fs.read_text(path) catch { _ => return [] }
+    if path.ends_with(".kicad_sch") && (!starts_as_schematic(text) || is_cut_off(text)) { return ["Failed to load schematic"] }
     if !is_only_a_child(path) { return [] }
     ["Schematic '${whole_path(path)}' is a hierarchical subsheet; load its root schematic.", "Failed to load schematic"]
 }
@@ -234,6 +236,31 @@ priv fn starts_as_schematic(text: str) -> bool {
     let from: u64 = 0
     while from < text.len() && text.byte(from) <= ' ' { from += 1 }
     text[from..text.len()].starts_with("(kicad_sch")
+}
+
+// Whether the first list of a file never ends. KiCad doesn't look at what comes after it.
+priv fn is_cut_off(text: str) -> bool {
+    let (depth, quoted, i) = (0u64, false, 0u64)
+    while i < text.len() {
+        let c = text.byte(i)
+        if quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth <= 1 { return false }
+            depth -= 1
+        }
+        i += 1
+    }
+    true
+}
+
+test "a schematic is cut off when its list never ends" {
+    assert is_cut_off("(kicad_sch (version 1)") && is_cut_off("(kicad_sch (title \"a)") && is_cut_off("(kicad_sch \"\\\")\"")
+    assert !is_cut_off("(kicad_sch (title \"(\"))") && !is_cut_off("(kicad_sch) more (words") && !is_cut_off("(kicad_sch))")
 }
 
 // Whether the file is a sheet of other schematics and never a root.
