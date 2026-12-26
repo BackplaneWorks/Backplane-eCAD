@@ -22,6 +22,7 @@ pub trait Guest {
     fn unsaved(&self, cx: &App) -> bool;
     fn save(&self, cx: &mut App) -> Result<(), String>;
     fn set_theme(&self, theme: Theme, cx: &mut App);
+    fn set_chrome(&self, _chrome: crate::nng::chrome::Chrome, _cx: &mut App) {}
     fn focus(&self, window: &mut Window, cx: &mut App);
     /// It leaves the screen: a native 3D surface would stay there.
     fn hide(&self, cx: &mut App);
@@ -112,6 +113,9 @@ impl Guest for Entity<GerbView> {
     }
     fn set_theme(&self, theme: Theme, cx: &mut App) {
         self.update(cx, |v, cx| v.set_theme(theme, cx));
+    }
+    fn set_chrome(&self, chrome: crate::nng::chrome::Chrome, cx: &mut App) {
+        self.update(cx, |v, cx| v.set_chrome(chrome, cx));
     }
     fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle(cx).focus(window);
@@ -357,6 +361,8 @@ pub struct Group {
     pub sheets: Cell<u64>,
     /// The comment key asks for a note here, as no host does.
     pub notes: Cell<bool>,
+    /// Current `SetChrome` visibility, inherited by newly added guests.
+    pub chrome: Cell<crate::nng::chrome::Chrome>,
 }
 
 impl Node {
@@ -408,6 +414,7 @@ impl Group {
             dragged: RefCell::default(),
             sheets: Cell::new(0),
             notes: Cell::new(false),
+            chrome: Cell::new(crate::nng::chrome::Chrome::default()),
         })
     }
     fn id(&self, leaf: &Leaf) -> EntityId {
@@ -441,6 +448,7 @@ impl Group {
         // Two guests on one file would not see each other's changes. It may be written in two ways, and a new
         // one is not on the disk yet.
         if let Leaf::Guest(new) = &new {
+            new.set_chrome(self.chrome.get(), cx);
             let path = new.path(cx);
             if let Some(old) = self.guests().iter().find(|g| same_place(&g.path(cx), &path)) {
                 self.active.set(old.id());

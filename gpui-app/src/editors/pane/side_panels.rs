@@ -23,9 +23,10 @@ pub(super) struct Sides {
 }
 
 /// Those of `open` that are docked in a pane of this width. `own` are the person's.
-pub(super) fn docked(width: f32, open: Sides, own: Sides, split: bool) -> Sides {
+pub(super) fn docked(width: f32, open: Sides, own: Sides, split: bool, rail: bool) -> Sides {
     let mut now = open;
-    let canvas = |s: Sides| width - RAIL - if s.tree { TREE } else { 0. } - if s.inspector { INSPECTOR } else { 0. };
+    let rail_w = if rail { RAIL } else { 0. };
+    let canvas = |s: Sides| width - rail_w - if s.tree { TREE } else { 0. } - if s.inspector { INSPECTOR } else { 0. };
     let beside = if split { BESIDE } else { 0. };
     let enough = |s: Sides| canvas(s) >= share(width).max(LEAST + beside);
     if !enough(now) && !own.tree {
@@ -46,7 +47,7 @@ pub(super) fn docked(width: f32, open: Sides, own: Sides, split: bool) -> Sides 
 impl KicadBloodPane {
     pub(super) fn docked_sides(&self, schematic: bool, editing: bool) -> Sides {
         let open = Sides { tree: schematic && self.hierarchy.sidebar_open, inspector: editing };
-        docked(self.pane_width.get(), open, self.own_sides, self.group.is_split())
+        docked(self.pane_width.get(), open, self.own_sides, self.group.is_split(), editing && self.chrome.side_toolbars)
     }
     /// The hierarchy, in its place or over the drawing.
     pub(super) fn toggle_tree(&mut self) {
@@ -81,10 +82,10 @@ mod tests {
 
     #[test]
     fn the_drawing_keeps_its_share_and_the_hierarchy_goes_first() {
-        let at = |w| docked(w, BOTH, NONE, false);
+        let at = |w| docked(w, BOTH, NONE, false, true);
         assert_eq!([1600., 1268., 1267., 728., 727., 300.].map(at), [BOTH, BOTH, SIDE_ONLY, SIDE_ONLY, NONE, NONE]);
         // Alone the hierarchy has the room of both.
-        assert_eq!([648., 647.].map(|w| docked(w, TREE_ONLY, NONE, false)), [TREE_ONLY, NONE]);
+        assert_eq!([648., 647.].map(|w| docked(w, TREE_ONLY, NONE, false, true)), [TREE_ONLY, NONE]);
         for w in (200..2000).map(|w| w as f32) {
             let s = at(w);
             let used = RAIL + if s.tree { TREE } else { 0. } + if s.inspector { INSPECTOR } else { 0. };
@@ -94,17 +95,25 @@ mod tests {
 
     #[test]
     fn what_the_person_opened_stays_while_the_drawing_can_be_used() {
-        assert_eq!([869., 867.].map(|w| docked(w, BOTH, BOTH, false)), [BOTH, SIDE_ONLY]);
-        assert_eq!([653., 651.].map(|w| docked(w, BOTH, BOTH, false)), [SIDE_ONLY, NONE]);
+        assert_eq!([869., 867.].map(|w| docked(w, BOTH, BOTH, false, true)), [BOTH, SIDE_ONLY]);
+        assert_eq!([653., 651.].map(|w| docked(w, BOTH, BOTH, false, true)), [SIDE_ONLY, NONE]);
         // The other one makes room for it.
-        assert_eq!(docked(1000., BOTH, TREE_ONLY, false), TREE_ONLY);
+        assert_eq!(docked(1000., BOTH, TREE_ONLY, false, true), TREE_ONLY);
         // Closed ones stay closed.
-        assert_eq!(docked(1600., SIDE_ONLY, BOTH, false), SIDE_ONLY);
+        assert_eq!(docked(1600., SIDE_ONLY, BOTH, false, true), SIDE_ONLY);
     }
 
     #[test]
     fn panes_beside_each_other_leave_more_room() {
-        assert_eq!([851., 853.].map(|w| docked(w, SIDE_ONLY, NONE, true)), [NONE, SIDE_ONLY]);
-        assert_eq!(docked(700., SIDE_ONLY, SIDE_ONLY, true), SIDE_ONLY);
+        assert_eq!([851., 853.].map(|w| docked(w, SIDE_ONLY, NONE, true, true)), [NONE, SIDE_ONLY]);
+        assert_eq!(docked(700., SIDE_ONLY, SIDE_ONLY, true, true), SIDE_ONLY);
+    }
+
+    #[test]
+    fn hiding_the_tool_rail_frees_width_for_docking() {
+        // At 700 px unsplit: 700 - 44 - 248 = 408 < 420 (60%) with rail,
+        // but 700 - 248 = 452 >= 420 when SetChrome hides side_toolbars.
+        assert_eq!(docked(700., SIDE_ONLY, NONE, false, true), NONE);
+        assert_eq!(docked(700., SIDE_ONLY, NONE, false, false), SIDE_ONLY);
     }
 }

@@ -100,6 +100,7 @@ pub struct LibraryEditor {
     pub doc: LibDoc,
     kind: Box<dyn Kind>,
     theme: Theme,
+    chrome: crate::nng::chrome::Chrome,
     focus: FocusHandle,
     view: Viewport,
     scene: Scene,
@@ -188,6 +189,7 @@ impl LibraryEditor {
             message: None,
             conflict: None,
             ime_marked_utf16: 0,
+            chrome: crate::nng::chrome::Chrome::default(),
         };
         this.show(current, cx);
         this
@@ -195,6 +197,11 @@ impl LibraryEditor {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
+        self.chrome = chrome;
         cx.notify();
     }
 
@@ -2242,9 +2249,20 @@ impl Render for LibraryEditor {
             .track_focus(&self.focus)
             .child(ime_hook)
             .on_key_down(cx.listener(Self::key))
-            .child(bar)
-            .child(div().flex().flex_1().min_h_0().children(parts).child(rail).child(centre).child(fields))
-            .child(div().px_2().py_1().bg(t.panel()).border_t_1().border_color(t.line()).text_color(t.dim()).child(self.status()))
+            .when(self.chrome.top_toolbar, |d| d.child(bar))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(parts)
+                    .when(self.chrome.side_toolbars, |d| d.child(rail))
+                    .child(centre)
+                    .child(fields),
+            )
+            .when(self.chrome.status_bar, |d| {
+                d.child(div().px_2().py_1().bg(t.panel()).border_t_1().border_color(t.line()).text_color(t.dim()).child(self.status()))
+            })
             .children(menu)
     }
 }

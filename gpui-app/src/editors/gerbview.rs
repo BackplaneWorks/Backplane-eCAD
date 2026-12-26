@@ -2477,6 +2477,7 @@ pub struct GerbView {
     scene: Scene,
     viewport: Viewport,
     theme: Theme,
+    chrome: crate::nng::chrome::Chrome,
     focus: FocusHandle,
     xray: bool,
     highlight: GerbHighlight,
@@ -2525,6 +2526,7 @@ impl GerbView {
             scene,
             viewport,
             theme,
+            chrome: crate::nng::chrome::Chrome::default(),
             focus: cx.focus_handle(),
             xray: true,
             highlight: GerbHighlight::None,
@@ -2561,6 +2563,11 @@ impl GerbView {
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         self.rebuild();
+        cx.notify();
+    }
+
+    pub fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
+        self.chrome = chrome;
         cx.notify();
     }
 
@@ -3034,7 +3041,8 @@ impl Render for GerbView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .child(
+            .when(self.chrome.top_toolbar, |d| {
+                d.child(
                 div()
                     .px_2()
                     .py_1()
@@ -3105,7 +3113,8 @@ impl Render for GerbView {
                         tool_btn("gv-none", Icon::Close, "None", "Hide all layers")
                             .on_click(cx.listener(|this, _, _, cx| this.set_all_visible(false, cx))),
                     ),
-            )
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -3391,32 +3400,34 @@ impl Render for GerbView {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .bg(t.panel())
-                    .border_t_1()
-                    .border_color(t.line())
-                    .text_size(px(11.))
-                    .text_color(t.dim())
-                    .child(SharedString::from(format!("Bounds: {dims}")))
-                    .child(SharedString::from(
-                        if let Some((a, b)) = self.measure_pts {
-                            let (dx, dy, dist, ang) = measure_delta(a, b);
-                            format!(
-                                "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
-                            )
-                        } else if self.measuring {
-                            format!("Measure: click start point  {cursor_str}")
-                        } else {
-                            self.message.clone().unwrap_or(cursor_str)
-                        },
-                    )),
-            )
+            .when(self.chrome.status_bar, |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .bg(t.panel())
+                        .border_t_1()
+                        .border_color(t.line())
+                        .text_size(px(11.))
+                        .text_color(t.dim())
+                        .child(SharedString::from(format!("Bounds: {dims}")))
+                        .child(SharedString::from(
+                            if let Some((a, b)) = self.measure_pts {
+                                let (dx, dy, dist, ang) = measure_delta(a, b);
+                                format!(
+                                    "Measure: ΔX {dx:+.3}  ΔY {dy:+.3}  Dist {dist:.3} mm  ∠ {ang:.2}°"
+                                )
+                            } else if self.measuring {
+                                format!("Measure: click start point  {cursor_str}")
+                            } else {
+                                self.message.clone().unwrap_or(cursor_str)
+                            },
+                        )),
+                )
+            })
     }
 }
 

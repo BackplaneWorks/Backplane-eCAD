@@ -1778,8 +1778,11 @@ impl KicadBloodPane {
                                 continue;
                             }
                             let editor = cx.new(|cx| LibraryEditor::new(doc, cx));
-                            let theme = this.theme;
-                            editor.update(cx, |l, cx| l.set_theme(theme, cx));
+                            let (theme, chrome) = (this.theme, this.chrome);
+                            editor.update(cx, |l, cx| {
+                                l.set_theme(theme, cx);
+                                l.set_chrome(chrome, cx);
+                            });
                             cx.subscribe(&editor, |this, _, event: &LibraryEvent, cx| {
                                 match event {
                                     LibraryEvent::Created(path) => this.open(path.clone(), None, cx),
@@ -6566,7 +6569,12 @@ impl KicadBloodPane {
     }
     pub(super) fn set_chrome(&mut self, chrome: crate::nng::chrome::Chrome, cx: &mut Context<Self>) {
         self.chrome = chrome;
+        self.group.chrome.set(chrome);
+        for library in self.open_libraries() {
+            library.update(cx, |l, cx| l.set_chrome(chrome, cx));
+        }
         if self.group.main.entity_id() == self.id() {
+            self.group.guests().iter().for_each(|g| g.set_chrome(chrome, cx));
             let peers = self.other_panes();
             cx.defer(move |cx| peers.iter().for_each(|p| p.update(cx, |p, cx| p.set_chrome(chrome, cx))));
         }
