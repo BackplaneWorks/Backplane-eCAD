@@ -24,6 +24,8 @@ pub struct BoardOptions {
     pub theme: str = ""
     /// KiCad's settings folder.
     pub config: str = ""
+    /// The folder of KiCad's plugin manager, which can hold colour themes.
+    pub installed: str = ""
     /// Folders to look for outline fonts in.
     pub fonts: Vec<str> = []
     pub places: FontPlaces = FontPlaces {}
@@ -234,6 +236,8 @@ pub struct BoardPlot {
     o: BoardOptions
     font: Font
     theme: BoardTheme
+    /// The name of a colour theme asked for that there isn't.
+    pub lost_theme: str
     copper: Mask
     stack: u64
     version: u64
@@ -553,7 +557,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
     let dash = d.real(d.kid(params, "dashed_line_dash_ratio"), 0)
     let gap = d.real(d.kid(params, "dashed_line_gap_ratio"), 0)
     let version = number(d.string(0, "version")).to_u64()
-    let theme = board_theme(options.theme, options.config)?
+    let (theme, lost_theme) = board_theme(options.theme, ThemePlaces { mine: options.config.clone(), installed: options.installed.clone() })
     let frame = if options.frame { frame_sheet(sheet, root, dir, options.vars)? } else { kicad_sexpr.Tree.List([]) }
     // The project's own drawing sheet can ask too.
     let on_sheet = if options.frame && !sheet.is_empty() { frame.pretty() } else { "" }
@@ -615,7 +619,7 @@ fn board_as_kept_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: 
         i += 1
     }
     let b = BoardPlot {
-        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
+        o: BoardOptions { world: move world, ..options.clone() }, font: Font.new(), theme, lost_theme, copper: Mask { lo: enabled.lo & 0x5555555555555555, hi: 0 }, stack: count, version, drawings: [], known
         parts: [], tracks: [], vias: [], zones: [], maps: [], titles, enabled, vars, title, paper, w, h, frame, file: path.clone()
         mask_margin: d.length(set, "pad_to_mask_clearance"), paste_margin: d.length(set, "pad_to_paste_clearance")
         paste_ratio: d.real(d.kid(set, "pad_to_paste_clearance_ratio"), 0), least_mask: d.length(set, "solder_mask_min_width")

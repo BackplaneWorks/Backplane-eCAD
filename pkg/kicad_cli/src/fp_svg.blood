@@ -10,24 +10,6 @@ priv fn timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(t)[0..19].clone()
 }
 
-priv fn settings_folder() -> str needs { std.sys.Env } {
-    let base = kicad_cli.paths.portable(std.sys.Env.var("KICAD_CONFIG_HOME") ?? "")
-    if base.is_empty() {
-        base = kicad_cli.paths.portable(std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
-        if base.is_empty() {
-            let appdata = kicad_cli.paths.portable(std.sys.Env.var("APPDATA") ?? "")
-            if !appdata.is_empty() {
-                base = appdata
-            } else {
-                let h = kicad_cli.paths.portable(std.sys.Env.var("HOME") ?? "")
-                if !h.is_empty() { base = "$h/.config" }
-            }
-        }
-        if !base.is_empty() { base = "$base/kicad" }
-    }
-    if base.is_empty() { "" } else { "$base/10.99" }
-}
-
 /// Default plotting stackup layer IDs matching KiCad `LSET::AllLayersMask().SeqStackupForPlotting()`
 /// filtered by `PCB_PLOTTER::skipDisabledCopper` on a 2-layer empty board (`F.Cu`, `B.Cu`).
 priv fn default_fp_layer_ids() -> Vec<u64> {
@@ -456,12 +438,14 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     }
 
     let layers = layers_arg.clone()
+    let places = kicad_cli.plot.theme_places()
     let opts = kicad_plot.BoardOptions {
         frame: false,
         mirror: false,
         mono: black_and_white,
         theme,
-        config: settings_folder(),
+        config: places.mine.clone(),
+        installed: places.installed.clone(),
         sketch_pads,
         pad_numbers: sketch_pads && pad_numbers,
         hide_dnp,
@@ -472,11 +456,15 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     kicad_cli.plot.configure_fonts(mut opts)
     let font = kicad_plot.Font.new()
     let date = timestamp()
+    let lost_theme = if black_and_white { "" } else { kicad_plot.board_theme(opts.theme, places).1 }
 
     for name in mods {
         let fp_text = loaded.lookup(name) ?? ""
         let out_file = kicad_cli.paths.join(out_dir, "${name}.svg")
         std.sys.Stdio.write_out("Plotting footprint '${name}' to '${out_file}'\n") ?? ()
+        if !lost_theme.is_empty() { std.sys.Stdio.write_out("Color theme '$lost_theme' not found, will use theme from PCB Editor.\n") ?? () }
+        // It is told once.
+        lost_theme = ""
         let svg = match plot_one_footprint(fp_text, name, layers, opts.clone(), date, mut font) {
             .Ok(s) => move s,
             .Err(why) => {

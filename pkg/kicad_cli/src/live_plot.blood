@@ -19,7 +19,7 @@ pub fn renamed_board(text: str, nodes: [kicad_sexpr.Node]) -> Option<str> {
 
 pub fn live_board_plot(move src: str, path: str, name: str, layers: Vec<str>, pdf: bool, mut warnings: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let options = kicad_plot.BoardOptions {
-        frame: false, pdf, version: BUILD, config: settings_folder(), vars: sheet_vars()
+        frame: false, pdf, version: BUILD, config: settings_folder(), installed: theme_places().installed, vars: sheet_vars()
     }
     configure_fonts(mut options)
     let b = kicad_plot.board_from(move src, path, options) catch { kicad_plot.Unsupported { what } => return ("", what) }

@@ -45,11 +45,12 @@ def run(job):
     for c, exe in (("K", K), ("O", O)):
         d = f"{W}/{c}{i}"
         p = subprocess.run([exe, "sym", "export", "svg", "-o", d, *more, src], env=E, capture_output=True, text=True, errors="replace", timeout=400)
-        got.append((p.returncode, p.stdout.replace(d, ""), {f: plain(open(f"{d}/{f}", errors="replace").read()) for f in (sorted(os.listdir(d)) if os.path.isdir(d) else ())}))
+        got.append((p.returncode, (p.stdout.replace(d, ""), p.stderr.replace(d, "")), {f: plain(open(f"{d}/{f}", errors="replace").read()) for f in (sorted(os.listdir(d)) if os.path.isdir(d) else ())}))
         shutil.rmtree(d, True)
     return src, more, got
 jobs = [(lib, []), (lib, ["--black-and-white"]), (lib, ["--include-hidden-pins"]), (lib, ["--include-hidden-fields"]), (old, [])]
 if "--stock" in sys.argv: jobs = [(os.path.join(STOCK, x), []) for x in sorted(os.listdir(STOCK)) if x.endswith((".kicad_sym", ".kicad_symdir"))]
+if not jobs: sys.exit(f"no symbol libraries in {STOCK}")
 files = bad = 0
 with ThreadPoolExecutor(6) as ex:
     for src, more, ((kr, ks, k), (r, s, o)) in ex.map(run, enumerate(jobs)):

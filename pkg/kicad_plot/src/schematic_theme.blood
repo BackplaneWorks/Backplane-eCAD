@@ -29,6 +29,8 @@ pub struct Theme {
     value: Color
     frame: Color
     dnp: Color
+    /// Whether it goes before the colours sheets have of their own. Nothing else heeds that in a plot.
+    over_sheets: bool = false
 }
 
 /// KiCad Default.
@@ -65,19 +67,15 @@ fn schematic_dark() -> Theme {
     }
 }
 
-fn read_schematic_theme(text: str) -> Theme fails { Unsupported } {
-    let root = std.json.Value.parse(text) catch { _ => fail Unsupported { what: "colour theme file" } }
-    let version: i64 = 0
-    if root.get_view("meta") is .Some(m) { if m.get_view("version") is .Some(v) { version = v.as_i64() ?? 0 } }
-    if version != 6 { fail Unsupported { what: "colour theme of another version" } }
+fn read_schematic_theme(text: str) -> Theme {
     let t = theme()
+    let .Some(root) = theme_json(text) else { return t }
     let .Some(all) = root.get_view("schematic") else { return t }
-    if all.get_view("override_item_colors") is .Some(v) { if v.as_bool() ?? true { fail Unsupported { what: "colour theme that overrides items" } } }
+    let over_sheets = false
+    if all.get_view("override_item_colors") is .Some(v) { over_sheets = v.as_bool() ?? false }
     let own: Map<str, Color> = Map.new()
     for key in THEME_KEYS {
-        let .Some(v) = all.get_view(key) else { continue }
-        let .Some(c) = theme_color(v.as_str() ?? "") else { fail Unsupported { what: "colour in the theme" } }
-        own.insert(key.clone(), c)
+        if color_said(all.clone(), key) is .Some(c) { own.insert(key.clone(), c) }
     }
     Theme {
         page: own.lookup("background") ?? t.page, device: own.lookup("component_outline") ?? t.device, body: own.lookup("component_body") ?? t.body
@@ -89,7 +87,7 @@ fn read_schematic_theme(text: str) -> Theme fails { Unsupported } {
         sheet_name: own.lookup("sheet_name") ?? t.sheet_name, sheet_file: own.lookup("sheet_filename") ?? t.sheet_file
         sheet_label: own.lookup("sheet_label") ?? t.sheet_label, sheet_field: own.lookup("sheet_fields") ?? t.sheet_field
         field: own.lookup("fields") ?? t.field, reference: own.lookup("reference") ?? t.reference, value: own.lookup("value") ?? t.value
-        frame: own.lookup("worksheet") ?? t.frame, dnp: own.lookup("dnp_marker") ?? t.dnp
+        frame: own.lookup("worksheet") ?? t.frame, dnp: own.lookup("dnp_marker") ?? t.dnp, over_sheets
     }
 }
 
@@ -99,23 +97,35 @@ priv const THEME_KEYS: [str; 27] = [
     "fields", "reference", "value", "worksheet", "dnp_marker"
 ]
 
-/// The theme called `name`: one that comes with KiCad, or the name of a file in the `colors` of `config`, KiCad's
-/// settings folder. KiCad also knows a person's themes by the name written in them, which this leaves to it.
-pub fn schematic_theme(name: str, config: str) -> Theme needs { std.sys.Fs } fails { Unsupported } {
-    let own = name.lower()
-    if name == "_builtin_default" || own == "kicad default" { return theme() }
-    if name == "_builtin_classic" || own == "kicad classic" { return schematic_classic() }
-    if name == "_builtin_backplane_dark" || own == "backplane dark" { return schematic_dark() }
-    if name.is_empty() || name.contains("/") || name.contains("\\") { fail Unsupported { what: "colour theme $name" } }
-    let text = (try std.sys.Fs.read_text("$config/colors/$name.json")).ok() ?? ""
-    if text.is_empty() { text = theme_by_name(name, config) }
-    if text.is_empty() { fail Unsupported { what: "colour theme $name" } }
-    read_schematic_theme(text)?
+/// The theme called `name`, or nothing where there is none, for which KiCad takes its usual colours.
+pub fn schematic_theme(name: str, places: ThemePlaces) -> Option<Theme> needs { std.sys.Fs } {
+    let .Some((key, text)) = find_theme(name, places) else { return .None }
+    .Some(match key {
+        "_builtin_default" => theme()
+        "_builtin_classic" => schematic_classic()
+        "_builtin_backplane_dark" => schematic_dark()
+        _ => read_schematic_theme(text)
+    })
 }
 
 test "a theme file changes the colours it names" {
-    let t = read_schematic_theme("{\"meta\": {\"version\": 6}, \"schematic\": {\"wire\": \"rgb(1, 2, 3)\", \"override_item_colors\": false}}")?
-    assert t.wire.b == 3.0 / 255.0 && t.bus.b == theme().bus.b
-    assert (try read_schematic_theme("{\"meta\": {\"version\": 6}, \"schematic\": {\"override_item_colors\": true}}")).ok().is_none()
-    assert (try read_schematic_theme("{\"meta\": {\"version\": 5}}")).ok().is_none()
+    let t = read_schematic_theme("{\"meta\": {\"version\": 2}, \"schematic\": {\"wire\": \"rgb(1, 2, 3)\", \"bus\": 5, \"pin\": \"x\", \"override_item_colors\": true}}")
+    assert t.wire.b == 3.0 / 255.0 && t.bus.b == theme().bus.b && t.pin.r == 0.0 && t.over_sheets
+    assert read_schematic_theme("{\"schematic\": {\"wire\": \"rgb(1, 2, 3)\"},}").wire.b == theme().wire.b
+    assert read_schematic_theme("// a\n{\"schematic\": /* b */ {\"wire\": \"rgb(1, 2, 3)\"}}").wire.b == 3.0 / 255.0
+}
+
+test "themes are found by the name of their file and the one in it" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/c/colors")?
+        std.sys.Fs.make_dir_all("/i/colors/x")?
+        std.sys.write_text("/c/colors/a.json", "{\"meta\": {\"name\": \"Mine\"}, \"schematic\": {\"wire\": \"rgb(1, 2, 3)\"}}")?
+        std.sys.write_text("/i/colors/x/b.json", "{\"schematic\": {\"wire\": \"rgb(4, 5, 6)\"}}")?
+        let at = ThemePlaces { mine: "/c", installed: "/i/" }
+        let wires: Vec<(str, f64)> = [("a", 3.0), ("mINE", 3.0), ("KiCad Default (b)", 6.0), ("KiCad Default", 0.0)]
+        for (name, blue) in wires {
+            assert (schematic_theme(name, at) ?? schematic_dark()).wire.b == blue / 255.0
+        }
+        assert schematic_theme("b", at).is_none() && schematic_theme("A", at).is_none() && schematic_theme("American Embedded Light", at).is_some()
+    }
 }

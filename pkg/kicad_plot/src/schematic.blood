@@ -1165,8 +1165,8 @@ fn Plotter.sheet_symbol(mut p: Plotter, x: kicad_sexpr.Tree, model: eeschema.erc
     let far = plus(at, point(x, "size"))
     let s = stroke_of(x)
     let dnp = x.value("dnp", 0) == "yes"
-    let edge = s.color ?? p.t.sheet
-    let fill: Option<Color> = if x.find("fill") is .Some(f) { color_of(f) } else { .None }
+    let edge = if p.t.over_sheets { p.t.sheet } else { s.color ?? p.t.sheet }
+    let fill: Option<Color> = if p.t.over_sheets { .None } else if x.find("fill") is .Some(f) { color_of(f) } else { .None }
     let inside = fill ?? p.t.sheet_fill
     if dnp { edge = faded(edge, inside) }
     p.dim = dnp

@@ -94,6 +94,7 @@ python3 "$ROOT/test/parity/outline_fonts.py" "$bin"
 python3 "$ROOT/test/parity/symbol_pictures.py" "$bin"
 python3 "$ROOT/test/parity/symbol_pictures.py" "$bin" --stock
 python3 "$ROOT/test/parity/named_fields.py" "$bin"
+python3 "$ROOT/test/parity/color_themes.py" "$bin"
 # A board whose font is not installed: drawn in the font KiCad takes for it, with a warning. Only
 # the font is hidden, from both programs; the colours still come from the person's KiCad settings.
 seen=$(mktemp -d "${BP_TMP:-${TMPDIR:-$HOME/.cache}}/font.XXXXXXXX")

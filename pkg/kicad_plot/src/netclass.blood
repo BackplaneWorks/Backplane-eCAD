@@ -63,17 +63,9 @@ pub struct Drawing {
 
 fn mils(v: f64) -> i64 { near(v * 254.0) }
 
-/// `rgb(1, 2, 3)` or `rgba(1, 2, 3, 0.5)`.
+// The colour of a net class; one that cannot be read is black, one without any colour is none.
 fn css_color(s: str) -> Option<Color> {
-    let from = s.find("(") catch { _ => return .None }
-    let end = s.find(")") catch { _ => return .None }
-    let inner = s[(from + 1)..end].clone()
-    let part = inner.split(",")
-    if part.len() < 3 { return .None }
-    let a = if part.len() > 3 { number(part[3].trim()) } else { 1.0 }
-    let c = Color {
-        r: number(part[0].trim()) / 255.0, g: number(part[1].trim()) / 255.0, b: number(part[2].trim()) / 255.0, a
-    }
+    let c = theme_color(s) ?? rgb(0, 0, 0)
     if c.r == 0.0 && c.g == 0.0 && c.b == 0.0 && c.a == 0.0 { .None } else { .Some(c) }
 }
 

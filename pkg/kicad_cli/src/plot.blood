@@ -128,7 +128,7 @@ priv fn read_request(args: [str], pdf: bool, png: bool = false) -> Option<Reques
 // How a schematic is to be drawn, but for what only some files have.
 priv fn schematic_options(r: Request) -> kicad_plot.SchematicOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { kicad_plot.Unsupported } {
     let o = kicad_plot.SchematicOptions {
-        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)?
+        mono: r.mono, family: r.family.clone(), defined: r.defined.clone(), sheet: sheet_from_here(r.sheet), pages: r.pages.clone(), theme: colours(r)
         default_hop: schematic_hop(), background: r.background, frame: r.frame, version: BUILD, places: .Some(places_here()), vars: sheet_vars(), world: world_here()
     }
     if r.thin is .Some(n) { o.thin = n }
@@ -225,10 +225,18 @@ test "bridge_path and bridge_enabled honor BLOOD_KICAD_NO_BRIDGE=1 over BLOOD_KI
 }
 
 // The colours a person asked for.
-priv fn colours(r: Request) -> Option<kicad_plot.Theme> needs { std.sys.Fs, std.sys.Env } fails { kicad_plot.Unsupported } {
+priv fn colours(r: Request) -> Option<kicad_plot.Theme> needs { std.sys.Fs, std.sys.Env } {
     let .Some(name) = r.theme else { return .None }
-    if !kicad_plot.theme_exists(name, settings_folder()) { return .None }
-    .Some(kicad_plot.schematic_theme(name, settings_folder())?)
+    kicad_plot.schematic_theme(name, theme_places())
+}
+
+/// Where colour themes are.
+pub fn theme_places() -> kicad_plot.ThemePlaces needs { std.sys.Fs, std.sys.Env } {
+    let vars: Map<str, str> = Map.new()
+    if std.sys.Env.var("KICAD10_3RD_PARTY") is .Some(v) { vars.insert("KICAD10_3RD_PARTY", v) }
+    with_own(mut vars)
+    let set = vars.lookup("KICAD10_3RD_PARTY") ?? ""
+    kicad_plot.ThemePlaces { mine: settings_folder(), installed: if set.is_empty() { "${documents_folder()}/kicad/10.99/3rdparty" } else { kicad_cli.paths.portable(set) } }
 }
 
 // A drawing sheet given on the command line may be in the folder one is in. Otherwise it is looked for beside the project.
@@ -599,8 +607,6 @@ struct BoardRequest {
     /// Pixels to an inch of a PNG file, and whether its edges are soft.
     dpi: i64 = 300
     smooth: bool = true
-    /// A colour theme asked for that there isn't.
-    lost_theme: str = ""
     board: kicad_plot.BoardOptions = kicad_plot.BoardOptions {}
 }
 
@@ -679,8 +685,11 @@ priv fn read_board_request(args: [str], pdf: bool, ps: bool = false, png: bool =
         } else if pdf && a == "--no-metadata" { r.named = false } else if pdf && (a.starts_with("--background-color=") || a.starts_with("--bg-color=") || a == "--bg-color" && has) {
             let said = if a == "--bg-color" { args[i].clone() } else { a[(a.find("=") catch { _ => 0 }) + 1..a.len()].clone() }
             if a == "--bg-color" { i += 1 }
-            let .Some(c) = kicad_plot.theme_color(said) else { return .None }
-            if c.r != 0.0 || c.g != 0.0 || c.b != 0.0 || c.a != 0.0 { r.board.ground = .Some(c) }
+            // As with a stackup's colour, a text that cannot be read is black.
+            let (red, green, blue, seen) = kicad_plot.color_parts(said)
+            if !said.is_empty() && red + green + blue + seen > 0 {
+                r.board.ground = .Some(kicad_plot.Color { r: red.to_f64() / 255.0, g: green.to_f64() / 255.0, b: blue.to_f64() / 255.0, a: seen.to_f64() / 255.0 })
+            }
         } else if a == "--check-zones" { r.check_zones = true } else if a == "--all-copper-layers" { r.all_copper = true } else if (a == "-m" || a == "--mirror") {
             r.board.mirror = true
         } else if a == "--sp" || a == "--sketch-pads-on-fab-layers" { r.board.sketch_pads = true } else if a == "--spn" || a == "--sketch-pad-numbers" {
@@ -949,7 +958,7 @@ priv fn picked(b: kicad_plot.BoardPlot, r: BoardRequest) -> Option<(Vec<u64>, Ve
         std.sys.Stdio.eprintln("At least one layer must be specified")
         return .None
     }
-    if !r.lost_theme.is_empty() && !r.board.mono { let _ = try std.sys.Stdio.write_out("Color theme '${r.lost_theme}' not found, will use theme from PCB Editor.\n") }
+    if !b.lost_theme.is_empty() && !r.board.mono { let _ = try std.sys.Stdio.write_out("Color theme '${b.lost_theme}' not found, will use theme from PCB Editor.\n") }
     .Some((all, common))
 }
 
@@ -970,7 +979,7 @@ priv fn load_board(mut r: BoardRequest) -> kicad_plot.BoardPlot needs { std.sys.
     let stem = if r.input.ends_with(".kicad_pcb") { r.input[0..(r.input.len() - 10)].clone() } else { r.input.clone() }
     let pro = (try std.sys.Fs.read_text("$stem.kicad_pro")).ok() ?? ""
     r.board.config = settings_folder()
-    if !r.board.theme.is_empty() && !kicad_plot.theme_exists(r.board.theme, r.board.config) { r.lost_theme = std.mem.replace(mut r.board.theme, "_builtin_default") }
+    r.board.installed = theme_places().installed
     r.board.vars = sheet_vars()
     r.board.defined = r.defines.clone()
     if r.board.frame && !r.sheet.is_empty() { r.board.sheet = sheet_place(r.sheet, project_folder(r.input), r.board.vars) }
@@ -1001,7 +1010,9 @@ pub fn gerber_board(path: str, given: str = "") -> kicad_plot.BoardPlot needs { 
 /// `sheet` draws the drawing sheet too: the one named, or the project's for "". `plain` is the board before its variant.
 pub fn gerber_board_nodes(move text: str, move nodes: Vec<kicad_sexpr.Node>, path: str, pro: str, defined: Map<str, str>, variant: str, about: str, sheet: Option<str> = .None, plain: str = "") -> kicad_plot.BoardPlot needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { kicad_plot.Unsupported } {
     let opt = kicad_plot.BoardOptions { frame: false, drill: 0, gerber: true, defined: defined.clone(), variant: variant.clone(), variant_about: about.clone(), plain: plain.clone() }
-    opt.config = settings_folder()
+    let places = theme_places()
+    opt.config = places.mine.clone()
+    opt.installed = places.installed.clone()
     opt.vars = sheet_vars()
     if sheet is .Some(name) {
         opt.frame = true

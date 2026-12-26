@@ -230,14 +230,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         }
     }
     if input_path.is_empty() { std.sys.Stdio.eprintln("Missing input file"); return 1 }
-    let config = kicad_cli.plot.settings_folder()
-    let theme: Option<kicad_plot.Theme> = .None
-    if !bw && !theme_name.is_empty() && kicad_plot.theme_exists(theme_name, config) {
-        theme = .Some(kicad_plot.schematic_theme(theme_name, config) catch { kicad_plot.Unsupported { what } => {
-            std.sys.Stdio.eprintln("Cannot use theme '$theme_name': $what")
-            return 2
-        } })
-    }
+    let theme: Option<kicad_plot.Theme> = if bw { .None } else { kicad_plot.schematic_theme(theme_name, kicad_cli.plot.theme_places()) }
     if !(std.sys.Fs.exists(input_path) ?? false) {
         std.sys.Stdio.eprintln("Symbol file does not exist or is not accessible")
         return 3

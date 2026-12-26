@@ -1,0 +1,286 @@
+/// Colours as people write them in themes, stackups and net classes, read as KiCad does: by wxColour, and what that
+/// cannot read by GTK. Compared with 17.4 on thousands of texts, good and damaged.
+namespace kicad_plot
+
+priv fn white_byte(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+priv fn past_blanks(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && white_byte(b[i]) { i += 1 }
+    i
+}
+
+priv fn byte_is(b: [u8], i: u64, c: u8) -> bool { i < b.len() && b[i] == c }
+
+priv fn digits_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    i
+}
+
+// A whole number as `%d` takes it, kept in bounds, and where it ends.
+priv fn whole_at(b: [u8], from: u64) -> Option<(i64, u64)> {
+    let i = past_blanks(b, from)
+    let minus = byte_is(b, i, '-')
+    if minus || byte_is(b, i, '+') { i += 1 }
+    let end = digits_end(b, i)
+    if end == i { return .None }
+    let v: i64 = 0
+    for k in i..end { v = low(v * 10 + (b[k] - '0').to_i64(), 1000000) }
+    .Some((if minus { -v } else { v }, end))
+}
+
+// A number as strtod takes it, and where it ends.
+priv fn real_at(b: [u8], from: u64) -> Option<(f64, u64)> {
+    let start = past_blanks(b, from)
+    let i = start
+    if byte_is(b, i, '-') || byte_is(b, i, '+') { i += 1 }
+    let whole = digits_end(b, i)
+    let end = whole
+    if byte_is(b, whole, '.') { end = digits_end(b, whole + 1) }
+    if end == i || end == i + 1 && whole == i { return .None }
+    if end == i + 1 && b[i] == '0' && end + 1 < b.len() && b[end] | 32 == 'x' && hex_value(b[end + 1]).is_some() {
+        let v = 0u64
+        end += 1
+        while end < b.len() {
+            let .Some(d) = hex_value(b[end]) else { break }
+            v = (v & 0xFFFFFFF) * 16 + d
+            end += 1
+        }
+        return .Some((if b[start] == '-' { -(v.to_f64()) } else { v.to_f64() }, end))
+    }
+    if byte_is(b, end, 'e') || byte_is(b, end, 'E') {
+        let k = end + 1
+        if byte_is(b, k, '-') || byte_is(b, k, '+') { k += 1 }
+        let last = digits_end(b, k)
+        if last > k { end = last }
+    }
+    let text = if whole == i { "0" } else { "" }
+    for k in i..end {
+        // A dot with nothing after it.
+        if b[k] == '.' && (k + 1 == end || b[k + 1] < '0' || b[k + 1] > '9') { continue }
+        let c = b[k]
+        if c >= '0' && c <= '9' { text = "$text${c - '0'}" } else { text = "$text${if c == '.' { "." } else if c == '-' { "-" } else if c == '+' { "" } else { "e" }}" }
+    }
+    let v = std.num.parse_f64(text) catch { _ => return .None }
+    .Some((if b[start] == '-' { -v } else { v }, end))
+}
+
+priv fn color_step(v: i64) -> u64 { high(0, low(v, 255)).to_u64() }
+
+// wxColourBase::FromString. It knows no names in the command line.
+priv fn wx_color(s: str) -> Option<[u64; 4]> {
+    let b = std.bytes.of_str(s)
+    if b.len() < 3 { return .None }
+    if byte_is(b, 0, '#') {
+        let i = past_blanks(b, 1)
+        let minus = byte_is(b, i, '-')
+        if minus || byte_is(b, i, '+') { i += 1 }
+        if i + 2 < b.len() && b[i] == '0' && b[i + 1] | 32 == 'x' && hex_value(b[i + 2]).is_some() { i += 2 }
+        let v = 0u64
+        let from = i
+        while i < b.len() {
+            let .Some(d) = hex_value(b[i]) else { break }
+            v = (v & 0xFFFFFFF) * 16 + d
+            i += 1
+        }
+        if i == from { return .None }
+        if minus { v = (0x100000000 - v) & 0xFFFFFFFF }
+        return match b.len() {
+            4 => .Some([((v >> 8) & 15) * 17, ((v >> 4) & 15) * 17, (v & 15) * 17, 255])
+            5 => .Some([((v >> 12) & 15) * 17, ((v >> 8) & 15) * 17, ((v >> 4) & 15) * 17, (v & 15) * 17])
+            7 => .Some([(v >> 16) & 255, (v >> 8) & 255, v & 255, 255])
+            9 => .Some([(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255])
+            _ => .None
+        }
+    }
+    if s.len() < 5 || b[0] | 32 != 'r' || b[1] | 32 != 'g' || b[2] | 32 != 'b' { return .None }
+    let clear = b[3] | 32 == 'a'
+    let i = if clear { 4u64 } else { 3 }
+    if !byte_is(b, i, '(') { return .None }
+    i += 1
+    let v: [u64; 4] = [0, 0, 0, 255]
+    for k in 0..3 {
+        let .Some((n, end)) = whole_at(b, i) else { return .None }
+        v[k] = color_step(n)
+        i = past_blanks(b, end)
+        if k < 2 || clear {
+            if !byte_is(b, i, ',') { return .None }
+            i += 1
+        }
+    }
+    if clear {
+        // All up to the bracket, which may be missing, must be the number.
+        let .Some((a, end)) = real_at(b, i) else { return .None }
+        end = past_blanks(b, end)
+        if end < b.len() && b[end] != ')' { return .None }
+        v[3] = color_step(std.f64.round(high_f(-1000.0, low_f(a, 1000.0)) * 255.0).to_i64())
+    }
+    .Some(v)
+}
+
+priv fn low_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn high_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+// GTK keeps a part as a number from 0 to 1, pango in 16 bits.
+priv fn part_of(v: f64) -> u64 { (high_f(0.0, low_f(v, 1.0)) * 65535.0 + 0.5).to_u64() >> 8 }
+
+// gdk_rgba_parse.
+priv fn gdk_color(s: str) -> Option<[u64; 4]> {
+    if s.starts_with("#") { return pango_digits(s) }
+    if !s.starts_with("rgb") { return named_color(s) }
+    let b = std.bytes.of_str(s)
+    let clear = s.starts_with("rgba")
+    let i = past_blanks(b, if clear { 4 } else { 3 })
+    if !byte_is(b, i, '(') { return .None }
+    i += 1
+    let v: [u64; 4] = [0, 0, 0, 255]
+    for k in 0..3 {
+        let .Some((n, end)) = real_at(b, i) else { return .None }
+        i = past_blanks(b, end)
+        if byte_is(b, i, '%') {
+            v[k] = part_of(n / 100.0)
+            i = past_blanks(b, i + 1)
+        } else { v[k] = part_of(n / 255.0) }
+        if k < 2 || clear {
+            if !byte_is(b, i, ',') { return .None }
+            i += 1
+        }
+    }
+    if clear {
+        let .Some((a, end)) = real_at(b, i) else { return .None }
+        v[3] = color_step(std.f64.round(high_f(0.0, low_f(a, 1.0)) * 255.0).to_i64())
+        i = past_blanks(b, end)
+    }
+    if !byte_is(b, i, ')') || past_blanks(b, i + 1) != b.len() { return .None }
+    .Some(v)
+}
+
+// `#rrrgggbbb` and `#rrrrggggbbbb`; the shorter ones are read before.
+priv fn pango_digits(s: str) -> Option<[u64; 4]> {
+    let b = std.bytes.of_str(s)
+    if b.len() != 10 && b.len() != 13 { return .None }
+    for k in 1..b.len() { if hex_value(b[k]).is_none() { return .None } }
+    let wide = (b.len() - 1) / 3
+    let v: [u64; 4] = [0, 0, 0, 255]
+    for k in 0..3 { v[k] = (hex_value(b[1 + k * wide]) ?? 0) * 16 + (hex_value(b[2 + k * wide]) ?? 0) }
+    .Some(v)
+}
+
+priv fn six_digits(s: str) -> [u64; 4] {
+    let v = 0u64
+    for c in std.bytes.of_str(s) { v = v * 16 + (hex_value(c) ?? 0) }
+    [v >> 16, (v >> 8) & 255, v & 255, 255]
+}
+
+// Pango heeds no case, and no spaces before a letter.
+priv fn named_color(s: str) -> Option<[u64; 4]> {
+    if s.is_empty() || s.ends_with(" ") { return .None }
+    let name = s.replace(" ", "").lower()
+    for row in COLOR_NAMES {
+        let at = row.len() - 7
+        if at == name.len() && row[0..at] == name { return .Some(six_digits(row[at + 1..row.len()].clone())) }
+    }
+    let b = std.bytes.of_str(name)
+    let from = b.len()
+    while from > 0 && b[from - 1] >= '0' && b[from - 1] <= '9' { from -= 1 }
+    if from == b.len() || b.len() - from > 3 { return .None }
+    let word = name[0..from].clone()
+    let n = std.num.parse_u64(name[from..name.len()]) ?? 1000
+    if word == "gray" || word == "grey" {
+        if n > 100 || b[from] == '0' && b.len() - from > 1 { return .None }
+        let v = (n.to_f64() * 2.55 + 0.5).to_u64()
+        return .Some([v, v, v, 255])
+    }
+    if n < 1 || n > 4 || b.len() - from != 1 { return .None }
+    for row in COLOR_SHADES {
+        let at = row.len() - 25
+        if at == word.len() && row[0..at] == word { return .Some(six_digits(row[at + n * 6 - 5..at + n * 6 + 1].clone())) }
+    }
+    .None
+}
+
+/// The red, green, blue and opacity of a colour's text, 0 to 255, or nothing where KiCad cannot read it.
+pub fn written_color(s: str) -> Option<[u64; 4]> {
+    if wx_color(s) is .Some(v) { return .Some(v) }
+    gdk_color(s)
+}
+
+/// A colour's text; colours are kept in 256 steps.
+pub fn theme_color(s: str) -> Option<Color> {
+    let .Some(v) = written_color(s) else { return .None }
+    .Some(Color { r: v[0].to_f64() / 255.0, g: v[1].to_f64() / 255.0, b: v[2].to_f64() / 255.0, a: v[3].to_f64() / 255.0 })
+}
+
+fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+// Every name of a colour KiCad knows, those of CSS and X11.
+priv const COLOR_NAMES: [str; 152] = [
+    "aliceblue F0F8FF", "antiquewhite FAEBD7", "aqua 00FFFF", "aquamarine 7FFFD4", "azure F0FFFF", "beige F5F5DC", "bisque FFE4C4", "black 000000",
+    "blanchedalmond FFEBCD", "blue 0000FF", "blueviolet 8A2BE2", "brown A52A2A", "burlywood DEB887", "cadetblue 5F9EA0", "chartreuse 7FFF00",
+    "chocolate D2691E", "coral FF7F50", "cornflowerblue 6495ED", "cornsilk FFF8DC", "crimson DC143C", "cyan 00FFFF", "darkblue 00008B",
+    "darkcyan 008B8B", "darkgoldenrod B8860B", "darkgray A9A9A9", "darkgreen 006400", "darkgrey A9A9A9", "darkkhaki BDB76B", "darkmagenta 8B008B",
+    "darkolivegreen 556B2F", "darkorange FF8C00", "darkorchid 9932CC", "darkred 8B0000", "darksalmon E9967A", "darkseagreen 8FBC8F",
+    "darkslateblue 483D8B", "darkslategray 2F4F4F", "darkslategrey 2F4F4F", "darkturquoise 00CED1", "darkviolet 9400D3", "deeppink FF1493",
+    "deepskyblue 00BFFF", "dimgray 696969", "dimgrey 696969", "dodgerblue 1E90FF", "firebrick B22222", "floralwhite FFFAF0", "forestgreen 228B22",
+    "fuchsia FF00FF", "gainsboro DCDCDC", "ghostwhite F8F8FF", "gold FFD700", "goldenrod DAA520", "gray 808080", "green 008000", "greenyellow ADFF2F",
+    "grey 808080", "honeydew F0FFF0", "hotpink FF69B4", "indianred CD5C5C", "indigo 4B0082", "ivory FFFFF0", "khaki F0E68C", "lavender E6E6FA",
+    "lavenderblush FFF0F5", "lawngreen 7CFC00", "lemonchiffon FFFACD", "lightblue ADD8E6", "lightcoral F08080", "lightcyan E0FFFF",
+    "lightgoldenrod EEDD82", "lightgoldenrodyellow FAFAD2", "lightgray D3D3D3", "lightgreen 90EE90", "lightgrey D3D3D3", "lightpink FFB6C1",
+    "lightsalmon FFA07A", "lightseagreen 20B2AA", "lightskyblue 87CEFA", "lightslateblue 8470FF", "lightslategray 778899", "lightslategrey 778899",
+    "lightsteelblue B0C4DE", "lightyellow FFFFE0", "lime 00FF00", "limegreen 32CD32", "linen FAF0E6", "magenta FF00FF", "maroon 800000",
+    "mediumaquamarine 66CDAA", "mediumblue 0000CD", "mediumorchid BA55D3", "mediumpurple 9370DB", "mediumseagreen 3CB371", "mediumslateblue 7B68EE",
+    "mediumspringgreen 00FA9A", "mediumturquoise 48D1CC", "mediumvioletred C71585", "midnightblue 191970", "mintcream F5FFFA", "mistyrose FFE4E1",
+    "moccasin FFE4B5", "navajowhite FFDEAD", "navy 000080", "navyblue 000080", "oldlace FDF5E6", "olive 808000", "olivedrab 6B8E23", "orange FFA500",
+    "orangered FF4500", "orchid DA70D6", "palegoldenrod EEE8AA", "palegreen 98FB98", "paleturquoise AFEEEE", "palevioletred DB7093",
+    "papayawhip FFEFD5", "peachpuff FFDAB9", "peru CD853F", "pink FFC0CB", "plum DDA0DD", "powderblue B0E0E6", "purple 800080",
+    "rebeccapurple 663399", "red FF0000", "rosybrown BC8F8F", "royalblue 4169E1", "saddlebrown 8B4513", "salmon FA8072", "sandybrown F4A460",
+    "seagreen 2E8B57", "seashell FFF5EE", "sienna A0522D", "silver C0C0C0", "skyblue 87CEEB", "slateblue 6A5ACD", "slategray 708090",
+    "slategrey 708090", "snow FFFAFA", "springgreen 00FF7F", "steelblue 4682B4", "tan D2B48C", "teal 008080", "thistle D8BFD8", "tomato FF6347",
+    "turquoise 40E0D0", "violet EE82EE", "violetred D02090", "wheat F5DEB3", "white FFFFFF", "whitesmoke F5F5F5", "yellow FFFF00",
+    "yellowgreen 9ACD32"
+]
+
+// The colours X11 has in four shades, `snow1` to `snow4`.
+priv const COLOR_SHADES: [str; 78] = [
+    "antiquewhite FFEFDBEEDFCCCDC0B08B8378", "aquamarine 7FFFD476EEC666CDAA458B74", "azure F0FFFFE0EEEEC1CDCD838B8B",
+    "bisque FFE4C4EED5B7CDB79E8B7D6B", "blue 0000FF0000EE0000CD00008B", "brown FF4040EE3B3BCD33338B2323", "burlywood FFD39BEEC591CDAA7D8B7355",
+    "cadetblue 98F5FF8EE5EE7AC5CD53868B", "chartreuse 7FFF0076EE0066CD00458B00", "chocolate FF7F24EE7621CD661D8B4513",
+    "coral FF7256EE6A50CD5B458B3E2F", "cornsilk FFF8DCEEE8CDCDC8B18B8878", "cyan 00FFFF00EEEE00CDCD008B8B", "darkgoldenrod FFB90FEEAD0ECD950C8B6508",
+    "darkolivegreen CAFF70BCEE68A2CD5A6E8B3D", "darkorange FF7F00EE7600CD66008B4500", "darkorchid BF3EFFB23AEE9A32CD68228B",
+    "darkseagreen C1FFC1B4EEB49BCD9B698B69", "darkslategray 97FFFF8DEEEE79CDCD528B8B", "deeppink FF1493EE1289CD10768B0A50",
+    "deepskyblue 00BFFF00B2EE009ACD00688B", "dodgerblue 1E90FF1C86EE1874CD104E8B", "firebrick FF3030EE2C2CCD26268B1A1A",
+    "gold FFD700EEC900CDAD008B7500", "goldenrod FFC125EEB422CD9B1D8B6914", "green 00FF0000EE0000CD00008B00", "honeydew F0FFF0E0EEE0C1CDC1838B83",
+    "hotpink FF6EB4EE6AA7CD60908B3A62", "indianred FF6A6AEE6363CD55558B3A3A", "ivory FFFFF0EEEEE0CDCDC18B8B83", "khaki FFF68FEEE685CDC6738B864E",
+    "lavenderblush FFF0F5EEE0E5CDC1C58B8386", "lemonchiffon FFFACDEEE9BFCDC9A58B8970", "lightblue BFEFFFB2DFEE9AC0CD68838B",
+    "lightcyan E0FFFFD1EEEEB4CDCD7A8B8B", "lightgoldenrod FFEC8BEEDC82CDBE708B814C", "lightpink FFAEB9EEA2ADCD8C958B5F65",
+    "lightsalmon FFA07AEE9572CD81628B5742", "lightskyblue B0E2FFA4D3EE8DB6CD607B8B", "lightsteelblue CAE1FFBCD2EEA2B5CD6E7B8B",
+    "lightyellow FFFFE0EEEED1CDCDB48B8B7A", "magenta FF00FFEE00EECD00CD8B008B", "maroon FF34B3EE30A7CD29908B1C62",
+    "mediumorchid E066FFD15FEEB452CD7A378B", "mediumpurple AB82FF9F79EE8968CD5D478B", "mistyrose FFE4E1EED5D2CDB7B58B7D7B",
+    "navajowhite FFDEADEECFA1CDB38B8B795E", "olivedrab C0FF3EB3EE3A9ACD32698B22", "orange FFA500EE9A00CD85008B5A00",
+    "orangered FF4500EE4000CD37008B2500", "orchid FF83FAEE7AE9CD69C98B4789", "palegreen 9AFF9A90EE907CCD7C548B54",
+    "paleturquoise BBFFFFAEEEEE96CDCD668B8B", "palevioletred FF82ABEE799FCD68898B475D", "peachpuff FFDAB9EECBADCDAF958B7765",
+    "pink FFB5C5EEA9B8CD919E8B636C", "plum FFBBFFEEAEEECD96CD8B668B", "purple 9B30FF912CEE7D26CD551A8B", "red FF0000EE0000CD00008B0000",
+    "rosybrown FFC1C1EEB4B4CD9B9B8B6969", "royalblue 4876FF436EEE3A5FCD27408B", "salmon FF8C69EE8262CD70548B4C39",
+    "seagreen 54FF9F4EEE9443CD802E8B57", "seashell FFF5EEEEE5DECDC5BF8B8682", "sienna FF8247EE7942CD68398B4726", "skyblue 87CEFF7EC0EE6CA6CD4A708B",
+    "slateblue 836FFF7A67EE6959CD473C8B", "slategray C6E2FFB9D3EE9FB6CD6C7B8B", "snow FFFAFAEEE9E9CDC9C98B8989",
+    "springgreen 00FF7F00EE7600CD66008B45", "steelblue 63B8FF5CACEE4F94CD36648B", "tan FFA54FEE9A49CD853F8B5A2B", "thistle FFE1FFEED2EECDB5CD8B7B8B",
+    "tomato FF6347EE5C42CD4F398B3626", "turquoise 00F5FF00E5EE00C5CD00868B", "violetred FF3E96EE3A8CCD32788B2252", "wheat FFE7BAEED8AECDBA968B7E66",
+    "yellow FFFF00EEEE00CDCD008B8B00"
+]
+
+test "colours are read as KiCad reads them" {
+    for (text, r, g, b, a) in [
+        ("rgb(1, 2, 3)", 1u64, 2u64, 3u64, 255u64), ("rgb (1, 2, 3)", 1, 2, 3, 255), ("RGB(300,-2,3)x", 255, 0, 3, 255), ("rgba(1, 2, 3, .002", 1, 2, 3, 1)
+        ("rgb(10%, 50%, 1.5)", 25, 128, 1, 255), ("#123", 17, 34, 51, 255), ("#1234", 17, 34, 51, 68), ("#10203040", 16, 32, 48, 64), ("#abcdef123456", 171, 239, 52, 255)
+        ("Light Gray", 211, 211, 211, 255), ("snow3", 205, 201, 201, 255), ("grey50", 127, 127, 127, 255), (" red", 255, 0, 0, 255)
+    ] {
+        assert written_color(text) == Option.Some([r, g, b, a])
+    }
+    for text in ["", "red ", "nothing", "rgb(1, 2)", "rgba(1, 2, 3)", "rgba(1, 2, 3, 50%)", "#12345", "gray101", "gray05", "snow5", "rgb (1, 2, 3, 0.5)"] { assert written_color(text).is_none() }
+}
