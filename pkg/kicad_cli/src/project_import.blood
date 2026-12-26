@@ -45,15 +45,16 @@ fn probe_pcb(path: str, data: [u8]) -> PcbProbe {
     if low.ends_with(".dip") { return if kicad_import.is_diptrace(data) { PcbProbe.Yes } else { PcbProbe.No } }
     if low.ends_with(".lay6") || low.ends_with(".lay") { return if kicad_import.is_sprint(data) { PcbProbe.Yes } else { PcbProbe.No } }
     if kicad_import.is_easy_name(path) {
-        if low.ends_with(".epro") || low.ends_with(".zip") {
+        if low.ends_with(".epro") || low.ends_with(".epro2") || low.ends_with(".zip") {
             let pv = kicad_import.pro_version(path, data)
             if pv == 2 {
                 return if !kicad_import.easyeda_pro_pcbs(data).is_empty() { PcbProbe.Yes } else { PcbProbe.No }
             }
-            if pv == 3 { return PcbProbe.Bridge }
+            if pv == 3 {
+                return if !kicad_import.easyeda_pro3_pcbs(data).is_empty() { PcbProbe.Yes } else { PcbProbe.No }
+            }
             return PcbProbe.No
         }
-        if low.ends_with(".epro2") { return PcbProbe.Bridge }
         if low.ends_with(".json") {
             if kicad_import.is_sch_easyeda(path, data) { return PcbProbe.No }
             if is_easyeda_std_pcb(data) { return PcbProbe.Yes }
@@ -360,6 +361,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let board_is_easy_std = false
     let board_is_multi = false
     let epro_root_sch_name = ""
+    let epro_root_last = false
     let board_files: Vec<str> = []
     let sch_sheets: Vec<kicad_cli.sch_import.ProjectSheet> = []
     let ret: u8 = 0
@@ -374,8 +376,9 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                 let handled_epro = false
                 if kicad_import.is_easy_name(abs_in) {
                     let pdata = std.sys.Fs.read(abs_in) catch { _ => return 254 }
-                    if kicad_import.pro_version(abs_in, pdata) == 2 {
-                        let pcbs = kicad_import.easyeda_pro_pcbs(pdata)
+                    let pv = kicad_import.pro_version(abs_in, pdata)
+                    if pv == 2 || pv == 3 {
+                        let pcbs = if pv == 2 { kicad_import.easyeda_pro_pcbs(pdata) } else { kicad_import.easyeda_pro3_pcbs(pdata) }
                         if !pcbs.is_empty() {
                             let multi = pcbs.len() > 1
                             let used: Set<str> = Set.new()
@@ -405,7 +408,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
                             }
                             if ret != 0 { break }
                             board_is_multi = multi
-                            epro_root_sch_name = kicad_import.easyeda_pro_root_sch_name(pdata)
+                            epro_root_sch_name = if pv == 2 { kicad_import.easyeda_pro_root_sch_name(pdata) } else { kicad_import.easyeda_pro3_root_sch_name(pdata) }
+                            epro_root_last = pv == 2
                             handled_epro = true
                             accepted = true
                         }
@@ -476,15 +480,16 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
         if have_sch {
             if !sch_sheets.is_empty() {
                 if !epro_root_sch_name.is_empty() && sch_sheets.len() > 1 && sch_sheets[0].top && sch_sheets[0].name.is_empty() {
+                    let root = sch_sheets[0].clone()
+                    root.name = epro_root_sch_name.clone()
+                    if root.uuid.is_empty() { root.uuid = kicad_cli.upgrade.id_from("import-sheet\n$pro_leaf\n0") }
+                    if !epro_root_last { sheets.push(root.clone()) }
                     for si in 1..sch_sheets.len() {
                         let sh = sch_sheets[si].clone()
                         if sh.uuid.is_empty() { sh.uuid = kicad_cli.upgrade.id_from("import-sheet\n$pro_leaf\n$si") }
                         sheets.push(sh)
                     }
-                    let root = sch_sheets[0].clone()
-                    root.name = epro_root_sch_name.clone()
-                    if root.uuid.is_empty() { root.uuid = kicad_cli.upgrade.id_from("import-sheet\n$pro_leaf\n0") }
-                    sheets.push(root)
+                    if epro_root_last { sheets.push(root) }
                 } else {
                     for si in 0..sch_sheets.len() {
                         let sh = sch_sheets[si].clone()

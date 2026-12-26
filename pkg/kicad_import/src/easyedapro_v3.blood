@@ -265,8 +265,81 @@ fn safe_table(r: Item3) -> Option<Spacing> fails { Broken } {
     .None
 }
 
+/// Lists `(pcb_id, pcb_name)` pairs in sorted ID order for an EasyEDA Pro v3 (`.epro2`/`.zip`) archive.
+pub fn easyeda_pro3_pcbs(data: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !is_zip(data) { return out }
+    let members = zip_members(data) catch { _ => return out }
+    let papers: Vec<Paper> = []
+    for m in members {
+        if !lower(m.name).ends_with(".epru") { continue }
+        let raw = m.open(data) catch { _ => return out }
+        let text = std.text.from_utf8_slice(raw[0..raw.len()]) ?? return out
+        read_papers(m.name, text, mut papers, ["PCB"]) catch { _ => return out }
+    }
+    let places: Map<str, u64> = Map.new()
+    let boards: Vec<str> = []
+    for i in 0..papers.len() {
+        let id = papers[i].id.clone()
+        if !places.contains(id) { boards.push(id.clone()) }
+        places.insert(id, i)
+    }
+    boards.sort()
+    for id in boards {
+        let title = word3(papers[places.lookup(id) ?? 0].meta(), "title", id)
+        out.push((id.clone(), if title.is_empty() { id.clone() } else { title }))
+    }
+    out
+}
+
+/// Returns the first page's title (`SCH_PAGE` `META.title` sorted by `zIndex`, order) for the first `SCH` in EasyEDA Pro v3.
+pub fn easyeda_pro3_root_sch_name(data: [u8]) -> str {
+    if !is_zip(data) { return "" }
+    let members = zip_members(data) catch { _ => return "" }
+    let papers: Vec<Paper> = []
+    for m in members {
+        if !lower(m.name).ends_with(".epru") { continue }
+        let raw = m.open(data) catch { _ => return "" }
+        let text = std.text.from_utf8_slice(raw[0..raw.len()]) ?? return ""
+        read_papers(m.name, text, mut papers, ["SCH", "SCH_PAGE"]) catch { _ => return "" }
+    }
+    let places: Map<str, u64> = Map.new()
+    let (sch_ids, page_ids): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..papers.len() {
+        let key = "${papers[i].kind} ${papers[i].id}"
+        if !places.contains(key) {
+            if papers[i].kind == "SCH" { sch_ids.push(papers[i].id.clone()) }
+            else if papers[i].kind == "SCH_PAGE" { page_ids.push(papers[i].id.clone()) }
+        }
+        places.insert(move key, i)
+    }
+    sch_ids.sort(); page_ids.sort()
+    if sch_ids.is_empty() { return "" }
+    let sch_id = sch_ids[0].clone()
+    let best_z: i64 = 9223372036854775807
+    let best_title = ""
+    let found = false
+    for pid in page_ids {
+        let idx = places.lookup("SCH_PAGE $pid") ?? continue
+        let meta = papers[idx].meta()
+        if word3(meta, "schematic") != sch_id { continue }
+        let z = int3(meta, "zIndex", 0)
+        if !found || z < best_z {
+            best_z = z
+            best_title = word3(meta, "title", "")
+            found = true
+        }
+    }
+    best_title
+}
+
 /// A board of the professional edition's third version. A failure without words is something only KiCad reads.
 pub fn read_easyeda_pro3(name: str, data: [u8]) -> Board fails { Broken } {
+    read_easyeda_pro3_id(name, data, "")?
+}
+
+/// Like `read_easyeda_pro3`, choosing `want_id` when non-empty.
+pub fn read_easyeda_pro3_id(name: str, data: [u8], want_id: str) -> Board fails { Broken } {
     let papers: Vec<Paper> = []
     for m in zip_members(data)? {
         if !lower(m.name).ends_with(".epru") { continue }
@@ -284,6 +357,7 @@ pub fn read_easyeda_pro3(name: str, data: [u8]) -> Board fails { Broken } {
     boards.sort()
     prints.sort()
     if boards.is_empty() { fail broken(NO_BOARD) }
+    let target = if want_id.is_empty() { boards[0].clone() } else { want_id.clone() }
     let lib = pro_library(name)
     let taken: Set<str> = Set.new()
     let names: Map<str, str> = Map.new()
@@ -298,7 +372,7 @@ pub fn read_easyeda_pro3(name: str, data: [u8]) -> Board fails { Broken } {
     }
     let p = Pro.new(false)
     let all = blank_foot("", pt(0, 0), F_FAB)
-    let sheet = places.lookup("PCB ${boards[0]}") ?? fail broken("")
+    let sheet = places.lookup("PCB $target") ?? fail broken("")
     for r in papers[sheet].rows { if safe_table(r)? is .Some(t) { p.spacing = t; break } }
     let parts: Map<str, u64> = Map.new()
     let ids: Vec<str> = []
