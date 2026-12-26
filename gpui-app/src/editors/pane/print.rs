@@ -610,6 +610,9 @@ impl KicadBloodPane {
             (None, true) => return Err("No printer was found. Preview opens the pages in your PDF viewer.".into()),
             _ => None,
         };
+        if !self.printing.as_ref().ok_or("Nothing to print")?.board {
+            self.take_in_sheets()?;
+        }
         let p = self.printing.as_ref().ok_or("Nothing to print")?;
         let mode = if p.board { EditorMode::Pcb } else { EditorMode::Schematic };
         let (board, path) = (p.board, p.path.clone());

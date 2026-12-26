@@ -829,6 +829,8 @@ impl KicadBloodPane {
         Ok((assign, folder))
     }
     fn write_assign(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let sheets = self.sheets_now()?;
         let Some(assign) = &self.assign else { return Ok(()) };
         let edits = assign.written(&sheets)?;

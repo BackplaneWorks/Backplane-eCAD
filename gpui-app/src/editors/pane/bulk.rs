@@ -858,6 +858,8 @@ impl KicadBloodPane {
         }
     }
     fn bulk_apply(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let Some(form) = self.bulk.as_ref() else { return Ok(()) };
         if form.kind == Kind::Ink {
             let what = form.outcome()?;

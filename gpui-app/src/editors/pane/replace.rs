@@ -142,8 +142,41 @@ fn replaced(sheet: &Sexpr, old: &str, new: &str) -> Result<(Vec<Sexpr>, usize), 
 }
 
 impl KicadBloodPane {
-    /// The sheets of the schematic as they are now, with what is not saved yet, here or in another pane.
+    /// Opens the sheets of the schematic that an agent has changed while nobody has them open: their changes are
+    /// neither on disk nor in any pane, so what reads the sheets would miss them, and what writes them undo them.
+    pub(super) fn take_in_sheets(&mut self) -> Result<(), String> {
+        let _turn = crate::engine::person_turn();
+        let mut taken: Vec<PathBuf> = vec![];
+        // Such a sheet can name others that the tree does not have yet.
+        loop {
+            let Some(tree) = &self.hierarchy.tree else { return Ok(()) };
+            let files = tree.unique_files();
+            let apart = crate::engine::unsaved_apart().map_err(|e| format!("Cannot tell whether an agent has changed a sheet: {e}. Try again"))?;
+            let changed: Vec<_> = files.into_iter().filter(|f| apart.iter().any(|a| is_file(f, a))).collect();
+            if changed.is_empty() {
+                return Ok(());
+            }
+            for file in changed {
+                let why = |e: String| format!("Cannot read what an agent has changed in {}: {e}. Try again", file.display());
+                if taken.contains(&file) {
+                    return Err(why("the engine keeps it".into()));
+                }
+                // Opening alone gives what is on disk when the engine is busy. Reading the text takes its copy or says so.
+                if !self.open_schematics().any(|s| is_file(&file, s.doc.path())) {
+                    let sheet = Sheet::new(Sheet::load(&file, self.canvas_frame.get())?);
+                    self.parked_schematics.insert(file.clone(), sheet);
+                }
+                let sheet = self.open_schematics().find(|s| is_file(&file, s.doc.path())).ok_or("A sheet was closed meanwhile")?;
+                sheet.doc.text().map_err(why)?;
+                sheet.refresh()?;
+                taken.push(file);
+            }
+            self.reread_tree()?;
+        }
+    }
+    /// The sheets of the schematic as they are now, with what is not saved yet, here, in another pane or by an agent.
     pub(super) fn sheets_now(&mut self) -> Result<Vec<(PathBuf, Sexpr)>, String> {
+        self.take_in_sheets()?;
         let files = self.hierarchy.tree.as_ref().ok_or("Open a schematic first")?.unique_files();
         let mut out = vec![];
         for file in files {
@@ -156,8 +189,10 @@ impl KicadBloodPane {
         }
         Ok(out)
     }
-    /// Change these sheets, open or not: all of them or none, in one undo step.
+    /// Change these sheets, open or not: all of them or none, in one undo step. Who works out the change from what
+    /// the sheets are holds `person_turn` from that reading on, or an agent's change in between is undone.
     pub(super) fn on_sheets(&mut self, files: &[PathBuf], mut change: impl FnMut(&PathBuf, &mut Document) -> Result<(), String>) -> Result<(), String> {
+        let _turn = crate::engine::person_turn();
         for file in files {
             if !self.open_schematics().any(|s| is_file(file, s.doc.path())) {
                 let sheet = Sheet::new(Sheet::load(file, self.canvas_frame.get())?);
@@ -193,7 +228,7 @@ impl KicadBloodPane {
     fn lines(&self, sheets: &[(PathBuf, Sexpr)]) -> Vec<Line> {
         let mut out = vec![];
         let settings = self.hierarchy.tree.as_ref().and_then(|t| std::fs::read(t.root_file.with_extension("kicad_pro")).ok());
-        let project = settings.and_then(|b| crate::engine::project_aliases(&serde_json::from_slice(&b).ok()?));
+        let project = settings.and_then(|b| crate::engine::project_aliases(&crate::engine::jsonc::parse(&b).ok()?));
         for (file, sheet) in sheets {
             let mut sheet = sheet.clone();
             let nodes = self.hierarchy.tree.as_ref().map(|t| t.find_by_file(file)).unwrap_or_default();
@@ -249,6 +284,8 @@ impl KicadBloodPane {
         if new.is_empty() {
             return Err(format!("Nothing was replaced. Type what to put for {old}"));
         }
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let sheets = self.sheets_now()?;
         let now = self.lines(&sheets);
         if matching(now.clone(), old) != seen {

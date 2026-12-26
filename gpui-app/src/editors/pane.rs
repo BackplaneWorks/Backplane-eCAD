@@ -2976,10 +2976,12 @@ impl KicadBloodPane {
                 None => self.message = Some(e.into()),
             };
         }
+        let taken = self.take_in_sheets();
         let started = self
             .sheets
             .get_mut(&mode)
             .ok_or_else(|| format!("No {} is open", mode.label()))
+            .and_then(|sheet| taken.map(|()| sheet))
             .and_then(|sheet| Ok((sheet.doc.start_check()?, sheet.doc.path().to_owned(), sheet.doc.handle())));
         let (check, path, handle) = match started {
             Ok(started) => started,
@@ -3610,6 +3612,12 @@ impl KicadBloodPane {
             };
             return request.reply_ok(json!({"status": 7, "error": why}));
         }
+        if let Err(why) = self.take_in_sheets() {
+            return request.reply_ok(json!({"status": 7, "error": why}));
+        }
+        let Some(sheet) = self.sheets.get_mut(&mode) else {
+            return request.reply_ok(json!({"status": 3, "error": format!("No {} is open", mode.label())}));
+        };
         let path = sheet.doc.path().to_owned();
         let handle = sheet.doc.handle();
         let initial_modified = sheet.doc.dirty();
@@ -7419,6 +7427,8 @@ impl KicadBloodPane {
 
     /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
     fn annotate(&mut self) -> Result<(), String> {
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let (root, names, how) = self.annotation_scope()?;
         let plan = self.annotate_dialog.plan.clone();
         if plan.changes.is_empty() {
@@ -7656,6 +7666,7 @@ impl KicadBloodPane {
         if !root.is_file() && self.same_project().is_err() {
             return Err("This board has no schematic beside it".into());
         }
+        self.take_in_sheets()?;
         let options = self.update_pcb_dialog.options;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         board.doc.plan_update(&root, options)
@@ -7672,6 +7683,8 @@ impl KicadBloodPane {
 
     /// Carry out the list on screen. The dialog stays, with the reason, when that is refused.
     fn update_board(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        // No agent changes the board or a sheet between this list and the writing below.
+        let _turn = crate::engine::person_turn();
         let plan = self.plan_board_update()?;
         if plan.lines != self.update_pcb_dialog.lines || plan.sheets != self.update_from {
             return Err("The board or the schematic changed. Look at the new list, then update".into());
@@ -7792,7 +7805,7 @@ impl KicadBloodPane {
                     cx.notify();
                     return;
                 };
-                let unsaved = match self.collect_unsaved_schematic_sheets(&root) {
+                let unsaved = match self.take_in_sheets().and_then(|()| self.collect_unsaved_schematic_sheets(&root)) {
                     Ok(sheets) => sheets,
                     Err(err) => {
                         self.spice_sim.set_load_error(Some(root), err);

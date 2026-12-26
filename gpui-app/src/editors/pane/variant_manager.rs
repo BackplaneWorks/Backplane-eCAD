@@ -232,6 +232,8 @@ impl KicadBloodPane {
                     .to_string_lossy()
                     .into_owned();
                 let original = table.views.original.clone();
+                // No agent changes a sheet between this reading and the writing below.
+                let _turn = crate::engine::person_turn();
                 let sheets = self.sheets_now()?;
                 let bytes = self
                     .fields

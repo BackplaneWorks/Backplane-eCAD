@@ -97,6 +97,8 @@ impl KicadBloodPane {
             return Ok(0);
         }
         let rules = self.numbering_rules();
+        // No agent changes a sheet between this reading and the writing below.
+        let _turn = crate::engine::person_turn();
         let mut sheets = self.sheets_now()?;
         let mut used = Used::new();
         for (file, sheet) in &sheets {
