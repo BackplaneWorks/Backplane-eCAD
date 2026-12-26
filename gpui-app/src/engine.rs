@@ -633,6 +633,10 @@ pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
         .iter()
         .filter_map(|o| {
             let origin = o.origin.upgrade()?;
+            // Until the engine has attached it, it knows nothing of what agents changed in that sheet before.
+            if !agents::attached(origin.handle()) {
+                return None;
+            }
             Some(agents::attached_doc_key(origin.handle(), &o.place.path()))
         })
         .collect();
@@ -663,6 +667,9 @@ pub(crate) fn save_apart(files: &[PathBuf]) -> Result<(), String> {
 fn ask_open(files: &[PathBuf], op: &str, mut input: Value) -> Result<Option<Value>, String> {
     let open: Vec<_> = files.iter().filter_map(|f| Some((f.to_string_lossy(), opened_at(f, |o| o.origin.upgrade())?))).collect();
     let Some((first, origin)) = open.first() else { return Ok(None) };
+    for (_, o) in &open {
+        agents::hand_over(o.handle())?;
+    }
     input["path"] = first.as_ref().into();
     input["docs"] = open.iter().map(|(file, o)| (file.to_string(), Value::from(o.handle().to_string()))).collect::<serde_json::Map<_, _>>().into();
     origin.ask(op, &input).map(Some)
@@ -692,6 +699,7 @@ fn sheets_beside(path: &Path) -> Vec<OpenSheet> {
 /// The text of a file as it stands: with what is unsaved, when it is open somewhere.
 pub(crate) fn text_of(path: &Path) -> Result<String, String> {
     if let Some(origin) = opened_at(path, |o| o.origin.upgrade()) {
+        agents::hand_over(origin.handle())?;
         return decode_snapshot(origin.text()?);
     }
     fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -756,6 +764,11 @@ impl Document {
                 continue;
             }
             all.push(Opened { place: doc.place.clone(), origin: doc.engine.origin(), steps: doc.steps.beside(), stamp: doc.stamp });
+            drop(all);
+            // With what agents changed before it was opened. When the engine is busy now, the next one who
+            // edits, saves or reads the document tries again, and is told.
+            let mut doc = doc;
+            let _ = doc.turn();
             return Ok(doc);
         }
     }
@@ -792,6 +805,8 @@ impl Document {
         }
         if !doc.engine.unsaved()? {
             doc.saved = SavePoint::at(revision);
+        } else if agents::handed(doc.engine.handle()) {
+            doc.saved.unreachable = true;
         }
         Ok(doc)
     }
@@ -936,6 +951,7 @@ impl Document {
     pub fn turn(&mut self) -> Result<agents::Turn, String> {
         let turn = agents::person();
         self.follow_name();
+        agents::hand_over(self.engine.handle())?;
         if self.behind()? {
             let from = self.engine.revision();
             self.engine.refresh()?;
@@ -952,7 +968,11 @@ impl Document {
     /// catch up first.
     fn turn_for(&mut self, edit: &Edit) -> Result<agents::Turn, String> {
         match edit {
-            Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => Ok(agents::person()),
+            Edit::Move { .. } | Edit::Rotate { .. } | Edit::Delete { .. } | Edit::SetProperty { .. } => {
+                let turn = agents::person();
+                agents::hand_over(self.engine.handle())?;
+                Ok(turn)
+            }
             _ => self.turn(),
         }
     }
@@ -962,6 +982,8 @@ impl Document {
     }
     /// Whether agents have changed it since it was read.
     pub fn behind(&mut self) -> Result<bool, String> {
+        // Should the engine have been too busy for it when this was opened.
+        agents::hand_over(self.engine.handle())?;
         if !self.served() {
             return Ok(false);
         }
@@ -1012,6 +1034,9 @@ impl Document {
         self.track_log(&changes, revision);
         if !unsaved {
             self.saved = SavePoint::at(revision);
+        } else if agents::handed(self.engine.handle()) {
+            // Agents may have saved in between. Taking steps back does not lead to what the file has.
+            self.saved.unreachable = true;
         }
         if !self.engine.has_redo() {
             self.steps.clear_redo();
@@ -1382,6 +1407,7 @@ impl Document {
         f: impl Fn(&mut dyn Session, &str) -> Result<T, String>,
     ) -> Result<T, String> {
         let _turn = agents::person();
+        agents::hand_over(self.engine.handle())?;
         let before = self.engine.revision();
         let id = actor.blood_id();
         let mut result = f(self.engine.as_mut(), id);

@@ -106,6 +106,11 @@ struct Entry {
     stamp: Option<Stamp>,
     compare: bool,
     state: State,
+    /// While waiting: the engine has said that no agent changed this sheet before it was opened here. Whatever
+    /// an agent does from then on attaches the document first.
+    clear: bool,
+    /// It took over what agents had changed before it was opened here, so its first revision is not the file.
+    handed: bool,
     claims: Vec<Claim>,
     merges: Vec<MergeNotice>,
     pending_review: Option<Value>,
@@ -597,7 +602,7 @@ pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if !path.extension().is_some_and(|e| e == "kicad_pcb" || e == "kicad_sch") {
         return;
     }
-    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, claims: vec![], merges: vec![], pending_review: None };
+    let entry = Entry { doc, path, stamp, compare: true, state: State::Waiting, clear: false, handed: false, claims: vec![], merges: vec![], pending_review: None };
     lock(&DESK).docs.push(entry);
 }
 pub(super) fn withdraw(doc: u64) {
@@ -617,6 +622,8 @@ pub(super) fn saved(doc: u64, path: &Path, stamp: Option<Stamp>) {
     if moved || !attached {
         d.state = State::Waiting;
     }
+    d.clear &= d.path == path;
+    d.handed = false;
     (d.path, d.stamp, d.compare) = (path, stamp, true);
     if moved {
         desk.closed.push(doc);
@@ -651,6 +658,41 @@ fn remember_api_saves(a: Api) {
     }
 }
 
+/// Has what agents changed in a sheet before it was opened here in this document, for what is done with it next:
+/// until the engine attaches it, it is only the file, and attaching puts the agents' copy in its place. An error
+/// when the engine cannot do that now; the document must not be edited, written or taken for the truth then.
+pub(super) fn hand_over(doc: u64) -> Result<(), String> {
+    let waits = |desk: &Desk| {
+        let d = desk.docs.iter().find(|d| d.doc == doc)?;
+        let open = desk.docs.iter().any(|o| o.path == d.path && matches!(o.state, State::Attached));
+        // Agents work on a sheet without a document of ours only in schematics.
+        (desk.server != 0 && matches!(d.state, State::Waiting) && !d.clear && !open && d.path.extension().is_some_and(|e| e == "kicad_sch"))
+            .then(|| d.path.clone())
+    };
+    if waits(&lock(&DESK)).is_none() {
+        return Ok(());
+    }
+    let _turn = person();
+    let Some(path) = waits(&lock(&DESK)) else { return Ok(()) };
+    let key = exact_doc_key(&path);
+    let changed = snapshot_engine_docs()?.docs.iter().any(|d| d.kind == "sch" && (d.modified || d.open_commits > 0) && exact_doc_key(&d.path) == key);
+    if changed && !prepare(library()?, false)? {
+        return Err("engine is busy".into());
+    }
+    let mut desk = lock(&DESK);
+    if let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) {
+        if !changed {
+            d.clear = true;
+        } else if matches!(d.state, State::Waiting) {
+            return Err(format!("The changes agents made in {} cannot be taken over", path.display()));
+        }
+    }
+    Ok(())
+}
+/// Whether its first revision here is not what the file has.
+pub(super) fn handed(doc: u64) -> bool {
+    lock(&DESK).docs.iter().any(|d| d.doc == doc && d.handed)
+}
 /// Whether agents can be editing this document.
 pub(super) fn attached(doc: u64) -> bool {
     lock(&DESK).docs.iter().any(|d| d.doc == doc && matches!(d.state, State::Attached))
@@ -904,6 +946,16 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
         };
         if attach {
             let Some(name) = path.to_str() else { continue };
+            // Only a sheet can have been changed before it was opened here. This may build its scene.
+            let sheet = path.extension().is_some_and(|e| e == "kicad_sch");
+            let revision = || {
+                if !sheet {
+                    return Ok(0);
+                }
+                let mut info = kicad_ffi_Info::default();
+                status("info", unsafe { a.kb_doc_info(doc, &mut info) }).map(|()| info.revision)
+            };
+            let was = revision();
             let code = unsafe { a.kb_ipc_attach(server, doc, name.as_ptr(), name.len()) };
             if code == KB_E_BUSY {
                 return Ok(false);
@@ -912,12 +964,14 @@ fn prepare(a: Api, apart: bool) -> Result<bool, String> {
                 eprintln!("{name} is not served to agents: {e}");
                 continue;
             }
+            let now = revision();
             let mut desk = lock(&DESK);
             let Some(d) = desk.docs.iter_mut().find(|d| d.doc == doc) else {
                 desk.closed.push(doc);
                 continue;
             };
             d.state = State::Attached;
+            d.handed |= was != now;
         }
         // The server notes the file's size and time when it attaches, and when it next sees a
         // document that was saved here. Compare after that with what was really read or written.
