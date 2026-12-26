@@ -421,6 +421,7 @@ pub fn read_diptrace(move d: Vec<u8>) -> Board fails { Broken } {
     let zones = r.read_zones(from, end)?
     dip_join(mut parts, nets)
     let o = DipBoard { b: Board.new(), layers: r.layers.clone(), nets: Map.new() }
+    o.b.pro.omit_meta_filename = true
     for i in 0..o.layers.len() { o.layers[i].name = dip_seen(o.layers[i].name)? }
     o.b.thick = 1600000
     o.set_layers()?

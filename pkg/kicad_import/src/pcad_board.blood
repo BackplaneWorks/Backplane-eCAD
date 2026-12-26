@@ -761,6 +761,7 @@ fn PcadBoard.make(mut o: PcadBoard, p: PcadThing) fails { Broken } {
 pub fn read_pcad(data: [u8], file: str, mut told: Vec<Note>) -> Board fails { Broken } {
     let t = read_pcad_tree(data, file)?
     let o = PcadBoard { t: move t, b: Board.new(), layers: Map.new(), lost: Set.new(), nets: Set.new(), codes: Map.new(), pads: Map.new(), vias: Map.new(), looks: Map.new(), patterns: Map.new(), more_patterns: Map.new(), comps: Map.new(), placed: Map.new() }
+    o.b.pro.omit_meta_filename = true
     o.read() catch { Broken { what } => {
         if what.is_empty() { fail broken("") }
         for n in o.b.notes { told.push(n.clone()) }
@@ -831,6 +832,7 @@ test "a small P-CAD board" {
     assert is_pcad(data)
     let told: Vec<Note> = []
     let b = read_pcad(data, "a.PCB", mut told) catch { _ => Board.new() }
+    assert b.pro.omit_meta_filename
     assert b.copper == 2 && b.foots.len() == 1 && b.tracks.len() == 1
     let f = b.foots[0].clone()
     assert f.reference.text == "U1" && f.angle == 90.0 && f.pads.len() == 1

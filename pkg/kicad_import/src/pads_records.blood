@@ -53,7 +53,7 @@ enum Job { Unknown, Copper, Unassigned, Mask, Paste, Silk, Assembly, Notes, Dril
 
 struct PadsLayer { number: i64, name: str, job: Job, copper: bool, thick: f64 = 0.0, foil: f64 = 0.0, constant: f64 = 0.0 }
 
-struct PadsPair { name: str, plus: str = "", minus: str = "", gap: f64 = 0.0 }
+struct PadsPair { name: str, plus: str = "", minus: str = "", gap: f64 = 0.0, width: f64 = 0.0 }
 
 struct PadsKind { decal: str, words: Map<str, str> }
 

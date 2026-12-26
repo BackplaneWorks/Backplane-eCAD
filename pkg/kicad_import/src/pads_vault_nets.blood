@@ -168,7 +168,9 @@ fn Vault.read_pairs(mut v: Vault) fails { Broken } {
         let gap = v.f64(at + 56)?
         if gap == -1.0 { gap = v.f64(at + 40)? }
         if gap == -1.0 { gap = 0.0 }
-        v.p.pairs.push(PadsPair { name: "${a}_$b", plus: a, minus: b, gap })
+        let width = v.i32(at + 600)?
+        if width == -1 { width = v.i32(at + 592)? }
+        v.p.pairs.push(PadsPair { name: "${a}_$b", plus: a, minus: b, gap, width: width.to_f64() })
     }
 }
 
