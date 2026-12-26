@@ -15,20 +15,15 @@ pub struct Source {
     /// commit itself (zone_io.drops_after_edit). Without it a deleted track
     /// hides the anonymous teardrops beside it until the next refill.
     pub drops_settled: bool = false
+    // What the root's own (version ...) says, 0 without one.
+    version: u64 = 0
 }
 
 /// A document with nothing in it, to stand where a real one is lent out.
 pub fn vacant() -> Source { Source { doc: new(), text: "", spans: [], close: 0 } }
 
 /// The version the file says it has, 0 without one. An edit does not change it.
-pub fn file_version(src: Source) -> u64 {
-    let .Ok(at) = try src.text.find("(version") else { return 0 }
-    let i = at + 8
-    while i < src.text.len() && src.text.byte(i) <= ' ' { i += 1 }
-    let end = i
-    while end < src.text.len() && src.text.byte(end) >= '0' && src.text.byte(end) <= '9' { end += 1 }
-    std.num.parse_u64(src.text[i..end]) ?? 0
-}
+pub fn file_version(src: Source) -> u64 { src.version }
 
 pub fn count(doc: Document) -> u64 {
     let n: u64 = 0
@@ -130,6 +125,10 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
         }
         parent = fp
     }
+    let version: u64 = 0
+    if kicad_sexpr.child(text, nodes, 0, "version") is .Some(at) && at + 2 < nodes[at].after {
+        version = std.num.parse_u64(text[nodes[at + 2].start..nodes[at + 2].end]) ?? 0
+    }
     let i = parent + 1
     while i < nodes[parent].after {
         let n = nodes[i]
@@ -173,7 +172,7 @@ pub fn open_parsed(move text: str, nodes: [kicad_sexpr.Node]) -> Source fails { 
     if doc.ambiguous.len() > 0 {
         spans.retain { span => !doc.ambiguous.contains(span.id) }
     }
-    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end }
+    Source { doc: move doc, text: move text, spans: move spans, close: nodes[parent].end - 1, defs, net_end, version }
 }
 
 priv fn owner(text: str, nodes: [kicad_sexpr.Node], i: u64, definitions: bool, board: bool, sheet: bool) -> Option<str> {

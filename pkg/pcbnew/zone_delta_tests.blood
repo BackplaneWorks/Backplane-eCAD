@@ -167,7 +167,11 @@ test "a refill of an older file marks the copper of both layers whole in one edi
     let changes: Vec<Replacement> = []
     for layer in ["F.Cu", "B.Cu"] { changes.push(Replacement { uuid: uid.clone(), layer: layer.clone(), pours: [pour.clone()] }) }
     for version in ["20241229", "20250210"] {
-        let src = kicad_doc.open("(kicad_pcb (version $version) $zone)")?
+        let src = kicad_doc.open("# (version 20261031)\n (kicad_pcb (version $version) $zone)")?
+        // Neither a comment nor a space in the head hides it.
+        for head in ["(kicad_pcb (version $version)", "(kicad_pcb # (version 20261031)\n (version $version)", "(kicad_pcb ( version $version)"] {
+            assert kicad_doc.file_version(kicad_doc.open("$head)")?) == std.num.parse_u64(version)?
+        }
         assert kicad_doc.file_version(src) == std.num.parse_u64(version)?
         let .Some(delta) = prepare(src, "agent", 0, changes.clone()) else { assert false; return }
         let log = journal()
