@@ -3,6 +3,7 @@ use super::schematic_hierarchy::{HierarchyTree, SheetNode, with_page};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
 use crate::engine::Place;
+use crate::engine::agents::{canonical_path, exact_doc_key};
 
 /// The sheet block with this id.
 fn block(root: &Sexpr, uuid: &str) -> Option<Sexpr> {
@@ -103,15 +104,28 @@ impl KicadBloodPane {
     pub(super) fn reread_tree(&mut self) -> Result<(), String> {
         let Some(root) = self.hierarchy.tree.as_ref().map(|t| t.root_file.clone()) else { return Ok(()) };
         let _turn = crate::engine::person_turn();
-        self.see_apart();
+        let _ = self.see_apart();
         let apart = self.apart.1.clone();
         let mut open: Vec<&mut Sheet> = self.open_schematics().collect();
+        // As the engine names them: from the root's real folder, with links below it left as they are. A link is
+        // another document there than the file it leads to, which can be open here.
+        let real = canonical_path(&root).unwrap_or_else(|_| root.clone());
+        let dirs = root.parent().zip(real.parent());
+        let key = |file: &Path| {
+            let below = dirs.and_then(|(shown, real)| Some(real.join(file.strip_prefix(shown).ok()?)));
+            exact_doc_key(below.as_deref().unwrap_or(file))
+        };
         let mut failed = None;
         let tree = HierarchyTree::read(&root, &mut |file| {
-            let text = match open.iter_mut().find(|s| is_file(file, s.doc.path())) {
-                Some(sheet) => sheet.doc.text(),
-                None => match apart.iter().find(|f| is_file(file, f)) {
+            let id = key(file);
+            let changed = apart.iter().find(|f| exact_doc_key(f) == id);
+            let at = open.iter().position(|s| key(s.doc.path()) == id);
+            let at = at.or_else(|| if changed.is_some() { None } else { open.iter().position(|s| is_file(file, s.doc.path())) });
+            let text = match at {
+                Some(at) => open[at].doc.text(),
+                None => match changed {
                     Some(sheet) => crate::engine::agents::engine_text(sheet),
+                    None if !file.exists() => return Err(format!("{} is missing", file.display())),
                     None => crate::engine::text_of(file),
                 },
             };
@@ -183,7 +197,9 @@ mod tests {
             (property "Sheetname" "s{id}" (at 50 49 0) {small}) (property "Sheetfile" "{file}.kicad_sch" (at 50 71 0) {small}) (instances (project "root" (path "{path}" (page "{id}")))))"#, u(id));
         let below = |id: u32| format!("/{}/{}", u(1), u(id));
         for (id, name, body) in [
-            (1, "root", format!("{} {}", sheet(11, "mid", format!("/{}", u(1))), sheet(12, "other", format!("/{}", u(1))))),
+            (1, "root", format!("{} {}", sheet(11, "mid", format!("/{}", u(1))), sheet(12, "other", format!("/{}", u(1)))) + &sheet(15, "alias", format!("/{}", u(1)))),
+            (6, "real", sheet(16, "bud", below(15))),
+            (7, "bud", String::new()),
             (2, "mid", sheet(13, "leaf", below(11))),
             (3, "other", sheet(14, "twig", below(12))),
             (4, "leaf", String::new()),
@@ -192,6 +208,7 @@ mod tests {
             std::fs::write(at(name), format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols) {body} (embedded_fonts no))"#, u(id))).unwrap();
         }
         std::fs::write(dir.join("root.kicad_pro"), "{}").unwrap();
+        std::os::unix::fs::symlink("real.kicad_sch", at("alias")).unwrap();
         let done = std::rc::Rc::new(std::cell::Cell::new(false));
         let ended = done.clone();
         Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
@@ -208,7 +225,7 @@ mod tests {
                     }
                     pane.update(cx, |p, _| {
                         let at = |name: &str| dir.join(name).with_extension("kicad_sch");
-                        for name in ["leaf", "twig", "other", "root"] {
+                        for name in ["leaf", "twig", "other", "bud", "real", "root"] {
                             p.activate_schematic_sync(&at(name), None).unwrap();
                         }
                         let delete = |file: &str, id: u32| {
@@ -229,6 +246,13 @@ mod tests {
                         delete("other.kicad_sch", 14);
                         p.reread_tree().unwrap();
                         assert_eq!(has(p), [true, false, true, false]);
+                        // A link is a document of its own, also while the file it leads to is open.
+                        let bud = |p: &KicadBloodPane| super::super::tabs::on_screen(&p.hierarchy, &at("bud"));
+                        assert!(bud(p));
+                        delete("alias.kicad_sch", 16);
+                        assert!(crate::engine::unsaved_apart().unwrap().contains(&at("alias")));
+                        p.reread_tree().unwrap();
+                        assert!(!bud(p));
                         // One that cannot be read leaves the tree as it is.
                         std::fs::write(at("mid"), "(").unwrap();
                         crate::engine::agents::discard_lazy_sheet(&at("root"), &at("mid")).unwrap();

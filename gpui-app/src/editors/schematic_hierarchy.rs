@@ -230,7 +230,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn file(&mut self, file: &Path) -> Option<Rc<Sexpr>> {
         if !self.files.contains_key(file) {
-            let read = if file.is_file() { (self.read)(file).ok().map(Rc::new) } else { None };
+            // It can be open, or the engine have it, before it is written for the first time.
+            let read = (self.read)(file).ok().map(Rc::new);
             self.files.insert(file.to_owned(), read);
         }
         self.files[file].clone()
@@ -254,7 +255,8 @@ impl Walk<'_> {
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
             let missing = !child_file.is_file();
-            let inside = if missing || looped { None } else { self.file(&child_file) };
+            let inside = if variable_file.is_empty() || looped { None } else { self.file(&child_file) };
+            let known = inside.is_some();
             let (symbol_count, wire_count) = inside.map(|s| count_symbols_and_wires(&s)).unwrap_or_default();
             let page = sheet_page(sheet, &parent_full).or_else(|| self.old.get(&instance_path).cloned()).unwrap_or_default();
             let canonical_file = std::fs::canonicalize(&child_file).unwrap_or_else(|_| child_file.clone());
@@ -274,7 +276,7 @@ impl Walk<'_> {
                 missing,
                 looped,
             });
-            if !missing && !looped && depth < 32 {
+            if known && depth < 32 {
                 trail.push(child_file.clone());
                 self.children(&child_file, &instance_path, depth + 1, trail);
                 trail.pop();
@@ -1231,6 +1233,20 @@ pub fn render_hierarchy_sidebar(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_sheet_without_a_file_is_followed_when_it_can_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sheet = |id: &str, file: &str| format!(r#"(kicad_sch (uuid "{id}") (sheet (uuid "s{id}") (property "Sheetname" "S") (property "Sheetfile" "{file}")))"#);
+        let root = tmp.path().join("root.kicad_sch");
+        std::fs::write(&root, sheet("r", "mid.kicad_sch")).unwrap();
+        let (mid, leaf) = (tmp.path().join("mid.kicad_sch"), tmp.path().join("leaf.kicad_sch"));
+        let live = sheet("m", "leaf.kicad_sch");
+        let tree = HierarchyTree::read(&root, &mut |f| if f == mid { Ok(crate::editors::sexpr::parse(&live).unwrap()) } else { parse_sch_file(f) }).unwrap();
+        let files = |t: &HierarchyTree| t.nodes.iter().map(|n| (n.file.clone(), n.missing)).collect::<Vec<_>>();
+        assert_eq!(files(&tree), [(root.clone(), false), (mid.clone(), true), (leaf, true)]);
+        // Nothing but the file to go by.
+        assert_eq!(files(&HierarchyTree::from_root(&root).unwrap()), [(root, false), (mid, true)]);
+    }
     #[test]
     fn a_sheet_written_with_backslashes_is_found() {
         let dir = tempfile::tempdir().unwrap();
