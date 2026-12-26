@@ -1823,6 +1823,10 @@ fn looks_like_excellon(text: &str) -> bool {
         if code.is_empty() {
             continue;
         }
+        let upper = code.to_ascii_uppercase();
+        if upper.starts_with("M47") || upper.starts_with("M45") {
+            continue;
+        }
         if code.contains("%FS")
             || code.contains("%AD")
             || code.contains("D01*")
@@ -1831,7 +1835,6 @@ fn looks_like_excellon(text: &str) -> bool {
         {
             return false;
         }
-        let upper = code.to_ascii_uppercase();
         if upper == "%" {
             saw_pct = true;
         } else if upper == "M48" || upper.starts_with("FMAT") {
@@ -1840,8 +1843,6 @@ fn looks_like_excellon(text: &str) -> bool {
             if saw_pct {
                 saw_m30_after_pct = true;
             }
-        } else if upper.starts_with("M47") || upper.starts_with("M45") {
-            continue;
         } else if upper.starts_with("METRIC") || upper.starts_with("INCH") {
             saw_unit = true;
         } else if let Some(after_t) = upper.strip_prefix('T') {
@@ -4764,6 +4765,7 @@ M02*
         )
         .unwrap();
         assert!(m47_empty.primitives.is_empty());
+        assert!(looks_like_excellon("M48\nMETRIC\nT01C0.6\n%\nT01\nX1.0Y2.0\nM47 CHECK D01*\nM45 CHECK D03*\nM30\n"));
 
         // .gbrjob listing copper.drl (containing SAMPLE_GERBER) succeeds via both direct load and OpenGerbers.
         let gdrl_job = tmp.path().join("gdrl.gbrjob");
