@@ -414,6 +414,22 @@ Of the 13 in the first row that differ, 2 are 1 nm away and 2 leave the board as
 the other 9 the via or a track ends elsewhere, once by 2.5 µm. These are
 not explained yet.
 
+KiCad's DRC found nothing new on 24 of 25 boards saved after such drags on
+StickHub and issue11814. The other one is the via
+`e3c6e10a-9462-42f3-a584-f7e79fa8d246` of StickHub moved by -0.6/-0.5 mm
+with `shove` and `arcs`: a pushed +1V8 track comes to lie at the mask opening of
+a logo and makes 3 solder mask bridges. The router does not look at mask
+openings. Our full DRC finds the same 3 at the same places.
+
+Differential pairs were drawn in KiCad on StickHub without its pairs, from
+the pads straight to where the old vias were, with new vias at the end
+(`live_pairs.py`, twice, each pair on a fresh board without its zones). In
+the mode "Walk around" KiCad draws 1 of 11, ours 3; in "Shove" KiCad draws
+2, ours 3. Ours draws one after the other on the same board. Only what gets
+drawn was compared, not the shape. KiCad does one that ours does not:
+`/U5D+` on F.Cu in "Shove", where it pushes a +5V track with rounded
+corners aside and ours pushes nothing.
+
 `route.drag.preview` and `route.drag.commit` drag a via this way when it
 has a net, no backdrill or countersink, no other via at its place and,
 without `arcs`, no arc at it. `shove` picks the mode, `way` holds the places of the mouse
