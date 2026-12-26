@@ -34,7 +34,7 @@ fn block_rows() -> Vec<Row> {
         row(0x1000, 0xFF7F, "drawing", [part(4, 4, 2, "")], [whole("v1", 8, 1), whole("v2", 9, 1)]),
         row(0x1100, 0xFFFF, "unknown11", [], []),
         row(0x1200, 0xFF7F, "grid", [], []),
-        row(0x1300, 0xFF7F, "layer", [], [bits("visible", 2, 1, 2, 3), flag("active", 2, 0x02), bits("number", 3, 1, 0, 7), word("name", 15, 9)]),
+        row(0x1300, 0xFF7F, "layer", [], [bits("visible", 2, 1, 2, 3), flag("active", 2, 0x02), bits("number", 3, 1, 0, 7), bits("fill", 5, 1, 0, 3), bits("color", 6, 1, 0, 5), word("name", 15, 9)]),
         row(0x1400, 0xFF00, "schema", [part(4, 4, 0, "")], [word("xref_format", 19, 5)]),
         row(0x1500, 0xFF7F, "library", [part(4, 4, 1, ""), part(8, 4, 1, ""), part(12, 4, 1, "")], [word("name", 16, 8)]),
         row(0x1700, 0xFF7F, "devices", [part(4, 4, 0, "")], [word("library", 16, 8)]),
@@ -553,7 +553,13 @@ pub fn read_binary_eagle(move data: Vec<u8>) -> Tag fails { Broken } {
     doc.kids[0].kids[k].name_parts()
     doc.kids[0].kids[k].kids.push(rules)
     let (layers, others): (Vec<Tag>, Vec<Tag>) = ([], [])
-    for t in doc.kids[0].kids { if t.name == "layer" { layers.push(t.clone()) } else { others.push(t.clone()) } }
+    for t in doc.kids[0].kids {
+        if t.name == "layer" {
+            let layer = t.clone()
+            if layer.get("visible").is_some() { layer.set("visible", if is_on(layer.word("visible")) { "yes" } else { "no" }) }
+            layers.push(layer)
+        } else { others.push(t.clone()) }
+    }
     others.push(Tag { name: "layers", attrs: [], text: "", kids: layers })
     doc.kids[0].kids = move others
     doc

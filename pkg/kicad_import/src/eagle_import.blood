@@ -246,7 +246,7 @@ fn Eagle.via(mut e: Eagle, t: Tag, net: u64, ci: Option<u64>) fails { Broken } {
 }
 
 test "an Eagle board: a part turned over, a net's track and pour" {
-    let xml = "<eagle><drawing><layers><layer number='1' name='Top'/><layer number='16' name='Bottom'/><layer number='20' name='Dimension'/><layer number='25' name='tNames'/></layers><board><plain><wire x1='0' y1='0' x2='10' y2='0' width='0' layer='20'/></plain><libraries><library name='l'><packages><package name='R/1'><smd name='1' x='1' y='2' dx='1' dy='0.5' layer='1'/><text x='0' y='1' size='1' layer='25'>&gt;NAME</text></package></packages></library></libraries><elements><element name='R' library='l' package='R/1' value='1k' x='5' y='5' rot='MR90'/></elements><signals><signal name='A'><contactref element='R' pad='1'/><wire x1='0' y1='0' x2='1' y2='1' width='0.2' layer='16'/></signal></signals></board></drawing></eagle>"
+    let xml = "<eagle><drawing><layers><layer number='1' name='Top' color='4' fill='1'/><layer number='16' name='Bottom' color='1' fill='1'/><layer number='20' name='Dimension' color='15' fill='1'/><layer number='25' name='tNames' color='7' fill='1'/></layers><board><plain><wire x1='0' y1='0' x2='10' y2='0' width='0' layer='20'/></plain><libraries><library name='l'><packages><package name='R/1'><smd name='1' x='1' y='2' dx='1' dy='0.5' layer='1'/><text x='0' y='1' size='1' layer='25'>&gt;NAME</text></package></packages></library></libraries><elements><element name='R' library='l' package='R/1' value='1k' x='5' y='5' rot='MR90'/></elements><signals><signal name='A'><contactref element='R' pad='1'/><wire x1='0' y1='0' x2='1' y2='1' width='0.2' layer='16'/></signal></signals></board></drawing></eagle>"
     let b = read_eagle(read_markup(xml)?)?
     let f = b.foots[0].clone()
     assert f.name == "R_1" && f.back && f.angle == 90.0 && f.reference.text == "R0" && f.value.text == "1k" && f.value.hidden && !f.reference.hidden
@@ -256,7 +256,7 @@ test "an Eagle board: a part turned over, a net's track and pour" {
 }
 
 test "an Eagle board that is wrong says where, and one without a board is empty" {
-    let xml = "<eagle>\n<drawing><layers><layer number='21' name='tPlace'/></layers><board><plain>\n<wire x1='0' y1='q' x2='1' y2='1' width='0.1' layer='21'/></plain></board></drawing></eagle>"
+    let xml = "<eagle>\n<drawing><layers><layer number='21' name='tPlace' color='7' fill='1'/></layers><board><plain>\n<wire x1='0' y1='q' x2='1' y2='1' width='0.1' layer='21'/></plain></board></drawing></eagle>"
     let said = ""
     let _ = read_eagle(read_markup(xml)?) catch { b => { said = b.what; Board.new() } }
     assert said == "XML parser failed - Invalid coordinate\n@ eagle.drawing.board.plain.wire"
@@ -267,9 +267,21 @@ test "an Eagle board that is wrong says where, and one without a board is empty"
     assert b.dimensions.len() == 1 && b.dimensions[0].height == -5000000 && b.dimensions[0].words.text == "20.00 mm"
     assert read_eagle(read_markup("<eagle/>")?)?.copper == 2
     assert eagle_length("")? == 0 && eagle_length("  1.5")? == 1500000 && eagle_length("-1.5")? == -1500000 && eagle_length(" -1.5")? == -500000
-    let edge = "<eagle><drawing><layers><layer number='1' name='Top'/><layer number='2' name='Route2'/><layer number='16' name='Bottom'/></layers><board><plain><hole x='5' y='30' drill=''/></plain><libraries><library name='l'><packages><package name='P'><smd name='S1' x='0' y='5' dx='1' dy='2' layer='2'/></package></packages></library></libraries><elements><element name='U1' library='l' package='P' value='v' x='0' y='0'/></elements><signals><signal name='N'><via x='4' y='20' extent='all' drill='0.3'/><via x='6' y='20' extent='1-16-extra' drill='0.3'/></signal></signals></board></drawing></eagle>"
+    let edge = "<eagle><drawing><layers><layer number='1' name='Top' color='4' fill='1'/><layer number='2' name='Route2' color='1' fill='1'/><layer number='16' name='Bottom' color='1' fill='1'/></layers><board><plain><hole x='5' y='30' drill=''/></plain><libraries><library name='l'><packages><package name='P'><smd name='S1' x='0' y='5' dx='1' dy='2' layer='2'/></package></packages></library></libraries><elements><element name='U1' library='l' package='P' value='v' x='0' y='0'/></elements><signals><signal name='N'><via x='4' y='20' extent='all' drill='0.3'/><via x='6' y='20' extent='1-16-extra' drill='0.3'/></signal></signals></board></drawing></eagle>"
     let eb = read_eagle(read_markup(edge)?)?
     assert eb.vias.len() == 1 && eb.vias[0].from == F_CU && eb.vias[0].to == B_CU && eb.foots.len() == 2 && eb.foots[1].pads.len() == 1
     let sp = eb.foots[1].pads[0].layers
     assert sp.has(B_CU) && sp.has(F_MASK) && sp.has(B_MASK) && !sp.has(F_CU) && !sp.has(F_PASTE)
+}
+
+test "Eagle layers require color, fill and valid bool visible/active on every layer" {
+    let no_color = "<eagle><drawing><layers><layer number='21' name='tPlace' fill='1'/></layers><board/></drawing></eagle>"
+    let got = ""; let _ = read_eagle(read_markup(no_color)?) catch { e => { got = e.what; Board.new() } }
+    assert got == "XML parser failed - The required attribute color is missing at line 1.\n@ eagle.drawing.layers"
+    let bad_active = "<eagle><drawing><layers><layer number='31' name='tCream' color='7' fill='1' active='BAD'/></layers><board/></drawing></eagle>"
+    got = ""; let _ = read_eagle(read_markup(bad_active)?) catch { e => { got = e.what; Board.new() } }
+    assert got == "XML parser failed - Conversion to bool failed. Original value, 'BAD', is neither 'yes' nor 'no'.\n@ eagle.drawing.layers"
+    let bad_vis = "<eagle><drawing><layers><layer number='21' name='tPlace' color='7' fill='1' visible='BAD'/></layers><board/></drawing></eagle>"
+    got = ""; let _ = read_eagle(read_markup(bad_vis)?) catch { e => { got = e.what; Board.new() } }
+    assert got == "XML parser failed - Conversion to bool failed. Original value, 'BAD', is neither 'yes' nor 'no'.\n@ eagle.drawing.layers"
 }

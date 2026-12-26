@@ -68,8 +68,12 @@ fn Eagle.read_layers(mut e: Eagle, t: Tag) fails { Broken } {
     let all: Vec<(i64, str)> = []
     for l in t.kids {
         let (n, name) = (l.number("number")?, l.need("name")?)
+        let _ = l.number("color")?
+        let _ = l.number("fill")?
+        let _ = l.yes("visible")?
+        let active = l.yes("active")? ?? true
         if !e.names.contains(n) { e.names.insert(n, name.clone()); all.push((n, name)) }
-        if n >= 1 && n <= 16 && (l.yes("active")? ?? true) { copper.push(n) }
+        if n >= 1 && n <= 16 && active { copper.push(n) }
     }
     for i in 0..copper.len() {
         let k = if i == 0 { F_CU } else if i + 1 == copper.len() { B_CU } else { 2 * i.to_i64() + 2 }
