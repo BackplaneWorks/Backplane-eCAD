@@ -196,24 +196,42 @@ fn Cadstar.check(c: Cadstar) fails { Broken } {
         todo.truncate(todo.len() - 1)
         let name = c.nodes[k].name.clone()
         if name == "DEFAULTS" || name == "DISPLAY" { continue }
-        for i in c.nodes[k].kids { todo.push(i) }
         if forms.lookup(name) is .Some(form) { c.check_words(k, form)? }
-        if musts.lookup(name) is .Some(kids) { for m in kids { if c.all(k, m.0).len() < m.1 { fail broken("") } } }
+        if musts.lookup(name) is .Some(kids) {
+            for m in kids {
+                if c.all(k, m.0).len() < m.1 {
+                    if name == "TEXT" {
+                        if c.nodes[k].kids.is_empty() { fail broken("Missing node 'PT' in 'TEXT'") }
+                        fail broken("")
+                    }
+                    if name == "HATCH" || name == "ATTRLOC" || name == "TEXTLOC" {
+                        fail broken("Missing node '${m.0}' in '$name'")
+                    }
+                    if name == "DIMARROW" || name == "EXTLINE" || name == "LINEARLINE" || name == "LEADERLINE" || name == "ANGULARLINE" || name == "ROUTE" {
+                        fail broken("Missing Parameter '${m.0}' in '$name'")
+                    }
+                    fail broken("")
+                }
+            }
+        }
         if name == "MATERIAL" || name == "LAYERDEFS" || name == "ASSIGNMENTS" { if c.nodes[k].kids.is_empty() { fail broken("") } }
         if name == "FIGURE" || name == "BOARD" || name == "AREA" || name == "COMPAREA" || name == "COMPCOPPER" || name == "TEMPLATE" || name == "COPPER" { if c.shape_in(k).is_none() { fail broken("") } }
         if name == "SYMDEF" && !c.has(k, "STUB") && !c.has(k, "PT") { fail broken("") }
         if name == "PADREASSIGN" || name == "VIAREASSIGN" { if c.nodes[k].kids.is_empty() { fail broken("") } }
+        let nk = c.nodes[k].kids.len()
+        for r in 0..nk { todo.push(c.nodes[k].kids[nk - 1 - r]) }
     }
 }
 
 fn Cadstar.check_words(c: Cadstar, k: u64, form: str) fails { Broken } {
     let n = c.nodes[k].words.len()
     if form == "*" { for w in c.nodes[k].words { if cad_long(w).is_none() { fail broken("") } }; return }
-    if n < form.len() { fail broken("") }
     for i in 0..form.len() {
         let kind = form.byte(i)
-        if kind == 's' || kind == '-' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
-        let v = cad_long(c.nodes[k].words[i]) ?? fail broken("")
+        if kind == '-' { continue }
+        if i >= n { fail broken("Missing Parameter '$i' in '${c.nodes[k].name}'") }
+        if kind == 's' || (kind == 'n' && c.nodes[k].words[i] == "NONE") { continue }
+        let v = cad_long(c.nodes[k].words[i]) ?? fail broken("Unable to parse '$i' in '${c.nodes[k].name}'")
         // KiCad takes -1 for a number that is not there.
         if v > CAD_MOST || v < -CAD_MOST || (v == -1 && c.nodes[k].name == "PT") { fail broken("") }
     }
@@ -309,4 +327,16 @@ test "CADSTAR's lists, with quotes and comments" {
     let _ = read_cadstar_lists(bytes_of("(CADSTARPCB)")) catch { Broken { what } => { why_empty = what.clone(); Cadstar { nodes: [] } } }
     assert why_empty == "Missing node 'HEADER' in 'CADSTARPCB'"
     assert read_cadstar_lists(bytes_of("(CADSTARPCB (HEADED (FORMAT LAYOUT 2 21)))"))?.nodes.len() == 3
+    let why_param = ""
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21) (TIMESTAMP 2020 1 1 0 0)))")) catch { Broken { what } => { why_param = what.clone(); Cadstar { nodes: [] } } }
+    assert why_param == "Missing Parameter '5' in 'TIMESTAMP'"
+    let why_parse = ""
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (TEXTCODE TC0 a 1 2 x))")) catch { Broken { what } => { why_parse = what.clone(); Cadstar { nodes: [] } } }
+    assert why_parse == "Unable to parse '4' in 'TEXTCODE'"
+    let why_node = ""
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (TEXTLOC A B))")) catch { Broken { what } => { why_node = what.clone(); Cadstar { nodes: [] } } }
+    assert why_node == "Missing node 'PT' in 'TEXTLOC'"
+    let why_dim = ""
+    let _ = read_cadstar_lists(bytes_of("(CADSTARPCB (HEADER (FORMAT LAYOUT 2 21)) (DIMARROW a b c 1))")) catch { Broken { what } => { why_dim = what.clone(); Cadstar { nodes: [] } } }
+    assert why_dim == "Missing Parameter 'ARROWSTYLE' in 'DIMARROW'"
 }
