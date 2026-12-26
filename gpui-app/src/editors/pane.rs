@@ -3057,6 +3057,129 @@ impl KicadBloodPane {
         Ok(())
     }
 
+    fn quick_edit_symbol_field(&mut self, field_key: &str) -> Result<(), String> {
+        if self.mode() != EditorMode::Schematic {
+            return Err(format!("Edit {field_key} is available on schematics only"));
+        }
+        let (sheet, filter) = self.picked()?;
+        if sheet.tools.busy() {
+            return Err("Finish or cancel the active tool first".into());
+        }
+        let raw_id = if sheet.tools.selection.len() == 1 {
+            *sheet.tools.selection.iter().next().unwrap()
+        } else if sheet.tools.selection.is_empty() {
+            let (tools, mut pick) = sheet.picking(filter);
+            pick.hit(tools.at())
+                .ok_or_else(|| format!("Edit {field_key}: select or hover over a symbol"))?
+        } else {
+            return Err(format!("Edit {field_key}: select a single symbol"));
+        };
+        if field_key == "Footprint"
+            && crate::engine::is_piece(raw_id)
+            && !crate::engine::is_sheet_field(raw_id)
+        {
+            return Err("Edit Footprint: pins do not have a Footprint field".into());
+        }
+        let target = if crate::engine::is_piece(raw_id) {
+            sheet.doc.owner(raw_id).unwrap_or(raw_id)
+        } else {
+            raw_id
+        };
+        let (kind, _) = sheet.doc.kind(target)?;
+        if kind != "symbol" {
+            return Err(format!("Edit {field_key}: select a schematic symbol"));
+        }
+        let props = sheet.doc.properties(target)?;
+        if field_key == "Footprint"
+            && props
+                .iter()
+                .find(|p| p.0 == "Reference")
+                .is_some_and(|p| p.1.starts_with('#'))
+        {
+            return Err("Edit Footprint: power symbols do not have a Footprint".into());
+        }
+        let Some((k, v, _)) = props.into_iter().find(|(k, _, editable)| k == field_key && *editable)
+        else {
+            return Err(format!("Edit {field_key}: field not editable on this symbol"));
+        };
+        self.ask(Ask::Property { id: target, fields: vec![(k, v.clone())], index: 0 }, v);
+        Ok(())
+    }
+
+    fn run_quick_edit(&mut self, action: QuickAction) -> Result<(), String> {
+        match action {
+            QuickAction::CycleBodyStyle => {
+                if self.mode() != EditorMode::Schematic {
+                    return Err("Cycle Body Style is available on schematics only".into());
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                let raw_id = if let Some(&first) = sheet.tools.ordered().first() {
+                    first
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at())
+                        .ok_or("Cycle Body Style: select or hover over a symbol")?
+                };
+                let target = if crate::engine::is_piece(raw_id) {
+                    sheet.doc.owner(raw_id).unwrap_or(raw_id)
+                } else {
+                    raw_id
+                };
+                match sheet.doc.cycle_body_style(target)? {
+                    Some(next) => {
+                        sheet.refresh()?;
+                        self.sync();
+                        self.message = Some(format!("Body style set to {next}"));
+                    }
+                    None => {
+                        self.message = Some("Symbol has only one body style".into());
+                    }
+                }
+            }
+            QuickAction::ToggleFpAttr(flag) => {
+                if self.mode() != EditorMode::Pcb {
+                    return Err(format!("{} is available on boards only", flag.label()));
+                }
+                let (sheet, filter) = self.picked()?;
+                if sheet.tools.busy() {
+                    return Err("Finish or cancel the active tool first".into());
+                }
+                sheet.leave_locked(filter)?;
+                let raw_ids = if !sheet.tools.selection.is_empty() {
+                    sheet.tools.ordered()
+                } else {
+                    let (tools, mut pick) = sheet.picking(filter);
+                    pick.hit(tools.at()).into_iter().collect()
+                };
+                let mut fp_ids = Vec::new();
+                for id in raw_ids {
+                    let resolved = if crate::engine::is_piece(id) {
+                        sheet.doc.in_place_of_pins(&[id])?
+                    } else {
+                        vec![id]
+                    };
+                    for r in resolved {
+                        if !fp_ids.contains(&r) {
+                            fp_ids.push(r);
+                        }
+                    }
+                }
+                let new_state = sheet.doc.toggle_footprint_attr(&fp_ids, flag, None)?;
+                sheet.refresh()?;
+                self.sync();
+                self.message = Some(format!(
+                    "{}: {}",
+                    flag.label(),
+                    if new_state { "excluded" } else { "included" }
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn leave_group(&mut self) -> Result<(), String> {
         let sheet = self.sheet()?;
         let Some(gid) = sheet.entered_group.take() else {
@@ -5873,6 +5996,9 @@ impl KicadBloodPane {
             RemoveFromGroup => self.run_group_op(3)?,
             EnterGroup => self.enter_group()?,
             LeaveGroup => self.leave_group()?,
+            EditReference => self.quick_edit_symbol_field("Reference")?,
+            EditValue => self.quick_edit_symbol_field("Value")?,
+            EditFootprint => self.quick_edit_symbol_field("Footprint")?,
             Replace => self.open_replace()?,
             ChangeSymbol => self.open_change_symbol(cx)?,
             UpdateSymbols => self.open_symbols(None)?,
@@ -6170,6 +6296,13 @@ impl KicadBloodPane {
                     }
                     Some(Entry::Select(action)) => {
                         let done = self.run_board_select(action);
+                        self.say(done);
+                        self.sync();
+                        cx.notify();
+                        return;
+                    }
+                    Some(Entry::QuickEdit(action)) => {
+                        let done = self.run_quick_edit(action);
                         self.say(done);
                         self.sync();
                         cx.notify();
@@ -7327,9 +7460,15 @@ enum Entry {
     Origin(origins::Origin, bool),
     Unfill,
     Select(SelectAction),
+    QuickEdit(QuickAction),
     Align(AlignOp),
     Run(Command),
     Act(UiAction),
+}
+#[derive(Clone, Copy)]
+enum QuickAction {
+    CycleBodyStyle,
+    ToggleFpAttr(crate::engine::FootprintAttr),
 }
 #[derive(Clone, Copy)]
 enum SelectAction {
@@ -7489,6 +7628,25 @@ fn palette(id: &str) -> Option<Entry> {
         "group.remove" => Command::RemoveFromGroup,
         "group.enter" => Command::EnterGroup,
         "group.leave" => Command::LeaveGroup,
+        "edit.reference" => Command::EditReference,
+        "edit.value" => Command::EditValue,
+        "edit.footprint" => Command::EditFootprint,
+        "edit.cycle_body_style" => return Some(Entry::QuickEdit(QuickAction::CycleBodyStyle)),
+        "edit.toggle_exclude_bom" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromBom,
+            )));
+        }
+        "edit.toggle_exclude_pos" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromPosFiles,
+            )));
+        }
+        "edit.toggle_exclude_sim" => {
+            return Some(Entry::QuickEdit(QuickAction::ToggleFpAttr(
+                crate::engine::FootprintAttr::ExcludeFromSim,
+            )));
+        }
         "edit.replace" => Command::Replace,
         "edit.change_symbol" => Command::ChangeSymbol,
         "tools.update_symbols" => Command::UpdateSymbols,

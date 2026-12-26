@@ -1,6 +1,6 @@
 //! Safe document boundary between the GPUI editor and Blood.
 
-pub(crate) use blood::{BoardSelectOp, GroupOp, select_tools};
+pub(crate) use blood::{BoardSelectOp, FootprintAttr, GroupOp, select_tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerInfo {
@@ -695,6 +695,18 @@ trait Session {
     }
     fn group_op(&mut self, _actor: &str, _op: &GroupOp) -> Result<Vec<u64>, String> {
         Err("Group operations are not supported by this engine".into())
+    }
+    fn toggle_footprint_attr(
+        &mut self,
+        _actor: &str,
+        _ids: &[u64],
+        _flag: FootprintAttr,
+        _active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        Err("Footprint attribute toggle is not supported by this engine".into())
+    }
+    fn cycle_body_style(&mut self, _actor: &str, _id: u64) -> Result<Option<u32>, String> {
+        Err("Cycle body style is not supported by this engine".into())
     }
     fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![])
@@ -2001,6 +2013,23 @@ impl Document {
         let _turn = self.turn()?;
         self.mutate(Actor::Person, Step::Edit, |engine, actor| {
             engine.group_op(actor, &op)
+        })
+    }
+    pub(crate) fn toggle_footprint_attr(
+        &mut self,
+        ids: &[u64],
+        flag: FootprintAttr,
+        active_variant: Option<&str>,
+    ) -> Result<bool, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.toggle_footprint_attr(actor, ids, flag, active_variant)
+        })
+    }
+    pub(crate) fn cycle_body_style(&mut self, id: u64) -> Result<Option<u32>, String> {
+        let _turn = self.turn()?;
+        self.mutate(Actor::Person, Step::Edit, |engine, actor| {
+            engine.cycle_body_style(actor, id)
         })
     }
     pub fn board_sheet_paths(&mut self) -> Result<Vec<(String, String)>, String> {

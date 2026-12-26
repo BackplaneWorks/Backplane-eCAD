@@ -98,6 +98,9 @@ pub enum Command {
     RemoveFromGroup,
     EnterGroup,
     LeaveGroup,
+    EditReference,
+    EditValue,
+    EditFootprint,
     ChangeSymbol,
     UpdateSymbols,
     ChangeFootprint,
@@ -266,6 +269,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "x") if kind == Schematic => Flip,
         (false, false, false, "y") if kind == Schematic => FlipVertical,
         (false, false, false, "f") if kind == Pcb => Flip,
+        (false, false, false, "f") if kind == Schematic => EditFootprint,
         (false, false, false, "e") => Properties,
         (false, false, false, "a") => Place,
         (false, false, false, "w") if kind == Schematic => Wire,
@@ -288,6 +292,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (false, false, false, "8") if kind == Pcb => TunePair,
         (false, false, false, "9") if kind == Pcb => TuneSkew,
         (false, false, false, "v") if kind == Pcb => LayerToggle,
+        (false, false, false, "v") if kind == Schematic => EditValue,
         (false, true, true, "v") if kind == Pcb => BlindVia,
         (true, true, false, "v") if kind == Pcb => StackHere,
         (false, true, false, ",") | (false, _, false, "<") if kind == Pcb => ViaTo(super::pane::ViaSort::Through),
@@ -335,6 +340,7 @@ pub fn command(kind: Kind, key: &str, cmd: bool, shift: bool, alt: bool) -> Opti
         (true, true, false, "b") if kind == Pcb => PlanCorridor,
         (true, true, false, "n") if kind == Pcb => PlanPlane,
         (false, false, false, "u") if kind == Pcb => SelectConnection,
+        (false, false, false, "u") if kind == Schematic => EditReference,
         (true, false, false, "b") if kind == Pcb => UnfillAll,
         (false, true, false, "c") if kind == Pcb => CutZone,
         (true, true, false, ".") | (true, _, false, ">") if kind == Pcb => SimilarZone,
@@ -411,7 +417,9 @@ mod tests {
         assert_eq!(command(Kind::Schematic, "g", true, true, false), Some(Command::ToggleGridOverrides));
         assert_eq!(at(Kind::Pcb, "f4"), Some(Command::ZoomCenter));
         assert_eq!(at(Kind::Schematic, "f4"), Some(Command::ZoomCenter));
-        assert_eq!(at(Kind::Schematic, "u"), None);
+        assert_eq!(at(Kind::Schematic, "u"), Some(Command::EditReference));
+        assert_eq!(at(Kind::Schematic, "v"), Some(Command::EditValue));
+        assert_eq!(at(Kind::Schematic, "f"), Some(Command::EditFootprint));
         // One zooms, the other changes the layer.
         assert_eq!(command(Kind::Schematic, "-", true, false, false), Some(Command::ZoomOut));
         let tracks = !cfg!(target_os = "macos");

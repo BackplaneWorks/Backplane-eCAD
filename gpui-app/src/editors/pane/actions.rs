@@ -278,6 +278,10 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InteractiveEdit.changeSymbols", Run(ChangeSymbol)),
         ("InteractiveEdit.updateSymbol", Run(UpdateSymbols)),
         ("InteractiveEdit.symbolProperties", Run(Properties)),
+        ("InteractiveEdit.editReference", Run(EditReference)),
+        ("InteractiveEdit.editValue", Run(EditValue)),
+        ("InteractiveEdit.editFootprint", Run(EditFootprint)),
+        ("InteractiveEdit.toggleDeMorgan", Id("edit.cycle_body_style")),
         ("NavigateTool.enterSheet", Go(Where::Into)),
         ("NavigateTool.leaveSheet", Go(Where::Out)),
         ("NavigateTool.up", Go(Where::Out)),
@@ -413,6 +417,9 @@ const BOARD: &[(&str, Does)] = {
         ("InteractiveEdit.intersectPolygons", Id("shape.intersect")),
         ("InteractiveEdit.deleteFull", Run(DeleteFull)),
         ("InteractiveEdit.flip", Run(Flip)),
+        ("InteractiveEdit.toggleExcludeFromBOM", Id("edit.toggle_exclude_bom")),
+        ("InteractiveEdit.toggleExcludeFromPosFiles", Id("edit.toggle_exclude_pos")),
+        ("InteractiveEdit.toggleExcludeFromSim", Id("edit.toggle_exclude_sim")),
         ("InteractiveEdit.mirrorHoriontally", Run(MirrorAcross)),
         ("InteractiveEdit.mirrorVertically", Run(MirrorDown)),
         ("InteractiveEdit.moveExact", Run(MoveExactly)),
@@ -905,6 +912,13 @@ mod tests {
         assert_eq!(find("pcbnew.InteractiveSelection.SelectOnSheet"), Ok(Does::Id("select.on_sheet")));
         assert_eq!(find("pcbnew.InteractiveSelection.SelectNetChain"), Ok(Does::Id("select.net_chain")));
         assert_eq!(find("pcbnew.InteractiveSelection.FilterSelection"), Ok(Does::Id("select.filter")));
+        assert_eq!(find("eeschema.InteractiveEdit.editReference"), Ok(Does::Run(Command::EditReference)));
+        assert_eq!(find("eeschema.InteractiveEdit.editValue"), Ok(Does::Run(Command::EditValue)));
+        assert_eq!(find("eeschema.InteractiveEdit.editFootprint"), Ok(Does::Run(Command::EditFootprint)));
+        assert_eq!(find("eeschema.InteractiveEdit.toggleDeMorgan"), Ok(Does::Id("edit.cycle_body_style")));
+        assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromBOM"), Ok(Does::Id("edit.toggle_exclude_bom")));
+        assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromPosFiles"), Ok(Does::Id("edit.toggle_exclude_pos")));
+        assert_eq!(find("pcbnew.InteractiveEdit.toggleExcludeFromSim"), Ok(Does::Id("edit.toggle_exclude_sim")));
         assert_eq!(find("common.Control.imperialUnits"), Ok(Does::Run(Command::ImperialUnits)));
         assert_eq!(find("common.Control.gridFast1"), Ok(Does::Run(Command::GridFast1)));
         assert_eq!(find("common.Control.gridFast2"), Ok(Does::Run(Command::GridFast2)));

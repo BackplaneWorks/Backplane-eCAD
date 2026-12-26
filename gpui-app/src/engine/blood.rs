@@ -117,7 +117,10 @@ mod groups;
 mod group_edits;
 #[path = "select_tools.rs"]
 pub(crate) mod select_tools;
+#[path = "quick_edits.rs"]
+pub(crate) mod quick_edits;
 pub(crate) use group_edits::GroupOp;
+pub(crate) use quick_edits::FootprintAttr;
 pub(crate) use select_tools::BoardSelectOp;
 #[path = "new_copies.rs"]
 pub(crate) mod new_copies;
@@ -2205,6 +2208,18 @@ impl Session for Doc {
             GroupOp::Remove(ids, entered) => ("Remove items from group", self.remove_from_group(ids, *entered)?),
         };
         self.commit_batch(actor, label, batch)
+    }
+    fn toggle_footprint_attr(
+        &mut self,
+        actor: &str,
+        ids: &[u64],
+        flag: FootprintAttr,
+        active_variant: Option<&str>,
+    ) -> R<bool> {
+        Doc::toggle_footprint_attr(self, actor, ids, flag, active_variant)
+    }
+    fn cycle_body_style(&mut self, actor: &str, id: u64) -> R<Option<u32>> {
+        Doc::cycle_body_style(self, actor, id)
     }
     fn board_sheet_paths(&mut self) -> R<Vec<(String, String)>> {
         let mut all_items = Vec::new();
