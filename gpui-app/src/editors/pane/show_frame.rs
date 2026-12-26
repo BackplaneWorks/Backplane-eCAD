@@ -220,6 +220,28 @@ impl Sheet {
     }
 }
 
+/// Insert the engine document-ID keys of `tree` using the same root-directory rebasing as
+/// `tabs.rs::names`: rebase each `node.file` from `tree.root_file`'s shown parent onto the
+/// canonical root's parent, leaving symlinks below the root folder intact.
+fn insert_tree_engine_keys(
+    tree: &crate::editors::schematic_hierarchy::HierarchyTree,
+    out: &mut std::collections::HashSet<String>,
+) {
+    use crate::engine::agents::{canonical_path, exact_doc_key};
+    let root = canonical_path(&tree.root_file).unwrap_or_else(|_| tree.root_file.clone());
+    out.insert(exact_doc_key(&root));
+    let (Some(shown), Some(real)) = (tree.root_file.parent(), root.parent()) else {
+        return;
+    };
+    for node in &tree.nodes {
+        let rebased = node
+            .file
+            .strip_prefix(shown)
+            .map_or_else(|_| node.file.clone(), |f| real.join(f));
+        out.insert(exact_doc_key(&rebased));
+    }
+}
+
 impl KicadBloodPane {
     /// A dialog is over the page. The circuit simulator is a window of its own in KiCad.
     fn modal(&mut self) -> bool {
@@ -511,12 +533,8 @@ impl KicadBloodPane {
                            roots: &mut std::collections::HashSet<PathBuf>,
                            files: &mut std::collections::HashSet<String>| {
             let r = canon_of(&tree.root_file);
-            files.insert(crate::engine::agents::exact_doc_key(&tree.root_file));
-            files.insert(crate::engine::agents::exact_doc_key(&r));
             roots.insert(r);
-            for n in &tree.nodes {
-                files.insert(crate::engine::agents::exact_doc_key(&n.file));
-            }
+            insert_tree_engine_keys(tree, files);
         };
         let tabs = self.tabs.schematic_tabs();
         if !tabs.is_empty() {
@@ -676,11 +694,7 @@ impl KicadBloodPane {
             for tree in self.hierarchy.trees() {
                 let root = canon_of(&tree.root_file);
                 if live_root_set.contains(&root) {
-                    hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&tree.root_file));
-                    hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&root));
-                    for node in &tree.nodes {
-                        hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&node.file));
-                    }
+                    insert_tree_engine_keys(tree, &mut hierarchy_keys);
                 }
             }
             let fallback_prefix = hierarchy_keys.is_empty().then(|| {
@@ -1646,5 +1660,49 @@ mod tests {
         let [x, y, r, b] = exactly([0., 0., 100., 50.]);
         assert!(((r - x) / 0.9 - 100.).abs() < 1e-9 && ((b - y) / 0.9 - 50.).abs() < 1e-9);
         assert_eq!(((x + r) / 2., (y + b) / 2.), (50., 25.));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_engine_keys_rebase_root_dir_symlink_while_preserving_child_symlink() {
+        use crate::editors::schematic_hierarchy::HierarchyTree;
+        use crate::engine::agents::exact_doc_key;
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "kb-tree-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_dir = base.join("real");
+        let alias_dir = base.join("alias");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_root = real_dir.join("Root.kicad_sch");
+        let real_child = real_dir.join("child.kicad_sch");
+        let real_link = real_dir.join("link.kicad_sch");
+        let root_src = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-1111-4111-8111-111111111111")
+  (sheet (at 10 10) (size 20 20) (uuid "22222222-2222-4222-8222-222222222222")
+    (property "Sheetname" "Link" (at 10 9 0))
+    (property "Sheetfile" "link.kicad_sch" (at 10 31 0))))"#;
+        let child_src = r#"(kicad_sch (version 20250114) (generator "eeschema") (uuid "33333333-3333-4333-8333-333333333333"))"#;
+        std::fs::write(&real_root, root_src).unwrap();
+        std::fs::write(&real_child, child_src).unwrap();
+        symlink(&real_child, &real_link).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+
+        let alias_root = alias_dir.join("Root.kicad_sch");
+        let tree = HierarchyTree::from_root(&alias_root).unwrap();
+
+        let mut keys = std::collections::HashSet::new();
+        insert_tree_engine_keys(&tree, &mut keys);
+        let canon_real_dir = real_dir.canonicalize().unwrap();
+        assert!(keys.contains(&exact_doc_key(&canon_real_dir.join("Root.kicad_sch"))));
+        assert!(keys.contains(&exact_doc_key(&canon_real_dir.join("link.kicad_sch"))));
+        assert!(!keys.contains(&exact_doc_key(&canon_real_dir.join("child.kicad_sch"))));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
