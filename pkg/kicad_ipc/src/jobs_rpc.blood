@@ -64,6 +64,13 @@ priv fn job_from_rc(rc: u8, out_path: str, err_msg: str) -> Reply {
     else { job_err("export failed with exit code $rc") }
 }
 
+/// The same for an export that writes a file a sheet: each one it says it wrote.
+priv fn job_from_files(rc: u8, said: str, out_path: str, err_msg: str) -> Reply {
+    let files = said_files(said)
+    if rc != 0 || files.is_empty() { return job_from_rc(rc, out_path, err_msg) }
+    encode_job_response(JS_SUCCESS, files, "")
+}
+
 // Older jobs omit the document type. The command still fixes the expected
 // kind, and no job may guess between two equally matching live documents.
 priv fn job_doc_index(s: Server, spec: [u8], kind: u64) -> Option<u64> needs { std.sys.Fs } {
@@ -219,7 +226,7 @@ priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply n
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_svg(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportDxf" {
@@ -229,7 +236,7 @@ priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply n
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_dxf(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportPdf" {
@@ -252,7 +259,7 @@ priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply n
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_ps(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportPng" {
@@ -271,7 +278,7 @@ priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply n
         provide { std.sys.Stdio.Capture(), std.sys.Process.Test } {
             let rc = kicad_cli.plot.schematic_png(argv.view_of())
             let err = std.sys.Stdio.Capture.stderr_text() catch { _ => "" }
-            return job_from_rc(rc, out_path, err.trim())
+            return job_from_files(rc, std.sys.Stdio.Capture.stdout_text() ?? "", out_path, err.trim())
         }
     }
     job_err("unsupported schematic job: $kind")

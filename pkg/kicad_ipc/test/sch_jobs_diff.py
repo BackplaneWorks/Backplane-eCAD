@@ -52,7 +52,7 @@ JOBS = [
     ("Dxf", "$(PROJECTNAME)-${REVISION}/", "plot_settings { plot_all: true }"),
     ("Pdf", "${PROJECTNAME}-${TITLE}.pdf", "plot_settings { plot_all: true }"),
     ("Ps", "${PROJECTNAME}/", "plot_settings { plot_all: true }"),
-    ("Png", "${PROJECTNAME}/", "plot_settings { plot_all: true } dpi: 20"),
+    ("Png", "${PROJECTNAME}/", "plot_settings { plot_all: true } dpi: 100"),
     ("Netlist", "${PROJECTNAME}-${TITLE}-${NOPE}.net", "format: SNF_KICAD_SEXPR"),
     ("BOM", "${PROJECTNAME}-${TITLE}-${NOPE}.csv", 'fields { preset_name: "Grouped By Value" } group_symbols: true'),
 ]
@@ -149,7 +149,7 @@ def run_sch(server, sch_path):
                     if ksaid != bsaid:
                         why.append(f"err k={ksaid!r} != b={bsaid!r}")
                 else:
-                    if "$" in where and krep != brep:
+                    if krep != brep:
                         why.append(f"answer k={krep!r} != b={brep!r}")
                     if set(kf) != set(bf):
                         why.append(f"files k={sorted(kf)} != b={sorted(bf)}")
