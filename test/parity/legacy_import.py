@@ -2,6 +2,8 @@
 """pcb import of KiCad's boards from before version 4 against KiCad: test/parity/legacy_import.py BLOOD_CLI KICAD_CLI
 
 KiCad's own test boards, small ones for what few of those have, and copies in which words, numbers or lines are changed at random.
+Append --reopen-only to check normalized copper stacks with live KiCad DRC separately
+from exact parity (the reference importer saves invalid layer counts in these cases).
 Compared are also the ids that KiCad makes of the times in these files.
 KICAD_REF is KiCad's source, N the number of changed files (60), SEED where to begin, ONLY a pattern of names, P how many run at once.
 """
@@ -12,6 +14,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REF = os.environ.get('KICAD_REF', HERE + '/../../.ref/Backplane_KiCad')
 T = f"{os.environ.get('BP_TMP', '/tmp')}/legacy-{os.getpid()}/"
 N, SEED, ONLY = int(os.environ.get('N', '60')), int(os.environ.get('SEED', '1')), os.environ.get('ONLY', '')
+reopen_only = sys.argv[3:] == ['--reopen-only']
+if reopen_only:
+    N, SEED, ONLY = 0, 1, '^(copper0|copper3|copper17|ly_zz|ly_0FFF8003)$'
 os.makedirs(T)
 found = sorted(glob.glob(REF + '/qa/data/pcbnew/plugins/legacy_demos/**/*.brd', recursive=True)) + [REF + '/qa/data/cli/artwork_generation_regressions/ZoneFill-Legacy.brd']
 boards = {os.path.basename(f)[:-4].replace(' ', '_'): open(f, 'rb').read() for f in found if os.path.exists(f)}
@@ -120,6 +125,47 @@ def spoilt(d):
     return d[:r.randrange(len(d))] if r.random() < .06 else d
 for i in range(N): put(f'{names[i % len(names)]}-{SEED}-{i}', spoilt(boards[names[i % len(names)]]))
 if not files: sys.exit('nothing to compare')
+# Keep these separate from the differential count. A successful import alone
+# misses the invalid layer count that KiCad detects only when it opens the board.
+def reopen(src, count):
+    out = src + '.kicad_pcb'
+    result = subprocess.run([sys.argv[1], 'pcb', 'import', '-o', out, src],
+                            env=dict(os.environ, BLOOD_KICAD_NO_BRIDGE='1'),
+                            capture_output=True, text=True)
+    if result.returncode:
+        return f'import failed ({result.returncode}) {result.stderr.strip()}'
+    with open(out) as board_file:
+        layers = re.findall(r'^\s*\(\d+ "([^"]+\.Cu)"', board_file.read(), re.M)
+    expected = ['F.Cu'] + [f'In{i}.Cu' for i in range(1, count - 1)] + ['B.Cu']
+    if layers != expected:
+        return f'expected {expected}, got {layers}'
+    result = subprocess.run([sys.argv[2], 'pcb', 'drc', '-o', src + '.rpt', out],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return f'reopen failed ({result.returncode}) {result.stderr.strip()}'
+    return 'ok'
+
+if reopen_only or (SEED == 1 and not ONLY):
+    counts = {'copper0': 2, 'ly_zz': 2, 'copper3': 4, 'ly_0FFF8003': 4, 'copper17': 18}
+    with open(T + 'copper3.brd', 'rb') as base:
+        enabled = base.read().replace(b'LayerCount 3\n', b'LayerCount 3\nEnabledLayers 1FFF8001\n')
+    if b"EnabledLayers 1FFF8001" not in enabled:
+        sys.exit("copper3 fixture missing LayerCount 3")
+    with open(T + 'enabled3.brd', 'wb') as extra:
+        extra.write(enabled)
+    counts['enabled3'] = 4
+    failures = []
+    for name, count in counts.items():
+        result = reopen(T + name + '.brd', count)
+        if result != 'ok':
+            failures.append(f'{name}: {result}')
+    print(f'reopen: {len(counts) - len(failures)} of {len(counts)} ok', *failures, sep='\n')
+    if failures:
+        sys.exit(1)
+    if reopen_only:
+        shutil.rmtree(T)
+        sys.exit(0)
+
 bad = subprocess.run([sys.executable, HERE + '/pads_import.py', *sys.argv[1:3], *files], env=dict(os.environ, ONLY='')).returncode
 
 # The ids that come of times in the file, which the comparison above leaves out.
