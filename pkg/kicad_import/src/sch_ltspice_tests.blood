@@ -256,3 +256,19 @@ test "LTspice multiline text, invisible windows, dummy Sim.Name/background fill,
         assert db.sheets.len() == 1 && db.sheets[0].page.is_empty() && db.looks.is_empty()
     }
 }
+
+test "LTspice two-pass wxSplit matches wxWidgets on 1..5 backslashes and escaped LF" {
+    let cases: [(str, str); 5] = [
+        ("A\\B", "A\\B"),
+        ("A\\\\B", "A\\B"),
+        ("A\\\\\\B", "A\\B"),
+        ("A\\\\\\\\B", "A\\B"),
+        ("A\\\\\\\\\\B", "A\\\\B"),
+    ]
+    for (inp, want) in cases {
+        let rows = lt_read(std.bytes.of_str("Version 4\nTEXT 0 0 Left 2 $inp\n"))?
+        assert rows[1].get(5) == want
+    }
+    let esc_lf = lt_read(std.bytes.of_str("Version 4\nTEXT 0 0 Left 2 first\\\nsecond\n"))?
+    assert esc_lf.len() == 2 && esc_lf[1].get(5) == "first\nsecond"
+}

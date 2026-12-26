@@ -35,19 +35,18 @@ pub fn ltspice_text(data: [u8]) -> str {
     b.into_str_lossy()
 }
 
-fn lt_wx_split(line: str) -> Vec<str> {
+fn lt_wx_split(line: str, sep: u8) -> Vec<str> {
     let n = line.len()
-    if n > 0 && line.byte(n - 1) == '\r' { n -= 1 }
     if n == 0 { return [] }
     let out: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < n {
         let c = line.byte(i)
-        if c == '\\' && i + 1 < n && (line.byte(i + 1) == '\\' || line.byte(i + 1) == ' ') {
+        if c == '\\' && i + 1 < n && (line.byte(i + 1) == '\\' || line.byte(i + 1) == sep) {
             cur.push_byte(line.byte(i + 1))
             i += 2
-        } else if c == ' ' {
+        } else if c == sep {
             out.push(cur.into_str_lossy())
             cur = std.bytes.Bytes.new()
             i += 1
@@ -65,9 +64,10 @@ fn lt_read(data: [u8]) -> Vec<LtRow> fails { Broken } {
     if s.contains("\0") { fail broken("") }
     let rows: Vec<LtRow> = []
     let ln: u64 = 0
-    for line in s.split("\n") {
+    for raw_line in lt_wx_split(s, '\n') {
         ln += 1
-        let w = lt_wx_split(line)
+        let line = if raw_line.len() > 0 && raw_line.byte(raw_line.len() - 1) == '\r' { raw_line[0..raw_line.len() - 1].clone() } else { raw_line }
+        let w = lt_wx_split(line, ' ')
         if !w.is_empty() { rows.push(LtRow { w, line: ln }) }
     }
     if rows.is_empty() || !called(rows[0].get(0), "Version") { fail broken("") }
