@@ -6490,10 +6490,15 @@ impl KicadBloodPane {
 
     /// What the update would do to the board, from the schematic as it stands in any pane.
     fn plan_board_update(&mut self) -> Result<BoardUpdate, String> {
+        if self.mode() == EditorMode::Schematic {
+            self.same_project()?;
+        }
         let board = self.sheets.get(&EditorMode::Pcb).ok_or("Open the board first")?;
-        // The board's own schematic, open or not.
-        let own = board.doc.path().with_extension("kicad_sch");
-        let root = if own.is_file() { own } else { self.schematic_root_path().ok_or("This board has no schematic beside it")? };
+        // The board's own schematic, open or not. One that is not saved yet is only open.
+        let root = board.doc.path().with_extension("kicad_sch");
+        if !root.is_file() && self.same_project().is_err() {
+            return Err("This board has no schematic beside it".into());
+        }
         let options = self.update_pcb_dialog.options;
         let board = self.sheets.get_mut(&EditorMode::Pcb).ok_or("Open the board too")?;
         board.doc.plan_update(&root, options)
