@@ -7,6 +7,7 @@ namespace kicad_import
 const ORA_SHAPE: u64 = 51
 const ORA_TEXT: u64 = 53
 const ORA_JOINT: u64 = 57
+const ORA_OPEN: u64 = 58
 const ORA_ENTRY: u64 = 59
 const ORA_LINE: u64 = 61
 const ORA_LABEL: u64 = 65
@@ -204,12 +205,30 @@ fn OraPage.has_pin(page: OraPage, net: u64) -> bool {
     false
 }
 
+/// Whether a pin that the file has in the net lies at wires of other nets only, which splits it. `lost` are
+/// the pins, by part, that no placed symbol has.
+fn OraPage.pin_strays(page: OraPage, net: u64, lost: Set<(u64, u64)>) -> bool {
+    for u in page.instances {
+        let steps = u.pin_steps()
+        for i in 0..u.pins.len() {
+            let p = u.pins[i]
+            let theirs = p.word_b != 0 && page.netmap.contains(p.word_b)
+            if steps[i] != 0 || lost.contains((u.db_id, i)) || (theirs && p.word_b != net) { continue }
+            if !theirs && (p.word_a == 0 || !page.wires.any({ w => !w.is_bus && w.id == net && w.db_id == p.word_a })) { continue }
+            let (own, other) = (false, false)
+            for w in page.wires { if !w.is_bus && w.covers(p.x, p.y) { if w.id == net { own = true } else { other = true } } }
+            if other && !own { return true }
+        }
+    }
+    false
+}
+
 fn OraGraphicInst.names_into(g: OraGraphicInst, mut out: Set<str>) {
     for s in [g.props.lookup("Name") ?? "", g.logical_name.clone(), g.name.clone()] { if !s.is_empty() { out.insert(ora_lower(trimmed(s))) } }
 }
 
 /// The nets of the page that Capture named itself, with a pin at each: these have other names in KiCad.
-fn OraPage.unnamed_nets(page: OraPage, scope: OraOccScope) -> Vec<str> {
+fn OraPage.unnamed_nets(page: OraPage, scope: OraOccScope, lost: Set<(u64, u64)>) -> Vec<str> {
     let occ = page.occurrence_names(scope)
     let written: Set<u64> = Set.new()
     for w in page.wires { if !w.aliases.is_empty() { written.insert(w.id) } }
@@ -225,7 +244,7 @@ fn OraPage.unnamed_nets(page: OraPage, scope: OraOccScope) -> Vec<str> {
         let base = if page.netmap.contains(net) { own.clone() } else { own.split("_")[0].clone() }
         if !ora_is_numeric_net(base) || written.contains(net) || (page.net_aliases.lookup(net) ?? []).any({ a => !a.is_empty() && a != own }) { continue }
         let name = if theirs.is_empty() { own } else { theirs }
-        if (!ora_is_numeric_net(name) && !name.starts_with("${base}_")) || taken.contains(ora_lower(name)) || !page.has_pin(net) { continue }
+        if (!ora_is_numeric_net(name) && !name.starts_with("${base}_")) || taken.contains(ora_lower(name)) || !page.has_pin(net) || page.pin_strays(net, lost) { continue }
         out.push(name)
     }
     // Pins that meet without a wire.
@@ -246,9 +265,9 @@ fn OraPage.unnamed_nets(page: OraPage, scope: OraOccScope) -> Vec<str> {
 }
 
 /// GetBoardNetNameMap: how many nets of the board get the schematic's name.
-fn SchDesign.ora_count_renames(mut d: SchDesign, pages: [OraPage], scope: OraOccScope) {
+fn SchDesign.ora_count_renames(mut d: SchDesign, pages: [OraPage], scope: OraOccScope, lost: Set<(u64, u64)>) {
     let all: Vec<str> = []
-    for p in pages { for n in p.unnamed_nets(scope) { all.push(n.clone()) } }
+    for p in pages { for n in p.unnamed_nets(scope, lost) { all.push(n.clone()) } }
     all.sort()
     let i: u64 = 0
     while i < all.len() {
@@ -268,7 +287,7 @@ fn SchDesign.ora_name_items(mut d: SchDesign, source: str) {
             if t.is("symbol") {} else if t.find("uuid").is_some() { continue }
             let kind = match t.head() {
                 "polyline" | "bezier" | "arc" | "circle" | "rectangle" => ORA_SHAPE,
-                "text" => ORA_TEXT, "junction" => ORA_JOINT, "bus_entry" => ORA_ENTRY, "wire" | "bus" => ORA_LINE,
+                "text" => ORA_TEXT, "junction" => ORA_JOINT, "no_connect" => ORA_OPEN, "bus_entry" => ORA_ENTRY, "wire" | "bus" => ORA_LINE,
                 "global_label" => ORA_LABEL + 1, "hierarchical_label" => ORA_LABEL + 2, "symbol" => ORA_SYMBOL, _ => 0,
             }
             if kind == 0 { continue }

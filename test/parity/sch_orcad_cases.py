@@ -4,7 +4,7 @@
     sch_orcad_cases.py path/to/kicad_cli CLAYR6.DSN
 
 No other Capture design is at hand, so its bytes are changed where they lie: words of texts, fonts, names of
-nets, places of wires, turned graphics. SEED and N pick the cases, ONLY one kind of change, KEEP a folder for them.
+nets, places of wires, turned graphics, how parts lie, their pins, symbols and pin numbers. SEED and N pick the cases, ONLY one kind of change, KEEP a folder for them.
 Counts as different: exit status, messages, report, library, table and sheets, with ids and their order.
 Counted by themselves: sheets that only differ in which id a wire has that KiCad joined of two. That hangs on the
 shape of its item tree, which any change elsewhere on the sheet can turn around.
@@ -73,6 +73,27 @@ def wires(b):
         at = b.find(MARK, at + 1)
 
 
+def parts(b):
+    """Placed parts: where the name, the place, the turn and the pins lie."""
+    out = []
+    for m in re.finditer(rb"[\w$]+\.Normal\0", b):
+        at, w = m.start(), m.group()[:-1]
+        if b[at - 2] | b[at - 1] << 8 == len(w):
+            place = at + len(w) + 1 + 12
+            out.append((at, w, place, place + 5, []))
+    for n, p in enumerate(out):
+        end = min(out[n + 1][0] if n + 1 < len(out) else len(b), p[0] + 6000)
+        x, y = struct.unpack_from("<2h", b, p[2])
+        q = b.find(MARK, p[3])
+        while 0 <= q < end:
+            if q + 22 < len(b):
+                k, px, py = struct.unpack_from("<3h", b, q + 8)
+                if 0 < abs(k) < 64 and abs(px - x) < 400 and abs(py - y) < 400:
+                    p[4].append(q + 8)
+            q = b.find(MARK, q + 1)
+    return out
+
+
 def change(data, rng, only):
     box, out = Box(data), bytearray(data)
     page = max((k for k in box.streams if box.streams[k]), key=lambda k: len(list(wires(box.read(k)))))
@@ -120,6 +141,33 @@ def change(data, rng, only):
                     q[k - 2 if k > 4 else k + 2] += by
                 put(page, at, struct.pack("<7i", *q))
                 done.append(f"wire {q}")
+        elif kind in ("place", "pin", "part"):
+            all_parts = parts(b)
+            for at, w, place, turn, pins in rng.sample(all_parts, min(len(all_parts), rng.randint(1, 3))):
+                if kind == "place":
+                    put(page, turn, bytes([(how := rng.randrange(8))]))
+                    done.append(f"place {w} {how}")
+                elif kind == "part":
+                    same = [n for n in (b"RESISTOR", b"CON_2PIN", b"DIODE", b"ZENER") if len(n) == len(w) - 7]
+                    put(page, at, rng.choice(same + [b"Q" + w[1:-7], w[:1] + b"9" + w[2:-7]]))
+                    done.append(f"part {w}")
+                elif pins:
+                    for q in rng.sample(pins, min(len(pins), rng.randint(1, 3))):
+                        k, x, y, wa, wb = struct.unpack_from("<3h2I", b, q)
+                        what = rng.choice(["move", "none", "onto", "index", "cut"])
+                        if what == "move": x += rng.choice([-10, 10, 20])
+                        elif what == "none": k, wa, wb = -abs(k), 0, 0
+                        elif what == "onto": x, y = struct.unpack_from("<2h", b, rng.choice(pins) + 2)
+                        elif what == "index": k = rng.randint(1, len(pins) + 1)
+                        else: wa = wb = 0
+                        put(page, q, struct.pack("<3h2I", k, x, y, wa, wb))
+                        done.append(f"pin {w} {what}")
+        elif kind == "number":
+            cache = next(k for k in box.streams if k[1] == "Cache")
+            hits = [(at, w) for at, w in lzts(box.read(cache)) if re.fullmatch(rb"\d{1,2}", w) and at > 3000]
+            for at, w in rng.sample(hits, min(len(hits), rng.randint(1, 5))):
+                put(cache, at, rng.choice([b"1", b"2", b"7", b"A"]) * len(w))
+                done.append(f"number {at} {w}")
         elif kind == "turn":
             # Graphics on the page: the byte before two zeros and the count of shown names.
             hits = [(at, w) for at, w in lzts(b) if b" " in w or w.isdigit()]
@@ -135,6 +183,15 @@ def without_joined_ids(a, b):
         out = re.split(r"\n(?=\t\()", t)
         return sorted(re.sub(r'\(uuid "[^"]*"\)', "", p).rstrip(") \n") if p.startswith(("\t(wire", "\t(bus\n")) else p.rstrip(") \n") for p in out)
     return tuple(parts(a)), tuple(parts(b))
+
+
+def in_order(text):
+    """The report with the pins it cannot find sorted: KiCad goes through the parts as its item tree has them."""
+    lines = text.splitlines()
+    at = [i for i, l in enumerate(lines) if "Cannot uniquely map" in l]
+    for i, l in zip(at, sorted(lines[i].rstrip(",") for i in at)):
+        lines[i] = l
+    return "\n".join(lines)
 
 
 def run(cli, source, out):
@@ -164,6 +221,8 @@ def one(cli, data, seed, only, keep):
             bad += f"{word}: {a} / {b}\n"
     for name in sorted(kicad[3].keys() | ours[3].keys()):
         a, b = kicad[3].get(name, ""), ours[3].get(name, "")
+        if name == "report.json":
+            a, b = in_order(a), in_order(b)
         if a != b and name.endswith(".kicad_sch") and len(set(without_joined_ids(a, b))) == 1:
             ids = True
         elif a != b:

@@ -106,7 +106,7 @@ struct OraPinInst {
     display_props: Vec<OraDisplayProp>
 }
 
-fn OraPinInst.is_no_connect(p: OraPinInst) -> bool { (p.word_a & 0x2000) != 0 }
+fn OraPinInst.is_no_connect(p: OraPinInst) -> bool { p.pin_index < 0 }
 
 struct OraPlacedInst {
     source_library: str
@@ -177,6 +177,9 @@ struct OraSymDef {
     props: Map<str, str>
     general_flags: i64 = -1
     variants: Vec<OraSymDef> = []
+    /// Made here for a placed part, not read; and without places of its own for the pins.
+    made_up: bool = false
+    placeless: bool = false
 }
 
 struct OraDevice {
@@ -885,21 +888,23 @@ fn ora_cache_accepts(section: u64, type_id: u64) -> bool {
     type_id == 31
 }
 
-fn ora_parse_cache(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) {
+/// The drawings and packages the design keeps. KiCad reads a damaged one as far as it can and says where it stopped:
+/// left to it.
+fn ora_parse_cache(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) fails { Broken } {
     let r = Reader { d: move data }
-    if r.left() < 2 || r.word() != 0 { return }
+    if r.left() < 2 || r.word() != 0 { fail broken("") }
     for section in 0..4u64 {
-        if r.left() < 2 { return }
+        if r.left() < 2 { fail broken("") }
         let gcount = r.word()
         for g in 0..gcount {
-            let _gname = r.ora_lzt() catch { _ => return }
+            let _gname = r.ora_lzt() catch { _ => fail broken("") }
             let vcount = r.word()
             for v in 0..vcount {
-                let _slib = r.ora_lzt() catch { _ => return }
+                let _slib = r.ora_lzt() catch { _ => fail broken("") }
                 r.skip(8)
                 let type_id = r.byte()
-                if r.byte() != 0 || !ora_cache_accepts(section, type_id) { return }
-                let pfx = r.ora_prefixes(type_id.to_i64(), r.d.len()) catch { _ => return }
+                if r.byte() != 0 || !ora_cache_accepts(section, type_id) { fail broken("") }
+                let pfx = r.ora_prefixes(type_id.to_i64(), r.d.len()) catch { _ => fail broken("") }
                 let next_pos = pfx.end
                 if ora_is_symbol_type(type_id) {
                     let s = r.ora_sym_def(pfx, strings, true) catch { _ => { r.pos = next_pos; continue } }
@@ -912,6 +917,7 @@ fn ora_parse_cache(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSym
             }
         }
     }
+    if r.bad || r.left() > 0 { fail broken("") }
 }
 
 fn ora_parse_package_stream(move data: Vec<u8>, strings: [str], mut syms: Map<str, OraSymDef>, mut pkgs: Map<str, OraPackage>) fails { Broken } {

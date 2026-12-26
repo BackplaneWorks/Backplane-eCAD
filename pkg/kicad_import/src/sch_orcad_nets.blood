@@ -199,7 +199,7 @@ fn OraNets.of(page: OraPage, names: OraNames, occ: Vec<(u64, str)>) -> OraNets {
     for o in occ { let k = ora_lower(n.base(o.1)); n.peers.insert(k.clone(), (n.peers.lookup(k) ?? 0) + 1) }
     for u in page.instances {
         let nets: Vec<Vec<u64>> = []
-        let steps: Vec<i64> = []
+        let steps = u.pin_steps()
         let spots: Vec<kicad_plot.P> = []
         let ori = (u.rotation & 3) | (if u.mirror { 4 } else { 0 })
         let (zero, one) = (ora_orient_transform(ori, 0, 0, 0, 0, 0, 0), ora_orient_transform(ori, 0, 0, 0, 0, 1, 0))
@@ -210,16 +210,7 @@ fn OraNets.of(page: OraPage, names: OraNames, occ: Vec<(u64, str)>) -> OraNets {
             for w in page.wires { if w.id == p.word_b || w.db_id == p.word_a || w.covers(p.x, p.y) { ora_put_number(mut at, w.id) } }
             at.sort()
             nets.push(move at)
-            let step: i64 = 0
-            for j in 0..i {
-                let q = u.pins[j]
-                if q.x != p.x || q.y != p.y { continue }
-                let free = (p.word_a == 0 && p.word_b == 0) || (q.word_a == 0 && q.word_b == 0)
-                if free || (p.word_a != 0 && p.word_a == q.word_a) || (p.word_b != 0 && p.word_b == q.word_b) { step = steps[j]; break }
-                step = std.num.max(step, steps[j] + 1)
-            }
-            steps.push(step)
-            spots.push(pt(p.x + (one.x - zero.x) * step, p.y + (one.y - zero.y) * step))
+            spots.push(pt(p.x + (one.x - zero.x) * steps[i], p.y + (one.y - zero.y) * steps[i]))
         }
         n.pin_nets.push(move nets)
         n.pins.push(move spots)
@@ -434,6 +425,8 @@ struct OraWiring {
     pieces: Vec<OraPiece> = []
     tags: Vec<OraTag> = []
     notes: Vec<str> = []
+    /// Supply pins, by part and pin, whose net is only in their name.
+    implied: Vec<(u64, u64)> = []
     /// The net of each power symbol.
     power: Vec<str> = []
     /// Of each wire: whether it is a bus, its stroke and its net.
@@ -875,7 +868,7 @@ fn OraNets.wire_up(n: OraNets, page: OraPage, lib: OraLib, syms: Map<str, OraSym
                 let k = ora_sym_pin_index(def, q, i)
                 if k < def.pins.len() {
                     let d = def.pins[k]
-                    if d.port_type == 7 && (d.shape_bits & 0x80) != 0 && d.hotpt_x == d.start_x && d.hotpt_y == d.start_y && !d.name.is_empty() && !d.name.starts_with(r"$PIN") && d.name == name { continue }
+                    if d.port_type == 7 && (d.shape_bits & 0x80) != 0 && d.hotpt_x == d.start_x && d.hotpt_y == d.start_y && !d.name.is_empty() && !d.name.starts_with(r"$PIN") && d.name == name { out.implied.push((u, i)); continue }
                 }
             }
             out.tags.push(OraTag { at: pt(p.x * ORA_IU_PER_DBU, p.y * ORA_IU_PER_DBU), text: name, given: !ora_is_numeric_net(name) })
