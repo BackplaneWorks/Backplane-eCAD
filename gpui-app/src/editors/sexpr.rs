@@ -139,7 +139,8 @@ impl Sexpr {
         (!file.is_empty()).then_some(file)
     }
     pub fn sheet_name(&self) -> Option<String> {
-        self.all("property").find(|p| is_sheet_name(&p.arg(0))).map(|p| p.arg(1)).filter(|n| !n.is_empty())
+        let name = self.all("property").find(|p| is_sheet_name(&p.arg(0)))?.arg(1).trim().to_owned();
+        (!name.is_empty()).then_some(name)
     }
     pub fn items(&self) -> &[Sexpr] {
         match self {
@@ -362,8 +363,9 @@ mod tests {
         for name in ["Sheetfile", "SheetFile", "Sheet file", "Sheet File"] {
             assert_eq!(of(&format!(r#"(property "Sheetname" "a\\b") (property "{name}" " sub\\in/child.kicad_sch ")"#)).sheet_file().unwrap(), "sub/in/child.kicad_sch");
         }
-        assert_eq!(of(r#"(property "SHEET NAME" "a\\b")"#).sheet_name().unwrap(), r"a\b");
+        assert_eq!(of(r#"(property "SHEET NAME" " a\\b ")"#).sheet_name().unwrap(), r"a\b");
         assert_eq!(of(r#"(property "Sheetfile" "one") (property "SHEET FILE" "two")"#).sheet_file().unwrap(), "one");
+        assert_eq!(of(r#"(property "Sheetname" " ")"#).sheet_name(), None);
         assert_eq!((of(r#"(property "Sheetfile" " ")"#).sheet_file(), of(r#"(property "File" "a")"#).sheet_file()), (None, None));
     }
 
