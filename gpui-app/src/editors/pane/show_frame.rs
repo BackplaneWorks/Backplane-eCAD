@@ -480,31 +480,28 @@ impl KicadBloodPane {
     }
 
     fn all_open_schematic_paths(&self, cx: &App) -> std::collections::HashSet<String> {
-        let key_of = |p: &Path| {
-            let c = crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf());
-            crate::engine::agents::exact_doc_key(&c)
-        };
         let mut out: std::collections::HashSet<String> = self
             .sheets
             .values()
             .chain(self.parked_schematics.values())
-            .map(|s| key_of(s.doc.path()))
+            .map(|s| crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()))
             .collect();
         for peer in self.other_panes() {
             let p = peer.read(cx);
             for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                out.insert(key_of(s.doc.path()));
+                out.insert(crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()));
             }
         }
         out
     }
 
-    /// Canonical `(live_roots, live_member_files)` of schematic trees that still have at least one
-    /// live tab (matched by `(file, instance)` via `schematic_tab_in_tree`, falling back to open
-    /// sheets when tabless).
+    /// `(canonical_live_roots, logical_live_member_keys)` of schematic trees that still have at
+    /// least one live tab (matched by `(file, instance)` via `schematic_tab_in_tree`, falling back
+    /// to open sheets when tabless). Member keys use lexical `exact_doc_key` so cross-project
+    /// symlink aliases (`Real` vs `Alias`) never bleed across projects.
     fn live_schematic_roots_and_files(
         &self,
-    ) -> (std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>) {
+    ) -> (std::collections::HashSet<PathBuf>, std::collections::HashSet<String>) {
         let mut roots = std::collections::HashSet::new();
         let mut files = std::collections::HashSet::new();
         let canon_of = |p: &Path| {
@@ -512,12 +509,13 @@ impl KicadBloodPane {
         };
         let record_tree = |tree: &crate::editors::schematic_hierarchy::HierarchyTree,
                            roots: &mut std::collections::HashSet<PathBuf>,
-                           files: &mut std::collections::HashSet<PathBuf>| {
+                           files: &mut std::collections::HashSet<String>| {
             let r = canon_of(&tree.root_file);
-            files.insert(r.clone());
+            files.insert(crate::engine::agents::exact_doc_key(&tree.root_file));
+            files.insert(crate::engine::agents::exact_doc_key(&r));
             roots.insert(r);
             for n in &tree.nodes {
-                files.insert(canon_of(&n.file));
+                files.insert(crate::engine::agents::exact_doc_key(&n.file));
             }
         };
         let tabs = self.tabs.schematic_tabs();
@@ -535,7 +533,8 @@ impl KicadBloodPane {
                 && let Some(r) = self.schematic_root_path()
             {
                 let c = canon_of(&r);
-                files.insert(c.clone());
+                files.insert(crate::engine::agents::exact_doc_key(&r));
+                files.insert(crate::engine::agents::exact_doc_key(&c));
                 roots.insert(c);
             }
             return (roots, files);
@@ -564,7 +563,8 @@ impl KicadBloodPane {
             && let Some(r) = self.schematic_root_path()
         {
             let c = canon_of(&r);
-            files.insert(c.clone());
+            files.insert(crate::engine::agents::exact_doc_key(&r));
+            files.insert(crate::engine::agents::exact_doc_key(&c));
             roots.insert(c);
         }
         (roots, files)
@@ -573,7 +573,7 @@ impl KicadBloodPane {
     fn all_pane_roots(
         &self,
         cx: &App,
-    ) -> Vec<(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>)> {
+    ) -> Vec<(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<String>)> {
         let (roots, files) = self.live_schematic_roots_and_files();
         let mut out = vec![(self.events.pane_id(), roots, files)];
         for peer in self.other_panes() {
@@ -590,7 +590,7 @@ impl KicadBloodPane {
         mode_code: u64,
         tx_targets: &[(EditorMode, u64, PathBuf)],
         all_open_paths: &std::collections::HashSet<String>,
-        all_pane_roots: &[(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<PathBuf>)],
+        all_pane_roots: &[(u64, std::collections::HashSet<PathBuf>, std::collections::HashSet<String>)],
         engine_docs: &crate::engine::agents::EngineDocs,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -671,20 +671,24 @@ impl KicadBloodPane {
             };
             let live_root_set: std::collections::HashSet<PathBuf> =
                 closing_roots.iter().cloned().collect();
-            let mut hierarchy_files: std::collections::HashSet<PathBuf> =
+            let mut hierarchy_keys: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for tree in self.hierarchy.trees() {
                 let root = canon_of(&tree.root_file);
                 if live_root_set.contains(&root) {
-                    hierarchy_files.insert(root);
+                    hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&tree.root_file));
+                    hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&root));
                     for node in &tree.nodes {
-                        hierarchy_files.insert(canon_of(&node.file));
+                        hierarchy_keys.insert(crate::engine::agents::exact_doc_key(&node.file));
                     }
                 }
             }
-            let fallback_dir = hierarchy_files.is_empty().then(|| {
-                self.schematic_root_path()
-                    .and_then(|p| p.parent().map(canon_of))
+            let fallback_prefix = hierarchy_keys.is_empty().then(|| {
+                self.schematic_root_path().and_then(|p| {
+                    let parent = p.parent()?;
+                    let key = crate::engine::agents::exact_doc_key(&canon_of(parent));
+                    Some(format!("{}/", key.trim_end_matches('/')))
+                })
             }).flatten();
             engine_docs
                 .modified_docs()
@@ -694,10 +698,11 @@ impl KicadBloodPane {
                         return false;
                     }
                     let exact_key = crate::engine::agents::exact_doc_key(&d.path);
-                    let c = canon_of(&d.path);
                     !all_open_paths.contains(&exact_key)
-                        && (hierarchy_files.contains(&c)
-                            || fallback_dir.as_ref().is_some_and(|dir| c.starts_with(dir)))
+                        && (hierarchy_keys.contains(&exact_key)
+                            || fallback_prefix
+                                .as_ref()
+                                .is_some_and(|dir| exact_key.starts_with(dir)))
                 })
                 .map(|d| (d.path.clone(), d.kind.clone()))
                 .collect()
@@ -799,10 +804,10 @@ impl KicadBloodPane {
                 crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf())
             };
             for (sheet_path, _) in &engine_only_modified {
-                let sheet_canon = canon_of(sheet_path);
+                let sheet_key = crate::engine::agents::exact_doc_key(sheet_path);
                 let file_retained_elsewhere = all_pane_roots
                     .iter()
-                    .any(|(pid, _, files)| *pid != my_id && files.contains(&sheet_canon));
+                    .any(|(pid, _, files)| *pid != my_id && files.contains(&sheet_key));
                 if file_retained_elsewhere {
                     continue;
                 }
@@ -971,22 +976,18 @@ impl KicadBloodPane {
                 }
             }
             // Include any engine-only modified documents (excluding sheets open in any pane, matched
-            // by exact engine `doc_id` so a dirty lazy symlink alias is never masked by a clean open
-            // canonical file).
-            let key_of = |p: &Path| {
-                let c = crate::engine::agents::canonical_path(p).unwrap_or_else(|_| p.to_path_buf());
-                crate::engine::agents::exact_doc_key(&c)
-            };
+            // by registered engine `doc_id` so a dirty lazy symlink alias is never masked by a clean
+            // open canonical file, and a repointed GUI-opened symlink keeps its registered ID).
             let mut open_keys: std::collections::HashSet<String> = self
                 .sheets
                 .values()
                 .chain(self.parked_schematics.values())
-                .map(|s| key_of(s.doc.path()))
+                .map(|s| crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()))
                 .collect();
             for peer in self.other_panes() {
                 peer.update(cx, |p, _| {
                     for s in p.sheets.values().chain(p.parked_schematics.values()) {
-                        open_keys.insert(key_of(s.doc.path()));
+                        open_keys.insert(crate::engine::agents::attached_doc_key(s.doc.handle(), s.doc.path()));
                     }
                 });
             }

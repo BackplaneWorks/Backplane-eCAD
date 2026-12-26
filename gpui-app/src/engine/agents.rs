@@ -580,6 +580,17 @@ pub(crate) fn exact_doc_key(path: &Path) -> String {
     }
 }
 
+/// Exact engine document-ID key for a GUI-opened document handle, preferring the path
+/// registered in `DESK` (stable even if a symlink on disk is later repointed) and falling
+/// back to the canonicalized `fallback_path`.
+pub(crate) fn attached_doc_key(doc: u64, fallback_path: &Path) -> String {
+    if let Some(p) = lock(&DESK).docs.iter().find(|d| d.doc == doc).map(|d| d.path.clone()) {
+        return exact_doc_key(&p);
+    }
+    let c = canonical_path(fallback_path).unwrap_or_else(|_| fallback_path.to_path_buf());
+    exact_doc_key(&c)
+}
+
 /// Offer a document to agents. `stamp` is the file from before it was read.
 pub(super) fn offer(doc: u64, path: &Path, stamp: Option<Stamp>) {
     let Ok(path) = canonical_path(path) else { return };

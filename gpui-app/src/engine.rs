@@ -629,10 +629,15 @@ pub fn unsaved_files() -> Vec<PathBuf> {
 pub(crate) fn unsaved_apart() -> Result<Vec<PathBuf>, String> {
     let _turn = agents::person();
     let docs = agents::snapshot_engine_docs()?;
-    let real = |p: &Path| agents::canonical_path(p).unwrap_or_else(|_| p.to_owned());
-    let open: Vec<_> = lock_opened().iter().filter(|o| o.origin.strong_count() > 0).map(|o| real(&o.place.path())).collect();
+    let open: Vec<String> = lock_opened()
+        .iter()
+        .filter_map(|o| {
+            let origin = o.origin.upgrade()?;
+            Some(agents::attached_doc_key(origin.handle(), &o.place.path()))
+        })
+        .collect();
     Ok(docs.modified_docs().iter()
-        .filter(|d| d.modified && d.kind == "sch" && !open.contains(&real(&d.path)))
+        .filter(|d| d.modified && d.kind == "sch" && !open.contains(&agents::exact_doc_key(&d.path)))
         .map(|d| d.path.clone())
         .collect())
 }
