@@ -1372,6 +1372,99 @@ fn find_drc_marker<'a>(
     markers.iter().find(matches_id)
 }
 
+/// Outcome of resolving a schematic ERC marker's `sheet_path` against the current hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErcClickTarget {
+    /// `(file, instance_path)` to switch to, or `None` if the active instance already displays the screen.
+    switch_to: Option<(PathBuf, String)>,
+    /// The chosen KIID `sheet_path` to emit in `ET_MARKER_CLICKED`.
+    chosen_sheet_path: String,
+    /// Sheet identity hints (KIID path, instance path, human name/path) for matching `erc_drc.violations`.
+    sheet_hints: Vec<String>,
+}
+
+fn resolve_erc_click_sheet(
+    tree: &super::schematic_hierarchy::HierarchyTree,
+    active_instance_path: &str,
+    marker_sheet_path: &str,
+) -> ErcClickTarget {
+    let active_node = tree
+        .find_by_path(active_instance_path)
+        .or_else(|| tree.nodes.first());
+    let active_kicad = active_node
+        .map(|n| tree.kicad_instance_path(n))
+        .unwrap_or_else(|| format!("/{}", tree.root_uuid));
+    let target_node = tree.nodes.iter().find(|n| {
+        host_sheet_matches(marker_sheet_path, &tree.kicad_instance_path(n), &tree.root_uuid)
+    });
+    let node_hints = |n: &super::schematic_hierarchy::SheetNode| -> Vec<String> {
+        let mut hints = vec![tree.kicad_instance_path(n), n.instance_path.clone()];
+        if !n.name.is_empty() {
+            hints.push(n.name.clone());
+            hints.push(format!("/{}/", n.name));
+        }
+        hints
+    };
+    if let (Some(active), Some(target)) = (active_node, target_node) {
+        // Shared-screen parity (`api_handler_sch.cpp:3617–3645`): if the active sheet displays the
+        // same `.kicad_sch` file as the marker's sheet, stay on the active instance without
+        // switching away, and emit the active instance's KIID path in `ET_MARKER_CLICKED`.
+        if is_file(&active.file, &target.file) {
+            return ErcClickTarget {
+                switch_to: None,
+                chosen_sheet_path: active_kicad,
+                sheet_hints: node_hints(active),
+            };
+        }
+        return ErcClickTarget {
+            switch_to: Some((target.file.clone(), target.instance_path.clone())),
+            chosen_sheet_path: tree.kicad_instance_path(target),
+            sheet_hints: node_hints(target),
+        };
+    }
+    ErcClickTarget {
+        switch_to: None,
+        chosen_sheet_path: if marker_sheet_path.is_empty() {
+            active_kicad
+        } else {
+            marker_sheet_path.to_owned()
+        },
+        sheet_hints: active_node.map(node_hints).unwrap_or_default(),
+    }
+}
+
+fn select_panel_violation(
+    violations: &[ui::ViolationEntry],
+    message: &str,
+    x_mm: f64,
+    y_mm: f64,
+    chosen_sheet_hints: &[String],
+    is_active_sheet: bool,
+) -> Option<u64> {
+    let matches_pos = |v: &&ui::ViolationEntry| {
+        v.message == message && (v.x_mm - x_mm).abs() < 1e-4 && (v.y_mm - y_mm).abs() < 1e-4
+    };
+    let matches_hint = |s: &str| {
+        let s_trim = s.trim_matches('/');
+        chosen_sheet_hints.iter().any(|h| {
+            let h_trim = h.trim_matches('/');
+            !h_trim.is_empty() && s_trim.eq_ignore_ascii_case(h_trim)
+        })
+    };
+    if let Some(v) = violations
+        .iter()
+        .find(|v| matches_pos(v) && v.sheet.as_deref().is_some_and(matches_hint))
+    {
+        return Some(v.id);
+    }
+    if is_active_sheet
+        && let Some(v) = violations.iter().find(|v| matches_pos(v) && v.sheet.is_none())
+    {
+        return Some(v.id);
+    }
+    violations.iter().find(matches_pos).map(|v| v.id)
+}
+
 pub struct KicadBloodPane {
     options: Options,
     me: WeakEntity<KicadBloodPane>,
@@ -3716,20 +3809,26 @@ impl KicadBloodPane {
             }));
         };
 
-        // For ERC markers on another sheet, switch to that sheet even when `zoom == false`,
-        // without bringing a hidden frame to the front (`api_handler_sch.cpp:3645`).
+        let mut found = found;
+        let mut sheet_hints: Vec<String> = Vec::new();
+        let mut is_active_sheet = true;
+
+        // For ERC markers: stay on the active instance if it displays the same shared `.kicad_sch`
+        // screen file (`api_handler_sch.cpp:3617–3645`), otherwise switch sheets (even when
+        // `zoom == false`, without bringing a hidden frame to the front). Propagate any load error
+        // before mutating selection, camera, or emitting `ET_MARKER_CLICKED`.
         if mode == EditorMode::Schematic {
-            let target_sp = found["sheet_path"].as_str().unwrap_or_default();
-            if !target_sp.is_empty() && !host_sheet_matches(target_sp, &active_kicad, &root_uuid) {
-                let target_node = self.hierarchy.tree.as_ref().and_then(|tree| {
-                    tree.nodes.iter().find(|n| {
-                        host_sheet_matches(target_sp, &tree.kicad_instance_path(n), &tree.root_uuid)
-                    })
-                    .map(|n| (n.file.clone(), n.instance_path.clone()))
-                });
-                if let Some((file, inst)) = target_node {
-                    let _ = self.activate_schematic_sync(&file, Some(&inst));
+            let target_sp = found["sheet_path"].as_str().unwrap_or_default().to_owned();
+            if !target_sp.is_empty() && let Some(tree) = self.hierarchy.tree.as_ref() {
+                let resolved = resolve_erc_click_sheet(tree, &self.hierarchy.active_path, &target_sp);
+                sheet_hints = resolved.sheet_hints;
+                if let Some((file, inst)) = resolved.switch_to {
+                    if let Err(why) = self.activate_schematic_sync(&file, Some(&inst)) {
+                        return request.reply_ok(json!({"status": 9, "error": why}));
+                    }
+                    is_active_sheet = false;
                 }
+                found["sheet_path"] = Value::String(resolved.chosen_sheet_path);
             }
         }
 
@@ -3751,10 +3850,15 @@ impl KicadBloodPane {
         let msg = found["message"].as_str().unwrap_or_default();
         let fx = found["x_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
         let fy = found["y_nm"].as_i64().unwrap_or(0) as f64 / 1e6;
-        if let Some(v) = self.ui.erc_drc.violations.iter().find(|v| {
-            v.message == msg && (v.x_mm - fx).abs() < 1e-4 && (v.y_mm - fy).abs() < 1e-4
-        }) {
-            self.ui.erc_drc.selected_id = Some(v.id);
+        if let Some(id) = select_panel_violation(
+            &self.ui.erc_drc.violations,
+            msg,
+            fx,
+            fy,
+            &sheet_hints,
+            is_active_sheet,
+        ) {
+            self.ui.erc_drc.selected_id = Some(id);
         }
 
         let path = self.sheets.get(&mode).map(|s| s.doc.path().to_path_buf());
@@ -8886,24 +8990,73 @@ mod run_checks_idle_tests {
         assert!(!store.contains_key(&k_a));
         assert!(store.contains_key(&k_b));
 
-        // stamp_marker_ids produces deterministic UUIDv5-format IDs, and find_drc_marker
-        // prefers the currently active schematic sheet instance on reused screens.
+        // Shared-screen ERC ClickMarker on unmodified `stamp_marker_ids` output over a real
+        // HierarchyTree where Common.kicad_sch is instantiated twice (ChildA and ChildB).
+        let shared_root = tmp.path().join("SharedRoot.kicad_sch");
+        std::fs::write(
+            &shared_root,
+            "(kicad_sch (version 20231120) (uuid \"rrrr0000-0000-0000-0000-000000000000\")\n\
+             (sheet (at 0 0) (size 10 10) (uuid \"aaaa1111-0000-0000-0000-000000000001\")\n\
+               (property \"Sheetname\" \"ChildA\") (property \"Sheetfile\" \"Common.kicad_sch\"))\n\
+             (sheet (at 20 0) (size 10 10) (uuid \"bbbb2222-0000-0000-0000-000000000002\")\n\
+               (property \"Sheetname\" \"ChildB\") (property \"Sheetfile\" \"Common.kicad_sch\")))\n",
+        )
+        .unwrap();
+        let shared_tree = crate::editors::schematic_hierarchy::HierarchyTree::from_root(&shared_root).unwrap();
+        let node_a = shared_tree.nodes.iter().find(|n| n.name == "ChildA").unwrap();
+        let node_b = shared_tree.nodes.iter().find(|n| n.name == "ChildB").unwrap();
+        let kicad_a = shared_tree.kicad_instance_path(node_a);
+        let kicad_b = shared_tree.kicad_instance_path(node_b);
+
         let mut stamped = vec![
-            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1000, "y_nm": 2000, "sheet_path": format!("/{root}/inst-a"), "message": "Pin unconnected"}),
-            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1000, "y_nm": 2000, "sheet_path": format!("/{root}/inst-b"), "message": "Pin unconnected"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1_000_000, "y_nm": 2_000_000, "sheet_path": kicad_a, "message": "Pin unconnected"}),
+            serde_json::json!({"type": "pin_not_connected", "severity": "error", "group": "violation", "x_nm": 1_000_000, "y_nm": 2_000_000, "sheet_path": kicad_b, "message": "Pin unconnected"}),
         ];
         super::stamp_marker_ids(&mut stamped);
-        let id0 = stamped[0]["id"].as_str().unwrap().to_owned();
-        let id1 = stamped[1]["id"].as_str().unwrap().to_owned();
-        assert_eq!(id0.len(), 36);
-        assert_ne!(id0, id1);
-        // Simulate a shared-screen marker having the same UUID on both instances: active sheet wins.
-        let shared_id = id0.clone();
-        stamped[1]["id"] = serde_json::Value::String(shared_id.clone());
-        let hit_b = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{root}/inst-b"), root, &shared_id).unwrap();
-        assert_eq!(hit_b["sheet_path"].as_str().unwrap(), format!("/{root}/inst-b"));
-        let hit_fallback = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{root}"), root, &shared_id).unwrap();
-        assert_eq!(hit_fallback["sheet_path"].as_str().unwrap(), format!("/{root}/inst-a"));
+        let id_a = stamped[0]["id"].as_str().unwrap().to_owned();
+        let id_b = stamped[1]["id"].as_str().unwrap().to_owned();
+        assert_eq!(id_a.len(), 36);
+        assert_ne!(id_a, id_b);
+
+        // Viewing ChildB and clicking ChildA's marker stays on ChildB (same shared screen file)
+        // and emits ChildB's instance path.
+        let found_a = super::find_drc_marker(&stamped, EditorMode::Schematic, &kicad_b, &shared_tree.root_uuid, &id_a).unwrap();
+        let res_stay = super::resolve_erc_click_sheet(&shared_tree, &node_b.instance_path, found_a["sheet_path"].as_str().unwrap());
+        assert_eq!(res_stay.switch_to, None);
+        assert_eq!(res_stay.chosen_sheet_path, kicad_b);
+
+        // Viewing Root and clicking ChildB's marker switches to ChildB and selects ChildB's panel row (not ChildA's).
+        let found_b = super::find_drc_marker(&stamped, EditorMode::Schematic, &format!("/{}", shared_tree.root_uuid), &shared_tree.root_uuid, &id_b).unwrap();
+        let res_switch = super::resolve_erc_click_sheet(&shared_tree, "/", found_b["sheet_path"].as_str().unwrap());
+        assert_eq!(res_switch.switch_to.as_ref().map(|(_, inst)| inst.as_str()), Some(node_b.instance_path.as_str()));
+        assert_eq!(res_switch.chosen_sheet_path, kicad_b);
+
+        let panel_rows = vec![
+            crate::ui::ViolationEntry {
+                id: 10,
+                severity: crate::ui::ViolationSeverity::Error,
+                code: String::new(),
+                message: "Pin unconnected".into(),
+                x_mm: 1.0,
+                y_mm: 2.0,
+                layer: None,
+                sheet: Some("/ChildA/".into()),
+            },
+            crate::ui::ViolationEntry {
+                id: 11,
+                severity: crate::ui::ViolationSeverity::Error,
+                code: String::new(),
+                message: "Pin unconnected".into(),
+                x_mm: 1.0,
+                y_mm: 2.0,
+                layer: None,
+                sheet: Some("/ChildB/".into()),
+            },
+        ];
+        assert_eq!(
+            super::select_panel_violation(&panel_rows, "Pin unconnected", 1.0, 2.0, &res_switch.sheet_hints, false),
+            Some(11)
+        );
         assert!(super::find_drc_marker(&stamped, EditorMode::Pcb, "", "", "").is_none());
 
         // find_host_marker looks up exact (set, id).
