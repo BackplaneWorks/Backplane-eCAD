@@ -292,7 +292,7 @@ fn a_track_pushes_a_via_where_nets_are_numbered() {
     std::fs::remove_file(&path).unwrap();
     let was = doc.text().unwrap();
     let ids = vec![doc.find("22222222-2222-4222-8222-222222222201").unwrap()];
-    doc.apply(&Edit::DragTrack { ids, from: [30., 10.], to: [30., 10.6], way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids, from: [30., 10.], to: [30., 10.6], way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     let via = tree.get("via").unwrap();
     let at = via.xy("at").unwrap();

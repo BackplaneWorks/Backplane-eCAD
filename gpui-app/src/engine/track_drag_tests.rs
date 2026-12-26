@@ -47,7 +47,7 @@ fn several_tracks_keep_their_distance() {
     // The third one was drawn the other way round.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [10., 1.]], &[2]), lane("C", &[[10., -2.], [0., -2.]], &[3])];
     let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0, 0]), own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0, 0]), own: vec![], gaps, free: false, stack: false, trail: vec![] };
     let lines = held.laid([5., 2.]);
     assert_eq!(lines[0], [[0., 0.], [2., 2.], [8., 2.], [10., 0.]]);
     assert_eq!(lines[1], [[0., 1.], [2., 3.], [8., 3.], [10., 1.]]);
@@ -65,7 +65,7 @@ fn loose_ends_go_side_by_side() {
     // Three open ends, not in line with each other. The first one follows the cursor.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., 1.], [9., 1.]], &[2]), lane("C", &[[0., -1.], [8., -1.]], &[3])];
     let gaps = ["A", "B", "C"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false, trail: vec![] };
     let last = |l: &Vec<XY>| l[l.len() - 1];
     // Straight on: all of them up to a line across the cursor.
     let lines = held.laid([12., 0.]);
@@ -86,7 +86,7 @@ fn loose_ends_go_side_by_side() {
     // A step shorter than the track is wide, away from a close neighbour.
     let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &[[0., -0.4], [9.9, -0.4]], &[2])];
     let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Ends, own: vec![], gaps, free: false, stack: false, trail: vec![] };
     for d in [[0.1, 0.1], [-0.1, 0.1], [0.1, -0.1], [-0.1, -0.1], [0.05, 0.1]] {
         let lines = held.laid([10. + d[0], d[1]]);
         assert!(held.apart(&lines), "{d:?} {lines:?}");
@@ -102,7 +102,7 @@ fn a_pair_turns_one_after_the_other() {
         if flip { b.reverse() }
         let runs = vec![lane("A", &[[0., 0.], [10., 0.]], &[1]), lane("B", &b, &[2])];
         let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false };
+        let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![0, 0]), own: vec![], gaps, free: false, stack: false, trail: vec![] };
         let lines = held.laid([5., 2. * up]);
         assert!(held.apart(&lines) && lines.iter().map(Vec::len).max() == Some(6), "{lines:?}");
         // The one ahead turns at once.
@@ -114,7 +114,7 @@ fn a_pair_turns_one_after_the_other() {
         lane("B", &[[0.45, 9.], [0.45, 8.05], [0.4, 8.], [0.4, 0.1657], [6.4, -5.8343]], &[2]),
     ];
     let gaps = ["A", "B"].map(|n| (n.to_owned(), 0.2)).into();
-    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Many(vec![2, 2]), own: vec![], gaps, free: false, stack: false, trail: vec![] };
     for x in [-0.6, -0.3, 0.3, 0.6] {
         let lines = held.laid([x, 4.]);
         assert!(held.apart(&lines), "{x} {lines:?}");
@@ -142,7 +142,7 @@ fn a_curve_at_a_via_stays_and_a_straight_track_leads_on() {
     stub.curve = Some((7, up));
     let span = Span { ends: ["F.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, micro: false, stack: None };
     let grip = Grip::Via { id: 9, at: [1., 1.], span, through: true };
-    let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    let held = Held { net: "A".into(), runs: vec![stub], grip, own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![] };
     assert_eq!(held.laid([1.5, 3.]), [[[1., 1.], [1., 2.5], [1.5, 3.]]]);
     assert_eq!(held.laid([3., 1.5]), [[[1., 1.], [1.5, 1.5], [3., 1.5]]]);
     // One that lies on the via as a whole goes along.
@@ -177,7 +177,7 @@ fn a_pad_holds_a_track_that_only_passes_over_its_edge() {
 fn all_tracks_that_meet_move_together() {
     // Three that meet, one of them a little beside the others.
     let runs = vec![lane("A", &[[0., 0.], [5., 0.]], &[1]), lane("A", &[[10., 0.], [5., 0.]], &[2]), lane("A", &[[5., 5.], [5., 0.05]], &[3])];
-    let held = Held { net: "A".into(), runs, grip: Grip::Joint { at: [5., 0.], size: 0.2 }, own: vec![], gaps: HashMap::new(), free: false, stack: false };
+    let held = Held { net: "A".into(), runs, grip: Grip::Joint { at: [5., 0.], size: 0.2 }, own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![] };
     let lines = held.laid([5., 1.]);
     assert_eq!(lines.iter().map(|l| l[l.len() - 1]).collect::<Vec<_>>(), [[5., 1.], [5., 1.], [5., 1.05]]);
     assert_eq!(lines.iter().map(|l| l[0]).collect::<Vec<_>>(), [[0., 0.], [10., 0.], [5., 5.]]);
@@ -190,6 +190,11 @@ fn all_tracks_that_meet_move_together() {
 fn runs_with_a_track_in_common_are_written_together() {
     let p = [[0., 0.], [1., 0.]];
     assert_eq!(shared(&[lane("A", &p, &[1, 2]), lane("A", &p, &[3]), lane("A", &p, &[4, 2]), lane("A", &p, &[5, 3])]), [vec![0, 2], vec![1, 3]]);
+}
+
+/// Where the via with this UUID is.
+fn place(board: &str, uuid: &str) -> XY {
+    sexpr::parse(board).unwrap().all("via").find(|v| v.get("uuid").is_some_and(|u| u.arg(0) == uuid)).unwrap().xy("at").unwrap()
 }
 
 #[test]
@@ -219,6 +224,8 @@ fn drags_on_a_real_board() {
     let (mut count, mut slow, mut first, mut holds) = (BTreeMap::<String, usize>::new(), vec![], vec![], vec![]);
     let only = std::env::var("KICAD_TEST_ONLY").ok();
     // Every so many are undone too. That compares the whole text, slow on a large board.
+    let steps: usize = std::env::var("KICAD_TEST_STEPS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut moves = vec![];
     let undone: usize = std::env::var("KICAD_TEST_UNDO").ok().and_then(|n| n.parse().ok()).unwrap_or(5);
     for (i, (kind, uuid, at)) in all.iter().enumerate().filter(|(_, t)| only.as_ref().is_none_or(|o| o.split(',').any(|o| t.1.starts_with(o)))) {
         let mut say = |what: &str| *count.entry(format!("{kind} {what}")).or_default() += 1;
@@ -226,7 +233,7 @@ fn drags_on_a_real_board() {
         let Ok(id) = doc.find(uuid) else { say("gone"); continue };
         let d = [[0.3, 0.2], [-0.2, 0.3], [0.1, -0.4], [-0.5, -0.1]][i % 4];
         let began = std::time::Instant::now();
-        let held = match doc.hold_track(&[id], *at, free, alone) {
+        let mut held = match doc.hold_track(&[id], *at, free, alone) {
             Ok(Some(held)) => held,
             Ok(None) => { say("not dragged"); continue }
             Err(why) => { println!("refused: {uuid} {at:?} {why}"); say("refused"); continue }
@@ -235,6 +242,21 @@ fn drags_on_a_real_board() {
         holds.push(taken.as_secs_f64() * 1e3);
         let d = if kind == "arc" { d.map(|v| v * 0.3) } else { d };
         let to = [at[0] + d[0], at[1] + d[1]];
+        // The cursor goes there in this many steps, not straight.
+        let mut was: Option<bool> = None;
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            let aside = 0.6 * (t * std::f64::consts::TAU).sin();
+            let clock = std::time::Instant::now();
+            let lead = doc.drag_lead(&held, [at[0] + t * d[0] - aside * d[1], at[1] + t * d[1] + aside * d[0]], way).unwrap();
+            let took = clock.elapsed().as_secs_f64() * 1e3;
+            if k > 1 { moves.push(took); }
+            if took > 500. { println!("slow step: {uuid} {k} {:?} {took:.0} ms, by the router {}", lead.aim, lead.routed); }
+            held.went(lead.aim);
+            if lead.clear && was.replace(lead.routed).is_some_and(|w| w != lead.routed) {
+                say("changes its method on the way");
+            }
+        }
         let lead = doc.drag_lead(&held, to, way).unwrap();
         first.push(began.elapsed().as_secs_f64() * 1e3);
         if first[first.len() - 1] > 1500. {
@@ -244,7 +266,8 @@ fn drags_on_a_real_board() {
         let clock = std::time::Instant::now();
         doc.drag_lead(&held, [to[0] + 0.01, to[1]], way).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone };
+        if slow[slow.len() - 1] > 500. { println!("slow after: {uuid} {:.0} ms", slow[slow.len() - 1]); }
+        let edit = Edit::DragTrack { ids: vec![id], from: *at, to, way, free, alone, trail: lead.trail.clone() };
         if !lead.clear {
             say("without room");
             assert!(doc.apply(&edit).is_err());
@@ -284,6 +307,10 @@ fn drags_on_a_real_board() {
         if i % undone == 0 && !still {
             let was = doc.text().unwrap();
             doc.apply(&edit).unwrap();
+            if kind == "via" {
+                let now = place(&doc.text().unwrap(), uuid);
+                assert!(away(now, lead.to) < 1e-5, "{uuid} is at {now:?}, shown {:?}", lead.to);
+            }
             // One that its neighbours hold is no step, and the undo would take the drag before it.
             if doc.text().unwrap() != was {
                 doc.undo().unwrap();
@@ -296,6 +323,10 @@ fn drags_on_a_real_board() {
             assert!(now == was, "{kind} {i} {uuid}: undo gives the same board; before {:#?} after {:#?}", only(&was, &now), only(&now, &was));
         }
         let made = doc.apply(&edit).unwrap_or_else(|e| panic!("{kind} {uuid} {to:?}: {e}"));
+        // The undo may have put tracks in another order, and the router then pushes in another order too.
+        if kind == "via" && i % undone == 0 && away(place(&doc.text().unwrap(), uuid), lead.to) > 1e-5 {
+            say("elsewhere after an undo");
+        }
         if kind == "arc" && doc.uuid(id).is_err() {
             say("dragged into its corner");
             continue;
@@ -305,6 +336,8 @@ fn drags_on_a_real_board() {
     slow.sort_by(f64::total_cmp);
     first.sort_by(f64::total_cmp);
     holds.sort_by(f64::total_cmp);
+    moves.sort_by(f64::total_cmp);
+    if let Some(most) = moves.last() { println!("steps: {} of them, {:.0} ms middle, {:.0} at 99%, {most:.0} most", moves.len(), moves[moves.len() / 2], moves[moves.len() * 99 / 100]); }
     if first.is_empty() { println!("note: nothing dragged, {count:?}"); return; }
     println!("note: {count:?}; taking hold {:.1} ms middle, with the first move {:.0}, {:.0} at most, then per move {:.0} middle, {:.0} most", holds[holds.len() / 2], first[first.len() / 2], first[first.len() - 1], slow[slow.len() / 2], slow[slow.len() - 1]);
     if let Some(out) = std::env::var_os("KICAD_TEST_OUT") {
@@ -330,7 +363,7 @@ fn three_tracks_push_a_fourth() {
         assert_eq!((held.runs.len(), held.grip == Grip::Ends), (3, grip == "end"));
         let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
         assert!(lead.clear && !lead.round && !lead.pushed.is_empty(), "{grip}: {lead:?}");
-        doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+        doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
         let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
         let tracks: Vec<_> = tree.all("segment").map(|n| (n.get("net").unwrap().arg(0), [n.xy("start").unwrap(), n.xy("end").unwrap()])).collect();
         for (i, a) in tracks.iter().enumerate() {
@@ -371,7 +404,7 @@ fn a_curve_pushes_a_track() {
     assert!(lead.pushed.is_empty() && lead.round == lead.clear, "{lead:?}");
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
     assert!(lead.clear && !lead.pushed.is_empty() && !lead.round, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!(tree.all("arc").count(), 1, "it stays a curve");
     let line: Vec<XY> = lead.runs[0].2.clone();
@@ -409,7 +442,7 @@ fn a_curve_on_a_pad_is_dragged() {
         // Away from the corner it has to grow, and cannot where the pad holds its end. Towards the corner it can.
         for (by, still) in [(-0.3, joined), (0.3, false)] {
             let to = [from[0] + by, from[1] - by];
-            doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+            doc.apply(&Edit::DragTrack { ids: ids.clone(), from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
             let now = doc.text().unwrap();
             assert_eq!(now == was, still, "{side} {by}");
             let tree = sexpr::parse(&now).unwrap();
@@ -448,7 +481,7 @@ fn a_curve_pushes_curves() {
     assert!(!doc.drag_lead(&held, to, Way::Walk).unwrap().clear);
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
     assert!(lead.clear && lead.pushed.iter().filter(|p| p.mid.is_some()).count() == 2, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids, from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let tree = sexpr::parse(&doc.text().unwrap()).unwrap();
     assert_eq!((tree.all("arc").count(), tree.all("segment").count()), (3, 6), "nothing is cut up");
     let mut lines = vec![];
@@ -512,7 +545,7 @@ fn drags_several_on_a_real_board() {
         let clock = std::time::Instant::now();
         let lead = doc.drag_lead(&held, to, push).unwrap();
         slow.push(clock.elapsed().as_secs_f64() * 1e3);
-        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false };
+        let edit = Edit::DragTrack { ids: ids.clone(), from: *at, to, way: push, free: false, alone: false, trail: vec![] };
         *count.entry(format!("{}{} {}", held.runs.len(), if held.grip == Grip::Ends { " ends" } else { "" }, if lead.round { "round" } else if !lead.pushed.is_empty() { "pushing" } else if lead.clear { "free" } else { "without room" })).or_default() += 1;
         if !lead.clear {
             assert!(doc.apply(&edit).is_err());
@@ -715,20 +748,20 @@ fn exposed_tracks_are_dragged_and_pushed_as_they_are() {
     let at = |t: &[XY; 2], p: XY| t.iter().any(|q| away(*q, p) < 1e-6);
     // The via takes its open track along.
     let via = doc.find(&id(1)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![via], from: [10., 10.], to: [10., 12.], way: Way::Walk, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![via], from: [10., 10.], to: [10., 12.], way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "A");
     assert!(now.iter().any(|t| at(&t.0, [10., 12.]) && t.1 && t.2 == Some(-0.05)), "{now:?}");
     assert!(now.iter().any(|t| at(&t.0, [20., 15.]) && !t.1 && t.2.is_none()), "{now:?}");
     doc.undo().unwrap();
     // Dragged itself.
     let own = doc.find(&id(2)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![own], from: [12., 10.], to: [12., 11.], way: Way::Walk, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![own], from: [12., 10.], to: [12., 11.], way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "A");
     assert!(now.iter().any(|t| at(&t.0, [10., 10.]) && t.1) && now.iter().any(|t| !t.1), "{now:?}");
     doc.undo().unwrap();
     // Pushed by its neighbour.
     let pushes = doc.find(&id(6)).unwrap();
-    doc.apply(&Edit::DragTrack { ids: vec![pushes], from: [35., 20.], to: [35., 20.3], way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![pushes], from: [35., 20.], to: [35., 20.3], way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let now = of(&mut doc, "B");
     assert!(now.len() > 2, "{now:?}");
     assert!(now.iter().all(|t| t.1 == (t.0[0][1] < 25.)), "{now:?}");

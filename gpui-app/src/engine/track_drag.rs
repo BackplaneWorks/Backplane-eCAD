@@ -227,6 +227,8 @@ pub struct Held {
     free: bool,
     /// A via that moves with the others above and below it.
     pub(super) stack: bool,
+    /// Where the cursor went with it before, oldest first. The router follows a via along that way.
+    pub(super) trail: Vec<XY>,
 }
 /// How things lie with the cursor somewhere.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -244,7 +246,11 @@ pub struct Dragged {
     pub round: bool,
     /// Blood's router worked it out and is to write it.
     pub routed: bool,
+    /// Where the cursor went before, for the edit to go the same way.
+    pub trail: Vec<XY>,
 }
+/// The router takes at most 1000 places with the first one, where the via was.
+const TRAIL: usize = 998;
 
 /// The tracks in pieces, from one place where something is joined to the next. An end that is only
 /// somewhere on the copper of a track holds on to it too: at the nearest point of its middle line.
@@ -369,6 +375,26 @@ fn nearer(old: &[XY], new: &[XY], to: XY) -> bool {
 }
 
 impl Held {
+    /// The cursor was here, whether there was room or not.
+    pub fn went(&mut self, at: XY) {
+        if !matches!(self.grip, Grip::Via { .. }) || self.trail.last() == Some(&at) {
+            return;
+        }
+        if self.trail.len() == TRAIL {
+            let mut k = 0;
+            self.trail.retain(|_| { k += 1; k % 2 == 1 });
+        }
+        self.trail.push(at);
+    }
+    /// The places for the router: where the via was, then those of the cursor.
+    pub(super) fn way(&self) -> Vec<XY> {
+        let Grip::Via { at, .. } = self.grip else { return vec![] };
+        if self.stack || self.trail.is_empty() {
+            return vec![];
+        }
+        let known = self.trail.iter().copied().skip_while(|p| *p == at);
+        std::iter::once(at).chain(known).collect()
+    }
     /// What was taken hold of.
     pub(super) fn seed(&self) -> &str {
         self.own.last().map_or("", String::as_str)
@@ -695,7 +721,7 @@ impl Doc {
                 }
                 let (grip, all) = taken.unwrap_or((Grip::Segment(i), None));
                 let runs = all.unwrap_or_else(|| vec![run]);
-                Held { net, runs, grip, own: vec![], gaps: HashMap::new(), free, stack: false }
+                Held { net, runs, grip, own: vec![], gaps: HashMap::new(), free, stack: false, trail: vec![] }
             }
             (KB_ITEM_TRACK, "arc") => {
                 let layer = exposed::copper(&n).unwrap_or_default();
@@ -732,7 +758,7 @@ impl Doc {
                 let bend = Bend::new([a, m, b], next.map(|n| n.map(|n| n.1)))?;
                 let on = [0, 1].map(|k| next[k].filter(|_| bend.on[k].is_some()).map(|n| n.0));
                 let run = Run { net: net.clone(), layer, width, points: bend.line(Bent::Arc([a, m, b])), from: on.into_iter().flatten().chain([id]).collect(), rest: vec![], curve: None, holds: false };
-                Held { net, runs: vec![run], grip: Grip::Arc { bend, id, on }, own: vec![], gaps: HashMap::new(), free: false, stack: false }
+                Held { net, runs: vec![run], grip: Grip::Arc { bend, id, on }, own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![] }
             }
             (KB_ITEM_VIA, "via") => {
                 let (Some(here), Some(size), Some(drill)) = (n.xy("at"), n.get("size").and_then(|s| s.num(0)), n.get("drill").and_then(|s| s.num(0))) else { return Ok(None) };
@@ -747,7 +773,7 @@ impl Doc {
                 for layer in layers {
                     runs.extend(self.fan(&copper, &layer, here, size)?);
                 }
-                Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![], gaps: HashMap::new(), free, stack }
+                Held { net, runs, grip: Grip::Via { id, at: here, span, through }, own: vec![], gaps: HashMap::new(), free, stack, trail: vec![] }
             }
             _ => return Ok(None),
         };
@@ -851,7 +877,7 @@ impl Doc {
         for id in runs.iter().flat_map(|r| &r.from).copied().chain(held) {
             own.push(self.uuid(id)?);
         }
-        Ok(Held { net, runs, grip, own, gaps, free: false, stack: false })
+        Ok(Held { net, runs, grip, own, gaps, free: false, stack: false, trail: vec![] })
     }
     fn dragged_copper(&mut self, held: &Held, net: &str, lines: &[Vec<XY>], to: XY) -> R<(Vec<Value>, f64)> {
         let mut path = vec![];
@@ -1047,7 +1073,7 @@ impl Doc {
             }
         }
         let mut lines = held.laid(nm(to));
-        let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, ..Dragged::default() };
+        let mut out = Dragged { aim: nm(to), to: nm(to), vias: via.map(|size| (nm(to), size)).into_iter().collect(), clear: true, trail: held.trail.clone(), ..Dragged::default() };
         if way != Way::Free {
             out.clear = self.has_room(held, &lines, out.to)?;
             // Only at 45 degrees.
@@ -1249,8 +1275,9 @@ impl Doc {
         Ok(())
     }
 
-    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool) -> R<Vec<u64>> {
-        let held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
+    pub(super) fn drag_track(&mut self, actor: &str, ids: &[u64], from: XY, to: XY, way: Way, free: bool, alone: bool, trail: &[XY]) -> R<Vec<u64>> {
+        let mut held = self.hold_track(ids, from, free, alone)?.ok_or("Only tracks and vias are dragged this way")?;
+        trail.iter().for_each(|p| held.went(*p));
         let lead = self.drag_lead(&held, to, way)?;
         if !lead.clear {
             return Err("There is no room for the track there".into());

@@ -2536,8 +2536,8 @@ impl Session for Doc {
             }
             return self.commit_batch(actor, "Route", batch);
         }
-        if let (Edit::DragTrack { ids, from, to, way, free, alone }, KB_DOC_BOARD) = (edit, self.kind) {
-            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone);
+        if let (Edit::DragTrack { ids, from, to, way, free, alone, trail }, KB_DOC_BOARD) = (edit, self.kind) {
+            return self.drag_track(actor, ids, *from, *to, *way, *free, *alone, trail);
         }
         if let (Edit::Reshape { id, points }, KB_DOC_BOARD) = (edit, self.kind) {
             let batch = self.reshape(*id, points)?;

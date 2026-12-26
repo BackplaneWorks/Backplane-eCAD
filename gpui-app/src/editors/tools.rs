@@ -236,7 +236,7 @@ pub enum Edit {
     Move { ids: Vec<u64>, delta: XY },
     /// Drag a track, a via or several tracks of a board from one point to another with what is
     /// joined to them; `free` at any angle.
-    DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool, #[serde(default)] alone: bool },
+    DragTrack { ids: Vec<u64>, from: XY, to: XY, #[serde(default)] way: Way, #[serde(default)] free: bool, #[serde(default)] alone: bool, #[serde(default)] trail: Vec<XY> },
     /// Move, keeping attached wires or tracks connected.
     Drag { ids: Vec<u64>, delta: XY },
     /// The same for what turns on the way, on sheets only: it is moved by `delta`, but its wires go to where its
@@ -1823,6 +1823,9 @@ impl Tools {
     }
     /// Where there is no room it stays as it last was.
     pub fn led(&mut self, lead: Dragged) {
+        if let Some(Some(held)) = &mut self.held {
+            held.went(lead.aim);
+        }
         // A block is shown where it would lie all the same.
         if lead.clear || self.has_hold().is_some_and(|h| h.block().is_some()) {
             self.dragged = Some(lead);
@@ -2743,7 +2746,7 @@ impl Tools {
         let (held, dragged, twist) = (self.held.take().flatten(), self.dragged.take(), self.twist.take());
         let pulled = self.pulled.take();
         if held.is_some_and(|h| h.block().is_none()) && !copy {
-            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone });
+            let edit = dragged.map(|d| Edit::DragTrack { ids: self.ids(), from: self.grabbed, to: d.aim, way: self.way, free: self.free, alone: self.alone, trail: d.trail });
             return edit.into_iter().collect();
         }
         let ids = if twist.is_some_and(|t| t.swaps > 0) { self.in_order() } else { self.ids() };

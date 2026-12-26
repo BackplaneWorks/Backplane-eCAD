@@ -1,5 +1,6 @@
 //! Dragging a via that has to push its neighbours, or a stack of vias as one. Blood's router works
 //! out what moves where, and writes it itself, from the same question.
+use super::drag_shapes::nm;
 use super::track_drag::{Dragged, Held};
 use super::*;
 use crate::editors::sexpr::{self, Sexpr};
@@ -62,16 +63,20 @@ impl Doc {
     }
     fn drag_question(&self, held: &Held, to: XY, shove: bool) -> R<Value> {
         let (project, dru) = self.rules.texts();
+        // The cursor again where it was last is no new place: the router would have to start over.
+        let mut way = held.way();
+        way.pop_if(|p| nm(*p) == nm(to));
+        let way = way.into_iter().map(|p| Ok(json!({ "x": units(p[0])?, "y": units(p[1])? }))).collect::<R<Vec<_>>>()?;
         Ok(json!({
             "base_seq": self.rev, "seed": held.seed(), "x": units(to[0])?, "y": units(to[1])?,
             "project": project, "dru": dru, "shove": shove, "stack": held.stack,
             // Rounded corners may be cut, as `router_lead` shows them. An older engine leaves them whole.
-            "arcs": true,
+            "arcs": true, "way": way,
         }))
     }
     /// How a via lies with the cursor at `to`, and what it pushes. Not clear where the router finds no way.
     pub(super) fn router_lead(&mut self, held: &Held, to: XY, shove: bool) -> R<Dragged> {
-        let mut out = Dragged { aim: to, to, routed: true, ..Dragged::default() };
+        let mut out = Dragged { aim: to, to, routed: true, trail: held.trail.clone(), ..Dragged::default() };
         let question = self.drag_question(held, to, shove)?;
         let reply = match self.zone_read("route.drag.preview", &question) {
             Ok(reply) => reply,

@@ -53,7 +53,7 @@ fn a_stack_of_vias_moves_as_one() {
                 let to = [from[0] + d[0], from[1] + d[1]];
                 let lead = doc.drag_lead(&held, to, way).unwrap();
                 assert_eq!(lead.clear, clear, "{name} {net} by {last}: {lead:?}");
-                let (edit, was) = (Edit::DragTrack { ids: vec![id], from, to, way, free: false, alone: false }, doc.text().unwrap());
+                let (edit, was) = (Edit::DragTrack { ids: vec![id], from, to, way, free: false, alone: false, trail: vec![] }, doc.text().unwrap());
                 if !clear {
                     assert!(doc.apply(&edit).is_err() && doc.text().unwrap() == was);
                     continue;
@@ -114,7 +114,7 @@ fn a_via_is_dragged_around_by_the_router() {
         let held = doc.hold_track(&[id], [10., 10.], false, false).unwrap().unwrap();
         let lead = doc.drag_lead(&held, to, Way::Walk).unwrap();
         assert!(lead.clear && lead.routed && lead.vias.len() == 1 && (lead.to == to) == there, "{lead:?}");
-        doc.apply(&Edit::DragTrack { ids: vec![id], from: [10., 10.], to, way: Way::Walk, free: false, alone: false }).unwrap();
+        doc.apply(&Edit::DragTrack { ids: vec![id], from: [10., 10.], to, way: Way::Walk, free: false, alone: false, trail: vec![] }).unwrap();
         let now = sexpr::parse(&doc.text().unwrap()).unwrap();
         let at: Vec<XY> = now.all("via").map(|v| v.xy("at").unwrap()).collect();
         assert!(at.contains(&lead.to) && at.contains(&[12.5, 11.5]), "{at:?} {lead:?}");
@@ -133,7 +133,7 @@ fn a_rounded_corner_is_cut_as_shown() {
     let held = doc.hold_track(&[id], from, false, false).unwrap().unwrap();
     let lead = doc.drag_lead(&held, to, Way::Shove).unwrap();
     assert!(lead.clear && lead.routed, "{lead:?}");
-    doc.apply(&Edit::DragTrack { ids: vec![id], from, to, way: Way::Shove, free: false, alone: false }).unwrap();
+    doc.apply(&Edit::DragTrack { ids: vec![id], from, to, way: Way::Shove, free: false, alone: false, trail: vec![] }).unwrap();
     let now = sexpr::parse(&doc.text().unwrap()).unwrap();
     let arc = now.get("arc").unwrap();
     let [a, m, b] = ["start", "mid", "end"].map(|k| arc.xy(k).unwrap());
@@ -142,4 +142,45 @@ fn a_rounded_corner_is_cut_as_shown() {
     assert!(lead.runs.iter().any(|r| r.2 == line), "{line:?} is shown: {:?}", lead.runs);
     doc.undo().unwrap();
     assert!(doc.text().unwrap() == was, "one step takes it back");
+}
+
+/// The way of the cursor counts, also where there was no room, and the edit goes the way that the preview went.
+#[test]
+#[ignore = "requires the real Blood library"]
+fn a_via_follows_the_way_of_the_cursor() {
+    for way in [Way::Walk, Way::Shove] {
+        let mut doc = cornered("way");
+        let was = doc.text().unwrap();
+        let id = doc.find("20000000-0000-4000-8000-000000000002").unwrap();
+        let mut held = doc.hold_track(&[id], [10., 10.], false, false).unwrap().unwrap();
+        let mut shown = None;
+        // Over the edge of the board and back.
+        for to in [[10., 11.], [11., 11.4], [12.5, 11.5], [12.5, -4.], [9., -4.], [9., 5.], [12., 11.]] {
+            let lead = doc.drag_lead(&held, to, way).unwrap();
+            assert_eq!(lead.trail.len(), held.trail.len());
+            held.went(lead.aim);
+            held.went(lead.aim);
+            if lead.clear {
+                shown = Some(lead);
+            }
+        }
+        assert_eq!((held.trail.len(), held.way()[0]), (7, [10., 10.]));
+        let lead = shown.unwrap();
+        assert!(lead.routed, "{lead:?}");
+        doc.apply(&Edit::DragTrack { ids: vec![id], from: [10., 10.], to: lead.aim, way, free: false, alone: false, trail: lead.trail.clone() }).unwrap();
+        let now = sexpr::parse(&doc.text().unwrap()).unwrap();
+        let at: Vec<XY> = now.all("via").map(|v| v.xy("at").unwrap()).collect();
+        assert!(lead.vias.iter().all(|v| at.contains(&v.0)), "{at:?} {lead:?}");
+        let ends: Vec<[XY; 2]> = now.all("segment").map(|s| [s.xy("start").unwrap(), s.xy("end").unwrap()]).collect();
+        for r in lead.runs.iter().filter(|r| r.2.len() == 2) {
+            assert!(ends.contains(&[r.2[0], r.2[1]]) || ends.contains(&[r.2[1], r.2[0]]), "{r:?} {ends:?}");
+        }
+        doc.undo().unwrap();
+        assert!(doc.text().unwrap() == was, "one step takes it back");
+        // However long the way, it stays short enough for the router, and begins where it began.
+        for k in 0..5000 {
+            held.went([k as f64, 0.]);
+        }
+        assert!(held.way().len() < 1000 && held.way()[0] == [10., 10.]);
+    }
 }

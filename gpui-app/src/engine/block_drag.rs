@@ -131,7 +131,7 @@ impl Held {
     pub fn block_of(moved: Vec<u64>) -> Self {
         let drawn = Drawn { revision: 0, all: Default::default(), near: RefCell::default(), named: Default::default(), bored: RefCell::default(), apart: RefCell::default() };
         let block = Block { at: [0.; 2], moved, goes: vec![], solid: vec![], lines: vec![], drawn, gaps: RefCell::default(), stays: 0, rigid: None };
-        Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false }
+        Held { net: String::new(), runs: vec![], grip: Grip::Block(block), own: vec![], gaps: HashMap::new(), free: false, stack: false, trail: vec![] }
     }
     pub fn stays(&self) -> usize {
         if let Grip::Block(b) = &self.grip { b.stays } else { 0 }
@@ -415,7 +415,7 @@ impl Doc {
             None => None,
         };
         let block = Block { at, moved, goes, solid, lines, drawn, gaps: RefCell::default(), stays, rigid };
-        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false }))
+        Ok(Some(Held { net, runs, grip: Grip::Block(block), own, gaps: HashMap::new(), free: false, stack: false, trail: vec![] }))
     }
     fn drawn(&self) -> R<Drawn> {
         let prims = read(1 << 16, |p, n, want| unsafe { api().kb_scene_prims(self.h, p, n, want) })?;
