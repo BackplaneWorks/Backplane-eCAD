@@ -347,6 +347,7 @@ pub struct Pad {
     pub drill_y_nm: i64
     // The second size given for a round hole, which KiCad only names it by.
     pub drill_named_nm: i64 = 0
+    pub has_drill: bool = false
     pub drill_oval: bool
     pub layers: Vec<str>
     pub net: str
@@ -2189,16 +2190,19 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                 let offset_x: i64 = 0
                 let offset_y: i64 = 0
                 let drill_oval = false
+                let has_drill = false
                 if find_child(src, nodes, cur, "drill") is .Some(dr) {
                     offset_x = mm_to_nm(child_arg(src, nodes, dr, "offset", 0))
                     offset_y = mm_to_nm(child_arg(src, nodes, dr, "offset", 1))
                     let d0 = nth_arg(src, nodes, dr, 0)
                     if d0 == "oval" {
+                        has_drill = true
                         drill_oval = true
                         drill_nm = mm_to_nm(nth_arg(src, nodes, dr, 1))
                         let d2 = nth_arg(src, nodes, dr, 2)
                         drill_y_nm = if d2.is_empty() { drill_nm } else { mm_to_nm(d2) }
                     } else if !d0.is_empty() {
+                        has_drill = true
                         drill_nm = mm_to_nm(d0)
                         drill_y_nm = drill_nm
                         drill_named_nm = mm_to_nm(nth_arg(src, nodes, dr, 1))
@@ -2281,6 +2285,7 @@ fn parse_footprint(src: str, nodes: [kicad_sexpr.Node], fp_idx: u64, nets: [NetD
                     drill_nm: drill_nm,
                     drill_y_nm: drill_y_nm,
                     drill_named_nm,
+                    has_drill,
                     drill_oval: drill_oval,
                     layers: players,
                     net: pnet,
