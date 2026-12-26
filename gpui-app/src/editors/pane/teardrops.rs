@@ -138,6 +138,7 @@ impl Form {
                 }
             }
             teardrops::put_ticks(p, FOR.map(|f| self.is(f)), self.is(ROUND));
+            Ok(())
         })
     }
 }

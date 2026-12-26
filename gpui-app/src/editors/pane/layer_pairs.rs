@@ -162,13 +162,11 @@ impl KicadBloodPane {
     }
     pub(super) fn keep_pairs(&mut self) -> Result<(), String> {
         let Some(form) = &self.bulk else { return Ok(()) };
-        let ((now, presets), said, path) = (form.chosen_pairs()?, form.pairs_said()?, form.path.clone());
+        let ((now, presets), said, path, was) = (form.chosen_pairs()?, form.pairs_said()?, form.path.clone(), form.pairs.presets.clone());
         if self.board()?.0.doc.path() != path {
             return Err("Another board is open now. Close this and open it again".into());
         }
-        if presets != form_was(&self.bulk) {
-            change_project(&path, |project| put(project, &presets))?;
-        }
+        let presets = store(&path, &was, presets)?;
         let sheet = self.sheet()?;
         sheet.manual_pair = by_hand(sheet.manual_pair.take(), &now, &presets);
         sheet.tools.rules.pair = now;
@@ -193,8 +191,20 @@ impl KicadBloodPane {
         Ok(())
     }
 }
-fn form_was(form: &Option<Form>) -> Vec<Preset> {
-    form.as_ref().map(|f| f.pairs.presets.clone()).unwrap_or_default()
+/// Puts the presets into the project when the form changed them, and gives those that hold now. Ones
+/// that came or went since the form was opened are not written over.
+fn store(board: &Path, was: &[Preset], now: Vec<Preset>) -> Result<Vec<Preset>, String> {
+    if now == was {
+        return Ok(read(&project_of(board)?));
+    }
+    change_project(board, |project| {
+        if read(project) != was {
+            return Err("The presets were changed by another program. Close this and open it again".into());
+        }
+        put(project, &now);
+        Ok(())
+    })?;
+    Ok(now)
 }
 fn put(project: &mut serde_json::Value, presets: &[Preset]) {
     if !project["board"].is_object() {
@@ -206,7 +216,7 @@ fn put(project: &mut serde_json::Value, presets: &[Preset]) {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{blank, set};
-    use super::{ADD, BOTTOM, GONE, Kind, LEFT, Preset, Two, by_hand, layer, number, put, read, round};
+    use super::{ADD, BOTTOM, GONE, Kind, LEFT, Preset, Two, by_hand, layer, number, put, read, round, store};
     use core::prelude::v1::test;
     use serde_json::json;
 
@@ -237,6 +247,26 @@ mod tests {
             assert_eq!(number(l).and_then(layer).as_deref(), Some(l));
         }
         assert_eq!((number("In31.Cu"), number("F.Mask"), layer(1), layer(64)), (None, None, None, None));
+    }
+    /// A project with a comment, which KiCad reads as well, and a preset that comes while the form is open.
+    #[test]
+    fn presets_of_another_program_are_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, project) = (dir.path().join("a.kicad_pcb"), dir.path().join("a.kicad_pro"));
+        let text = |more: &str| format!(r#"{{ /* ours */ "board": {{ "layer_pairs": [{{ "topLayer": 0, "bottomLayer": 4 }}{more}] }}, "sheets": [] }}"#);
+        std::fs::write(&project, text("")).unwrap();
+        let was = read(&super::project_of(&board).unwrap());
+        let now = vec![preset("F.Cu", "In1.Cu", true, Some("upper"))];
+        assert_eq!(store(&board, &was, now.clone()).unwrap(), now);
+        let kept = super::project_of(&board).unwrap();
+        assert_eq!((read(&kept), &kept["sheets"]), (now.clone(), &json!([])));
+
+        let newer = text(r#", { "topLayer": 4, "bottomLayer": 2 }"#);
+        std::fs::write(&project, &newer).unwrap();
+        assert!(store(&board, &was, now).unwrap_err().contains("another program"));
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), newer);
+        // With nothing changed in the form, those in the file hold.
+        assert_eq!(store(&board, &was, was.clone()).unwrap().len(), 2);
     }
     #[test]
     fn the_round_has_the_pair_by_hand_and_the_presets() {

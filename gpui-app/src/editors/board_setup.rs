@@ -283,8 +283,15 @@ impl Source {
         };
         Ok(Self { path, read })
     }
+    /// What a JSON file has, comments or not. An empty one when there is no file.
+    fn json(&self) -> Result<Value, String> {
+        self.read.as_ref().map_or(Ok(json!({})), |b| crate::engine::jsonc::parse(b).map_err(|e| format!("{}: {e}", name(&self.path))))
+    }
+    fn moved(&self) -> Result<bool, String> {
+        Ok(Self::open(self.path.clone())?.read != self.read)
+    }
     fn unmoved(&self) -> Result<(), String> {
-        if Self::open(self.path.clone())?.read == self.read {
+        if !self.moved()? {
             return Ok(());
         }
         Err(format!("{} was changed by another program. Close Board Setup and open it again", name(&self.path)))
@@ -329,10 +336,7 @@ const SECTIONS: [&str; 3] = ["general", "layers", "setup"];
 impl BoardSetup {
     pub fn open(doc: &Document, mils: bool) -> Result<Self, String> {
         let project_file = Source::open(doc.path().with_extension("kicad_pro"))?;
-        let project = match &project_file.read {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|e| format!("{}: {e}", name(&project_file.path)))?,
-            None => json!({}),
-        };
+        let project = project_file.json()?;
         let rules_file = Source::open(doc.path().with_extension("kicad_dru"))?;
         let rules = match &rules_file.read {
             Some(bytes) => String::from_utf8(bytes.clone()).map_err(|_| format!("{} is not UTF-8 text", name(&rules_file.path)))?,
@@ -1245,15 +1249,23 @@ impl BoardSetup {
 
 /// The project beside a board as it is, or an empty one.
 pub(super) fn project_of(board: &Path) -> Result<Value, String> {
-    let file = Source::open(board.with_extension("kicad_pro"))?;
-    file.read.as_ref().map_or(Ok(json!({})), |b| serde_json::from_slice(b).map_err(|e| format!("{}: {e}", name(&file.path))))
+    Source::open(board.with_extension("kicad_pro"))?.json()
 }
-/// Changes the project beside a board. A file that would stay the same is left alone.
-pub(super) fn change_project(board: &Path, change: impl FnOnce(&mut Value)) -> Result<(), String> {
-    let was = project_of(board)?;
+/// Changes the project beside a board, unless the change says why not. A file that would stay the
+/// same is left alone, and so is one that another program writes meanwhile.
+pub(super) fn change_project(board: &Path, change: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+    let mut file = Source::open(board.with_extension("kicad_pro"))?;
+    let was = file.json()?;
     let mut new = was.clone();
-    change(&mut new);
-    if new == was { Ok(()) } else { Source::open(board.with_extension("kicad_pro"))?.write(project_text(&new)?) }
+    change(&mut new)?;
+    if new == was {
+        return Ok(());
+    }
+    let text = project_text(&new)?;
+    if file.moved()? {
+        return Err(format!("{} was changed by another program just now. Try again", name(&file.path)));
+    }
+    file.write(text)
 }
 
 /// The sizes the board offers for a setting of the routing tools: a width, a via with its hole, a
@@ -1265,7 +1277,7 @@ pub fn sizes(board: &Path, setting: &str) -> Vec<Vec<f64>> {
         "Pair width" => Table::Pair,
         _ => return vec![],
     };
-    let project = std::fs::read(board.with_extension("kicad_pro")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let project = std::fs::read(board.with_extension("kicad_pro")).ok().and_then(|b| crate::engine::jsonc::parse(&b).ok());
     let Some(all) = project.as_ref().and_then(|p| p.pointer(table.path())).and_then(Value::as_array) else { return vec![] };
     let of = |v: &Value| match table {
         Table::Track => v.as_f64().map(|w| vec![w]),
