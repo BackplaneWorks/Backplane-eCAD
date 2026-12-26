@@ -128,7 +128,7 @@ def run_one_job(cli: str, proj: str, kind: str, settings: dict, workdir: Path, e
     }
     jf = workdir / "test.kicad_jobset"
     jf.write_text(json.dumps(job, indent=2))
-    r = subprocess.run([cli, "jobset", "run", "-f", str(jf), proj], capture_output=True, text=True, env=env)
+    r = subprocess.run([cli, "jobset", "run", "-f", str(jf), proj], capture_output=True, text=True, env={**env, "TMPDIR": str(jf.parent)})
     files = {}
     if out_dir.exists():
         for p in sorted(out_dir.rglob("*")):
@@ -170,7 +170,7 @@ def main():
 
     passed = 0
     failed = 0
-    with tempfile.TemporaryDirectory(prefix="jobset3d-") as td:
+    with tempfile.TemporaryDirectory(prefix="jobset3d-", dir=os.environ.get("BP_TMP")) as td:
         root = Path(td)
         for kind, name, settings in all_cases:
             tag = f"{kind}:{name}"

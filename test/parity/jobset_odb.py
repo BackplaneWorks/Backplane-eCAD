@@ -181,7 +181,7 @@ def run_one(job):
                 cwd=str(work),
                 capture_output=True,
                 text=True,
-                env={**base_env, **extra},
+                env={**base_env, **extra, "TMPDIR": tmp},
                 timeout=120,
             )
             files, trees = collect_outputs(out_dir, scratch)

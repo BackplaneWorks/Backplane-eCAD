@@ -202,7 +202,7 @@ def run_one(cli, proj_src: Path, job_type: str, case_name: str, settings: dict):
                 cwd=str(work),
                 capture_output=True,
                 text=True,
-                env=env,
+                env={**env, "TMPDIR": tmp},
                 timeout=120,
             )
             files = {

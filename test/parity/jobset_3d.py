@@ -24,7 +24,7 @@ def run(cli, board, k, case, root, who):
     job = {"id": "a", "type": "pcb_export_3d", "description": "", "settings": {"description": "", "output_filename": out, "format": "step", "board_only": True, **case}}
     (own / "j.kicad_jobset").write_text(json.dumps({"jobs": [job], "meta": {"version": 1}, "outputs": [{"id": "b", "type": "folder", "only": [], "settings": {"output_path": "out"}, "description": ""}]}))
     env = {k: v for k, v in os.environ.items() if k != "KICAD_CLI"}
-    done = subprocess.run([cli, "jobset", "run", "-f", "j.kicad_jobset", pro.name], cwd=own, env=env, capture_output=True, text=True, timeout=300)
+    done = subprocess.run([cli, "jobset", "run", "-f", "j.kicad_jobset", pro.name], cwd=own, env={**env, "TMPDIR": str(own.parent)}, capture_output=True, text=True, timeout=300)
     files = sorted(str(f.relative_to(own)) for f in own.rglob("*") if f.name in (out, "models.json"))
     return done, files, own / "out" / out
 
@@ -32,7 +32,7 @@ def run(cli, board, k, case, root, who):
 def main():
     ours, board = str(Path(sys.argv[1]).resolve()), Path(sys.argv[2]).resolve()
     failed = 0
-    with tempfile.TemporaryDirectory(prefix="jobset-3d-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="jobset-3d-", dir=os.environ.get("BP_TMP")) as tmp:
         root = Path(tmp)
         reader = root / "verify"
         subprocess.run([os.getenv("CXX", "c++"), "-std=c++17", "-O1", "-isystem", os.getenv("OCCT_INCLUDE", "/usr/include/opencascade"), HERE.parent / "step/verify.cpp", "-o", reader,

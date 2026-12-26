@@ -162,7 +162,7 @@ def run(cli, pro, kind, settings):
         json.dump({"meta": {"version": 1}, "jobs": [{"id": "j1", "type": kind, "description": "", "settings": settings}],
                    "outputs": [{"id": "o1", "type": "folder", "description": "", "only": [], "settings": {"output_path": "OUT/"}}]}, open(job, "w"))
         r = subprocess.run([cli, "jobset", "run", "-f", job, os.path.join(work, os.path.basename(pro))], cwd=work, capture_output=True, timeout=300,
-                           env={**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "KICAD_RUNTIME": os.path.dirname(os.path.dirname(KICAD))})
+                           env={**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "TMPDIR": tmp, "KICAD_RUNTIME": os.path.dirname(os.path.dirname(KICAD))})
         files, out = {}, os.path.join(work, "OUT")
         for d, _, names in os.walk(out):
             for n in names:

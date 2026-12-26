@@ -26,7 +26,7 @@ def run(cli, board, settings):
         if not os.path.exists(f"{d}/{stem}.kicad_pro"): open(f"{d}/{stem}.kicad_pro", "w").write("{}")
         json.dump({"jobs": [{"id": "j", "type": "pcb_export_dxf", "settings": settings}],
                    "outputs": [{"id": "o", "type": "folder", "settings": {"output_path": "OUT"}}]}, open(d + "/j.kicad_jobset", "w"))
-        p = subprocess.run([cli, "jobset", "run", "-f", d + "/j.kicad_jobset", f"{d}/{stem}.kicad_pro"], capture_output=True, env={**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1"})
+        p = subprocess.run([cli, "jobset", "run", "-f", d + "/j.kicad_jobset", f"{d}/{stem}.kicad_pro"], capture_output=True, env={**os.environ, "BLOOD_KICAD_NO_BRIDGE": "1", "TMPDIR": d})
         out = {}
         for r, _, fs in os.walk(d + "/OUT"):
             for f in fs: out[f] = entities(open(os.path.join(r, f), "rb").read().decode("latin-1"))
