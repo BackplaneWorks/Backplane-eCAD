@@ -933,8 +933,9 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
         }
     }
     if scene.draw_bounding_boxes {
-        // Match KiCad `pcb_painter.cpp:941-955`: one enclosing box per logical item ID;
-        // red when selected, magenta for footprints, grey otherwise.
+        // Match KiCad `pcb_painter.cpp:941-955`: one enclosing box per logical item ID
+        // (red when selected, magenta for footprints, grey otherwise) plus one box per visible
+        // pad piece ID (red when selected, grey otherwise).
         let mut by_id: std::collections::HashMap<u64, ([f64; 4], bool)> = std::collections::HashMap::new();
         for (i, (&[l, u, h, v], item)) in scene.boxes.iter().zip(scene.items.iter()).enumerate() {
             if !scene.shows(i) || item.id == 0 {
@@ -953,7 +954,24 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
                 })
                 .or_insert(([l, u, h, v], is_fp));
         }
-        for (id, ([l, u, h, v], is_fp)) in by_id {
+        let mut by_pad: std::collections::HashMap<u64, [f64; 4]> = std::collections::HashMap::new();
+        for &(shape_idx, piece_id) in scene.pieces.iter() {
+            let idx = shape_idx as usize;
+            if !crate::engine::is_pad(piece_id) || !scene.shows(idx) {
+                continue;
+            }
+            let Some(&[l, u, h, v]) = scene.boxes.get(idx) else { continue };
+            by_pad
+                .entry(piece_id)
+                .and_modify(|b| {
+                    b[0] = b[0].min(l);
+                    b[1] = b[1].min(u);
+                    b[2] = b[2].max(h);
+                    b[3] = b[3].max(v);
+                })
+                .or_insert([l, u, h, v]);
+        }
+        let mut draw_box = |[l, u, h, v]: [f64; 4], color: u32| {
             let p00 = t.project([l, u]);
             let p10 = t.project([h, u]);
             let p11 = t.project([h, v]);
@@ -963,8 +981,11 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             let by0 = p00[1].min(p01[1]);
             let by1 = p00[1].max(p01[1]);
             if bx0 > x + width + 1. || bx1 < x - 1. || by0 > y + height + 1. || by1 < y - 1. {
-                continue;
+                return;
             }
+            batch.strokes(color, [p00, p10, p11, p01, p00].into_iter(), 1.0);
+        };
+        for (id, (b, is_fp)) in by_id {
             let color = if scene.selected.contains(&id) {
                 0xff3030ff
             } else if is_fp {
@@ -972,7 +993,11 @@ fn overlays(batch: &mut Batch, scene: &Scene, t: Transform, [x, y, width, height
             } else {
                 0xb0b0b0cc
             };
-            batch.strokes(color, [p00, p10, p11, p01, p00].into_iter(), 1.0);
+            draw_box(b, color);
+        }
+        for (pad_id, b) in by_pad {
+            let color = if scene.selected.contains(&pad_id) { 0xff3030ff } else { 0xb0b0b0cc };
+            draw_box(b, color);
         }
     }
     geometry(
@@ -2634,4 +2659,16 @@ fn toggle_bounding_boxes_draws_visible_item_boxes_only() {
     scene.selected.insert(1);
     let sel = colors_drawn(&scene);
     assert!(sel.contains(&0xff3030ff) && !sel.contains(&0xff40ffff));
+    // Per-pad piece bounding boxes (p1798305752): selecting only pad1 draws red for pad1,
+    // grey for pad2, while keeping the magenta parent footprint union.
+    let pad1 = (1u64 << 51) | (1u64 << 49) | 101;
+    let pad2 = (1u64 << 51) | (1u64 << 49) | 102;
+    assert!(crate::engine::is_pad(pad1) && crate::engine::is_pad(pad2));
+    scene.pieces = [(0, pad1), (1, pad2)].into();
+    scene.selected.clear();
+    scene.selected.insert(pad1);
+    let pad_sel = colors_drawn(&scene);
+    assert!(pad_sel.contains(&0xff40ffff), "parent footprint union stays magenta: {pad_sel:x?}");
+    assert!(pad_sel.contains(&0xff3030ff), "selected pad1 draws red box: {pad_sel:x?}");
+    assert!(pad_sel.contains(&0xb0b0b0cc), "unselected pad2 draws grey box: {pad_sel:x?}");
 }

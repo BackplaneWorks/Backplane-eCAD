@@ -231,6 +231,8 @@ struct Sheet {
     grid_overrides: bulk::GridOverrides,
     /// Cached `.kicad_pro` PCB net-color rules keyed by `(len, mtime)` and already-resolved net keys.
     net_color_cache: Option<((u64, Option<std::time::SystemTime>), canvas::PcbNetColorRules, HashSet<u64>)>,
+    /// True after keyboard cursor stepping until the pointer moves (`common_tools.cpp:118`).
+    keyboard_cursor_active: bool,
 }
 /// A lease's number, holder, items and area.
 type Region = (u64, String, Vec<u64>, Rect);
@@ -704,7 +706,7 @@ impl Sheet {
         }
         let is_sch = doc.path().extension().is_some_and(|e| e == "kicad_sch");
         let grid_overrides = bulk::GridOverrides::for_mode(if is_sch { EditorMode::Schematic } else { EditorMode::Pcb });
-        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None };
+        let mut sheet = Self { unrouted, carried: None, figured: None, ghosted: vec![], pasting: None, laid: None, foreseen: None, aim: None, free_ends: None, lit: None, review_focus: None, focus_revision: 0, review: notices::Review::default(), doc, scene, view, tools: Tools::default(), layers, shared: Shared::default(), zones: HashMap::new(), entered_group: None, highlight_mem: Default::default(), held: Default::default(), stale: true, look: true, shown, axis: None, hidden_nets: Default::default(), manual_pair: Some([FRONT, BACK].map(String::from)), joins: None, queue: None, field_sources: None, mirrored: HashMap::new(), others: vec![], children: vec![], plan: Default::default(), planned: None, grid_overrides, net_color_cache: None, keyboard_cursor_active: false };
         if is_sch {
             sheet.tools.layer = super::tools::NOTES.into();
             sheet.tools.graphic_width = 0.;
@@ -6235,10 +6237,37 @@ impl KicadBloodPane {
                 self.message = Some(format!("Zones: {}", next.label()));
             }
             CursorStep { dx, dy, fast } => {
+                let mode = self.mode();
                 let sheet = self.sheet()?;
-                let next = sheet.view.step_cursor(dx, dy, fast);
+                let sel_ids: Vec<u64> = sheet.tools.selection.iter().copied().collect();
+                let step_grid = selection_cursor_grid(
+                    mode,
+                    &sheet.scene,
+                    &sel_ids,
+                    sheet.grid_overrides,
+                    sheet.view.grid_overrides,
+                    sheet.view.active_grid_mm(),
+                );
+                sheet.view.magnet = None;
+                if !sheet.keyboard_cursor_active
+                    && !sel_ids.is_empty()
+                    && let Some([x0, y0, x1, y1]) = sheet.scene.bounds_of(&sel_ids)
+                {
+                    sheet.view.cursor = Some([(x0 + x1) * 0.5, (y0 + y1) * 0.5]);
+                }
+                sheet.keyboard_cursor_active = true;
+                let raw_next = sheet.view.step_cursor_by(dx, dy, fast, step_grid);
+                let target = if step_grid.is_finite() && step_grid > 0. {
+                    std::array::from_fn(|i| {
+                        ((raw_next[i] - sheet.view.grid_at[i]) / step_grid).round() * step_grid
+                            + sheet.view.grid_at[i]
+                    })
+                } else {
+                    raw_next
+                };
+                sheet.view.cursor = Some(target);
                 let threshold = 4. / sheet.view.px_per_mm();
-                sheet.tools.moved_to(next, next, threshold);
+                sheet.tools.moved_to(target, target, threshold);
             }
             ToggleBoundingBoxes => {
                 let sheet = self.sheet()?;
@@ -6934,6 +6963,7 @@ impl KicadBloodPane {
             None
         };
         let Ok(sheet) = self.sheet() else { return };
+        sheet.keyboard_cursor_active = false;
         if let Some(from) = from {
             let d = e.position - from;
             sheet.view.pan([f32::from(d.x) as f64, f32::from(d.y) as f64]);
@@ -10870,4 +10900,79 @@ mod run_checks_idle_tests {
         assert_eq!(sheet.entered_group, None, "deleted entered group must be cleared on refresh");
         assert!(!sheet.doc.is_group(gid_inner).unwrap());
     }
+
+    #[test]
+    fn selection_cursor_grid_prefers_via_over_track_over_current() {
+        use super::{EditorMode, Scene, bulk, canvas};
+        let mut scene = Scene::new(vec![
+            canvas::Item { id: 1, layer: 0, color: 0, shape: canvas::Shape::Line([0., 0.], [10., 0.], 0.25) },
+            canvas::Item { id: 2, layer: 0, color: 0, shape: canvas::Shape::Circle([5., 5.], 0.4, 0.) },
+        ]);
+        scene.classes = [canvas::class::TRACKS, canvas::class::VIAS].into();
+        let mut ov = bulk::GridOverrides::for_mode(EditorMode::Pcb);
+        ov.tracks = Some(0.2);
+        ov.vias = Some(0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[], ov, true, 0.5), 0.5);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1], ov, true, 0.5), 0.2);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[2, 1], ov, true, 0.5), 0.4);
+        assert_eq!(super::selection_cursor_grid(EditorMode::Pcb, &scene, &[1, 2], ov, false, 0.5), 0.5);
+    }
+}
+
+/// Resolve the grid step for keyboard cursor control from the active selection when grid overrides
+/// are enabled (`grid_helper.cpp:494-507`), prioritizing Via > Track > Connected > Text > Graphics > Current.
+fn selection_cursor_grid(
+    mode: EditorMode,
+    scene: &Scene,
+    selection: &[u64],
+    overrides: bulk::GridOverrides,
+    overrides_on: bool,
+    current_mm: f64,
+) -> f64 {
+    if !overrides_on || selection.is_empty() {
+        return current_mm;
+    }
+    let sel: HashSet<u64> = selection.iter().copied().collect();
+    let mut cls_mask: u16 = 0;
+    let items = scene.items();
+    for (i, item) in items.iter().enumerate() {
+        if sel.contains(&item.id) {
+            cls_mask |= scene.classes.get(i).copied().unwrap_or(0);
+        }
+    }
+    for &(shape_idx, piece_id) in scene.pieces.iter() {
+        if sel.contains(&piece_id) {
+            cls_mask |= scene.classes.get(shape_idx as usize).copied().unwrap_or(0);
+        }
+    }
+    if mode == EditorMode::Pcb {
+        if cls_mask & canvas::class::VIAS != 0
+            && let Some(g) = overrides.vias
+        {
+            return g;
+        }
+        if cls_mask & canvas::class::TRACKS != 0
+            && let Some(g) = overrides.tracks
+        {
+            return g;
+        }
+        if cls_mask & (canvas::class::PADS | canvas::class::FRONT | canvas::class::BACK) != 0
+            && let Some(g) = overrides.connected
+        {
+            return g;
+        }
+        if cls_mask & (canvas::class::TEXT | canvas::class::REFERENCES | canvas::class::VALUES) != 0
+            && let Some(g) = overrides.text
+        {
+            return g;
+        }
+        if cls_mask != 0
+            && cls_mask & canvas::class::ZONES == 0
+            && let Some(g) = overrides.graphics
+        {
+            return g;
+        }
+    }
+    current_mm
 }
