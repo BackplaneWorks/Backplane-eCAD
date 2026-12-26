@@ -35,7 +35,8 @@ pub struct Ring {
     pub item: u64,
     /// The pad by itself, 0 for a via.
     pub pad: u64,
-    /// `None` for a via with copper on its first and last layer only, whatever joins it between.
+    /// `None` for a via with copper on its first and last layer only, whatever joins it between, and
+    /// for a file that does not say it in full.
     pub keep: Option<Keep>,
 }
 
@@ -55,6 +56,8 @@ fn may_change(n: &Sexpr, copper: &[String]) -> bool {
 fn now(n: &Sexpr) -> Option<Keep> {
     match (n.flag("start_end_only"), n.flag("remove_unused_layers") || n.flag("remove_unused_layer"), n.flag("keep_end_layers")) {
         (true, ..) => None,
+        // KiCad takes the second word alone for both. It never writes that, and plots here do not follow it.
+        (_, false, _) if n.get("keep_end_layers").is_some() => None,
         (_, false, _) => Some(Keep::All),
         (_, _, true) => Some(Keep::Outer),
         _ => Some(Keep::Joined),

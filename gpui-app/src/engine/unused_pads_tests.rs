@@ -41,6 +41,12 @@ fn only_a_via_with_a_layer_between_its_ends_changes() {
     assert_eq!(now(&parse(&ends).unwrap()), None);
     assert_eq!(after(&ends, None, Keep::Outer, 4), via("", "F.Cu", "B.Cu", &less("yes")));
     assert_eq!(after(&ends, None, Keep::All, 4), via("", "F.Cu", "B.Cu", ""));
+    for alone in ["yes", "no"] {
+        let half = via("", "F.Cu", "B.Cu", &format!(" (keep_end_layers {alone})"));
+        assert_eq!(now(&parse(&half).unwrap()), None);
+        assert_eq!(after(&half, None, Keep::Outer, 4), via("", "F.Cu", "B.Cu", &less("yes")));
+        assert_eq!(after(&half, None, Keep::All, 4), via("", "F.Cu", "B.Cu", ""));
+    }
     // Where a zone joins it is kept.
     let zone = via("", "F.Cu", "B.Cu", r#" (remove_unused_layers yes) (keep_end_layers yes) (zone_layer_connections "In1.Cu")"#);
     assert_eq!(after(&zone, None, Keep::Joined, 4), zone.replace("(keep_end_layers yes)", "(keep_end_layers no)"));
