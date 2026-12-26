@@ -90,6 +90,8 @@ pub enum Beside {
     File(PathBuf, Option<String>),
 }
 
+/// Stands in a list of unsaved files for those the engine could not name.
+const CANNOT_SAY: &str = "other sheets (the engine is busy and cannot say)";
 fn in_tree(tree: &HierarchyTree, file: &Path) -> bool {
     is_file(&tree.root_file, file) || tree.nodes.iter().any(|n| is_file(&n.file, file))
 }
@@ -487,9 +489,17 @@ impl KicadBloodPane {
     /// The person gave up these files' changes. The engine would otherwise keep those of sheets that nobody has
     /// open, and bring them back with the next one who opens or saves them.
     fn drop_apart(&mut self, given_up: &[PathBuf]) {
-        let Ok(apart) = crate::engine::unsaved_apart() else { return };
-        // Only sheets the hierarchy names: one that is merely in the folder may be another project's.
+        let Ok(apart) = crate::engine::unsaved_apart() else {
+            if !self.schematic_files().is_empty() {
+                self.message = Some("The discarded changes may come back: the engine is busy".into());
+            }
+            return;
+        };
+        // Only sheets that the hierarchy of an open tab names. One that is merely in the folder, or in a tree
+        // that was closed here before, may be another project's.
+        let tabs = self.tabs.schematic_tabs();
         let ours: Vec<_> = self.hierarchy.trees()
+            .filter(|t| tabs.iter().any(|(file, instance)| schematic_tab_in_tree(t, file, *instance)))
             .flat_map(|t| apart.iter().filter(move |f| given_up.contains(f) && in_tree(t, f)).map(move |f| (t.root_file.clone(), f.clone())))
             .collect();
         let refused = ours.iter().find_map(|(root, sheet)| crate::engine::agents::discard_lazy_sheet(root, sheet).err());
@@ -527,7 +537,8 @@ impl KicadBloodPane {
         self.hierarchy.trees().any(|t| in_tree(t, sheet) && self.schematic_files().iter().any(|f| !closing.contains(f) && is_file(f, &t.root_file)))
     }
     /// Sheets that agents changed and nobody has open, of the schematics open here. When the engine cannot say
-    /// now, the first of these stands for them, so nothing that asks this takes it for saved.
+    /// now, an entry of its own says so: nothing that asks this takes it for saved, and a Discard is only
+    /// taken from someone who has read it.
     pub(super) fn unsaved_apart(&self) -> Vec<PathBuf> {
         self.apart_of(&self.schematic_files())
     }
@@ -537,7 +548,7 @@ impl KicadBloodPane {
         }
         match crate::engine::unsaved_apart() {
             Ok(all) => all.into_iter().filter(|f| open.iter().any(|to| self.belongs(f, to))).collect(),
-            Err(_) => vec![open[0].clone()],
+            Err(_) => vec![open[0].with_file_name(CANNOT_SAY)],
         }
     }
     /// Those that no other open schematic of the group still answers for once these files are closed here.
