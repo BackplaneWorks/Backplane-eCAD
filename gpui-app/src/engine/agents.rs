@@ -484,6 +484,46 @@ pub(crate) fn current_variant_for_path(path: &Path, doc_type: u8) -> Result<Opti
     query_current_variant(&key, doc_type)
 }
 
+fn send_set_current_variant(key: &str, doc_type: u8, name: Option<&str>) -> Result<(), String> {
+    let build = |spec_key: &str| {
+        let spec = [vec![8, doc_type], field(4, spec_key.as_bytes())].concat();
+        let mut req = field(1, &spec);
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            req.extend(field(2, n.as_bytes()));
+        }
+        req
+    };
+    match asked("kiapi.common.commands.SetCurrentVariant", &build(key)) {
+        Ok(_) => Ok(()),
+        Err(err) if doc_type == 1 && err.contains("no handler available for request of type doc") => {
+            let basename = Path::new(key)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| err.clone())?;
+            let snap = snapshot_engine_docs()?;
+            let safe = check_unique_schematic_basename(&snap.docs, key, basename)?;
+            asked("kiapi.common.commands.SetCurrentVariant", &build(&safe))?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Set (or clear to default when `None`) the active variant on the engine
+/// (`kiapi.common.commands.SetCurrentVariant`) for a specific document file path.
+pub(crate) fn set_current_variant_for_path(
+    path: &Path,
+    doc_type: u8,
+    name: Option<&str>,
+) -> Result<(), String> {
+    if lock(&DESK).server == 0 {
+        return Ok(());
+    }
+    let c = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = exact_doc_key(&c);
+    send_set_current_variant(&key, doc_type, name)
+}
+
 /// Save an engine-only modified document under the caller's turn using its exact `ListDocuments`
 /// `doc_id` (NOT canonicalized) so a dirty symlink alias saves itself rather than a clean real path.
 /// Sheets below a schematic sheet keep their changes unsaved; an engine without `save-one-sheet` still writes them too.
