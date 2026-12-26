@@ -199,8 +199,8 @@ priv struct Talk {
     notes: Vec<eeschema.sim.Note> = []
 }
 
-priv fn Talk.circuit(s: Talk, l: Loaded, path: str, texts: Map<str, str>) -> eeschema.sim.Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
-    let options = eeschema.sim.Options { known: .Some(l.known.clone()), spice_dir: s.vars.lookup("SPICE_LIB_DIR") ?? "" }
+priv fn Talk.circuit(s: Talk, l: Loaded, path: str, texts: Map<str, str>, commands: bool = true) -> eeschema.sim.Circuit needs { std.sys.Fs } fails { eeschema.erc.BadSheet } {
+    let options = eeschema.sim.Options { known: .Some(l.known.clone()), spice_dir: s.vars.lookup("SPICE_LIB_DIR") ?? "", commands }
     if eeschema.sim.needs_text_order(l.model) { options.text_order = kicad_plot.spice_text_order(path, texts) }
     let c = eeschema.sim.open_circuit(path, texts, s.vars, move options)?
     c.read()
@@ -214,10 +214,10 @@ priv fn cli_netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, 
 {
     if format != "spice" && format != "spicemodel" { return netlist_of(l, path, format, texts, home, mut talk)? }
     talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
-    let c = talk.circuit(l, path, texts)?
+    let c = talk.circuit(l, path, texts, format != "spicemodel")?
     c.solve_ibis("", "", "")
     talk.notes = c.notes()
-    if format == "spicemodel" { spicemodel_text(l.model, l.name, c.text()) } else { c.text() }
+    if format == "spicemodel" { spicemodel_text(l.model, l.name, c.text(), texts) } else { c.text() }
 }
 
 /// `export_netlist` of the files on disk, with what is said about simulation models.
@@ -246,13 +246,19 @@ priv fn kicad_netlist(l: Loaded, path: str, texts: Map<str, str>, home: Option<e
 priv fn netlist_of(l: Loaded, path: str, format: str, texts: Map<str, str>, home: Option<eeschema.erc.LibraryHome>, mut talk: Talk) -> str needs { std.sys.Fs, std.sys.Clock } fails { eeschema.erc.BadSheet } {
     talk.warnings = kicad_cli.bom_table.warnings_of(l.model, l.settings)
     if format == "kicadsexpr" || format == "kicadxml" || format == "pythonbom" { return kicad_netlist(l, path, texts, home, format == "kicadsexpr", .None, .None, format == "pythonbom")? }
-    if format == "pads" || format == "cadstar" { return legacy_text(l.model, timestamp(),format == "pads") }
-    if format == "orcadpcb2" {
-        let more = read_extras(l.model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
-        return orcad_text(l.model, more, l.known.drawn, timestamp())
+    if format == "pads" || format == "cadstar" {
+        let model = l.model.clone()
+        migrate_symbols(mut model, home, path)
+        return legacy_text(model, timestamp(), format == "pads")
     }
-    if format == "spice" { return talk.circuit(l, path, texts)?.text() }
-    if format == "spicemodel" { return spicemodel_text(l.model, l.name, talk.circuit(l, path, texts)?.text()) }
+    if format == "orcadpcb2" {
+        let model = l.model.clone()
+        migrate_symbols(mut model, home, path)
+        let more = read_extras(model, l.settings, home, path, l.pro, texts, l.varied || texts.is_empty()) catch { _ => fail eeschema.erc.BadSheet { file: l.pro_path.clone(), at: 0 } }
+        return orcad_text(model, more, l.known.drawn, timestamp())
+    }
+    if format == "spice" { return talk.circuit(l, path, texts, true)?.text() }
+    if format == "spicemodel" { return spicemodel_text(l.model, l.name, talk.circuit(l, path, texts, false)?.text(), texts) }
     ""
 }
 
@@ -408,12 +414,13 @@ priv fn to_upper_ascii(s: str) -> str {
     o.to_str() ?? s.clone()
 }
 
-priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
+priv fn hier_label_shapes(model: eeschema.erc.Model, texts: Map<str, str>) -> (Map<str, str>, Map<str, str>) needs { std.sys.Fs } {
+    let by_uid: Map<str, str> = Map.new()
+    let by_name: Map<str, str> = Map.new()
     let seen_files: Set<str> = Set.new()
     for sh in model.sheets {
         if sh.file.is_empty() || !seen_files.insert(sh.file.clone()) { continue }
-        let src = (try std.sys.Fs.read_text(sh.file)).ok() ?? ""
+        let src = texts.lookup(sh.file) ?? ((try std.sys.Fs.read_text(sh.file)).ok() ?? "")
         if src.is_empty() { continue }
         let nodes = kicad_sexpr.parse(src) ?? []
         if nodes.is_empty() { continue }
@@ -422,6 +429,10 @@ priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { st
             if nodes[cur].list && cur + 1 < nodes[cur].after {
                 let h = src[nodes[cur + 1].start..nodes[cur + 1].end]
                 if h == "hierarchical_label" {
+                    let raw_name = ""
+                    if cur + 2 < nodes[cur].after && !nodes[cur + 2].list {
+                        raw_name = kicad_sexpr.unquote(src[nodes[cur + 2].start..nodes[cur + 2].end].clone())
+                    }
                     let shape = ""
                     let uid = ""
                     let c = cur + 2
@@ -438,24 +449,26 @@ priv fn hier_label_shapes(model: eeschema.erc.Model) -> Map<str, str> needs { st
                         }
                         c = nodes[c].after
                     }
-                    if !uid.is_empty() {
-                        let dir = if shape == "input" { "input" }
-                            else if shape == "output" { "output" }
-                            else if shape == "bidirectional" { "inout" }
-                            else if shape == "tri_state" { "tristate" }
-                            else { "passive" }
-                        out.insert(uid, dir)
+                    let dir = if shape == "input" { "input" }
+                        else if shape == "output" { "output" }
+                        else if shape == "bidirectional" { "inout" }
+                        else if shape == "tri_state" { "tristate" }
+                        else { "passive" }
+                    if !uid.is_empty() { by_uid.insert(uid, dir.clone()) }
+                    if !raw_name.is_empty() {
+                        let k = "${sh.file}\x00$raw_name"
+                        if by_name.lookup(k) is .None { by_name.insert(k, dir) }
                     }
                 }
             }
             cur = nodes[cur].after
         }
     }
-    move out
+    (move by_uid, move by_name)
 }
 
-priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) -> str needs { std.sys.Fs } {
-    let shapes = hier_label_shapes(model)
+priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str, texts: Map<str, str>) -> str needs { std.sys.Fs } {
+    let (by_uid, by_name) = hier_label_shapes(model, texts)
     let ports: Map<str, (str, str)> = Map.new()
     let keys: Vec<str> = []
     for f in model.facts {
@@ -466,7 +479,7 @@ priv fn spicemodel_text(model: eeschema.erc.Model, proj_name: str, deck: str) ->
         let net_key = model.components[f.component].name.clone()
         if net_key.is_empty() { continue }
         if ports.lookup(net_key) is .None {
-            let dir = shapes.lookup(f.id) ?? "passive"
+            let dir = by_uid.lookup(f.id) ?? (by_name.lookup("${model.sheets[f.sheet].file}\x00${f.raw_text}") ?? "passive")
             let label = f.name.replace("{slash}", "/")
             ports.insert(net_key.clone(), (label, dir))
             keys.push(net_key)

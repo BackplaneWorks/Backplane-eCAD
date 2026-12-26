@@ -47,6 +47,21 @@ test "native sch export netlist writes KiCad S-expr vE with components and nets"
         assert run_quietly(["--format", "spicemodel", "-o", "/mini.mod.cir", "/mini.kicad_sch"]) == 0
         let mod = std.sys.Fs.read_text("/mini.mod.cir") ?? ""
         assert mod.contains(".subckt \n") && mod.contains(".ends")
+        // spicemodel omits simulation commands (.tran/.ac/.op) and reads UUID-less hierarchical_label shapes
+        let sim_sch = sch.replace(
+            r#"(label "VIN" (at 30.48 21.59 0) (uuid "00000000-0000-4000-8000-000000000031")))"#,
+            r#"(hierarchical_label "IN_SIG" (shape input) (at 25.4 21.59 180) (effects (font (size 1.27 1.27))))
+  (text ".tran 1u 10m" (at 10 10 0) (effects (font (size 1.27 1.27))))
+  (text ".param VAL=10k" (at 10 15 0) (effects (font (size 1.27 1.27)))))"#,
+        )
+        std.sys.Fs.write("/sim.kicad_sch", std.bytes.of_str(sim_sch)) ?? ()
+        assert run_quietly(["--format", "spice", "-o", "/sim.cir", "/sim.kicad_sch"]) == 0
+        let sim_cir = std.sys.Fs.read_text("/sim.cir") ?? ""
+        assert sim_cir.contains(".tran 1u 10m") && sim_cir.contains(".param VAL=10k")
+        assert run_quietly(["--format", "spicemodel", "-o", "/sim.mod.cir", "/sim.kicad_sch"]) == 0
+        let sim_mod = std.sys.Fs.read_text("/sim.mod.cir") ?? ""
+        assert !sim_mod.contains(".tran") && sim_mod.contains(".param VAL=10k")
+        assert sim_mod.contains("+       IN_SIG ; input\n")
         // --flag=value syntax works natively without bridge fallback
         assert run_quietly(["--format=kicadxml", "--output=/mini_eq.xml", "/mini.kicad_sch"]) == 0
         assert (std.sys.Fs.read_text("/mini_eq.xml") ?? "").contains("<export version=\"E\">")
