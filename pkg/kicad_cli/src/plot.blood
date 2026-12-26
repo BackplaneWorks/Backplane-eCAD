@@ -233,32 +233,18 @@ pub fn why_no_schematic(path: str, missing: str) -> Vec<str> needs { std.sys.Fs 
 
 // Whether a file begins as KiCad's schematics do.
 priv fn starts_as_schematic(text: str) -> bool {
-    let from: u64 = 0
-    while from < text.len() && text.byte(from) <= ' ' { from += 1 }
+    let from = kicad_cli.kicad_text.first_token(std.bytes.of_str(text))
     text[from..text.len()].starts_with("(kicad_sch")
 }
 
 // Whether the first list of a file never ends. KiCad doesn't look at what comes after it.
 priv fn is_cut_off(text: str) -> bool {
-    let (depth, quoted, i) = (0u64, false, 0u64)
-    while i < text.len() {
-        let c = text.byte(i)
-        if quoted {
-            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
-        } else if c == '"' {
-            quoted = true
-        } else if c == '(' {
-            depth += 1
-        } else if c == ')' {
-            if depth <= 1 { return false }
-            depth -= 1
-        }
-        i += 1
-    }
-    true
+    kicad_cli.kicad_text.closed_at(text).is_none()
 }
 
 test "a schematic is cut off when its list never ends" {
+    assert starts_as_schematic("  # (\n(kicad_sch)")
+    assert !is_cut_off("(kicad_sch\n # ((( \"\n)")
     assert is_cut_off("(kicad_sch (version 1)") && is_cut_off("(kicad_sch (title \"a)") && is_cut_off("(kicad_sch \"\\\")\"")
     assert !is_cut_off("(kicad_sch (title \"(\"))") && !is_cut_off("(kicad_sch) more (words") && !is_cut_off("(kicad_sch))")
 }

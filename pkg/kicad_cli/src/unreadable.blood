@@ -17,11 +17,9 @@ pub enum Verdict { Go, Stop(u8), Leave(str) }
 
 priv fn blank(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
 
-/// Whether `bytes` begin with a list named `head`. A comment before it leaves that open.
+/// Whether `bytes` begin with a list named `head`.
 priv fn begins(bytes: [u8], head: str) -> bool {
-    let at: u64 = 0
-    while at < bytes.len() && blank(bytes[at]) { at += 1 }
-    if at < bytes.len() && bytes[at] == '#' { return true }
+    let at = kicad_cli.kicad_text.first_token(bytes)
     if at >= bytes.len() || bytes[at] != '(' { return false }
     at += 1
     while at < bytes.len() && blank(bytes[at]) { at += 1 }

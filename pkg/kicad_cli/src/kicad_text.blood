@@ -37,7 +37,13 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
     while at < bytes.len() {
         let c = bytes[at]
         if blank(c) { at += 1; continue }
-        if c == '#' || c == ';' { at = after_comment(bytes, at); continue }
+        if c == '#' && comment_line(bytes, at) {
+            // A comment can itself be the source of the invalid bytes.
+            out.push_bytes(bytes[kept..at])
+            at = after_comment(bytes, at)
+            kept = at
+            continue
+        }
         if c == '(' { open.push(Open { from: at }); at += 1; continue }
         if c == ')' {
             at += 1
@@ -81,6 +87,27 @@ pub fn without_broken(bytes: [u8]) -> Option<str> {
     (try out.to_str()).ok()
 }
 
+// DSNLEXER treats # as a comment only at the first nonblank on a line.
+priv fn comment_line(bytes: [u8], start: u64) -> bool {
+    let i = start
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '\n' { break }
+        if !blank(bytes[i]) { return false }
+    }
+    true
+}
+
+pub fn first_token(bytes: [u8]) -> u64 {
+    let at = 0u64
+    while at < bytes.len() {
+        if blank(bytes[at]) { at += 1; continue }
+        if bytes[at] != '#' { break }
+        at = after_comment(bytes, at)
+    }
+    at
+}
+
 priv fn after_comment(bytes: [u8], start: u64) -> u64 {
     let at = start
     while at < bytes.len() && bytes[at] != '\n' { at += 1 }
@@ -96,7 +123,7 @@ pub fn closed_at(text: str) -> Option<u64> {
         let c = bytes[at]
         at += 1
         if blank(c) { continue }
-        if c == '#' || c == ';' { at = after_comment(bytes, at); continue }
+        if c == '#' && comment_line(bytes, at - 1) { at = after_comment(bytes, at); continue }
         if c == '(' { depth += 1; continue }
         if depth == 0 { return .None }
         if c == ')' {
@@ -127,12 +154,14 @@ priv fn end_of(text: str) -> Option<u64> {
 }
 
 test "comments cannot end or extend the first board or schematic list" {
-    let whole = "# (\r\n(kicad_pcb\n  # ) \"\n (net 1 \"# ; )\") ; (\n (name a#b))"
+    let whole = "# (\r\n(kicad_pcb\n  # ) \"\n (net 1 \"# ; )\") \n # (\n (name a#b))"
+    assert !closed_at("(kicad_pcb (name #tag))").is_none()
+    assert !closed_at("(kicad_pcb (name ;tag))").is_none()
     assert end_of(whole).is_none()
     assert (end_of("${whole}junk") ?? 0) == whole.len()
     assert closed_at("(kicad_sch\n # )\n").is_none()
-    let broken = latin("(kicad_sch\n # )\n (text \"~\"))")
-    assert (without_broken(broken) ?? "") == "(kicad_sch\n # )\n (text \"\"))"
+    let broken = latin("(kicad_sch\n # ~ ) \"\n (text \"~\"))")
+    assert (without_broken(broken) ?? "") == "(kicad_sch\n \n (text \"\"))"
 }
 
 test "boards and schematics are read as KiCad reads them" {
