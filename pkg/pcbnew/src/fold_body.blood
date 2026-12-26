@@ -36,11 +36,11 @@ pub struct Input {
     pub loose: bool = false
 }
 
-/// Drills of pads on both outer layers, each a little wide so that it holds the round hole.
-pub fn cutouts(b: pcbnew.board.Board) -> Vec<Vec<pcbnew.polygon.Point>> {
+/// Drills of pads on both outer layers, and of vias where they are asked for, each a little wide so that it holds the round hole.
+pub fn cutouts(b: pcbnew.board.Board, vias: bool = false) -> Vec<Vec<pcbnew.polygon.Point>> {
     let all: Vec<Vec<pcbnew.polygon.Point>> = []
     for it in b.items {
-        if it.kind != .Pad || it.hr <= 0 || !pcbnew.board.has(it.layers, pcbnew.board.F_CU) || !pcbnew.board.has(it.layers, pcbnew.board.B_CU) { continue }
+        if it.kind != .Pad && !(vias && it.kind == .Via) || it.hr <= 0 || !pcbnew.board.has(it.layers, pcbnew.board.F_CU) || !pcbnew.board.has(it.layers, pcbnew.board.B_CU) { continue }
         for r in pcbnew.shapes.rings(pcbnew.shapes.Poly { outline: pcbnew.teardrops.oval(it.ha, it.hb, it.hr, 5000, true) }) { all.push(r.clone()) }
     }
     pcbnew.polygon.boolean(all, [], .Union)
@@ -421,4 +421,16 @@ pub fn volume(x: Solid) -> f64 {
         six += a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)
     } } }
     six / 6.0
+}
+
+test "vias are cut out of the body where that is asked for" {
+    let b = pcbnew.board.parse(r#"(kicad_pcb (version 20260101) (generator "x") (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+      (footprint "x:a" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (at 10 10) (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") (uuid "00000000-0000-4000-8000-000000000002")))
+      (via (at 20 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000003"))
+      (via blind (at 30 10) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000004")))"#)?
+    let (pads, all) = (cutouts(b), cutouts(b, true))
+    // The blind one does not go through. KiCad has 24 sides for a hole of 1 mm and 16 for one of 0.3 mm.
+    assert pads.len() == 1 && all.len() == 2
+    assert pads[0].len() == 24
+    for r in all { assert r.len() == 24 || r.len() == 16 }
 }

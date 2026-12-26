@@ -409,7 +409,7 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let layout = kicad_cli.gerber.load_structure(w.input) ?? pcbnew.structure.Structure {}
     let flex: Option<kicad_cli.step.FlexBoard> = .None
     if w.fold.is_some() || !pcbnew.structure.is_empty(layout) {
-        flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill) catch { pcbnew.structure.Bad { why } => {
+        flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill, w.ask.cut_vias) catch { pcbnew.structure.Bad { why } => {
             // KiCad has looked at the models and the outline by then.
             if pcbnew.structure.is_empty(layout) {
                 let told: Vec<Told> = []
