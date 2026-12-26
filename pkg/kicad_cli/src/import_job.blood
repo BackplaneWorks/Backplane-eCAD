@@ -265,7 +265,7 @@ fn run_kind(mut a: Asked, path: str, map: Vec<(str, str)>) -> u8 needs { std.sys
         if a.format == "fabmaster" || kicad_import.is_fabmaster(data) { return run_plain(mut a, move data, map, Plain.Fab) }
     }
     // P-CAD's boards are known by what they hold, whatever their name; those of the usual names are looked at below.
-    if a.format == "auto" && lower(a.file).ends_with(".kicad_pcb") { return if kicad_cli.usage.begins_as(path, "kicad_pcb") { run_own(a, path) } else { 254 } }
+    if a.format == "auto" && lower(a.file).ends_with(".kicad_pcb") { return if kicad_cli.usage.begins_as(path, "kicad_pcb") { run_own(mut a, path) } else { 254 } }
     let usual: [str; 6] = [".pcb", ".asc", ".pcbdoc", ".lay6", ".lay", ".kicad_pcb"]
     if a.format == "pcad" || (a.format == "auto" && !usual.any({ e => lower(a.file).ends_with(e) }) && !kicad_import.is_easy_name(a.file)) {
         let data = std.sys.Fs.read(path) catch { _ => return 254 }
@@ -607,7 +607,7 @@ fn saved(out: str, shown: str, board: str) -> bool needs { std.sys.Fs, std.sys.S
 }
 
 /// A board of KiCad's own, which is saved in the format of today. 254 for what only KiCad reads.
-fn run_own(a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+fn run_own(mut a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let src = std.sys.Fs.read_text(path) catch { _ => return 254 }
     let start = "Importing '${a.file}' using KiCad format...\n"
     if newer(src) is .Some(why) {
@@ -617,6 +617,7 @@ fn run_own(a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     }
     let shown = if a.out.is_empty() { with_ending(a.file, "kicad_pcb") } else { a.out.clone() }
     let out = kicad_cli.paths.portable(shown)
+    a.pro = own_settings(kicad_sexpr.tree(src) catch { _ => return 254 })
     // The project is the one beside the new file.
     let board = kicad_cli.upgrade.upgrade_empty_board(src) ?? kicad_cli.upgrade.upgrade_board_at(src, out, true) catch { kicad_cli.upgrade.NoUpgrade { .. } => return 254 }
     say(start)
@@ -651,6 +652,96 @@ fn run_own(a: Asked, path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     })
 }
 
+/// A length of the board file in nanometres.
+fn nm(x: kicad_sexpr.Tree, k: u64) -> i64 {
+    let v = kicad_cli.upgrade.number(x.arg(k)) * 1000000.0
+    (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i64()
+}
+
+/// What a board of KiCad's own gives a new project: the rules, usual sizes and net classes that were kept in
+/// the board before KiCad 6. Its pairs of widths and gaps, slanted texts and largest error are not taken.
+fn own_settings(t: kicad_sexpr.Tree) -> kicad_import.ProSettings {
+    let pro = kicad_import.ProSettings {}
+    let usual = kicad_import.ProNetClass { name: "Default" }
+    let version = std.num.parse_u64(t.value("version", 0)) catch { _ => 0 }
+    if t.find("setup") is .Some(setup) {
+        for x in setup.parts() {
+            let v = nm(x, 0)
+            let known = true
+            match x.head() {
+                "user_trace_width" => { if pro.track_widths.is_empty() { pro.track_widths.push(0) }; pro.track_widths.push(v) }
+                "user_via" => { if pro.via_dimensions.is_empty() { pro.via_dimensions.push((0, 0)) }; pro.via_dimensions.push((v, nm(x, 1))) }
+                "trace_clearance" => { usual.clearance = v }
+                "via_size" => { usual.via_diameter = v }
+                "via_drill" => { usual.via_drill = v }
+                "uvia_size" => { usual.microvia_diameter = v }
+                "uvia_drill" => { usual.microvia_drill = v }
+                "zone_clearance" => { pro.zone_min_clearance = v }
+                "clearance_min" => { pro.min_clearance = v }
+                "trace_min" => { pro.min_track_width = v }
+                "via_min_annulus" => { pro.min_via_annular_width = v }
+                "via_min_size" => { pro.min_via_diameter = v }
+                "through_hole_min" | "via_min_drill" => { pro.min_through_hole_diameter = v }
+                "hole_to_hole_min" => { pro.min_hole_to_hole = v }
+                "uvia_min_size" => { pro.min_microvia_diameter = v }
+                "uvia_min_drill" => { pro.min_microvia_drill = v }
+                "segment_width" => { pro.defaults_nm.push(("copper_line_width", v)) }
+                "edge_width" => { pro.defaults_nm.push(("board_outline_line_width", v)) }
+                "mod_edge_width" => { pro.defaults_nm.push(("silk_line_width", v)) }
+                "pcb_text_width" => { pro.defaults_nm.push(("copper_text_thickness", v)) }
+                "mod_text_width" => { pro.defaults_nm.push(("silk_text_thickness", v)) }
+                "pcb_text_size" => { pro.defaults_nm.push(("copper_text_size_h", v)); pro.defaults_nm.push(("copper_text_size_v", nm(x, 1))) }
+                "mod_text_size" => { pro.defaults_nm.push(("silk_text_size_h", v)); pro.defaults_nm.push(("silk_text_size_v", nm(x, 1))) }
+                "defaults" => for y in x.parts() {
+                    let name = match y.head() { "edge_cuts_line_width" => "board_outline_line_width", "fab_layers_line_width" => "fab_line_width", "other_layers_line_width" => "other_line_width", _ => y.head() }
+                    if name.starts_with("dimension_") { pro.defaults_nm.push((name.clone(), std.num.parse_i64(y.arg(0)) catch { _ => 0 })) }
+                    else if name == "edge_clearance" { pro.min_copper_edge_clearance = nm(y, 0) }
+                    else if name.ends_with("_line_width") { pro.defaults_nm.push((name.clone(), nm(y, 0))) }
+                    else if name.ends_with("_text_dims") {
+                        let kind = y.head().replace("_layers_text_dims", "").replace("_text_dims", "")
+                        if y.find("size") is .Some(z) { pro.defaults_nm.push(("${kind}_text_size_h", nm(z, 0))); pro.defaults_nm.push(("${kind}_text_size_v", nm(z, 1))) }
+                        if y.find("thickness") is .Some(z) { pro.defaults_nm.push(("${kind}_text_thickness", nm(z, 0))) }
+                    }
+                }
+                _ => { known = false }
+            }
+            if known { pro.has_rules = true }
+        }
+    }
+    let more: Vec<kicad_import.ProNetClass> = []
+    for x in t.parts() {
+        if !x.is("net_class") { continue }
+        let c = kicad_import.ProNetClass { name: x.arg(0) }
+        for y in x.parts() {
+            let v = nm(y, 0)
+            match y.head() {
+                "clearance" => { c.clearance = v }
+                "trace_width" => { c.track_width = v }
+                "via_dia" => { c.via_diameter = v }
+                "via_drill" => { c.via_drill = v }
+                "uvia_dia" => { c.microvia_diameter = v }
+                "uvia_drill" => { c.microvia_drill = v }
+                "diff_pair_width" => { c.diff_pair_width = v }
+                "diff_pair_gap" => { c.diff_pair_gap = v }
+                "add_net" => {
+                    let net = y.arg(0)
+                    pro.patterns.push((if version < 20210606 { eeschema.erc.new_overbars(net) } else { net }, c.name.clone()))
+                }
+                _ => {}
+            }
+        }
+        // A class read later takes the place of what the setup said of the usual one.
+        if c.name == "Default" { usual = move c } else { more.push(move c) }
+    }
+    if pro.has_rules || !more.is_empty() || !pro.patterns.is_empty() || t.find("net_class").is_some() {
+        more.sort_by() { a, b => a.name.cmp(b.name) }
+        pro.classes.push(move usual)
+        for c in more { pro.classes.push(c.clone()) }
+    }
+    pro.omit_meta_filename = !pro.has_rules
+    pro
+}
+
 /// What KiCad says of a board from a later version than its own.
 fn newer(src: str) -> Option<str> {
     let t = kicad_sexpr.tree(src) catch { _ => return .None }
@@ -658,6 +749,18 @@ fn newer(src: str) -> Option<str> {
     if version <= 20261031 { return .None }
     let by = kicad_sexpr.unquote(t.value("generator_version", 0))
     .Some("KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to ${if by.is_empty() { "a version dated $version or later." } else { "version $by or later (file format dated $version or later)." }}")
+}
+
+test "a board from before KiCad 6 gives the project its rules and net classes" {
+    let board = "(kicad_pcb (version 20171130) (setup (trace_min 0.15) (via_size 0.8) (user_trace_width 0.4) (edge_width 0.1) (pcb_text_size 1.5 1.2) (defaults (dimension_units 1))) (net_class Power \"\" (clearance 0.3) (add_net VCC)) (net_class Default \"\" (trace_width 0.25)))"
+    let p = own_settings(kicad_sexpr.tree(board) catch { _ => .List([]) })
+    assert p.has_rules && !p.omit_meta_filename && p.min_track_width == 150000 && p.track_widths == [0, 400000]
+    assert p.defaults_nm.contains(("copper_text_size_v", 1200000)) && p.defaults_nm.contains(("dimension_units", 1))
+    // The file's own class takes the place of what the setup said of it.
+    assert p.classes.len() == 2 && p.classes[0].track_width == 250000 && p.classes[0].via_diameter == -1 && p.classes[1].name == "Power"
+    assert p.patterns == [("VCC", "Power")]
+    let now = own_settings(kicad_sexpr.tree("(kicad_pcb (version 20261031) (setup (pad_to_mask_clearance 0)))") catch { _ => .List([]) })
+    assert now.omit_meta_filename && !now.has_rules && now.classes.is_empty()
 }
 
 test "arguments and the report of an import" {

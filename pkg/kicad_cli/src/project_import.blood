@@ -302,7 +302,8 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                 if !ps.defaults_nm.is_empty() || ps.zone_min_clearance >= 0 {
                     if ds2.get_view("defaults") is .Some(defs) {
                         let d2 = defs.clone()
-                        for (k, v) in ps.defaults_nm { d2 = obj_set(d2, k, nm_to_json(v)) }
+                        // How dimensions are written is a choice, not a length.
+                        for (k, v) in ps.defaults_nm { d2 = obj_set(d2, k, if k.starts_with("dimension_") { jint(v) } else { nm_to_json(v) }) }
                         if ps.zone_min_clearance >= 0 {
                             if d2.get_view("zones") is .Some(z) {
                                 d2 = obj_set(d2, "zones", obj_set(z.clone(), "min_clearance", nm_to_json(ps.zone_min_clearance)))
