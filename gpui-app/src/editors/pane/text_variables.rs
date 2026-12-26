@@ -220,7 +220,11 @@ impl KicadBloodPane {
         }
         // The project page and an empty pane show no document, and the 3D view shows the board.
         let shown = match self.mode() { EditorMode::Viewer3D => EditorMode::Pcb, mode => mode };
-        if self.sheets.contains_key(&shown) { self.refresh(shown) } else { Ok(()) }
+        if self.sheets.contains_key(&shown) {
+            self.refresh(shown)?;
+        }
+        self.sync();
+        Ok(())
     }
 }
 

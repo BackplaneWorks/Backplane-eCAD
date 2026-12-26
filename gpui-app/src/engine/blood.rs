@@ -292,6 +292,8 @@ struct Doc {
     /// The project a sheet is shown in, which its file name does not tell, and which copy of the
     /// sheet it is: the full path from the root's UUID on.
     here: Option<(String, String)>,
+    /// Incremented on `reread_project()` so a pre-refresh `Reader` cannot restore stale project classes.
+    project_gen: u64,
     /// Where that copy is, and whether a text on it says so.
     place: text_vars::Place,
     placed: std::cell::Cell<bool>,
@@ -531,6 +533,11 @@ fn open_doc(path: &Path) -> R<Doc> {
 }
 
 impl Doc {
+    fn invalidate_project_looks(&mut self) {
+        self.layout = None;
+        self.project_gen = self.project_gen.wrapping_add(1);
+        self.looks = look::Looks::default();
+    }
     fn show(&mut self, open: std::sync::Arc<Open>) -> R<()> {
         self.project = open.project.clone();
         self.folder = open.folder.clone();
@@ -1620,7 +1627,7 @@ impl Session for Doc {
         (symbols, wires)
     }
     fn reread_project(&mut self) -> R<()> {
-        self.layout = None;
+        Doc::invalidate_project_looks(self);
         self.refresh()
     }
     fn show_classes(&mut self) -> R<bool> {
@@ -1837,6 +1844,7 @@ impl Session for Doc {
         doc.page = self.page.clone();
         doc.layout = self.layout.clone();
         doc.here = self.here.clone();
+        doc.project_gen = self.project_gen;
         doc.place = self.place.clone();
         doc.remote = self.remote.clone();
         doc.fonts = self.fonts.clone();
@@ -1848,7 +1856,13 @@ impl Session for Doc {
     fn install(&mut self, reader: Reader) -> Option<(Vec<Change>, bool)> {
         let Reader { base, unsaved, changes, mut doc } = reader;
         // Item numbers are handed out here too, so a read is only good if nothing was read since.
-        if doc.h != self.h || base != self.rev || doc.here != self.here || doc.place != self.place || doc.remote != self.remote {
+        if doc.h != self.h
+            || base != self.rev
+            || doc.here != self.here
+            || doc.place != self.place
+            || doc.remote != self.remote
+            || doc.project_gen != self.project_gen
+        {
             return None;
         }
         self.placed.set(doc.placed.get());
@@ -2813,5 +2827,28 @@ impl Document {
         doc.here = Some((project.into(), path.into()));
         doc.refresh()?;
         doc.scene()
+    }
+}
+
+#[cfg(test)]
+mod project_gen_tests {
+    use super::*;
+
+    #[test]
+    fn reread_project_invalidates_classes_and_rejects_stale_reader() {
+        let mut doc = Doc::default();
+        doc.kind = KB_DOC_SCHEMATIC;
+        doc.looks.read = Some((doc.rev, doc.here.clone()));
+
+        // Capture a completed Reader before a project-only write (no sheet revision change).
+        let stale_reader = doc.reader();
+        doc.invalidate_project_looks();
+        assert_eq!(doc.looks.read, None);
+        assert!(doc.install(stale_reader).is_none());
+        assert_eq!(doc.looks.read, None);
+
+        // A Reader created after the project refresh installs cleanly.
+        let fresh_reader = doc.reader();
+        assert!(doc.install(fresh_reader).is_some());
     }
 }
