@@ -60,7 +60,9 @@ pub fn look(path: str, head: str) -> Seen needs { std.sys.Fs } {
 pub fn input_of(args: [str], ending: str) -> str {
     let found = ""
     for i in 2..args.len() {
-        if args[i] == "-h" || args[i] == "--help" { return "" }
+        // `-h` and a number is the height of a render.
+        let height = args[0] == "pcb" && args[1] == "render" && i + 1 < args.len() && (std.num.parse_i64(args[i + 1].trim()) catch { _ => -1 }) >= 0
+        if args[i] == "-h" && !height || args[i] == "--help" { return "" }
         if args[i].starts_with("-") || !args[i].ends_with(ending) || args[i - 1] == "-o" || args[i - 1] == "--output" { continue }
         if !found.is_empty() { return "" }
         found = args[i].clone()
@@ -107,6 +109,12 @@ test "a file is known by its first list and where that ends" {
         assert verdict(["sch", "export", "pdf", "/cut.kicad_sch"]) == .Stop(3) && verdict(["sch", "upgrade", "/gone.kicad_sch"]) == .Stop(3)
         assert verdict(["sch", "erc", "/gone.kicad_sch"]) == .Go && verdict(["sch", "erc", "--help", "/cut.kicad_sch"]) == .Go
     }
+}
+
+test "a number after -h is the height of a render, and no call for help" {
+    assert input_of(["pcb", "render", "--width", "96", "-h", "96", "a.kicad_pcb"], ".kicad_pcb") == "a.kicad_pcb"
+    assert input_of(["pcb", "render", "a.kicad_pcb", "-h"], ".kicad_pcb") == "" && input_of(["pcb", "render", "-h", "a.kicad_pcb"], ".kicad_pcb") == ""
+    assert input_of(["pcb", "drc", "-h", "96", "a.kicad_pcb"], ".kicad_pcb") == ""
 }
 
 priv fn seen(name: str) -> Seen needs { std.sys.Fs } { look("/$name.kicad_sch", "kicad_sch") }

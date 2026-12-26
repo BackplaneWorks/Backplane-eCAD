@@ -1195,6 +1195,6 @@ pub fn main() -> u8 {
                 return a.code
             }
         }
-        run_cli(args)
+        provide { kicad_cli.kicad_text.AsKiCad() } { run_cli(args) }
     }
 }

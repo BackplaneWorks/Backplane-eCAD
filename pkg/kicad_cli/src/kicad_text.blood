@@ -1,0 +1,140 @@
+namespace kicad_cli.kicad_text
+
+/// Files as KiCad reads boards and schematics: a text with bytes that are not UTF-8 is empty, whatever the language of
+/// the system, and nothing after the end of the first list counts. Every other file, and every plain one, is as it is.
+pub layer AsKiCad(): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(p: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if !p.ends_with(".kicad_pcb") && !p.ends_with(".kicad_sch") { return std.sys.Fs.read_text(p)? }
+        let text = match (try std.sys.Fs.read_text(p)).ok() {
+            .Some(t) => move t
+            .None => without_broken(std.sys.Fs.read(p)?.view_of()) ?? return std.sys.Fs.read_text(p)?
+        }
+        match end_of(text) {
+            .Some(end) => text[0..end].clone()
+            .None => move text
+        }
+    }
+    ..
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+/// Texts KiCad reads as empty when they have bytes that are not UTF-8: the list around theirs, their own, and the place
+/// of the text in it. Each is compared with KiCad in test/parity/broken_text.py. In other places KiCad opens no
+/// such file, or takes the bytes as Latin-1, so those files are left to it.
+priv const EMPTIED: str = " kicad_pcb/gr_text#1 kicad_pcb/gr_text_box#1 footprint/property#2 footprint/fp_text#2 footprint/fp_text_box#1 cells/table_cell#1 kicad_sch/text#1 kicad_sch/text_box#1 kicad_sch/label#1 kicad_sch/global_label#1 kicad_sch/hierarchical_label#1 symbol/property#2 symbol/text#1 pin/name#1 "
+/// Texts KiCad does not have at all once they are empty.
+priv const DROPPED: str = " title_block/title#1 title_block/date#1 title_block/rev#1 title_block/company#1 title_block/comment#2 footprint/descr#1 footprint/tags#1 "
+
+/// A list that is open: its name, how many items follow the name so far, and where it starts.
+priv struct Open { name: str = "", items: u64 = 0, from: u64, drop: bool = false }
+
+/// The file as KiCad understands it when some of its texts are not UTF-8. Nothing when we do not know how it does.
+pub fn without_broken(bytes: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let open: Vec<Open> = []
+    let (at, kept) = (0u64, 0u64)
+    while at < bytes.len() {
+        let c = bytes[at]
+        if blank(c) { at += 1; continue }
+        if c == '(' { open.push(Open { from: at }); at += 1; continue }
+        if c == ')' {
+            at += 1
+            let .Some(done) = (try open.pop()).ok() else { return .None }
+            if done.drop {
+                out.push_bytes(bytes[kept..done.from])
+                kept = at
+            }
+            continue
+        }
+        let from = at
+        if c == '"' {
+            at += 1
+            while at < bytes.len() && bytes[at] != '"' { at += if bytes[at] == '\\' { 2 } else { 1 } }
+            at = std.num.min(at + 1, bytes.len())
+        } else {
+            while at < bytes.len() && !blank(bytes[at]) && bytes[at] != '(' && bytes[at] != ')' && bytes[at] != '"' { at += 1 }
+        }
+        let depth = open.len()
+        if depth == 0 { return .None }
+        let word = (try std.bytes.to_str(bytes[from..at])).ok()
+        if open[depth - 1].name.is_empty() {
+            open[depth - 1].name = word ?? return .None
+            continue
+        }
+        open[depth - 1].items += 1
+        if word is .Some(_) { continue }
+        // KiCad keeps half of a UTF-16 pair, which a `str` cannot hold.
+        for i in from + 1..at { if bytes[i - 1] == 0xED && bytes[i] >= 0xA0 { return .None } }
+        if depth < 2 { return .None }
+        let place = " ${open[depth - 2].name}/${open[depth - 1].name}#${open[depth - 1].items} "
+        if DROPPED.contains(place) {
+            open[depth - 1].drop = true
+        } else if EMPTIED.contains(place) {
+            out.push_bytes(bytes[kept..from])
+            out.push_str("\"\"")
+            kept = at
+        } else { return .None }
+    }
+    out.push_bytes(bytes[kept..bytes.len()])
+    (try out.to_str()).ok()
+}
+
+/// Where the first list ends, when more than blanks come after it.
+priv fn end_of(text: str) -> Option<u64> {
+    let (depth, quoted, at) = (0u64, false, 0u64)
+    while at < text.len() && blank(text.byte(at)) { at += 1 }
+    if at >= text.len() || text.byte(at) != '(' { return .None }
+    while at < text.len() {
+        let c = text.byte(at)
+        if quoted {
+            if c == '\\' { at += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                for i in at + 1..text.len() { if !blank(text.byte(i)) { return .Some(at + 1) } }
+                return .None
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+test "boards and schematics are read as KiCad reads them" {
+    provide { std.sys.MemFs() } {
+        // A title, a text and the name of a layer, each with a byte that is not UTF-8.
+        let title = latin("(kicad_sch (title_block (title \"caf~\") (rev \"1\")) (text \"~\" (at 1 2)))")
+        std.sys.Fs.write("/a.kicad_sch", title.clone()) catch { _ => assert false }
+        std.sys.Fs.write("/a.txt", title) catch { _ => assert false }
+        std.sys.Fs.write("/layer.kicad_pcb", latin("(kicad_pcb (layers (0 \"F~\" signal)))")) catch { _ => assert false }
+        std.sys.Fs.write("/half.kicad_pcb", halves()) catch { _ => assert false }
+        std.sys.Fs.write("/more.kicad_pcb", std.bytes.of_str("\n(k \"a ) \\\" (\" (b))\nmore (words")) catch { _ => assert false }
+        std.sys.Fs.write("/plain.kicad_pcb", std.bytes.of_str("(k \"é\")\n")) catch { _ => assert false }
+        std.sys.Fs.write("/cut.kicad_pcb", std.bytes.of_str("(k (b)")) catch { _ => assert false }
+        provide { AsKiCad() } {
+            assert (std.sys.Fs.read_text("/a.kicad_sch") ?? "") == "(kicad_sch (title_block  (rev \"1\")) (text \"\" (at 1 2)))"
+            assert (std.sys.Fs.read_text("/a.txt") catch { _ => "not read" }) == "not read"
+            assert (std.sys.Fs.read_text("/layer.kicad_pcb") catch { _ => "not read" }) == "not read"
+            assert (std.sys.Fs.read_text("/half.kicad_pcb") catch { _ => "not read" }) == "not read"
+            assert (std.sys.Fs.read_text("/more.kicad_pcb") ?? "") == "\n(k \"a ) \\\" (\" (b))"
+            assert (std.sys.Fs.read_text("/plain.kicad_pcb") ?? "") == "(k \"é\")\n"
+            assert (std.sys.Fs.read_text("/cut.kicad_pcb") ?? "") == "(k (b)"
+        }
+    }
+}
+
+/// `text` with a byte that is not UTF-8 for every `~`.
+priv fn latin(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(if b == '~' { 0xE9 } else { b }) }
+    out
+}
+
+priv fn halves() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("(kicad_pcb (gr_text \"~\"))") { if b == '~' { out.push(0xED); out.push(0xA0); out.push(0x80) } else { out.push(b) } }
+    out
+}
