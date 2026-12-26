@@ -244,6 +244,8 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     for i in selected { order.push((syms[i].name.clone(), i)) }
     order.sort_by { a, b => a.0.cmp(b.0) }
     if selected.is_empty() {
+        // A library without symbols has nothing to draw, which is no error.
+        if filter_sym.is_empty() { return 0 }
         std.sys.Stdio.eprintln("There is no symbol selected to save.")
         return 1
     }

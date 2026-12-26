@@ -52,7 +52,12 @@ pub fn spelled(args: [str]) -> Vec<str> {
     while i < rest.len() {
         if p.find(rest[i]) is .Some(k) && !p.options[k].flag {
             // The value of a vector can begin with a sign, so only an option of this command ends the wait for one.
-            if i + 1 >= rest.len() || p.find(rest[i + 1]) is .Some(_) { i += 1; continue }
+            if i + 1 >= rest.len() || p.find(rest[i + 1]) is .Some(_) {
+                // Naming this one folds the board, all the way without a value.
+                if rest[i] == "--fold-percent" { out.push("--folded") }
+                i += 1
+                continue
+            }
             if rest[i + 1].is_empty() {
                 let (blank, number) = (false, false)
                 for name in p.options[k].names {
@@ -139,6 +144,20 @@ pub fn refused(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.s
         std.sys.Stdio.eprintln(r[2])
         return .Some(if r[1] == "4" { 4 } else { 3 })
     }
+    if cmd == "pcb upgrade" || cmd == "sch upgrade" || cmd == "pcb structure" {
+        let file = kicad_cli.paths.portable(file_of(parser_of(cmd), args[n..args.len()]) ?? return .None)
+        let word = if cmd == "sch upgrade" { "schematic" } else { "board" }
+        if !(std.sys.Fs.exists(file) ?? false) || is_folder(file) {
+            // The check of a board's structure ends without a word here.
+            if cmd == "pcb structure" { return .None }
+            std.sys.Stdio.eprintln("${if word == "board" { "Board" } else { "Schematic" }} file does not exist or is not accessible")
+            return .Some(3)
+        }
+        let old = file.ends_with(".brd") || file.ends_with(".sch")
+        if old || file.ends_with(if word == "board" { ".kicad_pcb" } else { ".kicad_sch" }) && begins_as(file, if word == "board" { "kicad_pcb" } else { "kicad_sch" }) { return .None }
+        std.sys.Stdio.eprintln("Failed to load $word")
+        return .Some(3)
+    }
     if !pcb && !cmd.starts_with("sch export ") && cmd != "sch erc" { return .None }
     // These say more before they come to it, or have checks of their own.
     if cmd == "pcb export drill" || cmd == "pcb export vrml" { return .None }
@@ -212,6 +231,7 @@ fn begins_as(path: str, head: str) -> bool needs { std.sys.Fs } {
 
 test "a value after = or missing at the end reads as KiCad reads it" {
     assert spelled(["pcb", "export", "pos", "--side=front", "a.kicad_pcb"]) == ["pcb", "export", "pos", "--side", "front", "a.kicad_pcb"]
+    assert spelled(["pcb", "export", "step", "a.kicad_pcb", "--fold-percent"]) == ["pcb", "export", "step", "a.kicad_pcb", "--folded"]
     assert spelled(["pcb", "export", "pos", "a=b.kicad_pcb", "--smd-only", "--side"]) == ["pcb", "export", "pos", "a=b.kicad_pcb", "--smd-only"]
     assert spelled(["pcb", "export", "pos", "--side", "--smd-only", "a"]) == ["pcb", "export", "pos", "--smd-only", "a"]
     assert spelled(["pcb", "drc", "--units", "", "a"]) == ["pcb", "drc", "a"] && spelled(["pcb", "export", "idf", "--user-origin-x=", "a"]) == ["pcb", "export", "idf", "--user-origin-x", "0", "a"]
@@ -225,6 +245,8 @@ test "what is wrong before an export starts is said in KiCad's order" {
         std.sys.Fs.write("/s.kicad_pcb", std.bytes.of_str("(kicad_sch)")) catch { _ => assert false }
         std.sys.Fs.write("/a.txt", std.bytes.of_str("(kicad_pcb)")) catch { _ => assert false }
         assert refused(["pcb", "export", "pos", "/a.kicad_pcb"]) is .None
+        assert refused(["pcb", "upgrade", "/a.kicad_pcb"]) is .None && refused(["pcb", "upgrade", "/a.txt"]) == .Some(3)
+        assert refused(["sch", "upgrade", "/a.kicad_pcb"]) == .Some(3) && refused(["pcb", "structure", "/s.kicad_pcb"]) == .Some(3)
         assert refused(["pcb", "export", "pos", "--side", "zz", "/gone.kicad_pcb"]) == .Some(3)
         assert refused(["pcb", "export", "pos", "--side", "zz", "/s.kicad_pcb"]) == .Some(1)
         assert refused(["pcb", "export", "pos", "/s.kicad_pcb"]) == .Some(3) && refused(["pcb", "export", "pos", "/a.txt"]) == .Some(3)

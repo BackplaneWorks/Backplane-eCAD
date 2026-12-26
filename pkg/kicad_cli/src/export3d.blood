@@ -410,6 +410,12 @@ priv fn exported(fmt: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let flex: Option<kicad_cli.step.FlexBoard> = .None
     if w.fold.is_some() || !pcbnew.structure.is_empty(layout) {
         flex = .Some(kicad_cli.step.flex_board(board, src, layout, w.fold, w.drill) catch { pcbnew.structure.Bad { why } => {
+            // KiCad has looked at the models and the outline by then.
+            if pcbnew.structure.is_empty(layout) {
+                let told: Vec<Told> = []
+                if !w.bare { let _ = kicad_cli.models3d_glb.glb_told(.None, src, kicad_cli.paths.parent(kicad_cli.paths.from_root(w.input)), 0, 0, w.no_dnp, w.other_files, w.drill, selection, "glb", [], .None, true, mut told) }
+                if !w.no_body { warn_of_outline(board) }
+            }
             std.sys.Stdio.eprintln("$why\nCould not create PCB solid model.\n${kicad_cli.step.ABORTED}")
             fail code(WRONG)
         } })
