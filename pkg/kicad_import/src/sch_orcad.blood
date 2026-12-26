@@ -356,11 +356,14 @@ fn ora_norm_newlines(s: str) -> str {
     out.into_str_lossy()
 }
 
+/// KiCad writes a colour with hatching, here none.
+fn ora_page_fill(prim: OraPrim) -> str { "${ora_fill_str(prim.fill_style, prim.hatch_style)}${if prim.fill_style == 2 { ") (color 0 0 0 0" } else { "" }}" }
+
 fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut sh: SchSheet, is_page_width: bool = true, scale_x: f64 = 1.0, scale_y: f64 = 1.0, generic_base: bool = false, is_page_gfx: bool = false, vertical: bool = false) fails { Broken } {
     let c = if color <= 0 || color >= 47 { 40i64 } else { color }
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, c, is_page_width)
-    // Pictures and hatched areas are left to KiCad.
-    if prim.kind == 9 || prim.hatched() { fail broken("") }
+    // Pictures are left to KiCad.
+    if prim.kind == 9 { fail broken("") }
     if prim.kind == 0 {
         for ch in prim.children {
             ora_emit_page_prim(mut pens, lib, ch, c, ox + prim.x1, oy + prim.y1, mut sh, is_page_width, scale_x, scale_y, generic_base, is_page_gfx, vertical)?
@@ -370,7 +373,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
     if prim.kind == 1 {
         let x1 = ora_dbu_mm(prim.x1 + ox); let y1 = ora_dbu_mm(prim.y1 + oy)
         let x2 = ora_dbu_mm(prim.x2 + ox); let y2 = ora_dbu_mm(prim.y2 + oy)
-        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        let fill = ora_page_fill(prim)
         sh.ora_add("(polyline (pts (xy $x1 $y1) (xy $x2 $y1) (xy $x2 $y2) (xy $x1 $y2) (xy $x1 $y1)) $stroke (fill (type $fill)))")?
         return
     }
@@ -393,7 +396,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
                 pts.push(" (xy ${ora_dbu_mm(f.x + ox)} ${ora_dbu_mm(f.y + oy)})")
             }
         }
-        let fill = if is_poly && prim.fill_style != 2 { ora_fill_str(prim.fill_style, prim.hatch_style) } else { "none" }
+        let fill = if is_poly { ora_page_fill(prim) } else { "none" }
         sh.ora_add("(polyline (pts $pts) $stroke (fill (type $fill)))")?
         return
     }
@@ -402,7 +405,7 @@ fn ora_emit_page_prim(mut pens: OraPens, lib: OraLib, prim: OraPrim, color: i64,
         let cy = (prim.y1 + prim.y2).to_f64() / 2.0 + oy.to_f64()
         let rx = std.f64.abs((prim.x2 - prim.x1).to_f64()) / 2.0
         let ry = std.f64.abs((prim.y2 - prim.y1).to_f64()) / 2.0
-        let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
+        let fill = ora_page_fill(prim)
         let pts = ""
         for k in 0..33u64 {
             let a = 2.0 * 3.14159265358979323846 * k.to_f64() / 32.0

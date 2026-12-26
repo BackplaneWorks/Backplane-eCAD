@@ -294,10 +294,8 @@ fn ora_orient_flips_xy(orient: i64) -> bool {
     m == 1 || m == 3 || m == 5 || m == 7
 }
 
-fn OraPrim.hatched(p: OraPrim) -> bool { p.fill_style == 2 && (p.kind == 1 || p.kind == 4 || p.kind == 5) }
-
-/// Whether a drawing has what KiCad draws in another way for each placed part, or a picture or hatching.
-fn OraPrim.for_kicad(p: OraPrim) -> bool { p.kind == 8 || p.kind == 9 || p.hatched() || p.children.any({ c => c.for_kicad() }) }
+/// Whether a drawing has what KiCad draws in another way for each placed part.
+fn OraPrim.for_kicad(p: OraPrim) -> bool { p.kind == 8 || p.children.any({ c => c.for_kicad() }) }
 
 fn ora_is_fitting_prop(name: str) -> bool {
     let word = ""
@@ -448,6 +446,32 @@ fn ora_pick_variant(syms: Map<str, OraSymDef>, inst: OraPlacedInst) -> (bool, st
     (false, "", -1)
 }
 
+/// The hatching of a shape in a symbol, which KiCad draws line by line.
+fn ora_hatch(lib: OraLib, prim: OraPrim, color: i64, area: kicad_plot.PolySet, mut out: Vec<str>) {
+    if prim.fill_style != 2 { return }
+    // Capture draws it wider apart since 2020.
+    let late = lib.modify_ts >= 1577836800
+    let step: i64 = if late { 20320 } else { 6350 }
+    let (has_c, c) = ora_color_rgb(color)
+    let stroke = "(stroke (width ${if late { "0.254" } else { "0.0762" }}) (type solid)${if has_c { " (color $c)" } else { "" }})"
+    let ways: [(f64, bool)] = match prim.hatch_style {
+        0 => [(0.0, false)],
+        1 => [(0.0, true)],
+        2 => [(1.0, false)],
+        4 => [(0.0, false), (0.0, true)],
+        5 => [(-1.0, false), (1.0, false)],
+        _ => [(-1.0, false)],
+    }
+    for (slope, upright) in ways {
+        let own = kicad_plot.PolySet.new()
+        for poly in area.polys { let way: Vec<kicad_plot.P> = []; for p in poly[0] { way.push(if upright { pt(p.y, -p.x) } else { p }) }; own.add(way) }
+        for l in kicad_plot.lines_within(own, slope, step) {
+            let (a, b) = if upright { (pt(-l.a.y, l.a.x), pt(-l.b.y, l.b.x)) } else { (l.a, l.b) }
+            out.push("(polyline (pts (xy ${ora_iu_mm(a.x)} ${ora_iu_mm(-a.y)}) (xy ${ora_iu_mm(b.x)} ${ora_iu_mm(-b.y)})) $stroke (fill (type none)))")
+        }
+    }
+}
+
 fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy: i64, mut out: Vec<str>) {
     let stroke = ora_stroke_sexpr(prim.line_width, prim.line_style, color, false)
     if prim.kind == 0 {
@@ -459,6 +483,10 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
     if prim.kind == 1 {
         let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
         out.push("(rectangle (start ${ora_dbu_mm(prim.x1 + ox)} ${ora_dbu_mm(-(prim.y1 + oy))}) (end ${ora_dbu_mm(prim.x2 + ox)} ${ora_dbu_mm(-(prim.y2 + oy))}) $stroke (fill (type $fill)))")
+        let (l, r, t, b) = (std.num.min(prim.x1, prim.x2) + ox, std.num.max(prim.x1, prim.x2) + ox, std.num.min(prim.y1, prim.y2) + oy, std.num.max(prim.y1, prim.y2) + oy)
+        let area = kicad_plot.PolySet.new()
+        area.add([ora_grown(pt(l, t)), ora_grown(pt(r, t)), ora_grown(pt(r, b)), ora_grown(pt(l, b))])
+        ora_hatch(lib, prim, color, area, mut out)
         return
     }
     if prim.kind == 2 {
@@ -482,11 +510,21 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
         }
         let fill = if is_poly && prim.fill_style != 2 { ora_fill_str(prim.fill_style, prim.hatch_style) } else { "none" }
         out.push("(polyline (pts $pts) $stroke (fill (type $fill)))")
+        if is_poly {
+            let area = kicad_plot.PolySet.new()
+            let way: Vec<kicad_plot.P> = []
+            for p in prim.points { way.push(ora_grown(pt(p.x + ox, p.y + oy))) }
+            if !ora_on(way[0], way[way.len() - 1]) { let first = way[0]; way.push(first) }
+            area.add(way)
+            ora_hatch(lib, prim, color, area, mut out)
+        }
         return
     }
     if prim.kind == 4 {
-        let cx = (prim.x1 + prim.x2).to_f64() / 2.0 + ox.to_f64()
-        let cy = (prim.y1 + prim.y2).to_f64() / 2.0 + oy.to_f64()
+        // KiCad leaves these where they are when what holds them is moved.
+        let area = kicad_plot.PolySet.new()
+        let cx = (prim.x1 + prim.x2).to_f64() / 2.0
+        let cy = (prim.y1 + prim.y2).to_f64() / 2.0
         let rx = std.f64.abs((prim.x2 - prim.x1).to_f64()) / 2.0
         let ry = std.f64.abs((prim.y2 - prim.y1).to_f64()) / 2.0
         let fill = if prim.fill_style == 2 { "none" } else { ora_fill_str(prim.fill_style, prim.hatch_style) }
@@ -495,17 +533,22 @@ fn ora_build_sym_prim_sexprs(lib: OraLib, prim: OraPrim, color: i64, ox: i64, oy
             let cyiu = nearest(cy * 2540.0)
             let riu = nearest(rx * 2540.0)
             out.push("(circle (center ${ora_iu_mm(cxiu)} ${ora_iu_mm(-cyiu)}) (radius ${ora_iu_mm(riu)}) $stroke (fill (type $fill)))")
+            area.circle(pt(cxiu, cyiu), riu, 254, 0)
         } else {
             let pts = ""
+            let way: Vec<kicad_plot.P> = []
             for k in 0..33u64 {
                 let a = 2.0 * 3.14159265358979323846 * k.to_f64() / 32.0
                 let px = nearest((cx + rx * std.f64.cos(a)) * 2540.0)
                 let py = nearest((cy + ry * std.f64.sin(a)) * 2540.0)
                 if !pts.is_empty() { pts.push(" ") }
+                way.push(pt(px, py))
                 pts.push("(xy ${ora_iu_mm(px)} ${ora_iu_mm(-py)})")
             }
             out.push("(polyline (pts $pts) $stroke (fill (type $fill)))")
+            area.add(way)
         }
+        ora_hatch(lib, prim, color, area, mut out)
         return
     }
     if prim.kind == 3 {

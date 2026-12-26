@@ -48,15 +48,18 @@ fn reach(area: PolySet) -> Option<Box> {
     out
 }
 
-// SHAPE_POLY_SET::GenerateHatchLines: the parts of the lines y = a - x, or y = a + x, inside.
-fn hatch_lines(area: PolySet, rising: bool, step: i64) -> Vec<Seg> {
+fn hatch_lines(area: PolySet, rising: bool, step: i64) -> Vec<Seg> { lines_within(area, if rising { -1.0 } else { 1.0 }, step) }
+
+/// SHAPE_POLY_SET::GenerateHatchLines: the parts of the lines y = a + slope * x inside, for every `step` of a.
+pub fn lines_within(area: PolySet, slope: f64, step: i64) -> Vec<Seg> {
     let out: Vec<Seg> = []
     let all: Vec<P> = []
     for poly in area.polys { for ring in poly { for p in ring { all.push(p) } } }
     if all.is_empty() { return out }
     let r = box_around(all)
-    let slope = if rising { -1.0 } else { 1.0 }
-    let (least, most) = if rising { (r.y + r.x, r.bottom() + r.right()) } else { (r.y - r.right(), r.bottom() - r.x) }
+    let (low_x, high_x) = if slope > 0.0 { (r.right(), r.x) } else { (r.x, r.right()) }
+    let least = near(r.y.to_f64() - slope * low_x.to_f64())
+    let most = near(r.bottom().to_f64() - slope * high_x.to_f64())
     let c = least / step * step
     while c < most {
         let cuts: Vec<P> = []

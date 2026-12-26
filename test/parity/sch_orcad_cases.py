@@ -4,7 +4,8 @@
     sch_orcad_cases.py path/to/kicad_cli CLAYR6.DSN
 
 No other Capture design is at hand, so its bytes are changed where they lie: words of texts, fonts, names of
-nets, places of wires, turned graphics, how parts lie, their pins, symbols and pin numbers. SEED and N pick the cases, ONLY one kind of change, KEEP a folder for them.
+nets, places of wires, turned graphics, how parts lie, their pins, symbols and pin numbers,
+how shapes are filled. SEED and N pick the cases, ONLY one kind of change, KEEP a folder for them.
 Counts as different: exit status, messages, report, library, table and sheets, with ids and their order.
 Counted by themselves: sheets that only differ in which id a wire has that KiCad joined of two. That hangs on the
 shape of its item tree, which any change elsewhere on the sheet can turn around.
@@ -168,6 +169,17 @@ def change(data, rng, only):
             for at, w in rng.sample(hits, min(len(hits), rng.randint(1, 5))):
                 put(cache, at, rng.choice([b"1", b"2", b"7", b"A"]) * len(w))
                 done.append(f"number {at} {w}")
+        elif kind == "fill":
+            # Shapes of symbols and frames: rectangles, ellipses and areas with their fill and hatching.
+            cache = next(k for k in box.streams if k[1] == "Cache")
+            c, late = box.read(cache), rng.random() < .5
+            hits = [m.end() + (24 if m.group(1) in b"(+" else 8) for m in re.finditer(rb"([(+,])\0?\1[\x20-\xff]\0{7}", c, re.S)]
+            for at in rng.sample(hits, min(len(hits), rng.randint(1, 5))):
+                style = rng.choice([(2, h) for h in range(7)] + [(0, 0)])
+                put(cache, at, struct.pack("<2I", *style))
+                done.append(f"fill {at} {style}")
+            put(library, 40, struct.pack("<I", 1700000000 if late else 1400000000))
+            done.append("late" if late else "early")
         elif kind == "turn":
             # Graphics on the page: the byte before two zeros and the count of shown names.
             hits = [(at, w) for at, w in lzts(b) if b" " in w or w.isdigit()]
