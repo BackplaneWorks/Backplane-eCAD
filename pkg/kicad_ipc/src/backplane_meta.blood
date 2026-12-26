@@ -840,6 +840,66 @@ priv fn rf_stack_to_json(sid: str, z: RfZone) -> std.json.Value {
             lays.push(lo.finish())
             off += tnm
         }
+    } else if z.thickness_mm > 0.0 && !z.copper_layers.is_empty() {
+        let cu_count = z.copper_layers.len().to_i64()
+        let remaining = mm_to_nm(z.thickness_mm) - 18000 * cu_count
+        let gaps: i64 = if cu_count > 1 { cu_count - 1 } else { 1 }
+        if remaining >= gaps {
+            let off: i64 = 0
+            let idx: u64 = 0
+            let rem = remaining
+            let g = gaps
+            let diel_mat = if !z.material.is_empty() { z.material.clone() } else if z.kind == "flex" { "Polyimide" } else { "FR4" }
+            for cl in z.copper_layers {
+                let mid = "layer-$idx"
+                idx += 1
+                let mo = std.json.object()
+                mo.push("id", std.json.Value.Str(mid.clone()))
+                mo.push("category", std.json.Value.Str("copper"))
+                mo.push("material", std.json.Value.Str("Cu"))
+                mo.push("thickness_nm", std.json.Value.from_i64(18000))
+                mats.push(mo.finish())
+                let lo = std.json.object()
+                lo.push("material_id", std.json.Value.Str(mid))
+                lo.push("global_copper_layer", std.json.Value.from_i64(cl))
+                lo.push("offset_nm", std.json.Value.from_i64(off))
+                lays.push(lo.finish())
+                off += 18000
+                if g > 0 {
+                    let t = rem / g
+                    let dmid = "layer-$idx"
+                    idx += 1
+                    let dmo = std.json.object()
+                    dmo.push("id", std.json.Value.Str(dmid.clone()))
+                    dmo.push("category", std.json.Value.Str("dielectric"))
+                    dmo.push("material", std.json.Value.Str(diel_mat.clone()))
+                    dmo.push("thickness_nm", std.json.Value.from_i64(t))
+                    mats.push(dmo.finish())
+                    let dlo = std.json.object()
+                    dlo.push("material_id", std.json.Value.Str(dmid))
+                    dlo.push("global_copper_layer", std.json.Value.from_i64(-1))
+                    dlo.push("offset_nm", std.json.Value.from_i64(off))
+                    lays.push(dlo.finish())
+                    off += t
+                    rem -= t
+                    g -= 1
+                }
+            }
+        } else {
+            let mid = "layer-0"
+            let tnm = mm_to_nm(z.thickness_mm)
+            let mo = std.json.object()
+            mo.push("id", std.json.Value.Str(mid.clone()))
+            mo.push("category", std.json.Value.Str("dielectric"))
+            mo.push("material", std.json.Value.Str(if !z.material.is_empty() { z.material.clone() } else if z.kind == "flex" { "Polyimide" } else { "FR4" }))
+            mo.push("thickness_nm", std.json.Value.from_i64(tnm))
+            mats.push(mo.finish())
+            let lo = std.json.object()
+            lo.push("material_id", std.json.Value.Str(mid))
+            lo.push("global_copper_layer", std.json.Value.from_i64(-1))
+            lo.push("offset_nm", std.json.Value.from_i64(0))
+            lays.push(lo.finish())
+        }
     } else if z.thickness_mm > 0.0 {
         let mid = "layer-0"
         let tnm = mm_to_nm(z.thickness_mm)
@@ -1195,12 +1255,33 @@ priv fn handle_rigid_flex(s: Server, c: Call, body: [u8]) -> Reply needs { std.s
             let zid = text(raw_z, 1)
             if zid.is_empty() { return refuse(BAD, "zone.id is required") }
             let defines_stack = has(raw_z, 6) || !every(raw_z, 10).is_empty() || !uints(raw_z, 5).is_empty()
+            let owned = "zone:$zid"
             let found = false
             for i in 0..st.zones.len() {
                 if st.zones[i].id == zid {
+                    let prev_sid = st.zones[i].stack_id.clone()
                     let merged = merge_rf_zone(st.zones[i].clone(), raw_z)
                     if defines_stack && merged.kind != "stiffener" && merged.kind != "coverlay" {
-                        merged.stack_id = "zone:$zid"
+                        // Guard shared or preexisting zone:<id> stack preset (api_pcb_rigid_flex.cpp:233-245)
+                        let base_v = if root.board_structure.is_empty() { std.json.Value.Null } else { std.json.Value.parse(root.board_structure) catch { _ => std.json.Value.Null } }
+                        let existing_stacks = rf_existing_by_id(base_v, "stacks")
+                        if existing_stacks.lookup(owned).is_some() {
+                            let users: u64 = 0
+                            for x in st.zones {
+                                if x.kind != "stiffener" && x.kind != "coverlay" && x.stack_id == owned { users += 1 }
+                            }
+                            if prev_sid != owned || users != 1 {
+                                return refuse(BAD, "Stack preset already in use")
+                            }
+                        }
+                        if !every(raw_z, 10).is_empty() {
+                            let derived_cu: Vec<i64> = []
+                            for ly in merged.layers { if ly.has_copper { derived_cu.push(ly.copper_layer) } }
+                            merged.copper_layers = move derived_cu
+                        } else if has(raw_z, 6) {
+                            merged.layers = []
+                        }
+                        merged.stack_id = owned.clone()
                     }
                     st.zones[i] = merged
                     found = true
@@ -2543,6 +2624,43 @@ test "rigid_flex derives from board_structure and writes mutations back to board
         let z0_re = every(r_re.body.view_of(), 2)[0]
         let z0_re_raw = r_re.body.view_of()[z0_re.from..z0_re.to]
         assert text(z0_re_raw, 11) == "zone:flex" && std.f64.abs(double(z0_re_raw, 6) - 0.3) < 1e-6
+
+        // 4e. Thickness-only UpdateStackupZone clears old layers and expands 18um copper foils + split dielectric (0.4mm -> 18/364/18 um)
+        let uz_th = std.bytes.Bytes.new()
+        put_text(mut uz_th, 1, "flex")
+        push_varint(mut uz_th, 5u64 << 3); push_varint(mut uz_th, 0)
+        push_varint(mut uz_th, 5u64 << 3); push_varint(mut uz_th, 2)
+        put_double(mut uz_th, 6, 0.4)
+        let req_uz_th = std.bytes.Bytes.new()
+        put_message(mut req_uz_th, 1, spec.clone())
+        put_message(mut req_uz_th, 2, uz_th)
+        let r_uz_th = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_th.view_of())
+        assert r_uz_th.code == OK
+        let z0_th = every(r_uz_th.body.view_of(), 2)[0]
+        let z0_th_raw = r_uz_th.body.view_of()[z0_th.from..z0_th.to]
+        let th_layers = every(z0_th_raw, 10)
+        assert th_layers.len() == 3
+        assert std.f64.abs(double(z0_th_raw[th_layers[0].from..th_layers[0].to], 3) - 0.018) < 1e-6
+        assert std.f64.abs(double(z0_th_raw[th_layers[1].from..th_layers[1].to], 3) - 0.364) < 1e-6
+        assert std.f64.abs(double(z0_th_raw[th_layers[2].from..th_layers[2].to], 3) - 0.018) < 1e-6
+
+        // 4f. Shared zone:A stack preset rejected in both region orders (and when preexisting zone:A is not owned by A)
+        let shared_ab = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"zone:A","name":"A","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"A","name":"A","stack_id":"zone:A","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}},{"id":"B","name":"B","stack_id":"zone:A","shape":{"outline":[[10000000,0],[20000000,0],[20000000,10000000],[10000000,10000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", shared_ab)?
+        let uz_a = std.bytes.Bytes.new()
+        put_text(mut uz_a, 1, "A")
+        put_double(mut uz_a, 6, 0.5)
+        let req_uz_a = std.bytes.Bytes.new()
+        put_message(mut req_uz_a, 1, spec.clone())
+        put_message(mut req_uz_a, 2, uz_a)
+        let r_sh1 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_a.view_of())
+        assert r_sh1.code == BAD && r_sh1.words.contains("already in use")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == shared_ab
+        let pre_owned = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"s1","name":"s1","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]},{"id":"zone:A","name":"other","kind":"flex","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[{"id":"A","name":"A","stack_id":"s1","shape":{"outline":[[0,0],[10000000,0],[10000000,10000000],[0,10000000]],"holes":[]}}],"bends":[],"stiffeners":[],"coverlays":[]}}}}"#
+        std.sys.write_text("${bpath}.backplane.json", pre_owned)?
+        let r_sh2 = run_v1(mut s, Call { kind: "kiapi.backplane.rigid_flex.UpdateStackupZone", client: "c", actor: "a", arrived: 0, now: 0 }, req_uz_a.view_of())
+        assert r_sh2.code == BAD && r_sh2.words.contains("already in use")
+        assert std.sys.Fs.read_text("${bpath}.backplane.json")? == pre_owned
 
         // 5. SetRigidFlexEnabled(true) refuses when new construction or non-default rules coexist with disabled_structure
         let conflict = r#"{"format":"backplane-kicad-metadata","version":2,"extensions":{"root":{"board_structure":{"schema_version":1,"stacks":[{"id":"new_s","name":"new_s","kind":"rigid","copper_layers":[0,2],"materials":[],"layers":[]}],"regions":[],"bends":[],"stiffeners":[],"coverlays":[],"disabled_structure":{"schema_version":1,"stacks":[],"regions":[],"bends":[],"stiffeners":[],"coverlays":[]}}}}}"#
