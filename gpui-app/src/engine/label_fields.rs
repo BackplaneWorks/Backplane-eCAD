@@ -182,8 +182,8 @@ fn sheet_names(n: &mut Sexpr, from: Point, ratios: &Ratios) {
     let upright = n.get("pin").is_some() && n.all("pin").all(|p| matches!(angle(p), 90 | 270));
     for f in n.items_mut().iter_mut().filter(|f| f.key() == "property") {
         let below = match f.arg(0).as_str() {
-            "Sheetname" | "Sheet name" => false,
-            "Sheetfile" | "Sheet file" => true,
+            name if sexpr::is_sheet_name(name) => false,
+            name if sexpr::is_sheet_file(name) => true,
             _ => continue,
         };
         let [w, h, _] = letters(f);

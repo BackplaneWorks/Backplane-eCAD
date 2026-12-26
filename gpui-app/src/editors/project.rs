@@ -385,15 +385,11 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
     let mut inside: Vec<&Sexpr> = root.all("sheet").collect();
     inside.sort_by_key(|s| page(s));
     for sheet in inside {
-        // KiCad 6 wrote "Sheet name" and "Sheet file" with a space.
-        let prop = |a: &str, b: &str| {
-            sheet.all("property").find(|p| [a, b].contains(&p.arg(0).as_str())).map(|p| p.arg(1)).unwrap_or_default()
-        };
-        let path = dir.join(prop("Sheetfile", "Sheet file"));
+        let path = dir.join(sheet.sheet_file().unwrap_or_default());
         let looped = trail.contains(&path);
         out.push(Entry {
             kind: FileKind::Schematic,
-            label: prop("Sheetname", "Sheet name"),
+            label: sheet.sheet_name().unwrap_or_default(),
             note: if looped { "contains itself".into() } else { file_name(&path) },
             missing: !path.is_file(),
             path: path.clone(),

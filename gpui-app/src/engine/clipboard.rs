@@ -355,10 +355,7 @@ fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: 
         }
         let base = cur.parent().unwrap_or_else(|| std::path::Path::new("."));
         for child in parsed.all("sheet") {
-            let Some(sf) = child.all("property").find(|p| p.arg(0) == "Sheetfile").map(|p| p.arg(1)) else {
-                continue;
-            };
-            if !sf.is_empty() {
+            if let Some(sf) = child.sheet_file() {
                 stack.push(canon(&base.join(&sf)));
             }
         }
@@ -390,7 +387,7 @@ pub(super) fn fit_pasted_sheets(
     }
     let mut used_names: HashSet<String> = target
         .all("sheet")
-        .filter_map(|s| s.all("property").find(|p| p.arg(0) == "Sheetname").map(|p| p.arg(1)))
+        .filter_map(|s| s.sheet_name())
         .collect();
     let mut used_pages: HashSet<String> = target
         .all("sheet")
@@ -404,7 +401,7 @@ pub(super) fn fit_pasted_sheets(
     used_pages.insert("1".into());
 
     for (idx, n) in items.iter_mut().enumerate().filter(|(_, n)| n.key() == "sheet") {
-        if let Some(sf) = n.all("property").find(|p| p.arg(0) == "Sheetfile").map(|p| p.arg(1)) {
+        if let Some(sf) = n.sheet_file() {
             check_sheet_cycle(&sf, dest_folder, &dest_uuid)?;
         }
         // An unused UUID alone does not establish a move: the clipboard may
@@ -430,7 +427,7 @@ pub(super) fn fit_pasted_sheets(
                 }
             }
         }
-        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Sheetname") {
+        if let Some(p) = n.items_mut().iter_mut().find(|p| p.key() == "property" && sexpr::is_sheet_name(&p.arg(0))) {
             let old = p.arg(1);
             let new = unique_sheet_name(&old, &used_names);
             used_names.insert(new.clone());

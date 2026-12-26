@@ -247,8 +247,8 @@ impl Walk<'_> {
         let parent_path = parent_path.trim_end_matches('/');
         let parent_full = format!("/{}{parent_path}", self.root_uuid);
         for (idx, sheet) in children.into_iter().enumerate() {
-            let name = Some(sheet_prop(sheet, "Sheetname", "Sheet name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Sheet {}", idx + 1));
-            let variable_file = sheet_prop(sheet, "Sheetfile", "Sheet file");
+            let name = sheet.sheet_name().unwrap_or_else(|| format!("Sheet {}", idx + 1));
+            let variable_file = sheet.sheet_file().unwrap_or_default();
             let child_file = dir.join(&variable_file);
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
@@ -1223,6 +1223,18 @@ pub fn render_hierarchy_sidebar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sheet_written_with_backslashes_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/child.kicad_sch"), r#"(kicad_sch (uuid "c") (symbol (uuid "r1")))"#).unwrap();
+        let root = dir.path().join("top.kicad_sch");
+        std::fs::write(&root, r#"(kicad_sch (uuid "t") (sheet (at 0 0) (uuid "s") (property "SheetName" "One") (property "SheetFile" " sub\\child.kicad_sch ")))"#).unwrap();
+        let tree = HierarchyTree::from_root(&root).unwrap();
+        let node = &tree.nodes[1];
+        assert_eq!((node.name.as_str(), node.missing, node.symbol_count, node.variable_file.as_str()), ("One", false, 1, "sub/child.kicad_sch"));
+    }
 
     #[test]
     fn distinct_top_sheets_keep_their_own_paths_and_pages() {

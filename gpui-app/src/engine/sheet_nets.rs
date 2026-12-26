@@ -86,13 +86,9 @@ fn all_in(text: &str, word: &str) -> Vec<Sexpr> {
 fn aliases_in(text: &str) -> Vec<Sexpr> {
     all_in(text, "bus_alias")
 }
-/// The file that a sheet symbol names.
-fn file_of(sheet: &Sexpr) -> Option<String> {
-    sheet.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1)).filter(|f| !f.is_empty())
-}
 /// The files of the sheets in a sheet. A part can have a field of that name, too.
 fn below(text: &str) -> Vec<String> {
-    all_in(text, "sheet").iter().filter_map(file_of).collect()
+    all_in(text, "sheet").iter().filter_map(Sexpr::sheet_file).collect()
 }
 
 /// The bus aliases in the settings of a project, by name. With a list of its own, the project has none of those in
@@ -136,7 +132,7 @@ fn borrow_aliases(tree: &mut Sexpr, file: &Path, root: &Path, beside: &[OpenShee
             continue;
         }
         let inside = if path == real(file) {
-            tree.all("sheet").filter_map(file_of).collect()
+            tree.all("sheet").filter_map(Sexpr::sheet_file).collect()
         } else {
             let text = match beside.iter().find(|s| s.path == path) {
                 Some(open) => open.origin.text().ok().and_then(|t| String::from_utf8(t).ok()),
@@ -360,7 +356,7 @@ impl Project {
         let aliases = tree.all("bus_alias").filter_map(|a| Some((a.arg(0), texts(a.get("members")?)))).collect();
         let mut in_buses: HashMap<String, Vec<String>> = HashMap::new();
         for inner in tree.all("sheet") {
-            let Some(name) = inner.all("property").find(|p| p.arg(0) == "Sheetname").map(|p| p.arg(1)) else { continue };
+            let Some(name) = inner.sheet_name() else { continue };
             for net in inner.all("pin").flat_map(|p| members(&p.arg(0), &aliases)) {
                 in_buses.entry(net).or_default().push(name.clone());
             }

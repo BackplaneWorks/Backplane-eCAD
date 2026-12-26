@@ -149,11 +149,10 @@ impl KicadBloodPane {
         let mut rows = vec![];
         for (file, page) in &sheets {
             for sheet in page.all("sheet") {
-                let field = |names: [&str; 2]| sheet.all("property").find(|p| names.contains(&p.arg(0).as_str())).map(|p| p.arg(1)).unwrap_or_default();
-                let to = file.parent().unwrap_or(Path::new("")).join(field(["Sheetfile", "Sheet file"]));
+                let to = file.parent().unwrap_or(Path::new("")).join(sheet.sheet_file().unwrap_or_default());
                 let inside = sheets.iter().find(|s| is_file(&s.0, &to));
                 let (ports, same) = inside.map(|i| compare(sheet, &i.1)).unwrap_or_default();
-                let name = field(["Sheetname", "Sheet name"]);
+                let name = sheet.sheet_name().unwrap_or_default();
                 rows.push(Row { file: file.clone(), uuid: uuid(sheet), name, inside: inside.map(|i| i.0.clone()), shown: 0, ports, same });
             }
         }

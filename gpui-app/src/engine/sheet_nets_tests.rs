@@ -107,6 +107,7 @@ fn a_projects_aliases_are_read_as_kicad_reads_them() {
 fn only_a_sheet_names_a_sheet() {
     let of = |text: &str| super::below(text).join(" ");
     assert_eq!(of("(kicad_sch (sheet\n\t(at 0 0)\n\t(property \"Sheetfile\" \"a.kicad_sch\"))(sheet (property \"Sheet file\" \"b\"))(sheet_instances (path \"/\")))"), "a.kicad_sch b");
+    assert_eq!(of(r#"(kicad_sch (sheet (property "SheetFile" " sub\\c.kicad_sch ")))"#), "sub/c.kicad_sch");
     assert_eq!(of(r#"(kicad_sch (symbol (property "Sheetfile" "x.kicad_sch")) (sheet (property "Sheetfile" "")))"#), "");
 }
 

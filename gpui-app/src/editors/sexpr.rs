@@ -121,7 +121,26 @@ pub fn list(key: &str, items: impl IntoIterator<Item = Sexpr>) -> Sexpr {
     Sexpr::List(std::iter::once(atom(key)).chain(items).collect())
 }
 
+/// Whether a property of a sheet symbol with this name says which file it shows. As in KiCad in any case, and in two
+/// words as KiCad 6 wrote it.
+pub fn is_sheet_file(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Sheetfile") || name.eq_ignore_ascii_case("Sheet file")
+}
+/// The same for the name of the sheet.
+pub fn is_sheet_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Sheetname") || name.eq_ignore_ascii_case("Sheet name")
+}
+
 impl Sexpr {
+    /// The file that a sheet symbol shows, from the folder of the sheet it is on. One written with backslashes is
+    /// the same file on every system. Of two such properties KiCad takes the first.
+    pub fn sheet_file(&self) -> Option<String> {
+        let file = self.all("property").find(|p| is_sheet_file(&p.arg(0)))?.arg(1).trim().replace('\\', "/");
+        (!file.is_empty()).then_some(file)
+    }
+    pub fn sheet_name(&self) -> Option<String> {
+        self.all("property").find(|p| is_sheet_name(&p.arg(0))).map(|p| p.arg(1)).filter(|n| !n.is_empty())
+    }
     pub fn items(&self) -> &[Sexpr] {
         match self {
             Sexpr::List(v) => v,
@@ -335,6 +354,17 @@ mod tests {
         assert_eq!(t.compact(), src);
         assert_eq!(t.arg(0), "q\"\\\n");
         assert_eq!(quote(&t.arg(0)), t.items()[1]);
+    }
+
+    #[test]
+    fn a_sheets_file_is_read_as_kicad_reads_it() {
+        let of = |props: &str| parse(&format!("(sheet {props})")).unwrap();
+        for name in ["Sheetfile", "SheetFile", "Sheet file", "Sheet File"] {
+            assert_eq!(of(&format!(r#"(property "Sheetname" "a\\b") (property "{name}" " sub\\in/child.kicad_sch ")"#)).sheet_file().unwrap(), "sub/in/child.kicad_sch");
+        }
+        assert_eq!(of(r#"(property "SHEET NAME" "a\\b")"#).sheet_name().unwrap(), r"a\b");
+        assert_eq!(of(r#"(property "Sheetfile" "one") (property "SHEET FILE" "two")"#).sheet_file().unwrap(), "one");
+        assert_eq!((of(r#"(property "Sheetfile" " ")"#).sheet_file(), of(r#"(property "File" "a")"#).sheet_file()), (None, None));
     }
 
     #[test]

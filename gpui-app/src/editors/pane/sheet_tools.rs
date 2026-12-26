@@ -91,7 +91,7 @@ impl KicadBloodPane {
     }
     /// The sheet that a sheet symbol stands for, as it is in the editor or else on disk.
     fn sheet_inside(&mut self, sheet: &Sexpr) -> Result<Option<Sexpr>, String> {
-        let named = sheet.all("property").find(|p| matches!(p.arg(0).as_str(), "Sheetfile" | "Sheet file")).map(|p| p.arg(1)).unwrap_or_default();
+        let named = sheet.sheet_file().unwrap_or_default();
         let file = self.sheet()?.doc.path().parent().unwrap_or(Path::new("")).join(named);
         let open = self.open_schematics().find(|s| is_file(&file, s.doc.path())).map(|s| s.doc.text()).transpose()?;
         let text = match open {
