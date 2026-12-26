@@ -26,7 +26,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "symbol" => match parent {
             "lib_symbols" => "extends power body_styles pin_numbers pin_names exclude_from_sim in_bom on_board in_pos_files duplicate_pin_numbers_are_jumpers jumper_pin_groups property associated_footprints pin_maps symbol embedded_fonts",
             "part" => "unit_name drawings",
-            _ => "lib_name lib_id at mirror unit body_style exclude_from_sim in_bom on_board in_pos_files dnp passthrough fields_autoplaced uuid property pin instances custom_property",
+            _ => "lib_name lib_id at mirror unit body_style exclude_from_sim in_bom on_board in_pos_files dnp pin_map_override passthrough fields_autoplaced uuid property pin instances custom_property",
         },
         "property" => if parent == "part" { "at show_name do_not_autoplace hide effects" } else { "at hide show_name do_not_autoplace effects" },
         "effects" => "hide font justify href",
@@ -49,7 +49,8 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "text_box" => "exclude_from_sim at size margins stroke fill effects uuid",
         "label" | "hierarchical_label" | "global_label" => "shape at fields_autoplaced effects uuid property",
         "netclass_flag" => "length shape at fields_autoplaced effects uuid property",
-        "rule_area" => "exclude_from_sim in_bom on_board dnp polyline",
+        "rule_area" => "locked exclude_from_sim in_bom on_board dnp instances polyline custom_property",
+        "pin_map_override" => "mode map edit",
         "pin" => "at length hide name number uuid alternate effects custom_property",
         "name" | "number" => "effects",
         "pin_numbers" => "hide",
@@ -58,7 +59,7 @@ priv fn sheet_order(parent: str, head: str) -> Option<str> {
         "instances" => "project",
         "project" => "path",
         "path" => "page reference unit variant",
-        "variant" => "name dnp exclude_from_sim in_bom in_pos_files field on_board symbol_override",
+        "variant" => "name dnp exclude_from_sim in_bom on_board in_pos_files field symbol_override pin_map_override",
         "field" => "name value",
         "sheet_instances" => "path",
         "title_block" => "title date rev company comment",
@@ -183,6 +184,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
         if name == "hide" && x.arg(0) == "no" { continue }
         if (name == "bold" || name == "italic") && x.arg(0) == "no" { continue }
         if name == "passthrough" && x.arg(0) == "default" { continue }
+        if name == "locked" && head == "rule_area" && x.arg(0) == "no" { continue }
+        if name == "pin_map_override" && x.value("mode", 0) == "library_default" && x.find("edit") is .None { continue }
         children.push(move y)
     }
     if head == "font" && on.wide_bold { children = thinner(children) }
@@ -231,6 +234,7 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
     if head == "text_box" && t.find("margins") is .None { children = with_margins(children) }
     if head == "global_label" { children = with_references(children, t) }
     if head == "symbol" && parent == "kicad_sch" { children = places_sorted(own_variants(if on.fresh { in_simulation(children) } else { first_place(in_simulation(children)) }, on.bom_turned, !on.rename)) }
+    if head == "rule_area" { children = area_variants(own_variants(children, false, false)) }
     if children.is_empty() && sheet_order(parent, words[0].raw()) is .None { return .List(move words) }
     let order = sheet_order(parent, words[0].raw()) ?? fail NoUpgrade { what: "a $head item with parts of its own" }
     let all = words.clone()
@@ -472,6 +476,39 @@ priv fn less_variants(t: kicad_sexpr.Tree, base: Map<str, str>, turned: bool, em
         if kept.len() > 2 || empty { out.push(.List(move kept)) }
     }
     .List(move out)
+}
+
+priv fn overrides(t: kicad_sexpr.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in t.parts() {
+        if x is .Atom(_) { continue }
+        if is_list(x, "symbol_override") { out.push(x.arg(0)) } else { for s in overrides(x) { out.push(s.clone()) } }
+    }
+    out
+}
+
+/// The places of a rule area that have a variant of their own; the others are not kept.
+priv fn area_variants(items: [kicad_sexpr.Tree]) -> Vec<kicad_sexpr.Tree> {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for x in items { if x is .Atom(_) || !is_list(x, "instances") { out.push(x.clone()) } else if fuller(x, "variant", 2) is .Some(t) { out.push(move t) } }
+    out
+}
+
+/// The list without the parts that hold no `word`; .None when nothing is left of it.
+priv fn fuller(t: kicad_sexpr.Tree, word: str, least: u64) -> Option<kicad_sexpr.Tree> {
+    let kept: Vec<kicad_sexpr.Tree> = []
+    let some = false
+    for x in t.parts() {
+        if x is .Atom(_) { kept.push(x.clone()); continue }
+        if is_list(x, word) {
+            // A rule area says no more than these.
+            let y = x.without(["on_board", "in_pos_files", "field"])
+            if y.parts().len() > least { kept.push(move y); some = true }
+            continue
+        }
+        if fuller(x, word, least) is .Some(y) { kept.push(move y); some = true }
+    }
+    if some { .Some(.List(move kept)) } else { .None }
 }
 
 /// The space between a text box and its text, which files did not say at first.
@@ -756,6 +793,8 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     }
     let parts: Map<str, kicad_sexpr.Tree> = Map.new()
     for x in rows { if is_list(x, "lib_symbols") { for p in x.parts() { if p is .List(_) { parts.insert(p.arg(0), p.clone()) } } } }
+    // KiCad fetches the symbol of a variant from the installed libraries.
+    for x in rows { if is_list(x, "symbol") { for name in overrides(x) { if !parts.contains(name) { fail NoUpgrade { what: "a variant with a symbol that the sheet does not hold" } } } } }
     for i in 0..rows.len() {
         if !is_list(rows[i], "symbol") { continue }
         if rename && rows[i].value("unit", 0) != "1" && rows[i].find("instances") is .None { fail NoUpgrade { what: "a unit without a place, which KiCad would reset" } }
@@ -919,6 +958,14 @@ test "a place under this sheet takes the project's name, others keep theirs" {
     let places = s.find("instances") ?? .List([])
     assert places.parts()[1].arg(0) == "mine" && places.parts()[2].arg(0) == "far"
     for x in s.parts() { if is_list(x, "property") { assert x.arg(0) != "Sim.Enable" && (x.arg(0) != "Reference" || x.arg(1) == "R7") } }
+}
+
+test "rule areas keep only the places with a variant of their own" {
+    let t = kicad_sexpr.tree("(rule_area (dnp no) (instances (project \"p\" (path \"/x\" (variant (name \"A\") (dnp yes))) (path \"/y\" (variant (name \"A\"))))))") catch { _ => .List([]) }
+    let items: Vec<kicad_sexpr.Tree> = []
+    for x in t.parts() { if x is .List(_) { items.push(x.clone()) } }
+    let made = area_variants(own_variants(items, false, false))
+    assert made.len() == 2 && made[1].pretty().contains("/x") && !made[1].pretty().contains("/y")
 }
 
 test "variants lose what the symbol says too, and once had in_bom turned round" {
