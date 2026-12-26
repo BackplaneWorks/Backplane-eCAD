@@ -59,10 +59,14 @@ fn layers_text(layers: Layers, all: i64, each: bool) -> str {
     let left = layers
     let out = "(layers"
     if !each {
-        let board = layers_of(copper_of(all))
-        let copper = left.both(board)
-        if copper.same(board) { out.push(" \"*.Cu\""); left = left.less(ALL_COPPER) }
-        else if copper.same(layers_of([F_CU, B_CU])) { out.push(" \"*.Cu\""); left = left.less(copper) }
+        if all > 0 {
+            let board = layers_of(copper_of(all))
+            let copper = left.both(board)
+            if copper.same(board) { out.push(" \"*.Cu\""); left = left.less(ALL_COPPER) }
+            else if copper.same(layers_of([F_CU, B_CU])) { out.push(" \"*.Cu\""); left = left.less(copper) }
+        } else if left.both(ALL_COPPER).same(ALL_COPPER) {
+            out.push(" \"*.Cu\""); left = left.less(ALL_COPPER)
+        }
         let pairs: [(i64, i64, str)] = [(F_ADHES, B_ADHES, "Adhes"), (F_PASTE, B_PASTE, "Paste"), (F_SILK, B_SILK, "SilkS"), (F_MASK, B_MASK, "Mask"), (F_YARD, B_YARD, "CrtYd"), (F_FAB, B_FAB, "Fab")]
         for p in pairs { if left.has(p.0) && left.has(p.1) { out.push(" \"*.${p.2}\""); left.cut(p.0); left.cut(p.1) } }
     }
@@ -341,7 +345,7 @@ fn Sheet.zone(mut s: Sheet, z: Zone, f: Option<Foot>, on: Layers, nets: [str], i
     s.put_id(id, z.stamp)
     if !z.name.is_empty() { s.put("(name ${quoted(z.name)})") }
     s.put("(hatch ${if z.all_lines { "full" } else if z.edge { "edge" } else { "none" }} 0.5)")
-    if z.priority > 0 { s.put("(priority ${z.priority})") }
+    if z.priority != 0 { s.put("(priority ${z.priority})") }
     if z.tear { s.put("(attr (teardrop (type ${if z.at_pad { "padvia" } else { "track_end" }})))") }
     s.put("(connect_pads ${match z.join { 1 => "yes", 2 => "no", 3 => "thru_hole_only", _ => "" }} (clearance ${mm(z.clear)}))(min_thickness ${mm(z.thin)})")
     if z.rule {
@@ -565,8 +569,8 @@ fn usual_name(k: i64) -> str {
 fn Sheet.layers(mut s: Sheet, b: Board) {
     s.put("(layers")
     // A layer beyond the board's own is there too when something was sent to it.
-    let copper: Vec<i64> = [F_CU]
-    for k in (if b.bare { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
+    let copper: Vec<i64> = if b.copper > 0 { [F_CU] } else { [] }
+    for k in (if b.bare || b.copper == 0 { b.enabled } else { b.enabled.either(layers_of(copper_of(b.copper))) }).list() { if is_inner(k) { copper.push(k) } }
     if b.copper > 1 { copper.push(B_CU) }
     for k in copper {
         let name = b.names.lookup(k) ?? layer_text(k)

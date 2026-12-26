@@ -28,13 +28,10 @@ fn Leg.part(mut g: Leg) fails { Broken } {
     while g.t.next()? {
         let second = g.t.line[1]
         if small(g.t.line[0]) == 'd' && (second == 'S' || second == 'C' || second == 'A' || second == 'P' || second == 0) {
-            if !placed { fail broken("") }
             g.part_shape(mut f, second)?
         } else if g.t.is("$$PAD") {
-            if !placed { fail broken("") }
             g.part_pad(mut f)?
         } else if small(g.t.line[0]) == 't' {
-            if !placed { fail broken("") }
             let (kind, _) = g.t.int(1)?
             let w = g.part_text(f)?
             if kind == 0 { f.reference = w; named = true } else if kind == 1 { f.value = w; valued = true }

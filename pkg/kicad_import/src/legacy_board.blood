@@ -81,7 +81,7 @@ fn leg_cu_layers(n: i64) -> Layers {
 }
 
 fn Leg.set_copper(mut g: Leg, n: i64) fails { Broken } {
-    if n < 1 || n > 16 { fail broken("") }
+    if n < 0 || n > 16 { fail broken("") }
     g.copper = n
     g.b.copper = if n == 1 { 2 } else { n }
     g.b.enabled = g.b.enabled.less(ALL_COPPER).either(leg_cu_layers(n))
@@ -573,7 +573,6 @@ fn Leg.zone(mut g: Leg) fails { Broken } {
         } else if g.t.is("ZMinThickness") { z.thin = g.t.size(13)?.0 }
         else if g.t.is("ZPriority") {
             z.priority = g.t.int(9)?.0
-            if z.priority < 0 { fail broken("") }
         } else if g.t.is("$$POLYSCORNERS") {
             let (all, way): (kicad_plot.PolySet, Vec<kicad_plot.P>) = (kicad_plot.PolySet.new(), [])
             while g.t.next()? {
@@ -695,9 +694,13 @@ test "legacy SETUP and NCLASS populate ProSettings" {
 }
 
 test "legacy 1-layer, empty poly, drawless, textless, and dimshort" {
-    let text = "PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 1\n$$EndGENERAL\n$$DRAWSEGMENT\nPo 4 0 0 5 5 100\nDe 24 0 0 0 0\n$$EndDRAWSEGMENT\n$$DRAWSEGMENT\n$$EndDRAWSEGMENT\n$$TEXTPCB\n$$EndTEXTPCB\n$$COTATION\nGe 1 24 0\n$$endCOTATION\n$$EndBOARD\n"
+    let text = "PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 1\n$$EndGENERAL\n$$DRAWSEGMENT\nPo 4 0 0 5 5 100\nDe 24 0 0 0 0\n$$EndDRAWSEGMENT\n$$DRAWSEGMENT\n$$EndDRAWSEGMENT\n$$TEXTPCB\n$$EndTEXTPCB\n$$COTATION\nGe 1 24 0\n$$endCOTATION\n$$MODULE R\nLi x\nT0 0 -500 550 500 0 80 N V 21 N \"R1\"\n$$EndMODULE R\n$$CZONE_OUTLINE\nZInfo 4B000001 0 \"\"\nZLayer 0\nZAux 3 E\nZPriority -3\nZCorner 0 0 0\nZCorner 1000 0 0\nZCorner 1000 1000 1\n$$endCZONE_OUTLINE\n$$EndBOARD\n"
     let b = read_legacy(std.bytes.of_str(text), "a.brd")?
     assert b.copper == 2 && b.drawn.len() == 1 && b.drawn[0].pen == 1 && b.drawn[0].width == 100000 && b.drawn[0].layer == F_CU
     assert b.words.len() == 1 && b.words[0].layer == F_CU && b.words[0].text.is_empty()
     assert b.dimensions.len() == 1 && b.dimensions[0].layer == DWGS
+    assert b.foots.len() == 1 && b.foots[0].reference.text == "R1"
+    assert b.zones.len() == 1 && b.zones[0].priority == -3
+    let z0 = read_legacy(std.bytes.of_str("PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 0\n$$EndGENERAL\n$$EndBOARD\n"), "z.brd")?
+    assert z0.copper == 0 && !z0.enabled.has(F_CU) && !z0.enabled.has(B_CU)
 }
