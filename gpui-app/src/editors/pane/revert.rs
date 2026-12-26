@@ -121,26 +121,37 @@ impl KicadBloodPane {
     }
     fn free_to_revert(&mut self, files: &[PathBuf], cx: &App) -> Result<(), String> {
         let elsewhere = self.held_elsewhere(cx);
-        let there = self.sheets.values().chain(self.parked_schematics.values()).any(|s| files.iter().any(|f| f == s.doc.path()) && elsewhere.contains(&s.doc.handle()));
+        let of = |p: &Self| p.sheets.values().chain(p.parked_schematics.values()).any(|s| files.iter().any(|f| f == s.doc.path()) && elsewhere.contains(&s.doc.handle()));
+        let there = of(self) || self.other_panes().iter().any(|p| of(p.read(cx)));
         if self.held() || there { Err("Finish or close what is open over the drawing first, in every pane".into()) } else { Ok(()) }
     }
     fn revert(&mut self, lost: Lost, cx: &mut Context<Self>) {
         let names = |seen: Vec<Seen>| seen.into_iter().map(|s| s.0).collect::<Vec<_>>();
-        let (others, apart) = (names(lost.others), names(lost.apart));
+        let (mut others, apart) = (names(lost.others), names(lost.apart));
         if !apart.is_empty() {
             self.drop_apart(&apart);
         }
         for file in names(lost.here) {
             self.read_back(file, cx);
         }
-        for pane in self.other_panes() {
-            pane.update(cx, |p, cx| {
-                let mine: Vec<_> = p.schematic_files().into_iter().filter(|f| others.contains(f)).collect();
-                for file in mine {
-                    p.read_back(file, cx);
-                }
-            });
+        if others.is_empty() {
+            return;
         }
+        // Those panes look at this one too, which is in use until then. No agent comes between.
+        let (panes, turn) = (self.other_panes(), crate::engine::person_turn());
+        cx.defer(move |cx| {
+            let _turn = turn;
+            for pane in panes {
+                pane.update(cx, |p, cx| {
+                    for file in p.schematic_files() {
+                        // One of them reads it for all that have it.
+                        if let Some(i) = others.iter().position(|f| *f == file) {
+                            p.read_back(others.swap_remove(i), cx);
+                        }
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -185,7 +196,7 @@ mod tests {
         Application::new().with_assets(crate::ui::icons::Assets).run(move |cx| {
             let at = move |f: &str| dir.join(f).with_extension("kicad_sch");
             let mut pane = None;
-            cx.open_window(WindowOptions::default(), |window, cx| {
+            let window = cx.open_window(WindowOptions::default(), |window, cx| {
                 let options = Options { started: Instant::now(), path: Some(at("top")), socket: None, timings: false };
                 pane = Some(cx.new(|cx| KicadBloodPane::new(options, window, cx)));
                 cx.new(|_| EmptyView)
@@ -255,16 +266,35 @@ mod tests {
                 // An agent that edits it while it goes back does so before, and it stays as it is, or after.
                 let gone = [field(1, &field(1, &document("sub"))), field(2, &field(1, u(30).as_bytes()))].concat();
                 let back = |p: &mut KicadBloodPane, cx: &mut Context<KicadBloodPane>| p.read_back(at("sub"), cx);
-                for i in 0..40 {
+                let mut beside: Option<Entity<KicadBloodPane>> = None;
+                let agree = |cx: &mut gpui::AsyncApp, beside: &Option<Entity<KicadBloodPane>>| {
+                    let Some(beside) = beside else { return };
+                    let shown = |p: &mut KicadBloodPane| {
+                        assert!(p.outside.is_empty() && p.message.as_ref().is_none_or(|m| m.contains("changed meanwhile")), "{:?}", p.message);
+                        let s = p.sheets.values_mut().chain(p.parked_schematics.values_mut()).find(|s| s.doc.path() == at("sub")).unwrap();
+                        s.doc.unsaved_now();
+                        (s.doc.handle(), s.doc.text().unwrap())
+                    };
+                    assert!(pane.update(cx, |p, _| shown(p)).unwrap() == beside.update(cx, |p, _| shown(p)).unwrap(), "the panes show the same document");
+                };
+                for i in 0..80 {
+                    // The second half with another pane that shows the same sheet.
+                    if i == 40 {
+                        window.update(cx, |_, window, cx| pane.update(cx, |p, cx| p.show_beside(tabs::Beside::File(at("sub"), None), false, window, cx))).unwrap().unwrap();
+                        beside = Some(pane.update(cx, |p, _| p.other_panes().remove(0)).unwrap());
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        agree(cx, &beside);
+                    }
                     let gone = gone.clone();
                     pane.update(cx, back).unwrap();
                     let agent = std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_micros(i * 400));
+                        std::thread::sleep(Duration::from_micros(i % 40 * 400));
                         ask("DeleteItems", gone);
                     });
                     until(cx, &|p| agent.is_finished() && !p.outside.contains_key(&at("sub"))).await;
                     agent.join().unwrap();
                     assert!(!text("sub").contains(&u(30)), "an edit is lost, {i}");
+                    agree(cx, &beside);
                     pane.update(cx, |p, cx| {
                         // Seen first, as when the person is asked.
                         assert!(changed(p, "sub"));
@@ -273,6 +303,31 @@ mod tests {
                     until(cx, &|p| !p.outside.contains_key(&at("sub")) && !changed(p, "sub")).await;
                     pane.update(cx, |p, _| p.message = None).unwrap();
                 }
+                // A sheet that only the other pane has open goes back there.
+                let beside = beside.unwrap();
+                beside.update(cx, |p, _| {
+                    p.activate_schematic_sync(&at("far"), None).unwrap();
+                    add(p, 74);
+                }).unwrap();
+                pane.update(cx, |p, cx| {
+                    let (root, trees) = p.reverted_files().unwrap();
+                    let agreed = p.to_revert(&root, &trees, cx).unwrap();
+                    // Not while a dialog is open over it there.
+                    let form = |on: bool, cx: &mut Context<KicadBloodPane>| beside.update(cx, |p, _| p.board_setup.is_open = on);
+                    form(true, cx);
+                    assert!(p.revert_agreed(&root, &agreed, cx).unwrap_err().contains("in every pane"));
+                    form(false, cx);
+                    assert!(agreed.here.is_empty() && agreed.apart.is_empty() && agreed.others.len() == 1 && agreed.files() == [at("far")]);
+                    assert!(p.revert_agreed(&root, &agreed, cx).unwrap());
+                }).unwrap();
+                for _ in 0..100 {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    if beside.update(cx, |p, _| p.outside.is_empty() && !changed(p, "far")).unwrap() { break; }
+                }
+                beside.update(cx, |p, _| {
+                    let shown = p.sheet().unwrap().doc.text().unwrap();
+                    assert!(p.sheet().unwrap().doc.path() == at("far") && !changed(p, "far") && !shown.contains(&u(74)) && shown.contains(&u(40)));
+                }).unwrap();
                 pane.update(cx, |p, cx| {
                     assert_eq!(p.unsaved(cx), [at("else")]);
                     assert!(tabs::on_screen(&p.hierarchy, &at("sub")) && p.message.is_none(), "{:?}", p.message);
