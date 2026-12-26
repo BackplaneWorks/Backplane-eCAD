@@ -8,8 +8,8 @@ struct FontFacts { traits: Map<str, Vec<FontValue>>, path: str, index: u64, styl
 struct FontBook { rules: FontRules, fonts: Vec<FontFacts>, tongue: str, kinds: Map<str, u64>, letters: Map<str, Vec<(str, Vec<(u64, u64)>)>>, names: Map<str, u64> }
 
 /// The file picked for a font, whether it has to be made bolder or slanted, and what it is called
-/// and whether that is the font asked for.
-struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, held: Vec<u8> }
+/// and whether that is the font asked for, or that only in a style nobody asked for.
+struct FontPick { path: str, index: u64, thick: bool, slanted: bool, name: str, same: bool, styled: bool, held: Vec<u8> }
 
 /// Where a person's own fonts and rules are, and the language they work in. `rules` is the file of
 /// rules to go by in place of the system's, `folder` the one to look for others in; `dirs` are the font folders of a computer that has none.
@@ -576,13 +576,31 @@ fn FontBook.pick(mut b: FontBook, family: str, bold: bool, italic: bool) -> Opti
     for n in names { if n.word.lower().starts_with(family.lower()) { same = true } }
     // Which stand-in suits a language that is not known is not worked out here.
     if !same && letters_for(b.tongue).is_empty() { return .None }
+    let leans = has_any(s, ["italic", "oblique", "slant"])
+    let (thick, slanted) = (strong && !has_bold, italic && !leans)
     .Some(FontPick {
-        path: f.path.clone(), index: f.index, thick: strong && !has_bold, slanted: italic && !has_any(s, ["italic", "oblique", "slant"])
+        path: f.path.clone(), index: f.index, thick, slanted, styled: !thick && !slanted && (has_bold != strong || leans != italic)
         name: if names.is_empty() { "" } else { "${names[0].word} $style" }, same, held: f.held.clone()
     })
 }
 
-/// What the fonts of this computer give for each `family|bold|italic` line, for checks from outside.
+/// What KiCad says when it has to draw `family` in another font, or in a style it was not asked for.
+fn FontPick.said(p: FontPick, family: str) -> Option<str> {
+    if p.same && !p.styled || p.name.lower() == family.lower() { return .None }
+    .Some("Font '$family' not found; substituting '${p.name}'.")
+}
+
+/// What KiCad says about each font of `asked`, given as family, bold and italic, that this computer does not have.
+pub fn fonts_missed(asked: [(str, bool, bool)], at: FontPlaces) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if asked.is_empty() { return out }
+    let .Some(b) = open_font_book(at) else { return out }
+    for (family, bold, italic) in asked {
+        if b.pick(family, bold, italic) is .Some(p) { if p.said(family) is .Some(words) { out.push(words) } }
+    }
+    out
+}
+
 pub fn font_picks(lines: [str], at: FontPlaces) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let .Some(b) = open_font_book(at) else { return out }
@@ -592,6 +610,15 @@ pub fn font_picks(lines: [str], at: FontPlaces) -> Vec<str> needs { std.sys.Fs }
         if b.pick(p[0], p[1] == "1", p[2] == "1") is .Some(k) { out.push("$l|${k.path}|${k.index}|${k.thick}|${k.slanted}") } else { out.push("$l|none") }
     }
     out
+}
+
+test "a font is missed when another stands in for it, or a style nobody asked for" {
+    let p = FontPick { path: "", index: 0, thick: false, slanted: false, name: "Noto Sans Bold", same: false, styled: false, held: [] }
+    assert p.said("Calibri") == .Some("Font 'Calibri' not found; substituting 'Noto Sans Bold'.") && p.said("noto sans bold") is .None
+    p.same = true
+    assert p.said("Noto Sans") is .None
+    p.styled = true
+    assert p.said("Noto Sans") == .Some("Font 'Noto Sans' not found; substituting 'Noto Sans Bold'.")
 }
 
 test "the language comes from the locale" {
