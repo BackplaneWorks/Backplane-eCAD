@@ -987,7 +987,14 @@ mod tests {
 		(property "Reference" "U3" (at 0 0 0) (layer "F.SilkS"))
 		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "SIG_A") (uuid "aaaaaaaa-0000-0000-0000-000000000004"))
 	)
-	(segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 1) (uuid "cccccccc-0000-0000-0000-000000000001"))
+	(footprint "U4"
+		(layer "B.Cu")
+		(uuid "44444444-4444-4444-4444-444444444444")
+		(at 20 10)
+		(property "Reference" "U4" (at 0 0 0) (layer "B.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu") (net 1 "SIG_A") (uuid "aaaaaaaa-0000-0000-0000-000000000005"))
+	)
+	(segment (start 10 10) (end 20.1 10) (width 0.25) (layer "F.Cu") (net 1) (uuid "cccccccc-0000-0000-0000-000000000001"))
 	(gr_line (start 10 10) (end 10 12) (stroke (width 0.2) (type solid)) (layer "F.Cu") (net 1) (uuid "dddddddd-0000-0000-0000-000000000001"))
 )
 "#;
