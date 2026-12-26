@@ -464,8 +464,8 @@ impl DruBounds {
     }
 
     /// KiCad `MINOPTMAX::PinnedOpt()` (`minoptmax.h`), falling back to `min` when no `opt` exists.
-    fn resolve(self, class_opt: Option<f64>) -> Option<f64> {
-        if let Some(o) = self.opt.or(class_opt) {
+    fn resolve(self) -> Option<f64> {
+        if let Some(o) = self.opt {
             let mut pinned = o;
             if let Some(lo) = self.min {
                 if pinned < lo {
@@ -490,8 +490,9 @@ fn eval_dru_bounds_on_layer(
     line: &Line,
     net_class: &str,
     active_layer: Option<&str>,
+    class_opt: Option<f64>,
 ) -> DruBounds {
-    let mut bounds = DruBounds::default();
+    let mut bounds = DruBounds { opt: class_opt, ..Default::default() };
     for rule in rules {
         if let Some(ref layer) = rule.layer {
             if !dru_layer_matches(layer, active_layer) {
@@ -523,7 +524,7 @@ fn eval_dru_bounds_on_layer(
 
 /// Resolves `"as the net class has it"` track width, honoring `.kicad_dru` `track_width` rules
 /// (KiCad `PCB_EDIT_FRAME::SetTrackSegmentWidth`, `edit_track_width.cpp:38-45` and
-/// `drc_engine.cpp:333-336,1128-1149`) with the net class width as the seeded `opt`.
+/// `drc_engine.cpp:333-336,1128-1149`) with the net class width seeded into `EvalRules`.
 pub fn resolve_track_width(
     rules: &[DruRule],
     line: &Line,
@@ -531,13 +532,21 @@ pub fn resolve_track_width(
     class_width: Option<f64>,
 ) -> Option<f64> {
     let layer = line.layers.first().map(String::as_str);
-    let bounds = eval_dru_bounds_on_layer(rules, DruConstraintKind::TrackWidth, line, net_class, layer);
-    bounds.resolve(class_width)
+    let bounds = eval_dru_bounds_on_layer(
+        rules,
+        DruConstraintKind::TrackWidth,
+        line,
+        net_class,
+        layer,
+        class_width,
+    );
+    bounds.resolve()
 }
 
 /// Resolves `"as the net class has it"` via `(diameter, drill)`, honoring `.kicad_dru`
-/// `via_diameter` per spanned copper layer (`pcb_track.cpp:725-766`, `drc_rule.cpp:121-142`)
-/// and `hole_size` once with `UNDEFINED_LAYER`, seeded with the net class via size.
+/// `via_diameter` per spanned copper layer (`drc_engine.cpp:395-410` seeding class `opt`
+/// inside each `EvalRules` call before `pcb_track.cpp:725-766` / `drc_rule.cpp:121-142`
+/// merges across layers) and `hole_size` once with `UNDEFINED_LAYER`.
 pub fn resolve_via_size(
     rules: &[DruRule],
     line: &Line,
@@ -546,6 +555,8 @@ pub fn resolve_via_size(
     copper_layers: &[String],
 ) -> Option<(f64, f64)> {
     let spanned = spanned_copper_layers(line, copper_layers);
+    let class_dia = class_via.map(|v| v.0);
+    let class_drill = class_via.map(|v| v.1);
     let mut dia_bounds = DruBounds::default();
     for layer in &spanned {
         let b = eval_dru_bounds_on_layer(
@@ -554,6 +565,7 @@ pub fn resolve_via_size(
             line,
             net_class,
             Some(layer.as_str()),
+            class_dia,
         );
         dia_bounds.merge(b);
     }
@@ -563,9 +575,10 @@ pub fn resolve_via_size(
         line,
         net_class,
         None,
+        class_drill,
     );
-    let dia = dia_bounds.resolve(class_via.map(|v| v.0))?;
-    let drill = hole_bounds.resolve(class_via.map(|v| v.1))?;
+    let dia = dia_bounds.resolve()?;
+    let drill = hole_bounds.resolve()?;
     (dia > drill && drill > 0.0).then_some((dia, drill))
 }
 
@@ -794,15 +807,27 @@ mod tests {
         assert_eq!(resolve_track_width(&max_only, &sig_f, "Default", Some(0.50)), Some(0.30));
         assert_eq!(resolve_track_width(&min_only, &sig_f, "Default", Some(0.50)), Some(0.50));
 
-        // Inner-only via rule does NOT apply on a 2-layer board (`pcb_track.cpp:736`),
-        // and does apply on a 4-layer board.
-        let inner_via = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (opt 0.9mm)))"#);
-        assert_eq!(resolve_via_size(&inner_via, &via_p, "Power", Some((0.6, 0.3)), &two_cu), Some((0.6, 0.3)));
-        assert_eq!(resolve_via_size(&inner_via, &via_p, "Power", Some((0.6, 0.3)), &four_cu), Some((0.9, 0.3)));
+        // Inner-only via min rule distinguishes 2-layer vs 4-layer boards (`pcb_track.cpp:736`).
+        let inner_min = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (min 0.9mm)))"#);
+        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), &two_cu), Some((0.6, 0.3)));
+        assert_eq!(resolve_via_size(&inner_min, &via_p, "Power", Some((0.6, 0.3)), &four_cu), Some((0.9, 0.3)));
+
+        // Class opt is seeded inside each per-layer EvalRules call (`drc_engine.cpp:395-410`)
+        // before Merge keeps the FIRST opt (`drc_rule.cpp:121-142`):
+        // - inner-only opt 0.9 keeps 0.6 on a 4-layer through via (F.Cu contributes class opt 0.6 first),
+        //   but applies 0.9 to a buried In1.Cu..In2.Cu via whose first layer is In1.Cu;
+        // - B.Cu-only opt 0.9 with F.Cu unconstrained keeps 0.6 on a through via.
+        let inner_opt = parse_dru_rules(r#"(version 1) (rule "inner" (layer inner) (constraint via_diameter (opt 0.9mm)))"#);
+        assert_eq!(resolve_via_size(&inner_opt, &via_p, "Power", Some((0.6, 0.3)), &four_cu), Some((0.6, 0.3)));
+        let buried = Line { id: 7, class: Class::Buried, net: "GND".into(), layers: vec!["In1.Cu".into(), "In2.Cu".into()], size: 0.6, drill: 0.3, locked: false };
+        assert_eq!(resolve_via_size(&inner_opt, &buried, "Power", Some((0.6, 0.3)), &four_cu), Some((0.9, 0.3)));
+        let back_opt = parse_dru_rules(r#"(version 1) (rule "back" (layer "B.Cu") (constraint via_diameter (opt 0.9mm)))"#);
+        assert_eq!(resolve_via_size(&back_opt, &via_p, "Power", Some((0.6, 0.3)), &two_cu), Some((0.6, 0.3)));
 
         // Per-layer span merge (`drc_rule.cpp:121-142`): largest min, smallest max, FIRST opt.
-        // F.Cu opt 0.65, inner min 0.75, B.Cu opt 0.90 -> through via pins 0.65 to 0.75 (not 0.90);
-        // blind via F.Cu..In1.Cu ignores B.Cu too; blind via F.Cu..F.Cu ignores inner.
+        // F.Cu opt 0.65, inner min 0.75, B.Cu opt 0.90:
+        // - through via & blind_top (F.Cu..In1.Cu) pin F.Cu's 0.65 to inner's min 0.75;
+        // - blind_back (In2.Cu..B.Cu) pins In2.Cu's class opt 0.6 to inner's min 0.75 (not B.Cu's 0.90).
         let span_dru = parse_dru_rules(
             r#"(version 1)
 (rule "front" (layer "F.Cu") (constraint via_diameter (opt 0.65mm)))
@@ -814,7 +839,7 @@ mod tests {
         let blind_top = Line { id: 5, class: Class::Blind, net: "GND".into(), layers: vec!["F.Cu".into(), "In1.Cu".into()], size: 0.6, drill: 0.3, locked: false };
         assert_eq!(resolve_via_size(&span_dru, &blind_top, "Power", Some((0.6, 0.3)), &four_cu), Some((0.75, 0.3)));
         let blind_back = Line { id: 6, class: Class::Blind, net: "GND".into(), layers: vec!["In2.Cu".into(), "B.Cu".into()], size: 0.6, drill: 0.3, locked: false };
-        assert_eq!(resolve_via_size(&span_dru, &blind_back, "Power", Some((0.6, 0.3)), &four_cu), Some((0.90, 0.3)));
+        assert_eq!(resolve_via_size(&span_dru, &blind_back, "Power", Some((0.6, 0.3)), &four_cu), Some((0.75, 0.3)));
     }
 
     /// On KICAD_TEST_BOARD: F.Cu and B.Cu change places, tracks are deleted, each undone to the
