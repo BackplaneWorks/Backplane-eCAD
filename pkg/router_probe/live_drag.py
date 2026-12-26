@@ -6,7 +6,7 @@ live_drag.py curves PROBE KICAD_CLI OUT.json...                 room made by our
 
 KICAD is the folder with bin/pcbnew of the version to compare with, PROBE a build of router_probe.live_drag.main. CASES is a
 file of cases or a number: below 100 on the grid, up to 199 off it (odd ones at odd angles too), up to 299 with other copper
-in the way, from 300 on next to a rounded corner (for `curves`). MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
+in the way, up to 399 next to a rounded corner (for `curves`), from 400 on right onto other copper. MODE is KiCad's: 0 marks, 1 shoves, 2 walks around.
 A case is {pts: [[x,y]..], seg: i, to: [x,y], extra: [KiCad text with %X,Y% points]}, in mm inside a cell of 12 x 10.
 record needs Xvfb, libX11 and libXtst and writes in DIR only, which must not exist: a new KiCad with its own settings and
 home, never the one that runs. 70 cases take about a minute; use another SCREEN for each run beside it.
@@ -267,6 +267,26 @@ def blocked(seed):
     return out
 
 
+def walled(seed):
+    """dragged right onto other copper: vias, tracks at 45 and 90 degrees and pads"""
+    r = random.Random(seed); out = []
+    for c in make(seed + 4000, 260):
+        if len(out) == 70: break
+        obs = []; x, y = c['to']
+        for t in range(40):
+            if len(obs) == 1 + seed % 3: break
+            near = 0.5 if not obs else 2
+            a = (round(x + r.uniform(-near, near), 3), round(y + r.uniform(-near, near), 3)); k = r.randrange(4); h = r.choice([(1, 0), (0, 1), (1, 1), (1, -1)]); l = r.randint(1, 3) / 2
+            b = a if k in (0, 3) else (round(a[0] + h[0] * l, 3), round(a[1] + h[1] * l, 3))
+            if not all(1 <= v[0] <= 11 and 1 <= v[1] <= 9 for v in (a, b)): continue
+            if min(gap(a, b, p, q) for p, q in zip(c['pts'], c['pts'][1:])) < 0.95: continue
+            if k == 0: obs.append('(via (at %%%.3f,%.3f%%) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0) (uuid "UUID"))' % a)
+            elif k == 3: obs.append('(footprint "p" (layer "F.Cu") (uuid "UUID") (at %%%.3f,%.3f%%) (pad "1" smd %s (at 0 0) (size %s) (layers "F.Cu")%s))' % (*a, *r.choice([('rect', '0.8 0.5', ''), ('circle', '0.7 0.7', ''), ('oval', '0.9 0.5', ''), ('roundrect', '0.8 0.6', ' (roundrect_rratio 0.25)')])))
+            else: obs.append('(segment (start %%%.3f,%.3f%%) (end %%%.3f,%.3f%%) (width 0.25) (layer "F.Cu") (net 0) (uuid "UUID"))' % (*a, *b))
+        if obs: c['extra'] += obs; out.append(c)
+    return out
+
+
 def gap(a, b, c, d):
     def pt(p, a, b):
         x, y = b[0] - a[0], b[1] - a[1]; l = x * x + y * y; t = 0 if l == 0 else max(0, min(1, ((p[0] - a[0]) * x + (p[1] - a[1]) * y) / l))
@@ -380,7 +400,7 @@ if __name__ == '__main__':
     what, *a = sys.argv[1:] or ['']
     if what == 'record' and len(a) > 3:
         n = int(a[2]) if a[2].isdigit() else -1
-        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners)(n)
+        cases = json.load(open(a[2])) if n < 0 else (make if n < 100 else odd if n < 200 else blocked if n < 300 else corners if n < 400 else walled)(n)
         text = run(os.path.abspath(a[0]), os.path.abspath(a[1]), cases, {'mode': int(a[4]) if len(a) > 4 else 2}, int(a[5]) if len(a) > 5 else 77)
         json.dump({'cases': cases, 'after': tracks(text)}, open(a[3], 'w'))
     elif what == 'drags' and len(a) > 1: drags(a[0], a[1:])

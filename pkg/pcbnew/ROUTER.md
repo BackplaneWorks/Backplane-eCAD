@@ -357,9 +357,10 @@ board with ours. Against KiCad 10.99.0-bp.17.4:
 |---|---|---|
 | On the grid | 349 of 350 | A track dragged along itself: KiCad joins two pieces of one line, the copper is the same |
 | Off the grid, odd angles | 296 of 304 | In 6 KiCad snaps the cursor to the axes through the start of the drag, before the router sees it. In 2 one corner is 1 nm away |
-| Other copper in the way | 137 of 140 | No room at the cursor: ours stops short, KiCad goes around |
+| Other copper in the way | 140 of 140 | |
+| Right onto vias, tracks and pads | 696 of 700 | In 2 KiCad takes the longer way around although the shorter one is free; the cause is not known. 1 joins two pieces of one line. 1 was a lost mouse action of the script, the same when repeated |
 | Vias, branches, arcs, other widths | 11 of 13 | A branch in the middle of the segment, deliberate |
-| Loose ends of single shapes | 6 of 7 | No room at the cursor |
+| Loose ends of single shapes | 7 of 7 | |
 
 For curves, KiCad dragged 295 paths beside a rounded corner in shove mode.
 Ours then made room for the paths that KiCad saved:
@@ -771,8 +772,12 @@ for each preview in a drag. Discard a refused preview.
   replacements take over the mask layer and margin of the track they
   replace, as via drags and shoves do. Tracks that do not change keep
   their UUIDs, where KiCad writes new ones. The track may jump over
-  other copper if there is room at the cursor. If there is none, it
-  stops short, where KiCad looks for a way around. If a branch ends in
+  other copper if there is room at the cursor. If there is none, it goes
+  around what is in the way, as KiCad's walk-around does, and else stops
+  short. It does not go around rule areas or arcs, and a line that has
+  an arc of its own only stops short. KiCad gives up on time (100 ms),
+  which depends on the machine; ours after 300 hulls per drag, so the same
+  drag always gives the same result. If a branch ends in
   the middle of the segment, the drag stops before the branch comes
   loose. This is deliberate: KiCad leaves it disconnected.
   Pass the result to `selection_delta(board, changes, actor, seq, ids, registry)`

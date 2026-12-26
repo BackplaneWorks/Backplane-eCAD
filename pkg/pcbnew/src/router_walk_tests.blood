@@ -1,0 +1,41 @@
+namespace pcbnew.router;
+
+priv fn dragged_past(line: str,other: str,to: Point) -> Option<Vec<Point>> {
+    let src = "(kicad_pcb (version 20261031) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) ${other} (segment ${line} (width 0.25) (layer \"F.Cu\") (net \"A\") (uuid \"seed\")))"
+    let .Ok(b) = try pcbnew.board.parse(src) else { return .None }
+    let idx = board_index(b,BoardLimits { copper:200000,edge:500000,hole:250000 })
+    let seed: Option<u64> = .None
+    for i in 0..b.items.len() { if b.items[i].uuid == "seed" { seed = .Some(i) } }
+    let .Some(i) = seed else { return .None }
+    let .Some(plan) = drag_segment(mut b,idx,i,to) else { return .None }
+    .Some(vertices(plan.changed))
+}
+
+// The expected lines are what the running KiCad 10.99.0-bp.17.4 saved.
+test "drag onto a via goes around it as KiCad does" {
+    assert dragged_past("(start 2 3.5) (end 6 3.5)",
+        r#"(via (at 4.476 1.432) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "") (uuid "o"))"#,pt(4500000,1000000)) ==
+        .Some([pt(2000000,3500000),pt(3809116,1690884),pt(3851000,1690884),pt(4217116,2057000),pt(4557000,2057000),pt(6000000,3500000)])
+}
+
+test "drag onto another track goes along it as KiCad does" {
+    assert dragged_past("(start 2.5 2) (end 5 4.5)",
+        r#"(segment (start 3.724 1.611) (end 5.224 1.611) (width 0.25) (layer "F.Cu") (net "") (uuid "o"))"#,pt(4000000,2000000)) ==
+        .Some([pt(2500000,2000000),pt(3476604,2000000),pt(3537604,2061000),pt(4061000,2061000),pt(5000000,3000000),pt(5000000,4500000)])
+}
+
+test "drag onto a pad goes around the hull of its shape as KiCad does" {
+    assert dragged_past("(start 2 5.5) (end 2 8.5)",
+        r#"(footprint "p" (layer "F.Cu") (uuid "f") (at 1.027 6.067) (pad "1" smd circle (at 0 0) (size 0.7 0.7) (layers "F.Cu") (uuid "o")))"#,pt(1000000,6500000)) ==
+        .Some([pt(2000000,5500000),pt(1702000,5798000),pt(1702000,6346595),pt(1000000,7048595),pt(1000000,7500000),pt(2000000,8500000)])
+    assert dragged_past("(start 4.5 7) (end 8.5 3)",
+        r#"(footprint "p" (layer "F.Cu") (uuid "f") (at 5.518 4.462) (pad "1" smd roundrect (at 0 0) (size 0.8 0.6) (layers "F.Cu") (roundrect_rratio 0.25) (uuid "o")))"#,pt(6000000,4500000)) ==
+        .Some([pt(4500000,7000000),pt(4500000,6555908),pt(6243000,4812908),pt(6243000,4257000),pt(7500000,3000000),pt(8500000,3000000)])
+}
+
+test "a path that crosses itself is found and one that only bends is not" {
+    assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(2000,4000),pt(2000,-4000)]) == .Some(pt(2000,0))
+    assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(0,4000)]).is_none()
+    // Within two nanometers of an earlier leg is on it.
+    assert own_contact([pt(0,0),pt(4000,0),pt(4000,4000),pt(2000,4000),pt(2000,1)]) == .Some(pt(2000,1))
+}

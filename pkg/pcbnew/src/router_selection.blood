@@ -348,12 +348,14 @@ priv fn merge_full(mut b: pcbnew.board.Board,idx: BoardIndex,original: Vec<Point
                 let way = initial_trace(line[n],line[after],k == 1)
                 let next: Vec<Point> = []
                 let allowed = if hold is .Some(h) { hold_allows(h,line,n,after,way) } else { true }
-                if allowed && (!strict || only_obtuse(line,n,after,way,t)) && points_clear(mut b,idx,way,t,mut around) {
+                if allowed && (!strict || only_obtuse(line,n,after,way,t)) {
                     for i in 0..n { next.push(line[i]) }
                     for p in way { next.push(p) }
                     for i in after+1..line.len() { next.push(line[i]) }
                     next = simplify_points(next)
-                    costs[k] = line_cost(next,t)
+                    // The board is only asked about what would be an improvement.
+                    let price = line_cost(next,t)
+                    if price < cost && points_clear(mut b,idx,way,t,mut around) { costs[k] = price }
                 }
                 found.push(move next)
             }

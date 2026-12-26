@@ -355,6 +355,8 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
     let step = hi
     let found: Vec<Point> = []
     let target = home
+    let walks = Walks {}
+    let tries: u64 = 0
     while lo < hi {
         let share = step.to_f64()/most.to_f64()
         let p = if step == most { cursor } else { shift(home,(share*away.x.to_f64()).round().to_i64(),(share*away.y.to_f64()).round().to_i64()) }
@@ -363,9 +365,19 @@ pub fn drag_segment(mut b: pcbnew.board.Board,idx: BoardIndex,seed: u64,cursor: 
             let legs = as_line(way,trace)
             let fresh: Vec<Segment> = []
             for s in legs { if !has_leg(old,s) { fresh.push(s) } }
-            good = !legs.is_empty() && clear_path(mut b,idx,fresh,mut around) && !drops_branch(mut b,idx,old,legs,around.gone)
+            good = !legs.is_empty() && clear_path(mut b,idx,fresh,mut around)
+            // KiCad halves the way back from the cursor eight times.
+            if !good && !legs.is_empty() && !holds.arcs && tries <= 8 {
+                if walk_past(mut walks,mut b,idx,way,trace,mut around) is .Some(round) {
+                    way = move round
+                    legs = as_line(way,trace)
+                    good = !legs.is_empty()
+                }
+            }
+            good = good && !drops_branch(mut b,idx,old,legs,around.gone)
             if good { found = way.clone(); target = p }
         }
+        tries += 1
         if good { lo = step } else { hi = step-1 }
         step = lo+(hi-lo+1)/2
     }

@@ -346,31 +346,48 @@ priv fn outer_box(w: i64, h: i64, radius: i64, cut: i64, corners: [bool; 4], err
     out
 }
 
+/// PAD::GetEffectivePolygon with the error outside, for one shape of the pad.
+priv fn outer_rings(b: pcbnew.board.Board, i: u64, q: pcbnew.board.LayerShape) -> Vec<Vec<pcbnew.polygon.Point>> {
+    let it = b.items[i]
+    let error = b.setup.max_error
+    let middle = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
+    let rings: Vec<Vec<pcbnew.polygon.Point>> = []
+    if q.corner >= 0 {
+        rings.push(turned(outer_box(q.box.x, q.box.y, q.corner, 0, q.cuts, error), middle, it.deg))
+    } else if q.form == .Chamfered {
+        rings.push(turned(outer_box(q.box.x, q.box.y, q.rest, q.cut, q.cuts, error), middle, it.deg))
+    } else if q.span.len == 1 && b.geo.prims[q.span.first].len <= 2 {
+        let one = b.geo.prims[q.span.first]
+        rings.push(oval(b.geo.pts[one.first], b.geo.pts[one.first + one.len - 1], one.r, error, true))
+    } else {
+        for l in 0..64u64 {
+            if l % 2 != 0 || !pcbnew.board.has(q.mask, l) { continue }
+            let o = anchor(b, i, l)
+            rings = drawn(b, o, true)
+            if o.custom { rings = pcbnew.polygon.inflate(rings, error, error, .Round, false) }
+            break
+        }
+    }
+    rings
+}
+
+/// The outer outline of a pad on a layer as KiCad's router takes one that is not a single plain shape.
+pub fn router_outline(b: pcbnew.board.Board, i: u64, layers: u64) -> Vec<pcbnew.geom.P> {
+    let out: Vec<pcbnew.geom.P> = []
+    for q in b.items[i].shapes {
+        if (q.mask & layers) == 0 { continue }
+        for ring in outer_rings(b, i, q) { for p in ring { out.push(gp(p)) }; break }
+        break
+    }
+    out
+}
+
 /// PAD::GetBoundingRadius: how far its copper reaches on any layer, drawn with the error outside, or its hole.
 priv fn bounding_radius(b: pcbnew.board.Board, i: u64) -> i64 {
     let it = b.items[i]
-    let error = b.setup.max_error
     let most: i64 = if it.hr > 0 { it.hr + span(it.ha, it.hb) / 2 } else { 0 }
     for q in it.shapes {
-        let middle = pcbnew.geom.add(it.at, pcbnew.geom.rotate(q.offset, it.deg))
-        let rings: Vec<Vec<pcbnew.polygon.Point>> = []
-        if q.corner >= 0 {
-            rings.push(turned(outer_box(q.box.x, q.box.y, q.corner, 0, q.cuts, error), middle, it.deg))
-        } else if q.form == .Chamfered {
-            rings.push(turned(outer_box(q.box.x, q.box.y, q.rest, q.cut, q.cuts, error), middle, it.deg))
-        } else if q.span.len == 1 && b.geo.prims[q.span.first].len <= 2 {
-            let one = b.geo.prims[q.span.first]
-            rings.push(oval(b.geo.pts[one.first], b.geo.pts[one.first + one.len - 1], one.r, error, true))
-        } else {
-            for l in 0..64u64 {
-                if l % 2 != 0 || !pcbnew.board.has(q.mask, l) { continue }
-                let o = anchor(b, i, l)
-                rings = drawn(b, o, true)
-                if o.custom { rings = pcbnew.polygon.inflate(rings, error, error, .Round, false) }
-                break
-            }
-        }
-        for ring in rings { for p in ring { most = std.num.max(most, span(it.at, gp(p))) } }
+        for ring in outer_rings(b, i, q) { for p in ring { most = std.num.max(most, span(it.at, gp(p))) } }
     }
     most
 }
