@@ -99,3 +99,35 @@ test "gEDA embedded G picture record emits centered scaled image" {
         assert img.is("image") && img.value("at", 0) == "146.05" && img.value("at", 1) == "102.87" && img.value("scale", 0) == "75.0148"
     }
 }
+
+test "gEDA paths close, count from the point before and pass over words of no use" {
+    let steps = gs_path("M 100 200 L 300 200 l 0 100 Q 1 2 L 5 x z m 50 0 C 0 0 1 1 2 2")?
+    assert steps.len() == 6
+    assert steps[2].to == (300, 300) && steps[3].kind == 1 && steps[3].to == (100, 200)
+    assert steps[4].kind == 0 && steps[4].to == (150, 200) && steps[5].kind == 2 && steps[5].from == (150, 200)
+    assert (try gs_path("L 1 2")).ok() is .None
+    assert gs_bare("\"9V Power\"") == "9V Power" && gs_bare("\"") == "\""
+}
+
+test "a filled gEDA path in a symbol is one shape, and what follows a curve another" {
+    let i: u64 = 0
+    let text = "H 3 0 0 0 -1 -1 1 -1 -1 -1 -1 -1 6\nM 0,0\nL 100,0\nL 100,100\nz\nC 0,10 0,20 50,50\nL 0,0"
+    let (rows, _, _) = gs_parse_sym_lines(text.split("\n"), mut i, 2, false)?
+    assert rows.len() == 3 && rows[0].k == "poly" && rows[1].k == "curve" && rows[2].k == "poly"
+    let (tree, _) = gs_build_sym("x", rows)?
+    let t = tree.pretty()
+    assert t.contains("(type outline)") && !t.contains("(type none)")
+}
+
+test "a part on a gEDA sheet below keeps its number" {
+    provide { std.sys.MemFs() } {
+        let part = "C 1000 1000 1 0 0 resistor-1.sym\n{\nT 1200 1800 5 10 1 1 0 0 1\nrefdes=R7\n}\n"
+        std.sys.Fs.write("/sub.sch", std.bytes.of_str("v 20130925 2\n$part")) ?? ()
+        let top = std.bytes.of_str("v 20130925 2\nC 5000 5000 1 0 0 resistor-1.sym\n{\nT 1200 1800 5 10 1 1 0 0 1\nsource=sub.sch\n}\n")
+        let d = read_sch_geda_file("/top.sch", top)?
+        assert d.sheets.len() == 2
+        let seen = false
+        for x in d.sheets[1].items { if x.is("symbol") { seen = true; assert x.pretty().contains("\"R7\"") && x.find("instances") is .None } }
+        assert seen
+    }
+}

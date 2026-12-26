@@ -819,9 +819,8 @@ fn PcadBoard.read(mut o: PcadBoard) fails { Broken } {
     for q in o.things { if q.at.y < y { y = q.at.y }; if q.at.x < x && q.at.x > 0 { x = q.at.x } }
     for i in 0..o.things.len() { o.things[i].shift(pt(10000 - x, 10000 - y)) }
     o.b.copper = o.stack.len().to_i64()
-    if o.b.copper == 0 { fail broken("") }
-    // KiCad always has a back.
-    if o.b.copper == 1 { o.b.copper = 2 }
+    // KiCad always has a front and a back.
+    if o.b.copper < 2 { o.b.copper = 2 }
     let all = std.mem.take(mut o.things)
     for q in all { o.make(q)? }
 }

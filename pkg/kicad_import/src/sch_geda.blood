@@ -71,6 +71,69 @@ fn gs_pin_type(s: str) -> str {
     }
 }
 
+/// A step of a path, in mils: `kind` 0 goes there, 1 draws a line, 2 a curve.
+struct GsStep { kind: i64, from: (i64, i64), one: (i64, i64), two: (i64, i64), to: (i64, i64) }
+
+/// The value of an attribute, without quotes around it.
+fn gs_bare(v: str) -> str { if v.len() > 1 && v.starts_with("\"") && v.ends_with("\"") { "${v[1..v.len() - 1]}" } else { "$v" } }
+
+fn gs_long(w: str) -> Option<i64> {
+    let from: u64 = if w.starts_with("-") || w.starts_with("+") { 1 } else { 0 }
+    if w.len() == from || w.len() > 9 { return .None }
+    for k in from..w.len() { if w.byte(k) < '0' || w.byte(k) > '9' { return .None } }
+    .Some(lead_int(w))
+}
+
+/// The lines of a path as one text; `i` stands behind them.
+fn gs_path_lines(lines: [str], mut i: u64, count: i64) -> str {
+    let out = ""
+    let k: i64 = 0
+    while k < count && i < lines.len() { out.push("${lines[i].replace(",", " ")} "); i += 1; k += 1 }
+    out
+}
+
+/// Small letters count from the point before. Words that belong to nothing are passed over.
+fn gs_path(text: str) -> Vec<GsStep> fails { Broken } {
+    let out: Vec<GsStep> = []
+    let words = trax_words(text)
+    let (at, start): ((i64, i64), (i64, i64)) = ((0, 0), (0, 0))
+    let i: u64 = 0
+    while i < words.len() {
+        let op = words[i].clone()
+        i += 1
+        if op == "z" || op == "Z" {
+            if at != start { out.push(GsStep { kind: 1, from: at, one: at, two: at, to: start }); at = start }
+            continue
+        }
+        let need: u64 = match op { "M" | "m" | "L" | "l" => 2, "C" | "c" => 6, _ => 0 }
+        if need == 0 { continue }
+        let v: Vec<i64> = []
+        while v.len() < need && i < words.len() {
+            let w = gs_long(words[i])
+            i += 1
+            let .Some(n) = w else { break }
+            v.push(n)
+        }
+        if v.len() < need { continue }
+        // Without a start KiCad draws from the corner of its own page.
+        if out.is_empty() && op != "M" { fail broken("") }
+        let (dx, dy): (i64, i64) = if op.byte(0) >= 'a' { at } else { (0, 0) }
+        let to = (v[need - 2] + dx, v[need - 1] + dy)
+        if need == 6 { out.push(GsStep { kind: 2, from: at, one: (v[0] + dx, v[1] + dy), two: (v[2] + dx, v[3] + dy), to }) }
+        else if op == "M" || op == "m" { out.push(GsStep { kind: 0, from: at, one: at, two: at, to }); start = to }
+        else { out.push(GsStep { kind: 1, from: at, one: at, two: at, to }) }
+        at = to
+    }
+    out
+}
+
+/// A symbol's line of many points; `n` are the numbers of its path.
+fn gs_poly(line: [(i64, i64)], n: [i64]) -> GsRow {
+    let text = ""
+    for p in line { text.push("(xy ${sch_mm(p.0 * 254)} ${sch_mm(p.1 * 254)})") }
+    GsRow { k: "poly", text, n: [0, 0, 0, 0, 0, 0, n[2], 0, n[4], 0, 0, n[7], 0, 0] }
+}
+
 fn gs_parse_sym_lines(lines: [str], mut i: u64, rev: i64, stop_bracket: bool) -> (Vec<GsRow>, str, str) fails { Broken } {
     let rows: Vec<GsRow> = []
     let symver = ""
@@ -103,9 +166,9 @@ fn gs_parse_sym_lines(lines: [str], mut i: u64, rev: i64, stop_bracket: bool) ->
             }
             if attr && !rows.is_empty() && rows[rows.len() - 1].k == "P" {
                 let last = rows.len() - 1
-                if text.starts_with("pinnumber=") { rows[last].extra = text[10..text.len()].clone() }
-                else if text.starts_with("pinlabel=") { rows[last].text = text[9..text.len()].clone() }
-                else if text.starts_with("pintype=") { rows[last].ptype = gs_pin_type(text[8..text.len()]) }
+                if text.starts_with("pinnumber=") { rows[last].extra = gs_bare(text[10..text.len()]) }
+                else if text.starts_with("pinlabel=") { rows[last].text = gs_bare(text[9..text.len()]) }
+                else if text.starts_with("pintype=") { rows[last].ptype = gs_pin_type(gs_bare(text[8..text.len()])) }
             }
             continue
         }
@@ -121,29 +184,18 @@ fn gs_parse_sym_lines(lines: [str], mut i: u64, rev: i64, stop_bracket: bool) ->
         }
         while n.len() < 14 { n.push(0) }
         if k == "H" {
-            if n[13] < 1 || i + n[13].to_u64() > lines.len() || n[7] != 0 { fail broken("") }
-            let (x, y) = (0i64, 0i64)
-            for j in 0..n[13].to_u64() {
-                let cmd = trax_words(lines[i].replace(",", " "))
-                i += 1
-                if cmd.is_empty() || (j == 0 && cmd[0] != "M") { fail broken("") }
-                let op = cmd[0]
-                let curve = op == "C" || op == "c"
-                if !curve && op != "M" && op != "L" && op != "l" { fail broken("") }
-                if cmd.len() != (if curve { 7 } else { 3 }) { fail broken("") }
-                let q: Vec<i64> = [0, x, y, 0, 0, 0, n[2], 0, n[4], 0, 0, 0, 0, 0]
-                let rel = op == "c" || op == "l"
-                for h in 0..(cmd.len() - 1) / 2 {
-                    let px = lead_int(cmd[1 + 2 * h])
-                    let py = lead_int(cmd[2 + 2 * h])
-                    let dest: u64 = if h == 0 { 3 } else { 8 + 2 * h }
-                    q[dest] = px + (if rel { x } else { 0 })
-                    q[dest + 1] = py + (if rel { y } else { 0 })
-                }
-                x = if curve { q[12] } else { q[3] }
-                y = if curve { q[13] } else { q[4] }
-                if op != "M" { rows.push(GsRow { k: if curve { "curve" } else { "L" }, n: q }) }
+            // KiCad draws a path as one shape, and starts anew after a curve; what comes before a curve of its own stays.
+            let line: Vec<(i64, i64)> = []
+            let done: Vec<GsRow> = []
+            for c in gs_path(gs_path_lines(lines, mut i, n[13]))? {
+                if c.kind == 0 { if line.is_empty() { line.push(c.to) }; continue }
+                if c.kind == 1 { line.push(c.to); continue }
+                if line.len() > 1 { done.push(gs_poly(line, n)); line = [] }
+                done.push(GsRow { k: "curve", text: if n[7] == 1 { "outline" } else { "none" }, n: [0, c.from.0, c.from.1, c.one.0, c.one.1, 0, n[2], 0, n[4], 0, c.two.0, c.two.1, c.to.0, c.to.1] })
+                line.push(c.to)
             }
+            if line.len() > 1 { done.push(gs_poly(line, n)) }
+            for r in done { rows.push(r.clone()) }
             continue
         }
         rows.push(GsRow { k: k.clone(), n })
@@ -227,30 +279,19 @@ fn gs_rows(s: str) -> (Vec<GsRow>, Vec<GsComp>, i64) fails { Broken } {
         }
         while n.len() < 14 { n.push(0) }
         if k == "H" {
-            if n[13] < 1 || i + n[13].to_u64() > lines.len() || n[7] != 0 { fail broken("") }
-            let x: i64 = 0
-            let y: i64 = 0
-            for j in 0..n[13].to_u64() {
-                let cmd = trax_words(lines[i].replace(",", " "))
-                i += 1
-                if cmd.is_empty() || (j == 0 && cmd[0] != "M") { fail broken("") }
-                let op = cmd[0]
-                let curve = op == "C" || op == "c"
-                if !curve && op != "M" && op != "L" && op != "l" { fail broken("") }
-                if cmd.len() != (if curve { 7 } else { 3 }) { fail broken("") }
-                let q: Vec<i64> = [0, x, y, 0, 0, 0, n[2], 0, n[4], 0, 0, 0, 0, 0]
-                let rel = op == "c" || op == "l"
-                for h in 0..(cmd.len() - 1) / 2 {
-                    let px = lead_int(cmd[1 + 2 * h])
-                    let py = lead_int(cmd[2 + 2 * h])
-                    top = std.num.max(top, py)
-                    let dest: u64 = if h == 0 { 3 } else { 8 + 2 * h }
-                    q[dest] = px + (if rel { x } else { 0 })
-                    q[dest + 1] = py + (if rel { y } else { 0 })
-                }
-                x = if curve { q[12] } else { q[3] }
-                y = if curve { q[13] } else { q[4] }
-                if op != "M" { rows.push(GsRow { k: if curve { "curve" } else { "L" }, n: q }) }
+            let text = gs_path_lines(lines, mut i, n[13])
+            // Every second number between letters counts for the height of the drawing, also those that are not absolute.
+            let up = false
+            for w in trax_words(text) {
+                if w.len() == 1 && ((w.byte(0) >= 'a' && w.byte(0) <= 'z') || (w.byte(0) >= 'A' && w.byte(0) <= 'Z')) { up = false; continue }
+                let .Some(v) = gs_long(w) else { continue }
+                if up { top = std.num.max(top, v) }
+                up = !up
+            }
+            // On a sheet its fill is not looked at.
+            for c in gs_path(text)? {
+                if c.kind == 0 { continue }
+                rows.push(GsRow { k: if c.kind == 2 { "curve" } else { "L" }, n: if c.kind == 2 { [0, c.from.0, c.from.1, c.one.0, c.one.1, 0, n[2], 0, n[4], 0, c.two.0, c.two.1, c.to.0, c.to.1] } else { [0, c.from.0, c.from.1, c.to.0, c.to.1, 0, n[2], 0, n[4], 0, 0, 0, 0, 0] } })
             }
             continue
         }
@@ -273,13 +314,13 @@ fn gs_rows(s: str) -> (Vec<GsRow>, Vec<GsComp>, i64) fails { Broken } {
                     if (try text.find("=")).ok() is .Some(eq) {
                         let an = text[0..eq].clone()
                         let av = text[eq + 1..text.len()].clone()
-                        comps[comps.len() - 1].attrs.push(GsAttr { name: an, val: av, x: n[1], y: n[2], size: n[4], vis: n[5] != 0 })
+                        comps[comps.len() - 1].attrs.push(GsAttr { name: an, val: gs_bare(av), x: n[1], y: n[2], size: n[4], vis: n[5] == 1 })
                     }
                     continue
                 }
                 let last = rows.len() - 1
-                if rows[last].k == "P" && text.starts_with("pinlabel=") { rows[last].text = text[9..text.len()].clone() }
-                if rows[last].k == "N" && text.starts_with("netname=") { rows[last].text = text[8..text.len()].clone() }
+                if rows[last].k == "P" && text.starts_with("pinlabel=") { rows[last].text = gs_bare(text[9..text.len()]) }
+                if rows[last].k == "N" && text.starts_with("netname=") { rows[last].text = gs_bare(text[8..text.len()]) }
                 continue
             }
         }
@@ -305,6 +346,28 @@ fn gs_shift(t: kicad_sexpr.Tree, delta: kicad_plot.P) -> kicad_sexpr.Tree {
 }
 
 // KiCad fits A4 or grows each axis independently, snapping translation to 100 mils.
+/// The symbol with its whole reference: at this time KiCad has not yet taken the number off.
+fn gs_with_number(t: kicad_sexpr.Tree) -> kicad_sexpr.Tree {
+    let whole = ""
+    if t.find("instances") is .Some(i) && i.find("project") is .Some(p) && p.find("path") is .Some(w) { whole = w.value("reference", 0) }
+    if whole.is_empty() { return t.clone() }
+    let all = t.items()
+    for j in 1..all.len() {
+        if !all[j].is("property") || all[j].arg(0) != "Reference" { continue }
+        let p = all[j].items()
+        p[2] = kicad_sexpr.quoted(whole)
+        all[j] = .List(p)
+        break
+    }
+    .List(all)
+}
+
+fn gs_without(t: kicad_sexpr.Tree, head: str) -> kicad_sexpr.Tree {
+    let out: Vec<kicad_sexpr.Tree> = []
+    for q in t.items() { if !q.is(head) { out.push(q.clone()) } }
+    .List(out)
+}
+
 fn gs_fit(mut items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, img_boxes: [SchBox]) fails { Broken } {
     let ruler = SchMeasure.new()
     let box = SchBox {}
@@ -313,10 +376,16 @@ fn gs_fit(mut items: Vec<kicad_sexpr.Tree>, looks: Map<str, kicad_sexpr.Tree>, i
         if t.is("symbol") {
             let lid = t.value("lib_name", 0)
             if lid.is_empty() { lid = t.value("lib_id", 0) }
-            if looks.lookup(lid) is .Some(lk) { box.merge(ruler.item(t, lk, lid)) }
-            else { box.merge(ruler.item(t)) }
+            let one = gs_with_number(t)
+            if looks.lookup(lid) is .Some(lk) { box.merge(ruler.item(one, lk, lid)) }
+            else { box.merge(ruler.item(one)) }
         } else if t.is("label") {
             box.merge(ruler.label(t, true))
+        } else if t.is("polyline") {
+            // A drawn line is as wide as a wire where it says nothing itself.
+            let all = t.items()
+            all[0] = kicad_sexpr.atom("wire")
+            box.merge(ruler.item(.List(move all)))
         } else {
             box.merge(ruler.item(t))
         }
@@ -375,11 +444,12 @@ fn gs_build_sym(name: str, sym_rows: [GsRow]) -> (kicad_sexpr.Tree, Vec<(str, Gs
         let style = match n[j + 2] { 1 => "dot", 2 => "dash", 3 => "dash_dot", 4 => "dash_dot_dot", _ => "default" }
         let stroke = "(stroke (width ${sch_mm(n[j] * 254)}) (type $style))"
         if k == "curve" {
-            sub.push(gs_tree("(bezier (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)}) (xy ${sch_mm(n[10] * 254)} ${sch_mm(n[11] * 254)}) (xy ${sch_mm(n[12] * 254)} ${sch_mm(n[13] * 254)})) $stroke (fill (type none)))")?)
+            sub.push(gs_tree("(bezier (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)}) (xy ${sch_mm(n[10] * 254)} ${sch_mm(n[11] * 254)}) (xy ${sch_mm(n[12] * 254)} ${sch_mm(n[13] * 254)})) $stroke (fill (type ${if r.text == "outline" { r.text.clone() } else { "none" }})))")?)
             continue
         }
         let fill = match n[j + 5] { 0 => "none", 1 => "outline", _ => "none" }
         let body = match k {
+            "poly" => "polyline (pts ${r.text}) (fill (type $fill))",
             "L" => "polyline (pts (xy ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (xy ${sch_mm(n[3] * 254)} ${sch_mm(n[4] * 254)})) (fill (type none))",
             "B" => "rectangle (start ${sch_mm(n[1] * 254)} ${sch_mm((n[2] + n[4]) * 254)}) (end ${sch_mm((n[1] + n[3]) * 254)} ${sch_mm(n[2] * 254)}) (fill (type $fill))",
             "V" => "circle (center ${sch_mm(n[1] * 254)} ${sch_mm(n[2] * 254)}) (radius ${sch_mm(n[3] * 254)}) (fill (type $fill))",
@@ -773,13 +843,13 @@ fn gs_read_sheet(
             if a.name == "refdes" || a.name == "value" || a.name == "footprint" || a.name == "net"
                 || a.name == "device" || a.name == "symversion" || a.name == "documentation"
                 || a.name == "description" || a.name == "graphical"
-                || a.name == "slot" || a.name == "numslots" || a.name == "slotdef" || a.name == "source" {
+                || a.name == "slot" || a.name == "numslots" || a.name == "slotdef" {
                 continue
             }
             let hide = if a.vis { "" } else { " (hide yes)" }
             sym_items.push(gs_tree("(property ${kicad_sexpr.quote(a.name)} ${kicad_sexpr.quote(a.val)} (at ${gs_xy(pos)} 0) (effects (font (size 1.27 1.27))$hide))")?)
         }
-        if !inst_ref.is_empty() && sheet_file.is_empty() {
+        if !inst_ref.is_empty() {
             sym_items.push(gs_tree("(instances (project \"\" (path \"/root\" (reference ${kicad_sexpr.quote(inst_ref)}) (unit 1))))")?)
         }
         items.push(.List(move sym_items))
@@ -799,7 +869,7 @@ fn gs_read_sheet(
                             let pdir = (pinfo.deg + ang) % 360
                             if c.mirror { pdir = match pdir { 0 => 180, 180 => 0, _ => pdir } }
                             let ldeg = match pdir { 0 => 180i64, 180 => 0i64, 90 => 270i64, _ => 90i64 }
-                            items.push(gs_tree("(global_label ${kicad_sexpr.quote(netname)} (shape bidirectional) (at ${gs_xy(wpt)} $ldeg) (effects (font (size 0.635 0.635))))")?)
+                            items.push(gs_tree("(global_label ${kicad_sexpr.quote(netname)} (shape bidirectional) (at ${gs_xy(wpt)} $ldeg) (effects (font (size 0.635 0.635)) (justify ${if ldeg == 180 || ldeg == 270 { "right" } else { "left" }})))")?)
                         }
                     }
                 }
@@ -934,6 +1004,8 @@ fn gs_read_sheet(
     }
 
     gs_fit(mut items, d.looks, img_boxes)?
+    // The way to a sheet below is not known here: every place of it gets the reference that the part has.
+    if !sheet_file.is_empty() { for i in 0..items.len() { if items[i].is("symbol") { items[i] = gs_without(gs_with_number(items[i]), "instances") } } }
     if sheet_file.is_empty() && !comps.is_empty() { items.push(gs_tree("(uuid \"root\")")?) }
     d.sheets.push(SchSheet { file: sheet_file.clone(), items })
 
