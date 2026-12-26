@@ -47,6 +47,14 @@ JOBS = [
     ("BOM", "out.csv", 'format { preset_name: "Semicolons" keep_tabs: true } fields { fields { name: "Reference" label: "Ref" } fields { name: "Value" label: "Val" group_by: true } sort_field: "Value" sort_direction: BSD_DESCENDING filter: "R?*" filter_scope: BFS_REFERENCE } exclude_dnp: true group_symbols: true'),
     ("BOM", "out.csv", 'format { field_delimiter: ";" string_delimiter: "\'" ref_delimiter: " " ref_range_delimiter: "" include_byte_order_mark: true } fields { fields { name: "Reference" label: "R" } fields { name: "Value" label: "V" } filter: "10" filter_scope: BFS_ALL }'),
     ("BOM", "out.csv", ""),
+    # Names in the output path
+    ("Svg", "${PROJECTNAME}-${TITLE}-${NOPE}/", "plot_settings { plot_all: true }"),
+    ("Dxf", "$(PROJECTNAME)-${REVISION}/", "plot_settings { plot_all: true }"),
+    ("Pdf", "${PROJECTNAME}-${TITLE}.pdf", "plot_settings { plot_all: true }"),
+    ("Ps", "${PROJECTNAME}/", "plot_settings { plot_all: true }"),
+    ("Png", "${PROJECTNAME}/", "plot_settings { plot_all: true } dpi: 20"),
+    ("Netlist", "${PROJECTNAME}-${TITLE}-${NOPE}.net", "format: SNF_KICAD_SEXPR"),
+    ("BOM", "${PROJECTNAME}-${TITLE}-${NOPE}.csv", 'fields { preset_name: "Grouped By Value" } group_symbols: true'),
 ]
 
 if os.environ.get("ONLY"):
@@ -141,6 +149,8 @@ def run_sch(server, sch_path):
                     if ksaid != bsaid:
                         why.append(f"err k={ksaid!r} != b={bsaid!r}")
                 else:
+                    if "$" in where and krep != brep:
+                        why.append(f"answer k={krep!r} != b={brep!r}")
                     if set(kf) != set(bf):
                         why.append(f"files k={sorted(kf)} != b={sorted(bf)}")
                     else:
@@ -148,7 +158,7 @@ def run_sch(server, sch_path):
                             if not same_content(fn, kf[fn], bf[fn]):
                                 why.append(f"{fn} content differs ({kf[fn][0]} vs {bf[fn][0]})")
                 if why:
-                    bad.append((f"{n} {job} {settings[:55]}", "; ".join(why)))
+                    bad.append((f"{n} {job} {where} {settings[:55]}", "; ".join(why)))
                 else:
                     print(f"PASS [{n}] {job} ({kst}, {len(kf)} files)")
         finally:

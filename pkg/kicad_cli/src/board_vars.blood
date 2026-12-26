@@ -261,6 +261,13 @@ priv fn read_title(mut w: Words, src: str, nodes: [kicad_sexpr.Node], i: u64) {
 /// An output path of the board or schematic `src` at `path` with its variables filled in, as for a command.
 pub fn output_path(out: str, src: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } { kicad_cli.usage.filled_path(out, src, path, []) }
 
+/// The same, with the variables of `-D`.
+pub fn output_path_with(out: str, src: str, path: str, defined: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let defines: Vec<str> = []
+    for d in defined { defines.push("${d.0}=${d.1}") }
+    kicad_cli.usage.filled_path(out, src, path, defines)
+}
+
 /// The same, with variables that go before the project's.
 pub fn filled_with(src: str, path: str, defined: [(str, str)], variant: (str, str)) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if !worth_reading(src) { return .None }

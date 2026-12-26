@@ -133,7 +133,8 @@ priv fn append_sch_plot_args(mut argv: Vec<str>, ps: [u8], out_path: str, bg_on:
 }
 
 
-priv fn run_sch_job(kind: str, sch_path: str, out_path: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+priv fn run_sch_job(kind: str, sch_path: str, asked: str, body: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let out_path = kicad_cli.board_vars.output_path(asked, std.sys.Fs.read_text(sch_path) ?? "", sch_path)
     if kind == "kiapi.schematic.jobs.RunSchematicJobExportNetlist" {
         let fmt_id = uint(body, 2)
         if fmt_id == 0 || fmt_id > 8 {
