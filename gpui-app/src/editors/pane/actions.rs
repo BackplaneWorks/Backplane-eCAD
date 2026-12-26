@@ -246,6 +246,11 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("EditorControl.nextUnit", Run(NextUnit)),
         ("EditorControl.highlightNet", Run(Highlight)),
         ("EditorControl.incrementAnnotations", Id("tools.increment_annotations")),
+        ("EditorControl.addVariant", Id("sch.variant_add")),
+        ("EditorControl.removeVariant", Id("sch.variant_remove")),
+        ("EditorControl.editVariantDescription", Id("sch.variant_description")),
+        ("EditorControl.renameVariant", Id("sch.variant_rename")),
+        ("EditorControl.copyVariant", Id("sch.variant_copy")),
         ("EditorControl.clearHighlight", Dim),
         ("EditorControl.showPcbNew", Run(Page(EditorMode::Pcb))),
         ("EditorTool.showHierarchy", Id("sch.hierarchy")),
@@ -1088,6 +1093,11 @@ mod tests {
         assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
         assert_eq!(find("eeschema.InteractiveEdit.createBusAlias"), Ok(Does::Id("edit.create_bus_alias")));
         assert_eq!(find("eeschema.EditorControl.incrementAnnotations"), Ok(Does::Id("tools.increment_annotations")));
+        assert_eq!(find("eeschema.EditorControl.addVariant"), Ok(Does::Id("sch.variant_add")));
+        assert_eq!(find("eeschema.EditorControl.removeVariant"), Ok(Does::Id("sch.variant_remove")));
+        assert_eq!(find("eeschema.EditorControl.editVariantDescription"), Ok(Does::Id("sch.variant_description")));
+        assert_eq!(find("eeschema.EditorControl.renameVariant"), Ok(Does::Id("sch.variant_rename")));
+        assert_eq!(find("eeschema.EditorControl.copyVariant"), Ok(Does::Id("sch.variant_copy")));
         assert_eq!(find("common.TableEditor.addRowAbove"), Ok(Does::Id("table.add_row_above")));
         assert_eq!(find("common.TableEditor.addRowBelow"), Ok(Does::Id("table.add_row_below")));
         assert_eq!(find("common.TableEditor.addColBefore"), Ok(Does::Id("table.add_col_before")));

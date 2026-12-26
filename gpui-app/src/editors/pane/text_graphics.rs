@@ -194,6 +194,7 @@ impl Form {
             Kind::GroupProperties => self.ink.outcome = Some(self.group_props_said()),
             Kind::BusAlias => self.ink.outcome = Some(self.bus_alias_said()),
             Kind::IncrementAnnotations => self.ink.outcome = Some(self.increment_annotations_said()),
+            Kind::VariantManage(_) => self.ink.outcome = Some(self.variant_manage_said()),
             _ => {}
         }
     }

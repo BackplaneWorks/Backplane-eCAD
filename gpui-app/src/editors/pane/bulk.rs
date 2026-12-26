@@ -26,7 +26,9 @@ mod grids;
 mod layer_pairs;
 mod bus_alias;
 mod increment_annotations;
+mod variant_manage;
 pub(in crate::editors::pane) use grids::GridOverrides;
+pub(in crate::editors::pane) use variant_manage::VariantOp;
 mod paste_special;
 mod push_pad;
 pub(super) use push_pad::HighlightMemory;
@@ -92,6 +94,8 @@ pub(super) enum Kind {
     BusAlias,
     /// Increment Annotations (`eeschema.EditorControl.incrementAnnotations`).
     IncrementAnnotations,
+    /// Schematic Design Variant management (`add/remove/editDescription/rename/copy`).
+    VariantManage(VariantOp),
     Layers,
     Move,
     Relative,
@@ -135,6 +139,10 @@ impl Kind {
             Self::GroupProperties => ("Group Properties", Icon::Properties, "Apply"),
             Self::BusAlias => ("Create Bus Alias", Icon::Bus, "Create"),
             Self::IncrementAnnotations => ("Increment Annotations From", Icon::Annotate, "Increment"),
+            Self::VariantManage(op) => {
+                let (title, ok) = op.title();
+                (title, Icon::Properties, ok)
+            }
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -244,6 +252,7 @@ pub(super) struct Form {
     parts: renew_parts::Parts,
     pairs: layer_pairs::Pairs,
     bus_alias: bus_alias::BusAliasForm,
+    variant_manage: variant_manage::VariantManageForm,
     clip: String,
     push_pad_mark: Option<crate::engine::Mark>,
     swap_pad_ids: Vec<u64>,
@@ -327,6 +336,7 @@ impl Form {
             parts: Default::default(),
             pairs: Default::default(),
             bus_alias: Default::default(),
+            variant_manage: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -427,7 +437,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -601,7 +611,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -755,6 +765,7 @@ impl KicadBloodPane {
             Kind::GroupProperties => return self.open_group_props(),
             Kind::BusAlias => return self.open_bus_alias(),
             Kind::IncrementAnnotations => return self.open_increment_annotations(),
+            Kind::VariantManage(op) => return self.open_variant_manage(op),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -929,7 +940,9 @@ impl KicadBloodPane {
                 }
                 let done = self.bulk.take();
                 let fill = done.as_ref().is_some_and(|f| f.kind == Kind::Drops || f.kind == Kind::Unused && f.has_zones());
-                let project_changed = done.as_ref().is_some_and(|f| f.kind == Kind::BusAlias);
+                let project_changed = done
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.kind, Kind::BusAlias | Kind::VariantManage(_)));
                 self.refocus = true;
                 self.sync();
                 if project_changed {
@@ -987,6 +1000,9 @@ impl KicadBloodPane {
         if form.kind == Kind::IncrementAnnotations {
             return self.apply_increment_annotations();
         }
+        if matches!(form.kind, Kind::VariantManage(_)) {
+            return self.apply_variant_manage();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
@@ -1020,7 +1036,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations => what,
+            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::IncrementAnnotations | Kind::VariantManage(_) => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {
