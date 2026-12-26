@@ -177,8 +177,8 @@ priv fn sheet_item(t: kicad_sexpr.Tree, parent: str, on: Sheet) -> kicad_sexpr.T
             continue
         }
         if name == "effects" && x.parts().len() == 1 { continue }
-        // KiCad reads a polyline of two points as a line, which has no fill.
-        if name == "fill" && head == "polyline" && parent == "kicad_sch" { if t.find("pts") is .Some(p) { if p.parts().len() == 3 { continue } } }
+        // KiCad reads a polyline of two points as a line, which has no fill. An importer makes such shapes, and they stay.
+        if name == "fill" && !on.fresh && head == "polyline" && parent == "kicad_sch" { if t.find("pts") is .Some(p) { if p.parts().len() == 3 { continue } } }
         if name == "lib_name" && head == "symbol" && x.arg(0).replace("{slash}", "/") == t.value("lib_id", 0).replace("{slash}", "/") { continue }
         if name == "fields_autoplaced" && (head == "label" || head == "hierarchical_label") && t.find("property") is .None { continue }
         if (name == "fields_autoplaced" || name == "hide") && x.parts().len() == 1 { children.push(flag(name)); continue }
@@ -744,8 +744,8 @@ priv fn every_unit(items: [kicad_sexpr.Tree], name: str) -> Vec<kicad_sexpr.Tree
     out
 }
 
-/// Where KiCad writes an item: by kind, then by id.
-priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
+/// Where KiCad writes an item: by kind, then by id. In a `fresh` sheet a polyline of two points with a fill is a shape, not a line.
+priv fn sheet_place(t: kicad_sexpr.Tree, fresh: bool = false) -> str {
     let id = kicad_sexpr.unquote(t.value("uuid", 0))
     if t.head() == "rule_area" { if t.find("polyline") is .Some(p) { id = kicad_sexpr.unquote(p.value("uuid", 0)) } }
     let corners: u64 = 0
@@ -753,7 +753,7 @@ priv fn sheet_place(t: kicad_sexpr.Tree) -> str {
     let kind: u64 = match t.head() {
         "version" => 0, "generator" => 1, "generator_version" => 2, "uuid" => 3, "paper" => 4, "title_block" => 5, "lib_symbols" => 6,
         "arc" | "bezier" | "circle" | "rectangle" => 10,
-        "polyline" => if corners == 2 { 16 } else { 10 },
+        "polyline" => if corners == 2 && !(fresh && t.find("fill").is_some()) { 16 } else { 10 },
         "text" => 11, "text_box" => 12, "junction" => 13, "no_connect" => 14, "bus_entry" => 15, "wire" | "bus" => 16,
         "image" => 17, "table" => 18, "label" => 19, "global_label" => 20, "hierarchical_label" => 21, "rule_area" => 22, "netclass_flag" => 23,
         "symbol" => 24, "group" => 25, "sheet" => 26, "sheet_instances" => 27, "embedded_files" => 28, _ => 99,
@@ -777,6 +777,12 @@ pub fn unknown_sheet_record(src: str) -> bool {
         }
     }
     false
+}
+
+test "a filled polyline of two points is a line in a file and a shape in a sheet just made" {
+    let t = kicad_sexpr.tree("(polyline (pts (xy 0 0) (xy 1 0)) (fill (type none)) (uuid \"a\"))") catch { _ => return assert false }
+    let bare = t.without(["fill"])
+    assert sheet_place(t) == "16a" && sheet_place(t, true) == "10a" && sheet_place(bare, true) == "16a"
 }
 
 test "unknown sheet tokens differ from unsupported records and future formats" {
@@ -903,7 +909,7 @@ pub fn upgrade_schematic(src: str, project: str, aliases: Map<str, Vec<str>> = M
     }
     let keys: Vec<str> = []
     for i in 0..rows.len() {
-        let key = sheet_place(rows[i])
+        let key = sheet_place(rows[i], on.fresh)
         if key.starts_with("99") { fail NoUpgrade { what: "a ${rows[i].head()} on a sheet" } }
         if key.len() < 3 && keyed.contains(key) { fail NoUpgrade { what: "two ${rows[i].head()} on a sheet" } }
         let full = "$key ${wide(i, 7)}"
