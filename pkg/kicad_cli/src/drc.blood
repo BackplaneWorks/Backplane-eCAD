@@ -111,7 +111,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     let dest = ""
     let fmt = "report"
     let unit = "mm"
-    let variant = ""
+    let variants: Vec<str> = []
     let inc_err = false
     let inc_warn = false
     let inc_excl = false
@@ -136,7 +136,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         else if a == "--refill-zones" { refill_zones = true }
         else if a == "--save-board" { save_board = true }
         else if a.starts_with("--variant=") {
-            variant = a[10..a.len()].clone()
+            variants.push(a[10..a.len()].clone())
         } else if a.starts_with("--output=") {
             dest = kicad_cli.paths.portable(a[9..a.len()].clone())
         } else if a.starts_with("--format=") {
@@ -156,7 +156,7 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
             i += 1
             if a == "--format" { fmt = v.clone() }
             else if a == "--units" { unit = v.clone() }
-            else if a == "--variant" { variant = v.clone() }
+            else if a == "--variant" { variants.push(v.clone()) }
             else if a == "-o" || a == "--output" { dest = kicad_cli.paths.portable(v) }
             else {
                 let eq = v.find("=") ?? 0
@@ -176,6 +176,12 @@ pub fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     if dest.is_empty() { dest = if fmt == "json" { "$stem-drc.json" } else { "$stem-drc.rpt" } }
 
     let pcb_text = std.sys.Fs.read_text(path) catch { _ => { std.sys.Stdio.eprintln("Failed to load board"); return BAD_FILE } }
+    if variants.len() > 1 {
+        for v in variants[0..variants.len() - 1] {
+            let _ = pcbnew.board.parse_variant(pcb_text, v) catch { pcbnew.board.Bad { why } => return error(if why.starts_with("The board has no variant") { why } else { "DRC error: $why" }) }
+        }
+    }
+    let variant = if variants.is_empty() { "" } else { variants[variants.len() - 1].clone() }
     if refill_zones {
         pcb_text = match kicad_cli.board_zones.refilled(path, pcb_text, variant) {
             .Ok(s) => move s
@@ -647,5 +653,9 @@ test "pcb drc supports --flag=value options and exits 3 on missing board" {
         assert run(["--format=json", "--units=in", "--output=/eq.json", "--define-var=FOO=bar", "/ok.kicad_pcb"]) == 0
         let out = std.sys.Fs.read_text("/eq.json") ?? ""
         assert out.contains("\"coordinate_units\": \"in\"")
+        let vpcb = "(kicad_pcb (version 20241229) (generator pcbnew)\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))\n  (variants (variant (name \"Var1\") (description \"one\")))\n  (net 0 \"\")\n)\n"
+        std.sys.Fs.write("/var.kicad_pcb", std.bytes.of_str(vpcb))?
+        assert run(["--format=json", "--variant", "BadVar", "--variant", "Var1", "-o", "/v.json", "/var.kicad_pcb"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("The board has no variant named 'BadVar'.")
     }
 }
