@@ -14,6 +14,8 @@ struct Leg {
     /// How far zones stay away, and the holes of vias that do not say.
     gap: i64 = 500000, drill: i64 = 300000, tiny: i64 = 100000
     classes: Vec<str> = [], segments: bool = false
+    def_nc: ProNetClass = ProNetClass { name: "Default", full: true }
+    extra_ncs: Map<str, ProNetClass> = Map.new(), defaults: Map<str, i64> = Map.new()
 }
 
 /// Whether KiCad takes a file for one of its old boards.
@@ -197,11 +199,8 @@ fn Leg.plotting(mut g: Leg) fails { Broken } {
     for n in names { g.b.plot.push((n.clone(), out.lookup(n) ?? "")) }
 }
 
-/// Settings of one length and of two that a board does not keep, but that must be numbers all the same.
-const LEG_ONE: [str; 15] = ["TrackWidth", "TrackWidthList", "TrackClearence", "TrackMinWidth", "DrawSegmWidth", "EdgeSegmWidth", "ViaMinSize", "MicroViaMinSize", "ViaSize", "ViaMinDrill", "MicroViaSize", "MicroViaMinDrill", "TextPcbWidth", "EdgeModWidth", "TextModWidth"]
-const LEG_TWO: [str; 3] = ["TextPcbSize", "TextModSize", "PadSize"]
-
 fn Leg.setup(mut g: Leg) fails { Broken } {
+    g.b.pro.has_rules = true
     while g.t.next()? {
         if g.t.is("PcbPlotParams") { g.plotting()? }
         else if g.t.is("AuxiliaryAxisOrg") { g.b.origin = g.spot(16)?.0 }
@@ -217,23 +216,39 @@ fn Leg.setup(mut g: Leg) fails { Broken } {
             if !on { continue }
             let word = leg_text(g.t.rest(kind)?)
             g.b.kinds.insert(k, match word { "power" | "mixed" | "jumper" | "auxiliary" | "front" | "back" => word, _ => "signal" })
-        } else if g.t.is("ZoneClearence") { g.gap = g.t.size(13)?.0 }
-        else if g.t.is("ViaDrill") { g.drill = g.t.size(8)?.0 }
-        else if g.t.is("MicroViaDrill") { g.tiny = g.t.size(13)?.0 }
+        } else if g.t.is("TrackWidth") { g.def_nc.track_width = g.t.size(10)?.0 }
+        else if g.t.is("TrackWidthList") { g.b.pro.track_widths.push(g.t.size(14)?.0) }
+        else if g.t.is("TrackClearence") { g.def_nc.clearance = g.t.size(14)?.0 }
+        else if g.t.is("TrackMinWidth") { g.b.pro.min_track_width = g.t.size(13)?.0 }
+        else if g.t.is("ZoneClearence") { let v = g.t.size(13)?.0; g.gap = v; g.b.pro.zone_min_clearance = v }
+        else if g.t.is("DrawSegmWidth") { g.defaults.insert("copper_line_width", g.t.size(13)?.0) }
+        else if g.t.is("EdgeSegmWidth") { g.defaults.insert("board_outline_line_width", g.t.size(13)?.0) }
+        else if g.t.is("ViaMinSize") { g.b.pro.min_via_diameter = g.t.size(10)?.0 }
+        else if g.t.is("MicroViaMinSize") { g.b.pro.min_microvia_diameter = g.t.size(15)?.0 }
         else if g.t.is("ViaSizeList") {
-            let (_, end) = g.t.size(11)?
-            if g.t.token(end, mut end)? is .Some(at) { let _ = g.t.size(at)? }
-        } else if g.t.is("PadDrill") { let _ = g.t.size(8)? }
+            let (dia, end) = g.t.size(11)?
+            let dr: i64 = 0
+            if g.t.token(end, mut end)? is .Some(at) { dr = g.t.size(at)?.0 }
+            g.b.pro.via_dimensions.push((dia, dr))
+        } else if g.t.is("ViaSize") { g.def_nc.via_diameter = g.t.size(7)?.0 }
+        else if g.t.is("ViaDrill") { let v = g.t.size(8)?.0; g.drill = v; g.def_nc.via_drill = v }
+        else if g.t.is("ViaMinDrill") { g.b.pro.min_through_hole_diameter = g.t.size(11)?.0 }
+        else if g.t.is("MicroViaSize") { g.def_nc.microvia_diameter = g.t.size(12)?.0 }
+        else if g.t.is("MicroViaDrill") { let v = g.t.size(13)?.0; g.tiny = v; g.def_nc.microvia_drill = v }
+        else if g.t.is("MicroViaMinDrill") { g.b.pro.min_microvia_drill = g.t.size(16)?.0 }
+        else if g.t.is("TextPcbWidth") { g.defaults.insert("copper_text_thickness", g.t.size(12)?.0) }
+        else if g.t.is("TextPcbSize") { let (v, _) = g.t.sizes(11, 2)?; g.defaults.insert("copper_text_size_h", v[0]); g.defaults.insert("copper_text_size_v", v[1]) }
+        else if g.t.is("EdgeModWidth") { let v = g.t.size(12)?.0; g.defaults.insert("silk_line_width", v); g.defaults.insert("other_line_width", v) }
+        else if g.t.is("TextModWidth") { let v = g.t.size(12)?.0; g.defaults.insert("silk_text_thickness", v); g.defaults.insert("other_text_thickness", v) }
+        else if g.t.is("TextModSize") { let (v, _) = g.t.sizes(11, 2)?; g.defaults.insert("silk_text_size_h", v[0]); g.defaults.insert("silk_text_size_v", v[1]); g.defaults.insert("other_text_size_h", v[0]); g.defaults.insert("other_text_size_v", v[1]) }
+        else if g.t.is("PadSize") { let _ = g.t.sizes(7, 2)? }
+        else if g.t.is("PadDrill") { let _ = g.t.size(8)? }
         else if g.t.is("Pad2MaskClearance") { g.b.mask = g.t.size(17)?.0 }
         else if g.t.is("SolderMaskMinWidth") { g.b.mask_least = g.t.size(18)?.0 }
         else if g.t.is("Pad2PasteClearance") { g.b.paste = g.t.size(18)?.0 }
         else if g.t.is("Pad2PasteClearanceRatio") { g.b.share = g.t.lead_real(23)? }
         else if g.t.is("GridOrigin") { g.b.grid = .Some(g.spot(10)?.0) }
         else if g.t.is("$$EndSETUP") { return }
-        else {
-            for k in LEG_ONE { if g.t.is(k) { let _ = g.t.size(k.len())? } }
-            for k in LEG_TWO { if g.t.is(k) { let _ = g.t.sizes(k.len(), 2)? } }
-        }
     }
     // KiCad goes on over lists that it has never filled.
     fail broken("")
@@ -264,16 +279,29 @@ fn Leg.equipot(mut g: Leg) fails { Broken } {
 }
 
 fn Leg.net_class(mut g: Leg) fails { Broken } {
-    // Its nets come too late for KiCad, which goes by the usual class.
     let name = ""
+    let nc = ProNetClass { name: "", full: true }
+    let nets: Vec<str> = []
     while g.t.next()? {
-        if g.t.is("AddNet") { let _ = g.t.words(6, 1024)? }
+        if g.t.is("AddNet") { nets.push(new_bars(g.t.words(6, 1024)?)) }
         else if g.t.is("Name") { name = g.t.words(4, 1024)? }
+        else if g.t.is("Clearance") { nc.clearance = g.t.size(9)?.0 }
+        else if g.t.is("TrackWidth") { nc.track_width = g.t.size(10)?.0 }
+        else if g.t.is("ViaDia") { nc.via_diameter = g.t.size(6)?.0 }
+        else if g.t.is("ViaDrill") { nc.via_drill = g.t.size(8)?.0 }
+        else if g.t.is("uViaDia") { nc.microvia_diameter = g.t.size(7)?.0 }
+        else if g.t.is("uViaDrill") { nc.microvia_drill = g.t.size(9)?.0 }
         else if g.t.is("$$EndNCLASS") {
             if g.classes.any({ o => o == name }) { fail broken("Duplicate NETCLASS name '$name'.") }
-            g.classes.push(name)
+            g.classes.push(name.clone())
+            nc.name = name.clone()
+            if name == "Default" { g.def_nc = nc }
+            else if !name.is_empty() {
+                g.extra_ncs.insert(name.clone(), nc)
+                for n in nets { if !n.is_empty() { g.b.pro.patterns.push((n.clone(), name.clone())) } }
+            }
             return
-        } else { for k in ["Clearance", "TrackWidth", "ViaDia", "ViaDrill", "uViaDia", "uViaDrill"] { if g.t.is(k) { let _ = g.t.size(k.len())? } } }
+        }
     }
     fail broken("Missing '$$EndNCLASS'")
 }
@@ -605,6 +633,17 @@ pub fn read_legacy(move d: Vec<u8>, name: str) -> Board fails { Broken } {
     let dimensions: Vec<Dimension> = []
     for o in order { dimensions.push(g.b.dimensions[o.2].clone()) }
     g.b.dimensions = move dimensions
+    let dkeys: Vec<str> = []
+    for k in g.defaults.keys() { dkeys.push(k.clone()) }
+    dkeys.sort()
+    for k in dkeys { if g.defaults.lookup(k) is .Some(v) { g.b.pro.defaults_nm.push((k.clone(), v)) } }
+    if g.b.pro.has_rules || !g.classes.is_empty() {
+        g.b.pro.classes.push(g.def_nc.clone())
+        let cnames: Vec<str> = []
+        for k in g.extra_ncs.keys() { cnames.push(k.clone()) }
+        cnames.sort()
+        for k in cnames { if g.extra_ncs.lookup(k) is .Some(c) { g.b.pro.classes.push(c) } }
+    }
     g.b.grid_too = false
     g.b.name_layers()
     g.b.clone()
@@ -641,4 +680,15 @@ test "the first line tells an old board" {
 
 test "layers are counted from the back" {
     assert leg_layer(4, 15) == F_CU && leg_layer(4, 0) == B_CU && leg_layer(4, 2) == IN1_CU && leg_layer(4, 1) == IN1_CU + 2 && leg_layer(2, 5) == F_CU && leg_layer(2, 28) == EDGE && leg_layer(2, -1) == CMTS
+}
+
+test "legacy SETUP and NCLASS populate ProSettings" {
+    let text = "PCBNEW-BOARD Version 1 date 0\n$$GENERAL\nLayerCount 2\n$$EndGENERAL\n$$SETUP\nTrackWidth 120\nTrackWidthList 150\nTrackClearence 80\nTrackMinWidth 50\nZoneClearence 100\nDrawSegmWidth 120\nEdgeSegmWidth 50\nViaSize 350\nViaDrill 250\nViaMinSize 200\nViaMinDrill 100\nMicroViaSize 200\nMicroViaDrill 80\nMicroViaMinSize 150\nMicroViaMinDrill 60\nViaSizeList 400 200\nTextPcbWidth 80\nTextPcbSize 600 800\nEdgeModWidth 100\nTextModWidth 90\nTextModSize 500 500\n$$EndSETUP\n$$NCLASS\nName \"PWR\"\nClearance 200\nTrackWidth 300\nViaDia 500\nViaDrill 250\nuViaDia 250\nuViaDrill 100\nAddNet \"VCC\"\n$$EndNCLASS\n$$EndBOARD\n"
+    let b = read_legacy(std.bytes.of_str(text), "a.brd")?
+    assert b.pro.has_rules && b.pro.min_track_width == 127000 && b.pro.min_via_diameter == 508000 && b.pro.min_through_hole_diameter == 254000
+    assert b.pro.min_microvia_diameter == 381000 && b.pro.min_microvia_drill == 152400 && b.pro.zone_min_clearance == 254000
+    assert b.pro.track_widths.len() == 1 && b.pro.track_widths[0] == 381000
+    assert b.pro.via_dimensions.len() == 1 && b.pro.via_dimensions[0].0 == 1016000 && b.pro.via_dimensions[0].1 == 508000
+    assert b.pro.defaults_nm.len() == 13 && b.pro.classes.len() == 2 && b.pro.classes[0].name == "Default" && b.pro.classes[1].name == "PWR"
+    assert b.pro.patterns.len() == 1 && b.pro.patterns[0].0 == "VCC" && b.pro.patterns[0].1 == "PWR"
 }

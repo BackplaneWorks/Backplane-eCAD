@@ -18,6 +18,7 @@ pub struct Model { id: str, name: str, stream: str }
 pub struct ProNetClass {
     name: str, full: bool = true
     clearance: i64 = -1, track_width: i64 = -1, via_diameter: i64 = -1, via_drill: i64 = -1
+    microvia_diameter: i64 = -1, microvia_drill: i64 = -1
     diff_pair_gap: i64 = -1, diff_pair_width: i64 = -1
 }
 
@@ -27,9 +28,11 @@ pub struct ProSettings {
     omit_meta_filename: bool = false
     has_min_via_annular_width: bool = false
     min_clearance: i64 = -1, min_copper_edge_clearance: i64 = -1, min_hole_clearance: i64 = -1
-    min_hole_to_hole: i64 = -1, min_silk_clearance: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
+    min_hole_to_hole: i64 = -1, min_microvia_diameter: i64 = -1, min_microvia_drill: i64 = -1
+    min_silk_clearance: i64 = -1, min_through_hole_diameter: i64 = -1, min_track_width: i64 = -1
     min_via_annular_width: i64 = -1, min_via_diameter: i64 = -1, solder_mask_to_copper_clearance: i64 = -1
-    via_dimensions: Vec<(i64, i64)> = []
+    zone_min_clearance: i64 = -1
+    defaults_nm: Vec<(str, i64)> = [], track_widths: Vec<i64> = [], via_dimensions: Vec<(i64, i64)> = []
     classes: Vec<ProNetClass> = [], patterns: Vec<(str, str)> = [], text_variables: Vec<(str, str)> = []
 }
 

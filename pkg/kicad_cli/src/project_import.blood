@@ -270,6 +270,8 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
     if nc.clearance >= 0 { obj = obj_set_sorted(obj, "clearance", nm_to_json(nc.clearance)) }
     if nc.diff_pair_gap >= 0 { obj = obj_set_sorted(obj, "diff_pair_gap", nm_to_json(nc.diff_pair_gap)) }
     if nc.diff_pair_width >= 0 { obj = obj_set_sorted(obj, "diff_pair_width", nm_to_json(nc.diff_pair_width)) }
+    if nc.microvia_diameter >= 0 { obj = obj_set_sorted(obj, "microvia_diameter", nm_to_json(nc.microvia_diameter)) }
+    if nc.microvia_drill >= 0 { obj = obj_set_sorted(obj, "microvia_drill", nm_to_json(nc.microvia_drill)) }
     if nc.track_width >= 0 { obj = obj_set_sorted(obj, "track_width", nm_to_json(nc.track_width)) }
     if nc.via_diameter >= 0 { obj = obj_set_sorted(obj, "via_diameter", nm_to_json(nc.via_diameter)) }
     if nc.via_drill >= 0 { obj = obj_set_sorted(obj, "via_drill", nm_to_json(nc.via_drill)) }
@@ -277,9 +279,10 @@ fn make_netclass_json(nc: kicad_import.ProNetClass, template: std.json.Value) ->
 }
 
 fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str = "") -> str {
-    if !ps.has_rules && !ps.omit_meta_filename && ps.via_dimensions.is_empty() && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
+    let has_ds = ps.has_rules || !ps.via_dimensions.is_empty() || !ps.track_widths.is_empty() || !ps.defaults_nm.is_empty() || ps.zone_min_clearance >= 0
+    if !has_ds && !ps.omit_meta_filename && ps.classes.is_empty() && ps.patterns.is_empty() && ps.text_variables.is_empty() { return pro_txt.clone() }
     let root = std.json.Value.parse(pro_txt) catch { _ => return pro_txt.clone() }
-    if ps.has_rules || !ps.via_dimensions.is_empty() {
+    if has_ds {
         if root.get_view("board") is .Some(brd) {
             let ds_opt = brd.get_view("design_settings")
             if ds_opt is .None {
@@ -295,6 +298,18 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
         if root.get_view("board") is .Some(brd) {
             if brd.get_view("design_settings") is .Some(ds) {
                 let ds2 = ds.clone()
+                if !ps.defaults_nm.is_empty() || ps.zone_min_clearance >= 0 {
+                    if ds2.get_view("defaults") is .Some(defs) {
+                        let d2 = defs.clone()
+                        for (k, v) in ps.defaults_nm { d2 = obj_set(d2, k, nm_to_json(v)) }
+                        if ps.zone_min_clearance >= 0 {
+                            if d2.get_view("zones") is .Some(z) {
+                                d2 = obj_set(d2, "zones", obj_set(z.clone(), "min_clearance", nm_to_json(ps.zone_min_clearance)))
+                            }
+                        }
+                        ds2 = obj_set(ds2, "defaults", d2)
+                    }
+                }
                 if ps.has_rules {
                     if ds2.get_view("rules") is .Some(rules) {
                         let r = rules.clone()
@@ -302,6 +317,8 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                         if ps.min_copper_edge_clearance >= 0 { r = obj_set(r, "min_copper_edge_clearance", nm_to_json(ps.min_copper_edge_clearance)) }
                         if ps.min_hole_clearance >= 0 { r = obj_set(r, "min_hole_clearance", nm_to_json(ps.min_hole_clearance)) }
                         if ps.min_hole_to_hole >= 0 { r = obj_set(r, "min_hole_to_hole", nm_to_json(ps.min_hole_to_hole)) }
+                        if ps.min_microvia_diameter >= 0 { r = obj_set(r, "min_microvia_diameter", nm_to_json(ps.min_microvia_diameter)) }
+                        if ps.min_microvia_drill >= 0 { r = obj_set(r, "min_microvia_drill", nm_to_json(ps.min_microvia_drill)) }
                         if ps.min_silk_clearance >= 0 { r = obj_set(r, "min_silk_clearance", nm_to_json(ps.min_silk_clearance)) }
                         if ps.min_through_hole_diameter >= 0 { r = obj_set(r, "min_through_hole_diameter", nm_to_json(ps.min_through_hole_diameter)) }
                         if ps.min_track_width >= 0 { r = obj_set(r, "min_track_width", nm_to_json(ps.min_track_width)) }
@@ -310,6 +327,11 @@ fn apply_pro_settings(pro_txt: str, ps: kicad_import.ProSettings, pro_leaf: str 
                         if ps.solder_mask_to_copper_clearance >= 0 { r = obj_set(r, "solder_mask_to_copper_clearance", nm_to_json(ps.solder_mask_to_copper_clearance)) }
                         ds2 = obj_set(ds2, "rules", r)
                     }
+                }
+                if !ps.track_widths.is_empty() {
+                    let tarr = std.buf.new<std.json.Value>()
+                    for tw in ps.track_widths { tarr.push(nm_to_json(tw)) }
+                    ds2 = obj_set(ds2, "track_widths", std.json.Value.List { items: tarr })
                 }
                 if !ps.via_dimensions.is_empty() {
                     let varr = std.buf.new<std.json.Value>()
