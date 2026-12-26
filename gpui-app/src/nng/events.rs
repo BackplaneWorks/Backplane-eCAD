@@ -125,8 +125,8 @@ pub(super) struct State {
     events: VecDeque<(u64, Vec<u8>)>,
     last: u64,
     frames: Vec<(u64, Frame)>,
-    /// Per-pane last canvas input instant (`FrameInfo.canvas_input_ago_ms`).
-    pane_input: std::collections::HashMap<u64, Instant>,
+    /// Per-(pane, frame kind) last canvas input instant (`FrameInfo.canvas_input_ago_ms`).
+    frame_input: std::collections::HashMap<(u64, u8), Instant>,
     /// Per-(pane, frame kind) interactive tool state (`FrameInfo.tool_busy`, `tool_name`).
     tools: std::collections::HashMap<(u64, u8), Activity>,
     /// The open documents by the engine's number, and the last revision of each that was looked at.
@@ -222,8 +222,8 @@ impl Queue {
             .flat_map(|(pane, f)| {
                 let mut bytes = f.encode();
                 let ago = state
-                    .pane_input
-                    .get(pane)
+                    .frame_input
+                    .get(&(*pane, f.kind))
                     .map_or(u64::MAX, |at| now.saturating_duration_since(*at).as_millis() as u64);
                 bytes.extend(count(14, ago));
                 if let Some(act) = state.tools.get(&(*pane, f.kind)) {
@@ -266,9 +266,9 @@ impl Teller {
         self.queue.state().push(Kind::ChecksDone, frame, "", &field(9, &checks.encode()));
         self.queue.rang.notify_all();
     }
-    /// Record the latest monotonic canvas input timestamp for this pane (`FrameInfo.canvas_input_ago_ms`).
-    pub fn canvas_input(&self, at: Instant) {
-        self.queue.state().pane_input.insert(self.pane, at);
+    /// Record the latest monotonic canvas input timestamp for `(this pane, kind)` (`FrameInfo.canvas_input_ago_ms`).
+    pub fn canvas_input(&self, kind: u8, at: Instant) {
+        self.queue.state().frame_input.insert((self.pane, kind), at);
     }
     /// Record interactive tool state for `(this pane, kind)` (`FrameInfo.tool_busy`, `tool_name`).
     pub fn tool_state(&self, kind: u8, busy: bool, name: &str) {
@@ -359,7 +359,7 @@ impl Drop for Teller {
     fn drop(&mut self) {
         self.frames(vec![]);
         let mut state = self.queue.state();
-        state.pane_input.remove(&self.pane);
+        state.frame_input.retain(|(pane, _), _| *pane != self.pane);
         state.tools.retain(|(pane, _), _| *pane != self.pane);
     }
 }
@@ -576,23 +576,33 @@ mod tests {
     fn get_frames_reports_canvas_idle_aging_and_tool_state() {
         let queue = Arc::new(Queue::default());
         let pane = Teller::new(queue.clone());
-        pane.frames(vec![frame(1, "board", true)]);
+        pane.frames(vec![frame(1, "board", true), frame(2, "sheet", false)]);
 
-        // Fresh frame before any canvas input reports u64::MAX and tool_busy = false.
+        let frames_of = |body: &[u8]| -> Vec<Vec<u8>> {
+            let mut out = vec![];
+            plan::fields(body, |key, _, data| if key == 10 { out.push(data.to_vec()) }).unwrap();
+            out
+        };
+
+        // Fresh frames before any canvas input both report u64::MAX and tool_busy = false.
         let t0 = Instant::now();
-        let fresh = part(&queue.frames_at(t0), 1).unwrap().to_vec();
-        assert_eq!(crate::engine::agents::number(&fresh, 14), u64::MAX);
-        assert_eq!(crate::engine::agents::number(&fresh, 15), 0);
-        assert_eq!(part(&fresh, 16), None);
+        let fresh = frames_of(&queue.frames_at(t0));
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(crate::engine::agents::number(&fresh[0], 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&fresh[1], 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&fresh[0], 15), 0);
+        assert_eq!(part(&fresh[0], 16), None);
 
-        // After input + active tool, two polls at later instants age monotonically without repaint.
-        pane.canvas_input(t0);
+        // Click only PCB + active tool: PCB ages monotonically across polls while untouched schematic stays u64::MAX.
+        pane.canvas_input(1, t0);
         pane.tool_state(1, true, "Route");
-        let poll1 = part(&queue.frames_at(t0 + Duration::from_millis(120)), 1).unwrap().to_vec();
-        let poll2 = part(&queue.frames_at(t0 + Duration::from_millis(650)), 1).unwrap().to_vec();
-        assert_eq!(crate::engine::agents::number(&poll1, 14), 120);
-        assert_eq!(crate::engine::agents::number(&poll2, 14), 650);
-        assert_eq!(crate::engine::agents::number(&poll1, 15), 1);
-        assert_eq!(part(&poll1, 16).unwrap(), b"Route");
+        let poll1 = frames_of(&queue.frames_at(t0 + Duration::from_millis(120)));
+        let poll2 = frames_of(&queue.frames_at(t0 + Duration::from_millis(650)));
+        assert_eq!(crate::engine::agents::number(&poll1[0], 14), 120);
+        assert_eq!(crate::engine::agents::number(&poll2[0], 14), 650);
+        assert_eq!(crate::engine::agents::number(&poll1[1], 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&poll2[1], 14), u64::MAX);
+        assert_eq!(crate::engine::agents::number(&poll1[0], 15), 1);
+        assert_eq!(part(&poll1[0], 16).unwrap(), b"Route");
     }
 }
