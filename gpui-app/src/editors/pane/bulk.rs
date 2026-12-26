@@ -24,6 +24,7 @@ mod cleanup_drawings;
 mod options;
 mod grids;
 mod layer_pairs;
+mod bus_alias;
 pub(in crate::editors::pane) use grids::GridOverrides;
 mod paste_special;
 mod push_pad;
@@ -86,6 +87,8 @@ pub(super) enum Kind {
     SwapGateNets,
     /// Group Properties (`common.Groups.groupProperties`).
     GroupProperties,
+    /// Create Bus Alias (`eeschema.InteractiveEdit.createBusAlias`).
+    BusAlias,
     Layers,
     Move,
     Relative,
@@ -127,6 +130,7 @@ impl Kind {
             Self::SwapPadNets => ("Swap Pad Nets", Icon::Pad, "Apply"),
             Self::SwapGateNets => ("Swap Gate Nets", Icon::Pad, "Apply"),
             Self::GroupProperties => ("Group Properties", Icon::Properties, "Apply"),
+            Self::BusAlias => ("Create Bus Alias", Icon::Bus, "Create"),
             Self::Delete => ("Global Deletions", Icon::Delete, "Delete"),
             Self::Layers => ("Swap Layers", Icon::Layers, "Swap"),
             Self::Move => ("Move Exactly", Icon::Move, "Move"),
@@ -235,6 +239,7 @@ pub(super) struct Form {
     symbols: renew::Symbols,
     parts: renew_parts::Parts,
     pairs: layer_pairs::Pairs,
+    bus_alias: bus_alias::BusAliasForm,
     clip: String,
     push_pad_mark: Option<crate::engine::Mark>,
     swap_pad_ids: Vec<u64>,
@@ -317,6 +322,7 @@ impl Form {
             symbols: Default::default(),
             parts: Default::default(),
             pairs: Default::default(),
+            bus_alias: Default::default(),
         }
     }
     fn tick(&mut self, name: impl Into<String>, on: bool) {
@@ -417,7 +423,7 @@ impl Form {
             Kind::Neaten => self.lay_out_neat(),
             Kind::Unused => self.lay_out_unused(),
             // Laid out where the grid is known.
-            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties => {}
+            Kind::Numbers | Kind::Outset | Kind::Convert | Kind::Stack | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias => {}
             Kind::Layers => {
                 for (group, on) in [("Copper", true), ("Other layers", false)] {
                     self.head(group);
@@ -591,7 +597,7 @@ impl Form {
             Kind::Outset => self.outset_edit(),
             Kind::Convert => self.convert_edit(),
             Kind::Stack => self.stack_edit(),
-            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
+            Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias | Kind::Renew | Kind::Exchange | Kind::RenewParts | Kind::ExchangeParts => Err("These are not one edit".into()),
             _ => self.place(),
         }
     }
@@ -743,6 +749,7 @@ impl KicadBloodPane {
             Kind::SwapPadNets => return self.run_swap_pad_nets(),
             Kind::SwapGateNets => return self.run_swap_gate_nets(),
             Kind::GroupProperties => return self.open_group_props(),
+            Kind::BusAlias => return self.open_bus_alias(),
             _ => {}
         }
         if self.mode() != EditorMode::Pcb {
@@ -915,9 +922,14 @@ impl KicadBloodPane {
                     }
                     return;
                 }
-                let fill = self.bulk.take().is_some_and(|f| f.kind == Kind::Drops || f.kind == Kind::Unused && f.has_zones());
+                let done = self.bulk.take();
+                let fill = done.as_ref().is_some_and(|f| f.kind == Kind::Drops || f.kind == Kind::Unused && f.has_zones());
+                let project_changed = done.as_ref().is_some_and(|f| f.kind == Kind::BusAlias);
                 self.refocus = true;
                 self.sync();
+                if project_changed {
+                    self.project_written(cx);
+                }
                 if fill {
                     self.fill_zones(None, None, 0, cx);
                 }
@@ -964,6 +976,9 @@ impl KicadBloodPane {
         if form.kind == Kind::GroupProperties {
             return self.apply_group_props();
         }
+        if form.kind == Kind::BusAlias {
+            return self.apply_bus_alias();
+        }
         if let Some(stack) = form.stack_to_place() {
             return self.stack_in_hand(stack?);
         }
@@ -997,7 +1012,7 @@ impl KicadBloodPane {
             Kind::Outset => self.outset_done(&what),
             Kind::Convert => self.convert_done(&what),
             Kind::Stack => format!("{}. Run DRC", what.replacen("Changes", "Changed", 1)),
-            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties => what,
+            Kind::Drops | Kind::Options | Kind::Grids | Kind::Pairs | Kind::Special | Kind::PushPad | Kind::SwapPadNets | Kind::SwapGateNets | Kind::GroupProperties | Kind::BusAlias => what,
             // With nothing else to change, nothing did.
             Kind::Own if net_kept.is_some() && what.starts_with("Changes Net") && !what.contains(',') => net_kept.unwrap_or_default(),
             Kind::Pad | Kind::Own => {

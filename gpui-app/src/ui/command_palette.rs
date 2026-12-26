@@ -426,6 +426,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         CommandEntry::new("edit.array", "Create Array", "Edit", "Ctrl+T"),
         CommandEntry::new("edit.array_circle", "Create Array in a Circle", "Edit", ""),
         CommandEntry::new("edit.sheet_page", "Edit Sheet Page Number", "Edit", ""),
+        CommandEntry::new("edit.create_bus_alias", "Create Bus Alias from Selection", "Edit", ""),
         CommandEntry::new("tools.text_variables", "Text Variables of the Project", "Tools", ""),
         CommandEntry::new("edit.text_graphics", "Edit Text & Graphics — Size, Font, Colour and Lines of Many", "Edit", ""),
         CommandEntry::new("edit.pad", "Pad Properties — of the Pad Under the Pointer or the Selected Footprint", "Edit", ""),

@@ -280,6 +280,7 @@ const SCHEMATIC: &[(&str, Does)] = {
         ("InteractiveEdit.changeSymbol", Run(ChangeSymbol)),
         ("InteractiveEdit.updateSymbols", Run(UpdateSymbols)),
         ("InteractiveEdit.cleanupSheetPins", Run(CleanSheetPins)),
+        ("InteractiveEdit.createBusAlias", Id("edit.create_bus_alias")),
         ("InteractiveEdit.editTextAndGraphics", Id("edit.text_graphics")),
         ("InteractiveEdit.lock", Run(Lock)),
         ("InteractiveEdit.unlock", Run(Unlock)),
@@ -1078,6 +1079,7 @@ mod tests {
         assert_eq!(find("pcbnew.Control.ratsnestModeCycle"), Ok(Does::Run(Command::RatsnestModeCycle)));
         assert_eq!(find("pcbnew.Control.localRatsnestTool"), Ok(Does::Run(Command::LocalRatsnestTool)));
         assert_eq!(find("common.Groups.groupProperties"), Ok(Does::Id("group.properties")));
+        assert_eq!(find("eeschema.InteractiveEdit.createBusAlias"), Ok(Does::Id("edit.create_bus_alias")));
         assert_eq!(find("common.TableEditor.addRowAbove"), Ok(Does::Id("table.add_row_above")));
         assert_eq!(find("common.TableEditor.addRowBelow"), Ok(Does::Id("table.add_row_below")));
         assert_eq!(find("common.TableEditor.addColBefore"), Ok(Does::Id("table.add_col_before")));
