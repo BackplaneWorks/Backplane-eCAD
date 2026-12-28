@@ -758,9 +758,7 @@ pub fn is_abs(p: str) -> bool {
 
 /// `std.path.normalize` for `/` paths of any host: a network share keeps its two slashes.
 pub fn tidy(p: str) -> str {
-    let n = std.path.normalize(p)
-    if p.starts_with("//") && !p.starts_with("///") && std.path.host_flavor() is .Windows { return "/$n" }
-    n
+    kicad_sexpr.normalize_file(p)
 }
 
 /// A path of the host with `/` between its parts. Elsewhere than on Windows, `\` may be in a name.
@@ -790,7 +788,7 @@ fn tidy_folder(p: str) -> str {
 fn single_slashes(p: str) -> str {
     let out = p.clone()
     while out.contains("//") { out = out.replace("//", "/") }
-    out
+    if p.starts_with("//") && !p.starts_with("///") { "/$out" } else { out }
 }
 
 /// The file a library path means, or the path itself with an error.
@@ -801,9 +799,9 @@ fn Shelf.resolve(mut s: Shelf, path: str) -> str needs { std.sys.Fs } {
     let whole = is_abs(p)
     if whole && is_file(p) { return tidy(p) }
     // A variable without a value more likely stands for a whole path than for a part of one.
-    let here = if whole || p.starts_with(r"${") { single_slashes(p) } else { tidy_folder("${s.folder}/$p") }
+    let here = if whole || p.starts_with(r"${") { single_slashes(p) } else { tidy_folder(kicad_sexpr.join_file(s.folder, p)) }
     if is_there(here) { return here }
-    let there = if s.spice_dir.is_empty() { here.clone() } else if whole { tidy_folder(p) } else { tidy_folder("${s.spice_dir}/$p") }
+    let there = if s.spice_dir.is_empty() { here.clone() } else if whole { tidy_folder(p) } else { tidy_folder(kicad_sexpr.join_file(s.spice_dir, p)) }
     if is_there(there) { return there }
     if there == here { s.unrated("Simulation model library not found at '$here'") }
     else { s.unrated("Simulation model library not found at '$here' or '$there'") }
@@ -846,7 +844,7 @@ fn Shelf.read_units(mut s: Shelf, path: str, depth: u64, mut out: Vec<Unit>) nee
             .Include { path: inner } => {
                 let file = inner.clone()
                 if !is_abs(file) && !path.starts_with(EMBED) {
-                    let near = tidy_folder("${split_path(path).0}/$file")
+                    let near = tidy_folder(kicad_sexpr.join_file(split_path(path).0, file))
                     if is_there(near) { file = near }
                 }
                 file = s.resolve(file)
@@ -1317,4 +1315,10 @@ test "the folder variables of an older KiCad stand for today's" {
     assert s.expand(r"${KICAD7_SYMBOL_DIR}/a.sp") == "/s/a.sp" && s.expand(r"${KICAD_SYMBOL_DIR}/a.sp") == "/s/a.sp"
     assert s.expand(r"${KICAD8_SYMBOL_DIR}/a.sp") == "/eight/a.sp"
     assert s.expand(r"${KICADX_SYMBOL_DIR}/a.sp") == r"${KICADX_SYMBOL_DIR}/a.sp"
+}
+
+test "SPICE library at the filesystem root does not turn into a share" {
+    assert tidy_folder(std.path.join("/", "gone.lib")) == "/gone.lib"
+    assert tidy_folder(std.path.join("//server/share", "gone.lib")) == "//server/share/gone.lib"
+    assert single_slashes("//server/share//gone.lib") == "//server/share/gone.lib"
 }

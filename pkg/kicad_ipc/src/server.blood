@@ -334,11 +334,7 @@ pub fn file_path(path: str) -> str {
 /// preserving UNC `//server/share` roots.
 pub fn normalize_path(path: str) -> str {
     let p = file_path(path)
-    if p.starts_with("//") {
-        let tail = std.path.normalize(p[1..p.len()].clone())
-        return "/$tail"
-    }
-    std.path.normalize(p)
+    kicad_sexpr.normalize_file(p)
 }
 
 /// True for POSIX `/...`, Windows `C:\...` and `C:/...`, verbatim `\\?\...`, and shares `\\...`.

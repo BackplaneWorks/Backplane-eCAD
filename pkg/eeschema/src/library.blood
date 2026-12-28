@@ -44,7 +44,7 @@ fn variables(project: str, env: Map<str, str>) -> Map<str, str> {
 pub fn rows(kind: str, project: str, global_table: str, env: Map<str, str>) -> Vec<Row> needs { std.sys.Fs } {
     let vars = variables(project, env)
     let out: Vec<Row> = []
-    if !project.is_empty() { rows_at("$project/${table_file(kind)}", "project", vars, 0, mut out) }
+    if !project.is_empty() { rows_at(kicad_sexpr.join_file(project, table_file(kind)), "project", vars, 0, mut out) }
     rows_at(global_table, "global", vars, 0, mut out)
     out
 }
@@ -110,7 +110,7 @@ pub fn get_table(r: TableRequest) -> TableReply needs { std.sys.Fs } {
         return out
     }
     if r.scope != "both" {
-        out.path = if r.scope == "project" { "${r.project}/${table_file(r.kind)}" } else { r.global_table.clone() }
+        out.path = if r.scope == "project" { kicad_sexpr.join_file(r.project, table_file(r.kind)) } else { r.global_table.clone() }
         if (if r.scope == "project" { r.project.is_empty() } else { r.global_table.is_empty() }) {
             out.path = ""
             out.valid = false
@@ -160,7 +160,7 @@ pub fn add_entry(r: AddRequest) -> AddReply needs { std.sys.Fs } {
     if !project && r.global_table.is_empty() {
         return AddReply { code: "LCS_NOT_FOUND", message: "Global library table is not available" }
     }
-    let table = if project { "${r.project}/${table_file(r.kind)}" } else { r.global_table.clone() }
+    let table = if project { kicad_sexpr.join_file(r.project, table_file(r.kind)) } else { r.global_table.clone() }
     try {
         let text = if exists(table) { read_file(table)? } else { "" }
         let rows = kicad_sexpr.read_table(text) catch {
@@ -227,7 +227,7 @@ pub fn load_symbols(path: str) -> Vec<eeschema.symbol_format.Entry> needs { std.
     if !is_dir(path) { return symbols_of(read_file(path)?, path)? }
     let out: Vec<eeschema.symbol_format.Entry> = []
     for f in files_in(path, ".kicad_sym")? {
-        for e in symbols_of(read_file("$path/$f")?, f)? { out.push(e.clone()) }
+        for e in symbols_of(read_file(kicad_sexpr.join_file(path, f))?, f)? { out.push(e.clone()) }
     }
     out
 }
@@ -237,11 +237,11 @@ fn store_symbols(path: str, all: [eeschema.symbol_format.Entry], changed: [str],
     if !is_dir(path) { return write_file(path, eeschema.symbol_format.write(all))?; return }
     for e in all {
         if !has(changed, e.name) { continue }
-        write_file("$path/${kicad_sexpr.item_file_name(e.name)}.kicad_sym", eeschema.symbol_format.write([
+        write_file(kicad_sexpr.join_file(path, "${kicad_sexpr.item_file_name(e.name)}.kicad_sym"), eeschema.symbol_format.write([
             eeschema.symbol_format.Entry { name: e.name.clone(), parent: e.parent.clone(), body: e.body.clone() }]))?
     }
     for n in gone {
-        let f = "$path/${kicad_sexpr.item_file_name(n)}.kicad_sym"
+        let f = kicad_sexpr.join_file(path, "${kicad_sexpr.item_file_name(n)}.kicad_sym")
         std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { fail because("cannot delete '$f'") } }
     }
 }
@@ -291,7 +291,7 @@ fn footprints_of(path: str) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } 
     let names: Vec<str> = []
     if one { names.push(std.path.file_name(path) ?? "") } else { names = files_in(path, ".kicad_mod")? }
     for f in names {
-        let text = read_file("$folder/$f")?
+        let text = read_file(kicad_sexpr.join_file(folder, f))?
         footprint_name(text, f)?
         // A footprint on disk goes by its file's name.
         let name = f.strip_suffix(".kicad_mod") ?? f.clone()
@@ -365,8 +365,8 @@ fn source(r: ItemsRequest, all: [Row]) -> Vec<Item> needs { std.sys.Fs } fails {
         path = kicad_sexpr.expand(r.source_path, variables(r.project, r.env))
         let path_abs = path.starts_with("/") || path.starts_with("\\") ||
             (path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\'))
-        if !path_abs { path = "${r.project}/$path" }
-        path = std.path.normalize(path)
+        if !path_abs { path = kicad_sexpr.join_file(r.project, path) }
+        path = kicad_sexpr.normalize_file(path)
         if !exists(path) { fail because("source_path '$path' does not exist") }
         kicad_only(r.source_plugin_type, path, r.kind)?
     } else if r.source_text.is_empty() && !r.source_library.is_empty() {
@@ -491,7 +491,7 @@ fn store(r: ItemsRequest, to: Row, move from: Vec<Item>, importing: bool) -> Ite
                 if !exists(to.path) {
                     std.sys.Fs.make_dir_all(to.path) catch { std.sys.IoError { .. } => { fail because("cannot create '${to.path}'") } }
                 }
-                write_file("${to.path}/$key.kicad_mod", footprint_named(x.text, name)?)?
+                write_file(kicad_sexpr.join_file(to.path, "$key.kicad_mod"), footprint_named(x.text, name)?)?
             }
             if !there { present.push(move key) }
         }
@@ -514,7 +514,7 @@ pub fn delete_items(r: ItemsRequest) -> ItemsReply needs { std.sys.Fs } {
         for n in r.names {
             let row = ItemResult { library: r.library.clone(), name: n.clone(), status: "LIS_DELETED" }
             if r.kind == "footprint" {
-                let f = "${to.path}/${kicad_sexpr.item_file_name(n)}.kicad_mod"
+                let f = kicad_sexpr.join_file(to.path, "${kicad_sexpr.item_file_name(n)}.kicad_mod")
                 if exists(f) {
                     std.sys.Fs.remove(f) catch { std.sys.IoError { .. } => { row.status = "LIS_FAILED"; row.message = "cannot delete '$f'" } }
                 } else { row.status = "LIS_NOT_FOUND" }
@@ -578,7 +578,7 @@ pub fn get_items(r: ItemsRequest) -> TextsReply needs { std.sys.Fs } {
                     .None => out.missing.push(n.clone()),
                 }
             } else {
-                let f = "${x.path}/${kicad_sexpr.item_file_name(n)}.kicad_mod"
+                let f = kicad_sexpr.join_file(x.path, "${kicad_sexpr.item_file_name(n)}.kicad_mod")
                 if exists(f) { out.items.push(NamedText { name: n.clone(), text: read_file(f)? }) } else { out.missing.push(n.clone()) }
             }
         }
@@ -592,7 +592,7 @@ fn load_symbol(x: Row, name: str) -> Option<kicad_sexpr.Tree> needs { std.sys.Fs
     if is_dir(x.path) {
         let next = name.clone()
         while !next.is_empty() && eeschema.symbol_format.find(entries, next).is_none() {
-            let f = "${x.path}/${kicad_sexpr.item_file_name(next)}.kicad_sym"
+            let f = kicad_sexpr.join_file(x.path, "${kicad_sexpr.item_file_name(next)}.kicad_sym")
             if !exists(f) { break }
             let up = ""
             for e in symbols_of(read_file(f)?, f)? {
@@ -659,5 +659,12 @@ pub fn dispatch(op: str, input: str) -> Option<str> needs { std.sys.Fs } fails {
         "GetLibraryItems" => .Some(std.json.encode(list_items(std.json.decode<ItemsRequest>(input)?))),
         "GetItemsFromLibrary" => .Some(std.json.encode(get_items(std.json.decode<ItemsRequest>(input)?))),
         _ => .None,
+    }
+}
+
+test "library table at slash is not a share" {
+    provide { std.sys.MemFs() } {
+        let table = get_table(TableRequest { kind: "symbol", scope: "project", project: "/", env: Map.new() })
+        assert table.path == "/sym-lib-table"
     }
 }

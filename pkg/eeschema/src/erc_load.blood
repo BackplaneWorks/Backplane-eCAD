@@ -1033,10 +1033,8 @@ priv fn name_missing(mut s: Screen) {
 pub fn child_file(parent: str, file: str) -> str {
     let dir = std.path.parent(parent) catch { _ => "." }
     let name = file.replace("\\", "/")
-    let joined = std.path.join(dir, name)
-    // Normalization collapses //server/share to a local absolute path.
-    if joined.starts_with("//") { return "/${std.path.normalize(joined[1..joined.len()].clone())}" }
-    std.path.normalize(joined)
+    let joined = kicad_sexpr.join_file(dir, name)
+    kicad_sexpr.normalize_file(joined)
 }
 
 /// Resolve once, against the root project, never the environment or the
@@ -1153,7 +1151,7 @@ fn root_sheet(path: str, settings: Settings) -> RootSheet needs { std.sys.Fs } {
     if file.ends_with(".sch") {
         // KiCad keeps the whole path of such a root.
         let here = (try std.sys.Fs.read_link("/proc/self/cwd")).ok() ?? ""
-        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { std.path.normalize("$here/$path") } }
+        return RootSheet { name: "Root", file: if path.starts_with("/") || here.is_empty() { path.clone() } else { kicad_sexpr.normalize_file(kicad_sexpr.join_file(here, path)) } }
     }
     let stem = sheet_stem(file)
     let text = (try std.sys.Fs.read_text("${sheet_stem(path)}.kicad_pro")).ok()
@@ -1190,7 +1188,7 @@ fn by_file(texts: Map<str, str>) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for k in texts.keys() {
         let end = std.text.find(k, "\n") ?? k.len()
-        let file: str = std.path.normalize(k[0..end].clone())
+        let file: str = kicad_sexpr.normalize_file(k[0..end].clone())
         let part: str = k[end..k.len()].clone()
         out.insert("$file$part", texts.lookup(k) ?? "")
     }
@@ -1202,7 +1200,7 @@ pub fn load_screens_with_settings(root: str, texts: Map<str, str>, settings: Set
     needs { std.sys.Fs } fails { BadSheet }
 {
     let out: Vec<Screen> = []
-    let norm_root = std.path.normalize(root)
+    let norm_root = kicad_sexpr.normalize_file(root)
     let queue: Vec<str> = [norm_root.clone()]
     for tls in settings.top_level_sheets {
         let f = child_file(norm_root, tls.filename)

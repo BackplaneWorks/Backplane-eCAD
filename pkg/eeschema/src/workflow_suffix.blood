@@ -186,7 +186,7 @@ fn Shared.accepts(s: Shared, refs: [Ref], r: Ref, mates: [u64], number: i64) -> 
 /// Whether the instances of a sheet share their numbers, so that annotating asks for `AnnotateRequest.symbol_order`.
 /// `texts` are unsaved files by path.
 pub fn shares_numbers(root: str, texts: Map<str, str>) -> bool needs { std.sys.Fs } {
-    let top = std.path.normalize(root)
+    let top = kicad_sexpr.normalize_file(root)
     let dir = std.path.parent(top) catch { _ => "." }
     let .Some(text) = text_of("$dir/${stem(top)}.kicad_pro", texts) else { return false }
     let settings = eeschema.erc.Settings.parse(text) catch { std.json.Bad { .. } => { return false } }

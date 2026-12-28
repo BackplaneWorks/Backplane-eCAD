@@ -2020,7 +2020,7 @@ pub fn load_schematic_file(path: str) -> SchematicSheet needs { std.sys.Fs } fai
 
 // Recursively load a root .kicad_sch and all referenced hierarchical sub-sheets.
 pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { std.sys.Fs } fails { ParseError } {
-    let norm_root = std.path.normalize(root_sch_path)
+    let norm_root = kicad_sexpr.normalize_file(root_sch_path)
     let root_sheet = load_schematic_file(norm_root)?
     let root_uuid = root_sheet.uuid.clone()
     let sheets_by_file: Map<str, SchematicSheet> = Map.new()
@@ -2114,5 +2114,18 @@ pub fn SchematicProject.settle_rule_areas(mut p: SchematicProject, texts: Map<st
             s.sheets[i].exclude_from_sim = on[3]
         }
         p.sheets_by_file.insert(f.clone(), move s)
+    }
+}
+
+test "UNC load_project_schematic keeps both share paths" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.create_dir_mode("//server", 448)?
+        std.sys.Fs.create_dir_mode("//server/share", 448)?
+        let root = "//server/share/r.kicad_sch"
+        let sub = "//server/share/c.kicad_sch"
+        std.sys.write_text(root, r#"(kicad_sch (version 20260306) (uuid top) (sheet (uuid s) (property "Sheetfile" "c.kicad_sch")))"#)?
+        std.sys.write_text(sub, "(kicad_sch (version 20260306) (uuid child))")?
+        let p = load_project_schematic(root)?
+        assert p.root_path == root && p.sheets_by_file.contains(sub)
     }
 }

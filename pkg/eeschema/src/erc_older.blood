@@ -11,7 +11,7 @@ pub struct OlderTexts { world: World, v9: bool }
 /// The design at `root`, with `texts` in place of the files of those names. `clock` tells the time, and `words` go before
 /// the variables of the project.
 pub fn OlderTexts.open(root: str, texts: Map<str, str>, v9: bool, clock: kicad_doc.text_math.World = kicad_doc.text_math.World {}, words: Vec<(str, str)> = []) -> Option<OlderTexts> needs { std.sys.Fs } {
-    let path = std.path.normalize(root)
+    let path = kicad_sexpr.normalize_file(root)
     let pro = "${sheet_stem(path)}.kicad_pro"
     let given = texts.lookup(pro)
     if given.is_none() { given = (try std.sys.Fs.read_text(pro)).ok() }
@@ -64,7 +64,7 @@ pub fn OlderTexts.mentions(o: OlderTexts, what: str) -> bool {
 /// to another question.
 pub fn OlderTexts.questions(o: OlderTexts, file: str, owner: TextOwner, id: str, text: str) -> Vec<kicad_doc.text_math.Asked> {
     let asked: Vec<kicad_doc.text_math.Asked> = []
-    let path = std.path.normalize(file)
+    let path = kicad_sexpr.normalize_file(file)
     for i in 0..o.world.sheets.len() {
         if !file.is_empty() && o.world.screens[o.world.sheets[i].screen].file != path { continue }
         let .Some(scope) = o.scope(owner, id, i) else { continue }
@@ -146,7 +146,7 @@ fn OlderTexts.kept(o: OlderTexts, text: str, scope: Scope) -> str {
 /// What a label, or the pin `id` of the sheet symbol `on`, names on every sheet of `file`.
 pub fn OlderTexts.names(o: OlderTexts, file: str, on: str, id: str, text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let path = std.path.normalize(file)
+    let path = kicad_sexpr.normalize_file(file)
     for i in 0..o.world.sheets.len() {
         let sc = o.world.sheets[i].screen
         if o.world.screens[sc].file != path { continue }
@@ -199,7 +199,7 @@ fn OlderTexts.written_out(o: OlderTexts, text: str, scope: Scope, sheet: u64) ->
 /// no words where the uses of the sheet say different things or it cannot be told.
 pub fn OlderTexts.said(o: OlderTexts, file: str, owner: TextOwner, id: str, text: str) -> Option<Option<str>> {
     if !text.contains(r"${") && !text.contains("@{") { return .None }
-    let path = std.path.normalize(file)
+    let path = kicad_sexpr.normalize_file(file)
     let out: Option<str> = .None
     let any = false
     for i in 0..o.world.sheets.len() {

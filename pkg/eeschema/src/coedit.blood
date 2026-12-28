@@ -306,7 +306,7 @@ pub fn apply_sheet_delta(
     description: str,
     ops: Vec<SchOp>
 ) -> DeltaResult {
-    let norm = std.path.normalize(sheet_path)
+    let norm = kicad_sexpr.normalize_file(sheet_path)
     let sheet_uuid = if sess.proj.sheets_by_file.get_view(norm) is .Some(sh) {
         sh.uuid.clone()
     } else {
@@ -347,7 +347,7 @@ pub fn apply_sheet_delta(
 // Per-actor undo on a single sheet: reverts ONLY `actor`'s newest group, preserving other
 // actors' and the human's edits, then incrementally re-parses that sheet and updates connectivity.
 pub fn undo_actor_sheet(mut sess: IncrementalSession, sheet_path: str, actor: str) -> bool {
-    let norm = std.path.normalize(sheet_path)
+    let norm = kicad_sexpr.normalize_file(sheet_path)
     let .Some(src) = sess.sources.remove(norm) else { return false }
     let ok = kicad_doc.undo(mut src.doc, actor)
     if ok {
@@ -368,7 +368,7 @@ pub fn undo_actor_sheet(mut sess: IncrementalSession, sheet_path: str, actor: st
 }
 
 pub fn render_sheet(sess: IncrementalSession, sheet_path: str) -> Option<str> {
-    let norm = std.path.normalize(sheet_path)
+    let norm = kicad_sexpr.normalize_file(sheet_path)
     if sess.sources.get_view(norm) is .Some(src) {
         let txt = kicad_doc.render(src) catch { _ => return .None }
         return .Some(txt)

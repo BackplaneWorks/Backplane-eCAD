@@ -15,10 +15,10 @@ priv struct TableRow { uri: str, disabled: bool }
 pub fn LibraryHome.new(config: str, stock: str) -> LibraryHome {
     let vars: Map<str, str> = Map.new()
     for v in ["10", "9", "8", "7", "6"] {
-        vars.insert("KICAD${v}_SYMBOL_DIR", "$stock/symbols")
-        vars.insert("KICAD${v}_FOOTPRINT_DIR", "$stock/footprints")
-        vars.insert("KICAD${v}_TEMPLATE_DIR", "$stock/template")
-        vars.insert("KICAD${v}_3DMODEL_DIR", "$stock/3dmodels")
+        vars.insert("KICAD${v}_SYMBOL_DIR", kicad_sexpr.join_file(stock, "symbols"))
+        vars.insert("KICAD${v}_FOOTPRINT_DIR", kicad_sexpr.join_file(stock, "footprints"))
+        vars.insert("KICAD${v}_TEMPLATE_DIR", kicad_sexpr.join_file(stock, "template"))
+        vars.insert("KICAD${v}_3DMODEL_DIR", kicad_sexpr.join_file(stock, "3dmodels"))
     }
     LibraryHome { config: config.clone(), stock: stock.clone(), vars }
 }
@@ -26,7 +26,9 @@ pub fn LibraryHome.new(config: str, stock: str) -> LibraryHome {
 pub fn LibraryHome.path(h: LibraryHome, uri: str, project: str) -> str {
     let open_b = r"${"
     let open_p = r"$("
-    let out = uri.replace(r"${KIPRJMOD}", project).replace(r"$(KIPRJMOD)", project)
+    let prefix = if project.ends_with("/") { project.clone() } else { "$project/" }
+    let out = uri.replace(r"${KIPRJMOD}/", prefix).replace(r"$(KIPRJMOD)/", prefix)
+        .replace(r"${KIPRJMOD}", project).replace(r"$(KIPRJMOD)", project)
     if !out.contains(open_b) && !out.contains(open_p) { return out }
     for name in h.vars.keys() {
         if !out.contains(name) { continue }
@@ -72,7 +74,7 @@ priv fn read_table(h: LibraryHome, path: str, project: str, depth: u64, mut out:
 /// Where each symbol library is that a project in the folder `project` knows, by name; its own come first.
 pub fn symbol_library_files(home: LibraryHome, project: str) -> Map<str, str> needs { std.sys.Fs } {
     let rows: Map<str, TableRow> = Map.new()
-    read_table(home, "$project/sym-lib-table", project, 0, mut rows)
+    read_table(home, kicad_sexpr.join_file(project, "sym-lib-table"), project, 0, mut rows)
     read_table(home, "${home.config}/sym-lib-table", project, 0, mut rows)
     let out: Map<str, str> = Map.new()
     for name in rows.keys() { if rows.lookup(name) is .Some(row) { if !row.disabled { out.insert(name.clone(), row.uri.clone()) } } }
@@ -120,7 +122,7 @@ priv fn library_body(row: TableRow, lib: str, name: str, mut cache: Map<str, Opt
 {
     let key = library_key(row, lib, name)
     if !cache.contains(key) {
-        cache.insert(key.clone(), read_library(if key == lib { row.uri.clone() } else { "${row.uri}/$name.kicad_sym" }))
+        cache.insert(key.clone(), read_library(if key == lib { row.uri.clone() } else { kicad_sexpr.join_file(row.uri, "$name.kicad_sym") }))
     }
     let own = read_own(cache, key, name.replace("{slash}", "/"))?
     if own.parent.is_empty() || depth > 20 { return .Some(own) }
@@ -142,8 +144,8 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
     let symbols: Map<str, TableRow> = Map.new()
     let footprints: Map<str, TableRow> = Map.new()
     if tables {
-        read_table(home, "$project/sym-lib-table", project, 0, mut symbols)
-        read_table(home, "$project/fp-lib-table", project, 0, mut footprints)
+        read_table(home, kicad_sexpr.join_file(project, "sym-lib-table"), project, 0, mut symbols)
+        read_table(home, kicad_sexpr.join_file(project, "fp-lib-table"), project, 0, mut footprints)
     }
     read_table(home, "${home.config}/sym-lib-table", project, 0, mut symbols)
     read_table(home, "${home.config}/fp-lib-table", project, 0, mut footprints)
@@ -189,7 +191,7 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
                 if footprints.lookup(part.0) is .Some(row) {
                     if row.disabled { state = .Disabled }
                     else if !exists(row.uri) { state = .NoLibrary }
-                    else if !exists("${row.uri}/${part.1}.kicad_mod") { state = .NoFootprint }
+                    else if !exists(kicad_sexpr.join_file(row.uri, "${part.1}.kicad_mod")) { state = .NoFootprint }
                 } else { state = .NoLibrary }
                 placed.insert(fp.clone(), state)
             }
@@ -200,7 +202,7 @@ pub fn Model.check_libraries(mut m: Model, home: LibraryHome, project: str, tabl
             let part = split_id(af.footprint)
             if footprints.lookup(part.0) is .Some(row) {
                 if !row.disabled {
-                    if read_footprint_pads("${row.uri}/${part.1}.kicad_mod") is .Some(pads) {
+                    if read_footprint_pads(kicad_sexpr.join_file(row.uri, "${part.1}.kicad_mod")) is .Some(pads) {
                         m.footprint_pads.insert(af.footprint.clone(), pads)
                     }
                 }
@@ -254,7 +256,7 @@ pub fn Model.check_drawing_sheet(mut m: Model, home: LibraryHome, project: str, 
     let path = home.path(wks_file, project)
     let path_abs = path.starts_with("/") || path.starts_with("\\") ||
         (path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\'))
-    if !path_abs { path = std.path.normalize(std.path.join(project, path)) }
+    if !path_abs { path = kicad_sexpr.normalize_file(kicad_sexpr.join_file(project, path)) }
     let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return }
     let nodes = kicad_sexpr.parse(text) catch { kicad_sexpr.Bad { .. } => return }
     let s = Src { text, nodes, ids: Map.new(), version: 0 }
@@ -353,7 +355,7 @@ priv fn find_symbol(
     if row.disabled { return .NoLibrary }
     if row.uri.ends_with(".kicad_symdir") {
         // One file for each symbol.
-        if exists("${row.uri}/$name.kicad_sym") { return .Ok }
+        if exists(kicad_sexpr.join_file(row.uri, "$name.kicad_sym")) { return .Ok }
         return if exists(row.uri) { .NoSymbol } else { .Unloadable { uri: row.uri.clone() } }
     }
     if lower(row.uri).ends_with(".schlib") {
@@ -371,4 +373,9 @@ priv fn find_symbol(
         }
     }
     .Unloadable { uri: row.uri.clone() }
+}
+
+test "ERC project at slash keeps worksheet local" {
+    let home = LibraryHome.new("", "")
+    assert home.path(r"${KIPRJMOD}/a.kicad_wks", "/") == "/a.kicad_wks"
 }
