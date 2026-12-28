@@ -2,6 +2,71 @@
 /// Routes JSON RPCs from `docs/IPC_10X.md` into Blood engines in-process with zero subprocesses.
 namespace kicad_ffi
 
+/// Translate filesystem arguments only. In particular project can be inline
+/// JSON, library a nickname, and sheet_path a UUID path. Never rewrite bodies.
+priv fn file_args(op: str, input: str) -> str fails { std.json.Bad } {
+    if !input.contains(r"\\") && !input.contains(r"\u005") { return input.clone() }
+    // Leave non-JSON operations and parse errors to the original dispatcher.
+    if !input.trim().starts_with("{") { return input.clone() }
+    let v = std.json.Value.parse(input) catch { _ => return input.clone() }
+    let changed = false
+    let .Object { keys, values } = v else { return input.clone() }
+    let args = std.buf.new<std.json.Value>()
+    let tables = op == "GetLibraryTable" || op == "AddLibraryTableEntry" || op.ends_with("LibraryItems") || op == "GetItemsFromLibrary"
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let file = k == "path" || k == "root" || k == "schematic" || k == "project_dir" || k == "global_table" ||
+            k == "board_dir" || k == "out_path" ||
+            (k == "table" && op == "LibTable") || ((k == "board" || k == "library") && op == "SaveFootprintToLibrary") ||
+            (tables && (k == "project" || k == "source_path"))
+        if file && values[i] is .Str { value } {
+            let path = kicad_ipc.file_path(value)
+            if path != value { changed = true }
+            args.push(std.json.Value.Str { value: path })
+        } else if (k == "docs" || k == "texts" || k == "libraries") && values[i] is .Object { keys: names, values: bodies } {
+            let files = std.buf.new<str>()
+            let items = std.buf.new<std.json.Value>()
+            for j in 0..names.len() {
+                if k == "libraries" {
+                    files.push(names[j].clone())
+                    if (names[j] == "config" || names[j] == "data") && bodies[j] is .Str { value } {
+                        let path = kicad_ipc.file_path(value)
+                        if path != value { changed = true }
+                        items.push(std.json.Value.Str { value: path })
+                    } else { items.push(bodies[j].clone()) }
+                } else {
+                    let path = kicad_ipc.file_path(names[j])
+                    if path != names[j] { changed = true }
+                    files.push(path)
+                    items.push(bodies[j].clone())
+                }
+            }
+            args.push(std.json.Value.Object { keys: files, values: items })
+        } else { args.push(values[i].clone()) }
+    }
+    if !changed { return input.clone() }
+    std.json.encode(std.json.Value.Object { keys: keys.clone(), values: args })
+}
+
+test "FFI filesystem fields and open document keys use the same spelling" {
+    let raw = r#"{"path":"C:\\p\\v","texts":{"C:\\p\\v":"a\\b"},"project":"a\\b","sheet_path":"a\\b"}"#
+    let v = std.json.Value.parse(file_args("SchRunErc", raw)?)?
+    assert jtext(v, "path") == "C:/p/v"
+    assert jtext(v, "project") == r"a\b" && jtext(v, "sheet_path") == r"a\b"
+    let .Some(m) = v.get_view("texts") else { assert false; return }
+    assert jtext(m, "C:/p/v") == r"a\b"
+}
+
+
+test "FFI preserves literal POSIX backslashes and untouched request bytes" {
+    for body in [r#" { "path":"/p/sub\\Leaf","docs":{"/p/sub\\Leaf":7},"texts":{"/p/sub\\Leaf":"a\\b"} } "#,
+                 r#"{ "text" : "a\\n" }"#, r"non-json\\input", r"{invalid\\input"] {
+        assert file_args("SchRunErc", body)? == body
+    }
+    let req = r#"{"path":"C:\\p","n":18446744073709551615,"n":-1.2345678901234567e-12,"text":"Été","texts":{"/a\\b":"c\\d"}}"#
+    assert file_args("SchRunErc", req)? == req.replace(r"C:\\p", "C:/p")
+}
+
 @derive(std.Json)
 priv struct DecodeWorksheetRequest {
     text: str = ""
@@ -137,7 +202,7 @@ priv fn engine_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i
     needed = 0
     let .Some(op_s) = utf8(op) else { return E_UTF8 }
     let .Some(in_s) = utf8(input) else { return E_UTF8 }
-    let res = try { dispatch_stateless(op_s, in_s)? } catch {
+    let res = try { dispatch_stateless(op_s, file_args(op_s, in_s)?)? } catch {
         std.json.Bad { .. } => return E_PARSE
     }
     match res {
@@ -160,7 +225,8 @@ priv fn engine_bytes(op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i
 pub fn c_doc_engine_dispatch(doc: u64, op: [u8], input: [u8], mut out: [u8], mut needed: u64) -> i32 {
     needed = 0
     let .Some(op_s) = utf8(op) else { return E_UTF8 }
-    let .Some(in_s) = utf8(input) else { return E_UTF8 }
+    let .Some(raw) = utf8(input) else { return E_UTF8 }
+    let in_s = file_args(op_s, raw) catch { _ => return E_PARSE }
     if op_s.starts_with("multiboard.") {
         return provide { std.sys.SystemFs, std.sys.Clock.Live } { mb_live(doc, op_s, in_s, mut out, mut needed) }
     }

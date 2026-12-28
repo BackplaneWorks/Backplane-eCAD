@@ -325,7 +325,7 @@ priv fn last_at(s: str, sep: str) -> Option<u64> { (try s.rfind(sep)).ok() }
 /// path gets forward slashes (with verbatim prefixes stripped), which Windows
 /// also takes; any other path stays as it came, for a backslash is an ordinary
 /// letter in a Unix file name.
-priv fn file_path(path: str) -> str {
+pub fn file_path(path: str) -> str {
     let p = kicad_cli.paths.portable(path)
     if path.starts_with("\\\\") || p.starts_with("//") || (!p.starts_with("/") && kicad_cli.paths.absolute(p)) { p } else { path.clone() }
 }
