@@ -662,6 +662,9 @@ priv fn design_root(d: Open, texts: Map<str, str>) -> str needs { std.sys.Fs } {
 priv fn sheet_under(root: str, own: str, texts: Map<str, str>) -> bool needs { std.sys.Fs } {
     let seen: Set<str> = Set.new()
     let queue: Vec<str> = [root.clone()]
+    let cfg = eeschema.erc.hierarchy_settings(root, texts)
+    let lookup_name = eeschema.erc.lookup_project(eeschema.erc.sheet_project(root), cfg.project_text)
+    let vars = cfg.text_vars
     if (try std.sys.Fs.read_text("${root[0..root.len() - 10]}.kicad_pro")).ok() is .Some(project) {
         if (try eeschema.erc.Settings.parse(project)).ok() is .Some(set) {
             for t in set.top_level_sheets { queue.push(normalize_path(eeschema.erc.child_file(root, t.filename))) }
@@ -672,7 +675,7 @@ priv fn sheet_under(root: str, own: str, texts: Map<str, str>) -> bool needs { s
         if !seen.insert(file.clone()) { continue }
         let text = texts.lookup(file) ?? std.sys.Fs.read_text(file) ?? ""
         let screen = eeschema.erc.Screen.parse(file, text) catch { _ => continue }
-        for c in screen.sheets { queue.push(normalize_path(eeschema.erc.child_file(file, c.file))) }
+        for c in screen.sheets { queue.push(file_from(cut(file).0, eeschema.erc.sheet_name_for_lookup(c.file, lookup_name, vars))) }
     }
     false
 }

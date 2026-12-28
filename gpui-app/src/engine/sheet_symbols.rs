@@ -136,7 +136,7 @@ impl Doc {
         );
         autoplace::labels::arrange(&mut n, &self.ratios());
         let mut one = [n];
-        clipboard::fit_pasted_sheets(&mut one, &tree, &paths, &self.folder, &HashMap::new())?;
+        clipboard::fit_pasted_sheets_for(&mut one, &tree, &paths, &self.folder, &crate::editors::schematic_hierarchy::SheetPaths::load(&self.project_file()), &HashMap::new())?;
         Ok(Batch { put: one.into(), ..Batch::default() })
     }
     /// The height of new letters, in mm.

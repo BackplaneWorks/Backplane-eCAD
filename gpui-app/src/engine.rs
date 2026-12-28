@@ -1750,6 +1750,12 @@ impl Document {
         let _turn = self.turn()?;
         self.engine.show_copy(project, path)
     }
+    pub(crate) fn sheet_lookup(&self, file: &str) -> String {
+        if !file.contains("${") { return file.to_owned(); }
+        let root = self.engine.shown_project_dir().zip(self.shown_copy())
+            .map(|(dir, (project, _))| dir.join(format!("{project}.kicad_sch")));
+        crate::editors::schematic_hierarchy::SheetPaths::load(root.as_deref().unwrap_or(self.path())).resolve(file)
+    }
     /// The project and the path of the copy of the sheet that is shown.
     pub fn shown_copy(&self) -> Option<(String, String)> {
         self.engine.shown_copy()

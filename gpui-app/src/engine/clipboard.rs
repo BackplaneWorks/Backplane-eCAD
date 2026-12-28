@@ -338,12 +338,12 @@ fn unique_sheet_name(name: &str, used: &HashSet<String>) -> String {
 
 /// Check that pasting a `(sheet ...)` referencing `sheetfile` into a schematic with UUID `dest_uuid`
 /// in `dest_folder` will not create a direct or indirect recursive sheet hierarchy (A -> A or A -> B -> A).
-fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: &str) -> R<()> {
+fn check_sheet_cycle(lookup: &crate::editors::schematic_hierarchy::SheetPaths, sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: &str) -> R<()> {
     if sheetfile.is_empty() || dest_uuid.is_empty() || dest_folder.as_os_str().is_empty() {
         return Ok(());
     }
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut stack = vec![canon(&dest_folder.join(sheetfile))];
+    let mut stack = vec![canon(&dest_folder.join(lookup.resolve(sheetfile)))];
     let mut visited = HashSet::new();
     while let Some(cur) = stack.pop() {
         if !visited.insert(cur.clone()) {
@@ -359,7 +359,7 @@ fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: 
         let base = cur.parent().unwrap_or_else(|| std::path::Path::new("."));
         for child in parsed.all("sheet") {
             if let Some(sf) = child.sheet_file() {
-                stack.push(canon(&base.join(&sf)));
+                stack.push(canon(&base.join(lookup.resolve(&sf))));
             }
         }
     }
@@ -370,11 +370,23 @@ fn check_sheet_cycle(sheetfile: &str, dest_folder: &std::path::Path, dest_uuid: 
 /// reject recursive sheet cycles, preserve an unused sheet UUID in its original parent (so cut+paste
 /// back into the same parent keeps child symbol instance paths and PCB links intact), deduplicate
 /// `Sheetname` on collision, keep `Sheetfile`, and rewrite `(instances ...)` to `paths`.
+#[cfg(test)]
 pub(super) fn fit_pasted_sheets(
     items: &mut [Sexpr],
     target: &Sexpr,
     paths: &Sexpr,
     dest_folder: &std::path::Path,
+    original_sheets: &HashMap<usize, Sexpr>,
+) -> R<()> {
+    fit_pasted_sheets_for(items, target, paths, dest_folder, &Default::default(), original_sheets)
+}
+
+pub(super) fn fit_pasted_sheets_for(
+    items: &mut [Sexpr],
+    target: &Sexpr,
+    paths: &Sexpr,
+    dest_folder: &std::path::Path,
+    lookup: &crate::editors::schematic_hierarchy::SheetPaths,
     original_sheets: &HashMap<usize, Sexpr>,
 ) -> R<()> {
     let dest_uuid = target.get("uuid").map(|u| u.arg(0)).unwrap_or_default();
@@ -405,7 +417,7 @@ pub(super) fn fit_pasted_sheets(
 
     for (idx, n) in items.iter_mut().enumerate().filter(|(_, n)| n.key() == "sheet") {
         if let Some(sf) = n.sheet_file() {
-            check_sheet_cycle(&sf, dest_folder, &dest_uuid)?;
+            check_sheet_cycle(lookup, &sf, dest_folder, &dest_uuid)?;
         }
         // An unused UUID alone does not establish a move: the clipboard may
         // have come from an entirely different parent or project.
@@ -881,7 +893,7 @@ impl Doc {
             self.renumber_clip(clip, numbers, &sheet)?;
         }
         let dest_folder = self.folder.clone();
-        fit_pasted_sheets(&mut clip.items, &sheet, &paths, &dest_folder, original_sheets)?;
+        fit_pasted_sheets_for(&mut clip.items, &sheet, &paths, &dest_folder, &crate::editors::schematic_hierarchy::SheetPaths::load(&self.project_file()), original_sheets)?;
         Ok(added)
     }
     /// Number what is new on `sheet`, beside what the project and the sheet have.

@@ -312,6 +312,9 @@ priv fn project(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -
     if !root.ends_with(".kicad_sch") { fail Refusal { why: "$name must name the top sheet" } }
     let open: Map<str, str> = Map.new()
     for k in texts.keys() { open.insert(kicad_ipc.normalize_path(k), texts.lookup(k) ?? "") }
+    let cfg = eeschema.erc.hierarchy_settings(root, open)
+    let lookup_name = eeschema.erc.lookup_project(eeschema.erc.sheet_project(root), cfg.project_text)
+    let vars = cfg.text_vars
     let sheets: Map<str, eeschema.schematic.SchematicSheet> = Map.new()
     let queue: Vec<str> = [root.clone()]
     let at: u64 = 0
@@ -324,8 +327,7 @@ priv fn project(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -
         if text.is_empty() { fail Refusal { why: "cannot read $file" } }
         let sh = eeschema.schematic.parse_schematic_str(text, file) catch { e => fail Refusal { why: "$file: ${e.msg}" } }
         if file == root { id = sh.uuid.clone() }
-        let dir = std.path.parent(file) catch { _ => "." }
-        for sub in sh.sheets { if !sub.file.is_empty() { queue.push(kicad_ipc.normalize_path(std.path.join(dir, sub.file))) } }
+        for sub in sh.sheets { if !sub.file.is_empty() { queue.push(kicad_ipc.normalize_path(eeschema.erc.sheet_path(file, sub.file, lookup_name, vars))) } }
         sheets.insert(file, move sh)
     }
     let stem = root[0..root.len() - 10].clone()
@@ -334,7 +336,7 @@ priv fn project(v: std.json.Value, name: str, path: str, texts: Map<str, str>) -
     let settings = open.lookup(pro) ?? (try std.sys.Fs.read_text(pro)).ok() ?? "{}"
     let said = std.json.Value.parse(settings) ?? .Null
     let out = eeschema.schematic.SchematicProject {
-        root_path: root, project_name: parts[parts.len() - 1].clone(), root_uuid: move id, sheets_by_file: move sheets,
+        lookup_name, sheet_vars: vars, root_path: root, project_name: parts[parts.len() - 1].clone(), root_uuid: move id, sheets_by_file: move sheets,
         erc_settings: eeschema.schematic.load_erc_settings_from_pro(pro),
         bus_aliases: eeschema.schematic.project_bus_aliases(said), bus_table: eeschema.schematic.has_bus_table(said),
     }

@@ -391,7 +391,7 @@ fn Book.reach(mut b: Book, at: u64, path: str, page: str, human: str, above: Vec
         if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) }
     }
     for s in sheets {
-        let file = eeschema.erc.child_file(f.path, sheet_file(f, s.3))
+        let file = eeschema.erc.sheet_path(f.path, sheet_file(f, s.3), eeschema.erc.lookup_project(b.project, b.settings.project_text), b.settings.text_vars)
         let to = b.add_file(file, texts, mut known) catch { Refused.Because { .. } => { continue } }
         if above.contains(to) { continue }
         let number = ""

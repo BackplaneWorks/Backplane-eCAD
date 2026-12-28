@@ -343,7 +343,8 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
                     }
                 }
             }
-            let reply = write_items(mut s.docs[i], c, body, true, sp, project, uses, mut pending, move context)
+            let root_path = s.docs[root].path.clone()
+            let reply = write_items(mut s.docs[i], root_path, c, body, true, sp, project, uses, mut pending, move context)
             if reply.code == OK { attach_children(mut s, root, move pending) }
             move reply
         }
@@ -351,7 +352,7 @@ priv fn run_v1(mut s: Server, c: Call, body: [u8]) -> Reply needs { std.sys.Fs, 
             let sp = if s.docs[i].kind == DOC_SCH { live_sheet_path(s.docs[root], spec, s.docs.view_of()) } else { "" }
             let project = s.docs[root].project.clone()
             let pending: Vec<Open> = []
-            write_items(mut s.docs[i], c, body, false, sp, project, [], mut pending, [])
+            write_items(mut s.docs[i], "", c, body, false, sp, project, [], mut pending, [])
         }
         "kiapi.common.commands.DeleteItems" => delete_items(mut s.docs[i], c, body),
         "kiapi.board.commands.GetCustomDesignRules" | "kiapi.board.commands.SetCustomDesignRules" |
@@ -723,9 +724,18 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
         let label = text(body, 3)
         if label.is_empty() { label = "API commit" }
         let full_label = if edited_count > 1 { "$label [commit:$id]" } else { label.clone() }
-        let pending: Vec<Open> = []
+        // Each staged document remembers the project named at creation.
+        // EndCommit can be addressed through another sheet of this hierarchy.
+        let children: Vec<(u64, Vec<Open>)> = []
         for entry in staged {
-            prepare_children(s.docs[entry.0], entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            if entry.1.edits.is_empty() { continue }
+            let named = entry.1.sheet_root
+            let owner = if named.is_empty() { root } else {
+                s.docs.find_index({ doc => doc.kind == DOC_SCH && doc.path == named }) ?? return refuse(BAD, "the owning schematic is no longer open")
+            }
+            let pending: Vec<Open> = []
+            prepare_children(s.docs[entry.0], named, entry.1.edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            if !pending.is_empty() { children.push((owner, move pending)) }
         }
         let committed: Vec<u64> = []
         for entry in staged {
@@ -741,7 +751,7 @@ priv fn end_commit(mut s: Server, root: u64, i: u64, c: Call, body: [u8]) -> Rep
             }
             committed.push(k)
         }
-        attach_children(mut s, root, move pending)
+        for (owner, pending) in move children { attach_children(mut s, owner, move pending) }
     }
     good("kiapi.common.commands.EndCommitResponse", std.bytes.Bytes.new())
 }
@@ -1103,7 +1113,7 @@ priv fn get_by_id(mut d: Open, c: Call, body: [u8], sheet_path: str) -> Reply ne
 
 priv struct Row { code: u64, words: str, kind: str, body: Vec<u8> }
 
-priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>, move context: Vec<PlacementContext>) -> Reply needs { std.sys.Random, std.sys.Fs } {
+priv fn write_items(mut d: Open, root_path: str, c: Call, body: [u8], creating: bool, sheet_path: str, project: str, uses: Vec<str>, mut pending: Vec<Open>, move context: Vec<PlacementContext>) -> Reply needs { std.sys.Random, std.sys.Fs } {
     let label = if creating { "Created items via API" } else { "Modified items via API" }
     let rows: Vec<Row> = []
     let edits: Vec<kicad_doc.Edit> = []
@@ -1164,8 +1174,17 @@ priv fn write_items(mut d: Open, c: Call, body: [u8], creating: bool, sheet_path
             rows.push(move row)
         }
         if claimed(d, c, late) is .Some(r) { return move r }
-        if creating && tx_of(d, c.actor).is_none() {
-            prepare_children(d, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+        if creating && edits.any({ e =>
+            if e.value is .Some(item) { sch_kind_of(item.fields.lookup("sexpr") ?? "") == KOT_SCH_SHEET } else { false }
+        }) {
+            if tx_of(d, c.actor) is .Some(t) {
+                if !d.txs[t].sheet_root.is_empty() && d.txs[t].sheet_root != root_path {
+                    return refuse(BAD, "cannot create through two projects in the same sheet transaction")
+                }
+                d.txs[t].sheet_root = root_path.clone()
+            } else {
+                prepare_children(d, root_path, edits, mut pending) catch { Failed { why } => return refuse(BAD, why) }
+            }
         }
         if apply_edits(mut d, c, label, move edits) is .Some(r) { return move r }
         for e in late {

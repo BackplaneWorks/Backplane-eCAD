@@ -30,6 +30,7 @@ priv fn norm_human(h: str) -> str {
 }
 
 priv fn collect_sheets(
+    project: str, vars: Map<str, str>,
     mut out: Vec<SheetEntry>,
     mut defs: Map<str, Vec<eeschema.schematic.SubSheet>>,
     mut active: Set<str>,
@@ -62,14 +63,13 @@ priv fn collect_sheets(
         let sheet = eeschema.schematic.load_schematic_file(norm_file) catch { e => fail Failed { why: e.msg.clone() } }
         defs.insert(norm_file.clone(), sheet.sheets.clone())
     }
-    let dir = cut(norm_file).0
     if defs.lookup(norm_file) is .Some(subs) {
         for sub in subs {
             let name = if sub.name.is_empty() { stem(cut(sub.file).1) } else { sub.name.clone() }
-            let next_file = file_from(dir, sub.file)
+            let next_file = file_from(cut(norm_file).0, eeschema.erc.sheet_name_for_lookup(sub.file, project, vars))
             let next_uuid = "$uuid_path/${sub.uuid}"
             let next_human = "$human_path$name/"
-            collect_sheets(mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1, skip_missing)?
+            collect_sheets(project, vars, mut out, mut defs, mut active, next_uuid, next_human, next_file, sub.file, depth + 1, skip_missing)?
         }
     }
     let _ = active.remove(norm_file)
@@ -98,9 +98,11 @@ priv fn hierarchy_entries(d: Open, docs: [Open]) -> Vec<SheetEntry> needs { std.
     }
     let out: Vec<SheetEntry> = []
     let active: Set<str> = Set.new()
+    let cfg = eeschema.erc.hierarchy_settings(d.path, Map.new())
+    let lookup_name = eeschema.erc.lookup_project(d.project, cfg.project_text)
     for root in top_sheets(d, sheet.uuid) {
         let top_file = normalize_path(std.path.join(d.dir, root.file))
-        collect_sheets(mut out, mut defs, mut active, root.path, root.human, top_file, root.file, 0, !docs.is_empty())?
+        collect_sheets(lookup_name, cfg.text_vars, mut out, mut defs, mut active, root.path, root.human, top_file, root.file, 0, !docs.is_empty())?
     }
     move out
 }
@@ -202,17 +204,25 @@ pub fn resolve_target_doc(mut s: Server, root_idx: u64, doc_spec: [u8]) -> u64 n
 
 /// Prepare empty screens only for explicit sheet creations. A dropped or
 /// rejected transaction never publishes these documents or writes a file.
-priv fn prepare_children(d: Open, edits: [kicad_doc.Edit], mut pending: Vec<Open>) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+priv fn prepare_children(d: Open, root_path: str, edits: [kicad_doc.Edit], mut pending: Vec<Open>) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
     for e in edits {
         let .Some(item) = e.value else { continue }
         let .Some(raw) = item.fields.lookup("sexpr") else { continue }
         if sch_kind_of(raw) != KOT_SCH_SHEET || sexpr(d, e.id).is_some() { continue }
         let nodes = kicad_sexpr.parse(raw) catch { _ => fail Failed { why: "invalid SheetSymbol" } }
         let file = property_value(raw, nodes, "Sheetfile")
-        let target = file_from(d.dir, file)
-        if target == normalize_path(d.path) { fail Failed { why: "recursive Sheetfile $file" } }
+        // Resolve relative to the parent sheet, but use the owning project's
+        // variables and boundary even when that parent has its own project.
+        let cfg = eeschema.erc.hierarchy_settings(root_path, Map.new())
+        if file.contains(r"${") && (root_path.is_empty() || cfg.project_text.is_empty()) {
+            fail Failed { why: "cannot determine the owning project for Sheetfile $file" }
+        }
+        let project = eeschema.erc.lookup_project(eeschema.erc.sheet_project(root_path), cfg.project_text)
+        let target = file_from(d.dir, eeschema.erc.sheet_name_for_lookup(file, project, cfg.text_vars))
+        if target.contains(r"${") { fail Failed { why: "unresolved variable in Sheetfile $file" } }
+        if target == normalize_path(d.path) || target == normalize_path(root_path) { fail Failed { why: "recursive Sheetfile $file" } }
         if std.sys.Fs.exists(target) ?? true { continue }
-        let folder = normalize_path(d.dir)
+        let folder = normalize_path(if root_path.is_empty() { d.dir.clone() } else { cut(root_path).0 })
         if !target.ends_with(".kicad_sch") || !target.starts_with("$folder/") {
             fail Failed { why: "new Sheetfile must be a .kicad_sch below $folder" }
         }

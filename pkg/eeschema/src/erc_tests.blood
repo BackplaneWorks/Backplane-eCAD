@@ -1216,3 +1216,19 @@ test "a simulation model that can't be loaded is told as KiCad tells it" {
         assert odd[0] == "c1: Error reading simulation model from symbol '':\nUnknown simulation model parameter 'nope'" && odd.len() == 2
     }
 }
+
+test "sheet paths expand project variables once without changing the stored field" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("BLOCKS", "sub")
+    vars.insert("CHAIN", r"${BLOCKS}")
+    assert lookup_project("root", "") == ""
+    assert lookup_project("root", "{}") == "root"
+    let parent = "/p/inside/a.kicad_sch"
+    assert sheet_path(parent, r"${BLOCKS}/${PROJECTNAME}.kicad_sch", "root", vars) == "/p/inside/sub/root.kicad_sch"
+    assert sheet_path("//server/share/a.kicad_sch", r"${BLOCKS}/b", "root", vars) == "//server/share/sub/b"
+    assert sheet_path(parent, r"${CHAIN}/b", "root", vars) == r"/p/inside/${BLOCKS}/b"
+    for token in [r"${blocks}", r"${HOME}", r"${KIPRJMOD}", r"${UNKNOWN}"] {
+        assert sheet_path(parent, token, "root", vars) == child_file(parent, token)
+    }
+    assert sheet_path(parent, r"sub/${X.kicad_sch", "root", vars) == r"/p/inside/sub/${X.kicad_sch}"
+}

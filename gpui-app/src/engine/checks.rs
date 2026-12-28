@@ -301,6 +301,7 @@ fn record_link_dep(
 
 #[derive(Default)]
 struct WalkState {
+    paths: crate::editors::schematic_hierarchy::SheetPaths,
     seen: HashSet<PathBuf>,
     staged: HashMap<PathBuf, PathBuf>,
     visited_logical: HashMap<PathBuf, PathBuf>,
@@ -324,7 +325,7 @@ fn sheets(
 ) -> Result<(), String> {
     let tree = parse(text).map_err(|e| e.to_string())?;
     for sheet in tree.all("sheet") {
-        let name = sheet.sheet_file().ok_or("Missing sheet filename")?;
+        let name = state.paths.resolve(&sheet.sheet_file().ok_or("Missing sheet filename")?);
         snapshot_sheet(live, open_sheets, state, src, scratch, &name)?;
     }
     Ok(())
@@ -407,6 +408,7 @@ fn collect_hierarchy_paths(
     state: &mut WalkState,
 ) -> Result<(), String> {
     let Some(base) = root_path.parent() else { return Ok(()) };
+    state.paths = crate::editors::schematic_hierarchy::SheetPaths::load(root_path);
     collect_sheet_paths(base, root_text, open_sheets, state)?;
     if let Ok(bytes) = fs::read(root_path.with_extension("kicad_pro"))
         && let Ok(settings) = super::jsonc::parse(&bytes)
@@ -470,6 +472,7 @@ fn collect_sheet_paths(
         let Some(name_str) = sheet.sheet_file() else {
             continue;
         };
+        let name_str = state.paths.resolve(&name_str);
         let name = Path::new(&name_str);
         if name
             .components()
@@ -1349,6 +1352,7 @@ fn run(check: Check, stop: &Stop) -> Result<Report, String> {
             state.seen.insert(sch_canon.clone());
             state.staged.insert(staged_sch, sch_canon.clone());
             state.stack.push(sch_canon.clone());
+            state.paths = crate::editors::schematic_hierarchy::SheetPaths::load(&sch_canon);
             sheets((&sch_canon, &sch_text), &open_sheets, &mut state, base, &scratch, &sch_text)?;
             if let Ok(bytes) = fs::read(input.with_extension("kicad_pro"))
                 && let Ok(settings) = super::jsonc::parse(&bytes)

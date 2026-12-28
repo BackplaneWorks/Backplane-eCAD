@@ -39,7 +39,7 @@ fn synced(r: SheetPinsRequest) -> SheetPinsReply needs { std.sys.Fs } fails { Re
             if book.files[p.file].head(k) != "sheet" { continue }
             if !r.sheet_id.is_empty() && book.files[p.file].value(k, "uuid") != r.sheet_id { continue }
             found = true
-            let file = eeschema.erc.child_file(book.files[p.file].path, sheet_file(book.files[p.file], k))
+            let file = eeschema.erc.sheet_path(book.files[p.file].path, sheet_file(book.files[p.file], k), eeschema.erc.lookup_project(book.project, book.settings.project_text), book.settings.text_vars)
             let labels: Map<str, str> = Map.new()
             for f in book.files { if f.path == file { labels = labels_in(f) } }
             book.sync(p.file, k, labels, r, mut out)

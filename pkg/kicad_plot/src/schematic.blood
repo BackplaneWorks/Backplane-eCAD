@@ -2017,7 +2017,7 @@ fn count_pages(screens: Vec<eeschema.erc.Screen>, at: u64, path: str, above: Vec
         if p.at.x != q.at.x { p.at.x.cmp(q.at.x) } else if p.at.y != q.at.y { p.at.y.cmp(q.at.y) } else { p.id.cmp(q.id) }
     }
     for i in order {
-        let file = eeschema.erc.child_file(screens[at].file, screens[at].sheets[i].file)
+        let file = screens[at].sheets[i].path(screens[at].file)
         for k in 0..screens.len() {
             if screens[k].file != file || !screens[k].use.is_empty() || above.contains(k) { continue }
             let line = above.clone()
@@ -2093,7 +2093,7 @@ pub fn plot_schematic_in(path: str, options: SchematicOptions, mut font: Font) -
     for k in 0..screens.len() {
         let key = screens[k].key()
         for c in screens[k].sheets {
-            let file = eeschema.erc.child_file(screens[k].file, c.file)
+            let file = c.path(screens[k].file)
             if !(std.sys.Fs.exists(file) ?? true) { made.insert(file, EMPTY_SHEET.clone()) }
         }
         let kept = (try std.sys.Fs.read_text(screens[k].file)).ok() ?? ""
@@ -2352,7 +2352,7 @@ fn plot_model(
                     if item.head() != "sheet" { continue }
                     for field in item.parts() {
                         if field.is("property") && (field.arg(0) == "Sheetfile" || field.arg(0) == "Sheet file") {
-                            child_files.push(eeschema.erc.child_file(p.file, field.arg(1)))
+                            child_files.push(eeschema.erc.sheet_path(p.file, field.arg(1), eeschema.erc.lookup_project(base_name(stem), settings.project_text), settings.text_vars))
                         }
                     }
                 }

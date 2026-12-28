@@ -334,7 +334,7 @@ priv fn add_sheets(
     }
     for i in order {
         let c = screens[screen].sheets[i]
-        let .Some(target) = by_file.lookup(child_file(screens[screen].file, c.file)) else { continue }
+        let .Some(target) = by_file.lookup(c.path(screens[screen].file)) else { continue }
         if line.contains(target) { continue }
         let child_path = "$uuid_path/${c.id}"
         let page = ""
@@ -1815,7 +1815,7 @@ pub fn Model.build_asked(move screens: Vec<Screen>, settings: Settings, project:
     for sc in screens {
         for child in sc.sheets {
             if child.file.is_empty() { continue }
-            let path = child_file(sc.file, child.file)
+            let path = child.path(sc.file)
             if by_file.contains(path) { continue }
             by_file.insert(path.clone(), screens.len() + missing.len())
             missing.push(move path)

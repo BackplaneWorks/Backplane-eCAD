@@ -155,10 +155,11 @@ impl Sync {
 impl KicadBloodPane {
     fn sync_rows(&mut self) -> Result<Vec<Row>, String> {
         let sheets = self.sheets_now()?;
+        let paths = self.schematic_root_path().as_deref().map(crate::editors::schematic_hierarchy::SheetPaths::load).unwrap_or_default();
         let mut rows = vec![];
         for (file, page) in &sheets {
             for sheet in page.all("sheet") {
-                let to = file.parent().unwrap_or(Path::new("")).join(sheet.sheet_file().unwrap_or_default());
+                let to = file.parent().unwrap_or(Path::new("")).join(paths.resolve(&sheet.sheet_file().unwrap_or_default()));
                 let inside = sheets.iter().find(|s| is_file(&s.0, &to));
                 let (ports, same) = inside.map(|i| compare(sheet, &i.1)).unwrap_or_default();
                 let each = inside.map(|i| each(sheet, &i.1)).unwrap_or_default();

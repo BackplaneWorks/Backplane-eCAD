@@ -20,7 +20,7 @@ priv const JOURNAL: u64 = 4096
 
 /// One client's open commit. Its edits are seen by that client alone until
 /// EndCommit applies them all or none.
-priv struct Tx { markers: Vec<InjectedMarker> = [], actor: str, id: str, base: u64, edits: Vec<kicad_doc.Edit> }
+priv struct Tx { sheet_root: str = "", markers: Vec<InjectedMarker> = [], actor: str, id: str, base: u64, edits: Vec<kicad_doc.Edit> }
 
 /// A claim granted to a client here, to notice when it is taken over. What
 /// is claimed stands in the document's lease book alone.

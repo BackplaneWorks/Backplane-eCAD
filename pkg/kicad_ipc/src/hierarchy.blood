@@ -3,6 +3,8 @@
 namespace kicad_ipc
 
 priv struct Hierarchy {
+    lookup_name: str = ""
+    vars: Map<str, str> = Map.new()
     project: str
     definitions: Map<str, Vec<eeschema.schematic.SubSheet>>
     active: Set<str>
@@ -52,9 +54,8 @@ priv fn pack_sheet(mut h: Hierarchy, ref: SheetRef, file: str, depth: u64) -> st
         let y = std.num.parse_u64(b.page) ?? 18446744073709551615
         if x == y { a.page.cmp(b.page) } else { x.cmp(y) }
     }
-    let dir = cut(file).0
     for child in children {
-        let next = file_from(dir, child.file)
+        let next = file_from(cut(file).0, eeschema.erc.sheet_name_for_lookup(child.file, h.lookup_name, h.vars))
         put_message(mut o, 5, pack_sheet(mut h, child, next, depth + 1)?)
     }
     let _ = h.active.remove(file)
@@ -100,7 +101,8 @@ priv fn live_hierarchy_reply(d: Open, spec: [u8], docs: [Open]) -> Reply needs {
     if folder != d.dir { return refuse(BAD, "the requested project $name is not open at path $folder") }
     let live = kicad_doc.render(d.src) catch { _ => return refuse(INTERNAL, "cannot render the schematic") }
     let sheet = eeschema.schematic.parse_schematic_str(live, d.path) catch { e => return refuse(BAD, e.msg) }
-    let h = Hierarchy { project: name.clone(), definitions: Map.new(), active: Set.new(), paths: Set.new() }
+    let cfg = eeschema.erc.hierarchy_settings(d.path, Map.new())
+    let h = Hierarchy { lookup_name: eeschema.erc.lookup_project(name, cfg.project_text), vars: cfg.text_vars, project: name.clone(), definitions: Map.new(), active: Set.new(), paths: Set.new() }
     let file = normalize_path(d.path)
     h.definitions.insert(file.clone(), sheet.sheets.clone())
     for child in docs {

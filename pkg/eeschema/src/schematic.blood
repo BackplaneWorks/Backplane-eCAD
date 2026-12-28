@@ -657,6 +657,8 @@ pub struct SchematicProject {
     pub root_path: str
     pub project_name: str
     pub root_uuid: str
+    pub lookup_name: str = ""
+    pub sheet_vars: Map<str, str> = Map.new()
     pub sheets_by_file: Map<str, SchematicSheet>
     pub erc_settings: ErcSettings
     pub bus_aliases: Vec<BusAlias> = []
@@ -2037,10 +2039,14 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
         }
     }
 
+    let project_text = std.sys.Fs.read_text(std.path.join(base_dir, "$project_name.kicad_pro")) ?? ""
+    let root = std.json.Value.parse(project_text) ?? .Null
+    let lookup_name = eeschema.erc.lookup_project(project_name, project_text)
+    let vars = eeschema.erc.sheet_vars(root)
     let queue: Vec<str> = []
     for sub in root_sheet.sheets {
         if !sub.file.is_empty() {
-            let sub_path = std.path.normalize(std.path.join(base_dir, sub.file))
+            let sub_path = eeschema.erc.sheet_path(norm_root, sub.file, lookup_name, vars)
             queue.push(move sub_path)
         }
     }
@@ -2054,10 +2060,9 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
             continue
         }
         let sh = load_schematic_file(cur_path)?
-        let sh_dir = std.path.parent(cur_path) catch { _ => base_dir.clone() }
         for sub in sh.sheets {
             if !sub.file.is_empty() {
-                let child_path = std.path.normalize(std.path.join(sh_dir, sub.file))
+                let child_path = eeschema.erc.sheet_path(cur_path, sub.file, lookup_name, vars)
                 if !sheets_by_file.contains(child_path) {
                     queue.push(move child_path)
                 }
@@ -2066,10 +2071,10 @@ pub fn load_project_schematic(root_sch_path: str) -> SchematicProject needs { st
         sheets_by_file.insert(cur_path, move sh)
     }
 
-    let pro_path = std.path.join(base_dir, "$project_name.kicad_pro")
-    let root = project_json(pro_path)
 
     let out = SchematicProject {
+        lookup_name
+        sheet_vars: vars
         root_path: norm_root
         project_name
         root_uuid

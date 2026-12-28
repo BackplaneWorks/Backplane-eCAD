@@ -838,7 +838,7 @@ priv fn aliases_beside(path: str, src: str) -> (Map<str, Vec<str>>, bool) needs 
         if file != own {
             let tops: Vec<str> = ["${file[0..file.len() - 10]}.kicad_sch"]
             for t in s.top_level_sheets { tops.push(eeschema.erc.child_file(file, t.filename)) }
-            if !leads_to(tops, path) { continue }
+            if !leads_to(tops, path, s.text_vars) { continue }
         }
         let held: Map<str, Vec<str>> = Map.new()
         for name in s.bus_aliases.keys() { held.insert(name.clone(), s.bus_aliases.get(name) catch { _ => continue }) }
@@ -852,7 +852,7 @@ priv fn aliases_beside(path: str, src: str) -> (Map<str, Vec<str>>, bool) needs 
 }
 
 /// Whether the sheets in `tops`, or those within them, lead to the one at `path`.
-priv fn leads_to(tops: [str], path: str) -> bool needs { std.sys.Fs } {
+priv fn leads_to(tops: [str], path: str, vars: Map<str, str>) -> bool needs { std.sys.Fs } {
     let to = kicad_cli.paths.normalize(path)
     let queue: Vec<str> = []
     for t in tops { queue.push(kicad_cli.paths.normalize(t)) }
@@ -866,7 +866,7 @@ priv fn leads_to(tops: [str], path: str) -> bool needs { std.sys.Fs } {
             if !is_list(x, "sheet") { continue }
             for p in x.parts() {
                 if !is_list(p, "property") || (p.arg(0) != "Sheetfile" && p.arg(0) != "Sheet file") { continue }
-                let child = kicad_cli.paths.normalize(eeschema.erc.child_file(here, p.arg(1)))
+                let child = kicad_cli.paths.normalize(eeschema.erc.sheet_path(here, p.arg(1), eeschema.erc.sheet_project(tops[0]), vars))
                 if !queue.contains(child) { queue.push(child) }
             }
         }

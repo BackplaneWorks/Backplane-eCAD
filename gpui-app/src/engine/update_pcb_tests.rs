@@ -221,10 +221,10 @@ fn the_schematic_is_read_as_it_stands() {
         (property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") {thick}) (property "Value" "P" (at 0 2 0) (layer "F.Fab") {thick})
         (pad "1" smd rect (at -1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste")) (pad "2" smd rect (at 1 0) (size 0.6 0.5) (layers "F.Cu" "F.Mask" "F.Paste")))"#));
     write("x.kicad_pcb", r#"(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.99") (general (thickness 1.6)) (paper "A4") (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (35 "F.Fab" user) (1 "F.Mask" user) (13 "F.Paste" user) (25 "Edge.Cuts" user)) (setup (pad_to_mask_clearance 0)))"#);
-    write("x.kicad_pro", "{}");
+    write("x.kicad_pro", r#"{"text_variables":{"CHILD":"c"}}"#);
     let head = |n: u32, library: &str| format!(r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "{}") (paper "A4") (lib_symbols {library})"#, u(n));
     write("x.kicad_sch", &format!(r#"{} (sheet (at 50 50) (size 20 20) (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no) (stroke (width 0) (type solid)) (fill (color 0 0 0 0)) (uuid "{}")
-        (property "Sheetname" "C" (at 50 49 0) {small}) (property "Sheetfile" "c.kicad_sch" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "2")))))
+        (property "Sheetname" "C" (at 50 49 0) {small}) (property "Sheetfile" "${{CHILD}}.kicad_sch" (at 50 71 0) {small}) (instances (project "x" (path "/{}" (page "2")))))
         (sheet_instances (path "/" (page "1"))) (embedded_fonts no))"#, head(1, ""), u(2), u(1)));
     let pin = |n: u32, x: f64, turn: u32| format!(r#"(pin passive line (at {x} 0 {turn}) (length 1.27) (name "" {small}) (number "{n}" {small}))"#);
     let label = |n: u32, name: &str, x: f64| format!(r#"(label "{name}" (at {x} 50 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid "{}"))"#, u(n));
@@ -260,6 +260,10 @@ fn the_schematic_is_read_as_it_stands() {
     assert!(now.contains("\"/C/NEW\"") && now.contains("\"/C/B\"") && !now.contains("\"/C/A\"") && now.contains("\"2k\""), "{now}");
     assert!(board.plan_update(&root, UpdateOptions::default()).unwrap().lines.is_empty());
 
+    let delete = UpdateOptions { delete_extra: true, ..Default::default() };
+    assert!(board.plan_update(&root, delete).unwrap().lines.is_empty(), "R1 belongs to the variable-named child");
+    assert!(top.text().unwrap().contains("${CHILD}.kicad_sch"));
+
     // The other way round: the sheet inside is unsaved, and matches the board as it stands.
     let options = BackOptions::default();
     let back = plan_back_annotation(&root, &now, options).unwrap();
@@ -284,6 +288,26 @@ fn the_schematic_is_read_as_it_stands() {
         inside.rewrite("Net", &[parse(&label(20, name, 94.92)).unwrap()]).unwrap();
         assert_eq!(nets(&mut top), ["/C/B".to_owned(), format!("/C/{name}")]);
     }
+    // Moving and renaming the sheet symbol must not materialize its file variable.
+    let mut sheet = parse(&top.text().unwrap()).unwrap().get("sheet").unwrap().clone();
+    sheet.get_mut("at").unwrap().items_mut()[1] = crate::editors::sexpr::num(55.);
+    sheet.items_mut().iter_mut().find(|p| p.key() == "property" && p.arg(0) == "Sheetname").unwrap()
+        .items_mut()[2] = crate::editors::sexpr::quote("Renamed");
+    top.rewrite("Move and rename", &[sheet]).unwrap();
+    top.save().unwrap();
+    let copy = folder.join("copy.kicad_sch");
+    top.save_as(&copy).unwrap();
+    for file in [&root, &copy] {
+        let tree = parse(&fs::read_to_string(file).unwrap()).unwrap();
+        let saved = tree.get("sheet").unwrap();
+        assert_eq!(saved.sheet_name().as_deref(), Some("Renamed"));
+        assert_eq!(saved.sheet_file().as_deref(), Some("${CHILD}.kicad_sch"));
+        assert_eq!(saved.get("at").unwrap().num(0), Some(55.));
+    }
+    drop(top);
+    fs::remove_file(&child).unwrap();
+    let error = board.plan_update(&root, delete).err().expect("incomplete hierarchy must prevent deletion");
+    assert!(error.contains("Renamed") && error.contains("${CHILD}"), "{error}");
     fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -347,4 +371,16 @@ fn a_sheet_only_an_agent_has_changed_is_named() {
     assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true)), (true, Some(false)));
     assert!(board.start_check().and_then(|c| c.with_parity(true)).is_ok());
     assert_ne!(board.plan_update(&root, UpdateOptions::default()).unwrap().sheets, before.sheets);
+}
+
+#[test]
+#[ignore = "requires real Blood and the var sample with the KiCad 10 board containing R1, R7 and R8 copied beside it as v.kicad_pcb"]
+fn variable_sheet_keeps_its_footprint_when_removing_unmatched_parts() {
+    let (root, mut board) = real();
+    let plan = board.plan_update(&root, UpdateOptions { relink: true, delete_extra: true, ..Default::default() }).unwrap();
+    let removed: BTreeSet<_> = plan.lines.iter().filter(|l| l.kind == UpdateKind::Remove).map(|l| l.reference.as_str()).collect();
+    println!("Removal candidates {removed:?}");
+    assert!(removed.contains("R8"));
+    assert!(!removed.contains("R1") && !removed.contains("R7"));
+    assert!(plan.lines.iter().any(|l| l.reference == "R7" && l.kind == UpdateKind::Change));
 }

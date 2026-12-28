@@ -233,7 +233,7 @@ impl Project {
             let root = file.with_extension("kicad_sch");
             entries.push(entry(FileKind::Schematic, stem(&root), file_name(&root), root.clone(), 1));
             seen.insert(root.clone());
-            sheets(&root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
+            sheets(&super::schematic_hierarchy::SheetPaths::load(&root), &root, 2, &mut vec![root.clone()], &mut seen, &mut entries);
 
             section(&mut entries, "Boards");
             let main = file.with_extension("kicad_pcb");
@@ -374,7 +374,7 @@ impl Project {
 }
 
 /// Adds the sheets inside `file`. `trail` is the chain of files above, so a sheet that contains itself ends.
-fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<Entry>) {
+fn sheets(paths: &super::schematic_hierarchy::SheetPaths, file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<Entry>) {
     let Ok(root) = read(file) else { return };
     let dir = file.parent().unwrap_or(Path::new("."));
     // In page order, as KiCad lists them; the file keeps the order they were drawn in.
@@ -385,7 +385,7 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
     let mut inside: Vec<&Sexpr> = root.all("sheet").collect();
     inside.sort_by_key(|s| page(s));
     for sheet in inside {
-        let path = dir.join(sheet.sheet_file().unwrap_or_default());
+        let path = dir.join(paths.resolve(&sheet.sheet_file().unwrap_or_default()));
         let looped = trail.contains(&path);
         out.push(Entry {
             kind: FileKind::Schematic,
@@ -398,7 +398,7 @@ fn sheets(file: &Path, depth: usize, trail: &mut Vec<PathBuf>, seen: &mut BTreeS
         seen.insert(path.clone());
         if !looped && depth < 32 {
             trail.push(path.clone());
-            sheets(&path, depth + 1, trail, seen, out);
+            sheets(paths, &path, depth + 1, trail, seen, out);
             trail.pop();
         }
     }

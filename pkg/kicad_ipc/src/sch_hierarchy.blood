@@ -18,10 +18,9 @@ priv fn gather_sheet(s: Server, path: str, mut project: eeschema.schematic.Schem
     if visiting.len() > 33 { fail Failed { why: "sheet nesting exceeds the connectivity engine limit" } }
     let sheet = read_live_sheet(s,path)?
     if path == project.root_path { project.root_uuid = sheet.uuid.clone() }
-    let dir = std.path.parent(path) catch { _ => "." }
     for sub in sheet.sheets {
         if sub.file.is_empty() { continue }
-        let child = normalize_path(std.path.join(dir,sub.file))
+        let child = file_from(cut(path).0, eeschema.erc.sheet_name_for_lookup(sub.file, project.lookup_name, project.sheet_vars))
         gather_sheet(s,child,mut project,mut visiting)?
     }
     let _ = visiting.remove(path)
@@ -43,9 +42,10 @@ priv fn live_hierarchy(s: Server, index: u64, c: Call, rpc: str, v: std.json.Val
     let symbols = !tree || !v.get_view("include_symbols").is_some() || jb(v,"include_symbols")
     let d = s.docs[index]
     let path = normalize_path(d.path)
-    let said = std.json.Value.parse((try std.sys.Fs.read_text("${d.dir}${d.project}.kicad_pro")).ok() ?? "{}") ?? .Null
+    let cfg = eeschema.erc.hierarchy_settings(d.path, Map.new())
+    let said = std.json.Value.parse(cfg.project_text) ?? .Null
     let project = eeschema.schematic.SchematicProject {
-        root_path: path.clone(), root_uuid: "", project_name: d.project.clone(), sheets_by_file: Map.new()
+        lookup_name: eeschema.erc.lookup_project(d.project, cfg.project_text), sheet_vars: cfg.text_vars, root_path: path.clone(), root_uuid: "", project_name: d.project.clone(), sheets_by_file: Map.new()
         erc_settings: eeschema.schematic.load_erc_settings_from_pro("${d.dir}${d.project}.kicad_pro")
         bus_aliases: eeschema.schematic.project_bus_aliases(said), bus_table: eeschema.schematic.has_bus_table(said)
     }

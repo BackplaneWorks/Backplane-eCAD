@@ -672,6 +672,13 @@ impl Document {
     /// What updating this board from its schematic, as that stands, would change.
     pub fn plan_update(&mut self, root: &Path, options: UpdateOptions) -> R<BoardUpdate> {
         let read = schematic(root)?;
+        if options.delete_extra {
+            for node in &read.tree.nodes {
+                if node.looped || !read.files.iter().any(|(file, _)| file == &node.file) {
+                    return Err(format!("Cannot delete unmatched footprints while sheet '{}' is unavailable ({})", node.name, node.variable_file));
+                }
+            }
+        }
         let _turn = self.turn()?;
         let plan = self.engine.plan_update(&read.netlist, read_sheets(&read), options)?;
         Ok(BoardUpdate { sheets: read.mark, ..plan })

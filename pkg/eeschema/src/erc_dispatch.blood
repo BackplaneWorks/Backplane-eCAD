@@ -78,7 +78,8 @@ priv fn load_screens_cached(
                 parsed
             }
         }
-        for c in screen.sheets { queue.push(child_file(file, c.file)) }
+        screen.resolve_children(norm_root, settings)
+        for c in screen.sheets { queue.push(c.path(file)) }
         out.push(move screen)
     }
     if !out.is_empty() && out[0].version < 20221002 { old_values(mut out) }

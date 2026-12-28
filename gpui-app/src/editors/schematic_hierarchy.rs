@@ -217,8 +217,51 @@ fn count_symbols_and_wires(root: &Sexpr) -> (usize, usize) {
     (symbols, wires)
 }
 
+/// Sheetfile is stored verbatim. Only filesystem lookups use the root
+/// project's variables, once, even several directories below the root.
+#[derive(Default)]
+pub(crate) struct SheetPaths(HashMap<String, String>);
+
+impl SheetPaths {
+    fn new(root: &Path, settings: &serde_json::Value) -> Self {
+        let mut vars: HashMap<_, _> = crate::engine::of_project(settings).into_iter().collect();
+        vars.insert("PROJECTNAME".into(), if settings.is_null() { String::new() } else { stem(root) });
+        Self(vars)
+    }
+
+    pub(crate) fn load(root: &Path) -> Self {
+        let settings = std::fs::read(root.with_extension("kicad_pro")).ok()
+            .and_then(|bytes| crate::engine::jsonc::parse(&bytes).ok()).unwrap_or_default();
+        Self::new(root, &settings)
+    }
+
+    pub(crate) fn for_ancestors(ancestors: &[PathBuf]) -> Self {
+        ancestors.last().map(|file| Self::load(file)).unwrap_or_default()
+    }
+
+    pub(crate) fn resolve(&self, stored: &str) -> String {
+        let mut out = String::new();
+        let mut rest = stored;
+        while let Some((prefix, tail)) = rest.split_once("${") {
+            out.push_str(prefix);
+            let (key, after) = tail.split_once('}').unwrap_or((tail, ""));
+            if let Some(value) = self.0.get(key) {
+                out.push_str(value);
+            } else if !key.is_empty() {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out.replace('\\', "/")
+    }
+}
+
 /// What a walk down the sheets needs: each file once, and what the root says of all.
 struct Walk<'a> {
+    paths: SheetPaths,
     read: &'a mut dyn FnMut(&Path) -> Result<Sexpr, String>,
     files: HashMap<PathBuf, Option<Rc<Sexpr>>>,
     root_uuid: String,
@@ -250,7 +293,7 @@ impl Walk<'_> {
         for (idx, sheet) in children.into_iter().enumerate() {
             let name = sheet.sheet_name().unwrap_or_else(|| format!("Sheet {}", idx + 1));
             let variable_file = sheet.sheet_file().unwrap_or_default();
-            let child_file = dir.join(&variable_file);
+            let child_file = dir.join(self.paths.resolve(&variable_file));
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
@@ -330,7 +373,7 @@ impl HierarchyTree {
             }
         }
         let files = HashMap::from([(root_sch.to_path_buf(), Some(root))]);
-        let mut walk = Walk { read, files, root_uuid: String::new(), old: HashMap::new(), out: vec![] };
+        let mut walk = Walk { paths: SheetPaths::new(root_sch, settings), read, files, root_uuid: String::new(), old: HashMap::new(), out: vec![] };
         let mut seen = BTreeSet::new();
         for (file, entry) in std::iter::once((root_sch.to_owned(), main)).chain(extra) {
             let root = walk.file(&file);
@@ -1232,6 +1275,45 @@ pub fn render_hierarchy_sidebar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_child_project_does_not_shadow_root_sheet_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("top.kicad_sch");
+        let child = dir.path().join("child.kicad_sch");
+        for (file, value) in [(&root, "root_blocks"), (&child, "unrelated")] {
+            std::fs::write(file.with_extension("kicad_pro"), serde_json::json!({"text_variables":{"BLOCKS":value}}).to_string()).unwrap();
+        }
+        let paths = SheetPaths::for_ancestors(&[child, root]);
+        assert_eq!(paths.resolve("${BLOCKS}/${PROJECTNAME}"), "root_blocks/top");
+    }
+
+    #[test]
+    fn sheet_paths_use_root_variables_once_without_changing_stored_names() {
+        let parse = |text| crate::editors::sexpr::parse(text).unwrap();
+        let project = serde_json::json!({"text_variables":{"DIR":"sub","NEXT":"${DIR}"}});
+        let lookup = SheetPaths::new(Path::new("v.kicad_sch"), &project);
+        assert_eq!(lookup.resolve("${NEXT}/leaf"), "${DIR}/leaf");
+        assert_eq!(lookup.resolve("${dir}/leaf"), "${dir}/leaf");
+        assert_eq!(lookup.resolve("${KIPRJMOD}/leaf"), "${KIPRJMOD}/leaf");
+        assert_eq!(lookup.resolve("sub/${X.kicad_sch"), "sub/${X.kicad_sch}");
+        let root = parse(r#"(kicad_sch (uuid r)
+            (sheet (uuid a) (property "Sheetfile" "${DIR}/mid.kicad_sch"))
+            (sheet (uuid b) (property "Sheetfile" "${DIR}/mid.kicad_sch")))"#);
+        let mut reads = vec![];
+        let tree = HierarchyTree::read_tops(Path::new("v.kicad_sch"), Rc::new(root), Some(&project), &mut |file| {
+            reads.push(file.to_owned());
+            match file.to_string_lossy().replace('\\', "/").as_str() {
+                "sub/mid.kicad_sch" => Ok(parse(r#"(kicad_sch (uuid m) (sheet (uuid c) (property "Sheetfile" "${PROJECTNAME}.kicad_sch")))"#)),
+                "sub/v.kicad_sch" => Ok(parse("(kicad_sch (uuid l) (symbol (uuid s)))")),
+                _ => Err("unknown file".into()),
+            }
+        }).unwrap();
+        assert_eq!(tree.nodes.len(), 5);
+        assert_eq!(reads.len(), 2);
+        assert_eq!(tree.nodes[1].variable_file, "${DIR}/mid.kicad_sch");
+        assert_eq!(tree.nodes.iter().map(|n| n.symbol_count).sum::<usize>(), 2);
+    }
 
     #[test]
     fn a_sheet_without_a_file_is_followed_when_it_can_be_read() {
