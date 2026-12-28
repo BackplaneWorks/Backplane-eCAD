@@ -28,6 +28,9 @@ pub struct SheetNode {
     pub instance_path: String,
     /// Sheet UUID from the parent `(sheet (uuid ...))` block, or root schematic UUID.
     pub sheet_uuid: String,
+    /// Netlist tstamps omit the top and keep an empty segment for a missing
+    /// UUID. The navigation path instead synthesizes a unique sheet-N key.
+    pub(crate) netlist_path: String,
     /// Display name (Sheetname property, or file stem for root).
     pub name: String,
     /// Text variables can differ from navigation names and resolved paths.
@@ -279,7 +282,7 @@ impl Walk<'_> {
         }
         self.files[file].clone()
     }
-    fn children(&mut self, file: &Path, parent_path: &str, depth: usize, trail: &mut Vec<PathBuf>) {
+    fn children(&mut self, file: &Path, parent_path: &str, stamps: &str, depth: usize, trail: &mut Vec<PathBuf>) {
         let Some(root) = self.file(file) else { return };
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut children: Vec<&Sexpr> = root.all("sheet").collect();
@@ -294,6 +297,7 @@ impl Walk<'_> {
             let name = sheet.sheet_name().unwrap_or_else(|| format!("Sheet {}", idx + 1));
             let variable_file = sheet.sheet_file().unwrap_or_default();
             let child_file = dir.join(self.paths.resolve(&variable_file));
+            let netlist_path = format!("{stamps}{}/", uuid(sheet));
             let uuid = Some(uuid(sheet)).filter(|u| !u.is_empty()).unwrap_or_else(|| format!("sheet-{}", idx + 1));
             let instance_path = format!("{parent_path}/{uuid}");
             let looped = trail.contains(&child_file);
@@ -305,7 +309,7 @@ impl Walk<'_> {
             let canonical_file = std::fs::canonicalize(&child_file).unwrap_or_else(|_| child_file.clone());
             self.out.push(SheetNode {
                 instance_path: instance_path.clone(),
-                sheet_uuid: uuid,
+                sheet_uuid: uuid, netlist_path: netlist_path.clone(),
                 variable_name: name.clone(),
                 variable_file,
                 name,
@@ -321,7 +325,7 @@ impl Walk<'_> {
             });
             if known && depth < 32 {
                 trail.push(child_file.clone());
-                self.children(&child_file, &instance_path, depth + 1, trail);
+                self.children(&child_file, &instance_path, &netlist_path, depth + 1, trail);
                 trail.pop();
             }
         }
@@ -407,10 +411,10 @@ impl HierarchyTree {
             let start = walk.out.len();
             let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
             walk.out.push(SheetNode {
-                instance_path: "/".into(), sheet_uuid: uuid.clone(), name, variable_name, variable_file, file: file.clone(), canonical_file, page, depth: 0,
+                instance_path: "/".into(), netlist_path: "/".into(), sheet_uuid: uuid.clone(), name, variable_name, variable_file, file: file.clone(), canonical_file, page, depth: 0,
                 symbol_count, wire_count, pins: vec![], missing: root.is_none(), looped: false,
             });
-            walk.children(&file, "/", 1, &mut vec![file.clone()]);
+            walk.children(&file, "/", "/", 1, &mut vec![file.clone()]);
             // Keep primary paths compatible. A separate prefix distinguishes another root
             // from a sheet block of the same UUID, without adding a synthetic parent.
             if !first {

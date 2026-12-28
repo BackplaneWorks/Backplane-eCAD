@@ -657,6 +657,11 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
     let mark = mark.finish();
     let files: Vec<_> = tree.unique_files().into_iter().filter_map(|f| read.remove_entry(&f)).collect();
     let paths: Vec<_> = files.iter().map(|f| f.0.clone()).collect();
+    for node in &tree.nodes {
+        if node.looped || !paths.contains(&node.file) {
+            return Err(format!("Cannot update. Sheet '{}' is unavailable ({}).", node.name, node.variable_file));
+        }
+    }
     let live = ask_open(&paths, "SchExportNetlist", serde_json::json!({ "root": root, "mark": mark.to_string() })).transpose();
     let reply = live
         .unwrap_or_else(|| dispatch("sch.export_netlist", &serde_json::json!({ "schematic": root })))
@@ -665,20 +670,43 @@ pub(super) fn schematic(root: &Path) -> R<Schematic> {
         return Err(format!("Cannot read the schematic: {e}"));
     }
     let text = reply["netlist"].as_str().ok_or("The engine gave no netlist")?;
-    Ok(Schematic { tree, files, netlist: sexpr::parse(text).map_err(|e| e.to_string())?, mark })
+    let netlist = checked_netlist(&tree, text)?;
+    Ok(Schematic { tree, files, netlist, mark })
+}
+
+/// Both update directions must see the same sheet instances, including
+/// repeated sheets. The netlist omits the top UUID from each timestamp path.
+fn checked_netlist(tree: &HierarchyTree, text: &str) -> R<Sexpr> {
+    let netlist = sexpr::parse(text).map_err(|e| e.to_string())?;
+    let mut seen = BTreeMap::new();
+    if let Some(design) = netlist.get("design") {
+        for sheet in design.all("sheet") {
+            let path = word(sheet, "tstamps");
+            if !path.starts_with('/') {
+                return Err("Cannot update. A netlist sheet has no instance path.".into());
+            }
+            *seen.entry(path.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+    }
+    for node in &tree.nodes {
+        if let Some(count) = seen.get_mut(&node.netlist_path.to_ascii_lowercase())
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        return Err(format!("Cannot update. Sheet '{}' ({}) is missing from the schematic or netlist.", node.name, node.file.display()));
+    }
+    if let Some((path, _)) = seen.iter().find(|(_, count)| **count > 0) {
+        return Err(format!("Cannot update. The netlist has an extra sheet at {path}."));
+    }
+    Ok(netlist)
 }
 
 impl Document {
     /// What updating this board from its schematic, as that stands, would change.
     pub fn plan_update(&mut self, root: &Path, options: UpdateOptions) -> R<BoardUpdate> {
         let read = schematic(root)?;
-        if options.delete_extra {
-            for node in &read.tree.nodes {
-                if node.looped || !read.files.iter().any(|(file, _)| file == &node.file) {
-                    return Err(format!("Cannot delete unmatched footprints while sheet '{}' is unavailable ({})", node.name, node.variable_file));
-                }
-            }
-        }
         let _turn = self.turn()?;
         let plan = self.engine.plan_update(&read.netlist, read_sheets(&read), options)?;
         Ok(BoardUpdate { sheets: read.mark, ..plan })

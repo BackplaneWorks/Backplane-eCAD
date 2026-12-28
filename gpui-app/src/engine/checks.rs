@@ -281,7 +281,7 @@ fn lexical_path(path: &Path) -> PathBuf {
     super::agents::strip_verbatim_prefix(out)
 }
 
-fn normalize_sheet_path(path: &Path) -> PathBuf {
+pub(super) fn normalize_sheet_path(path: &Path) -> PathBuf {
     super::agents::canonical_path(path).unwrap_or_else(|_| lexical_path(path))
 }
 

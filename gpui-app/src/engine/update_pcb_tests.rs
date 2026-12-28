@@ -355,9 +355,10 @@ fn a_sheet_only_an_agent_has_changed_is_named() {
     let mut check = |parity| board.start_check().and_then(|c| c.with_parity(parity)).err();
     assert_eq!((check(false), check(true).as_deref()), (None, Some(named)));
     // A report that read the sheet from disk before the agent changed it.
-    let read = [(child.canonicalize().unwrap(), None, Stamp::of(&child))];
+    // Match the dependency keys used by checks, including Windows verbatim paths.
+    let read = [(super::super::super::checks::normalize_sheet_path(&child), None, Stamp::of(&child))];
     assert_eq!((Document::deps_outdated(&read), Document::changed_apart(&read, true), Document::changed_apart(&read, false)), (false, Some(true), Some(true)));
-    assert_eq!(Document::changed_apart(&[(root.canonicalize().unwrap(), None, Stamp::of(&root))], true), Some(false));
+    assert_eq!(Document::changed_apart(&[(super::super::super::checks::normalize_sheet_path(&root), None, Stamp::of(&root))], true), Some(false));
 
     // Saving a sheet leaves the one below it unsaved.
     let first = unsaved_apart().unwrap();
@@ -383,4 +384,53 @@ fn variable_sheet_keeps_its_footprint_when_removing_unmatched_parts() {
     assert!(removed.contains("R8"));
     assert!(!removed.contains("R1") && !removed.contains("R7"));
     assert!(plan.lines.iter().any(|l| l.reference == "R7" && l.kind == UpdateKind::Change));
+}
+
+#[test]
+fn incomplete_netlist_blocks_both_update_directions() {
+    let tree = HierarchyTree::read(Path::new("top.kicad_sch"), &mut |file| {
+        Ok(parse(if file.ends_with("top.kicad_sch") {
+            r#"(kicad_sch (uuid top) (sheet (uuid id) (property "Sheetname" "Power") (property "Sheetfile" "power.kicad_sch")))"#
+        } else { "(kicad_sch (uuid leaf))" }).unwrap())
+    }).unwrap();
+    assert_eq!(tree.nodes.len(), 2);
+    for other in ["", "(sheet (tstamps /wrong/))"] {
+        let reply = format!("(export (design (sheet (tstamps /)) {other}))");
+        assert!(checked_netlist(&tree, &reply).is_err_and(|e| e.contains("Power")));
+    }
+    assert!(checked_netlist(&tree, "(export (design (sheet (tstamps /)) (sheet (tstamps /id/))))").is_ok());
+}
+
+#[test]
+#[ignore = "KICAD_SHEET_CORPUS lists absolute schematic paths, one per line"]
+fn survey_netlist_sheet_paths() {
+    let list = fs::read_to_string(std::env::var_os("KICAD_SHEET_CORPUS").unwrap()).unwrap();
+    for file in list.lines() {
+        let root = Path::new(file);
+        let answer = schematic(root).map(|s| s.tree.nodes.len());
+        println!("SURVEY\t{file}\t{answer:?}");
+    }
+}
+
+#[test]
+fn netlist_sheet_identifiers_and_repeated_instances() {
+    for (a, b, first, second) in [
+        ("ABCDEF12-0000-4000-8000-000000000001", "ABCDEF12", "abcdef12-0000-4000-8000-000000000001", "abcdef12"),
+        ("abcdef12", "abcdef12", "abcdef12", "abcdef12"),
+        ("", "id", "", "id"),
+    ] {
+        let child = |id: &str| {
+            let uuid = if id.is_empty() { String::new() } else { format!("(uuid {id})") };
+            format!(r#"(sheet {uuid} (property "Sheetname" "Power") (property "Sheetfile" "power.kicad_sch"))"#)
+        };
+        let root = format!("(kicad_sch (uuid top) {} {})", child(a), child(b));
+        let tree = HierarchyTree::read(Path::new("top.kicad_sch"), &mut |file| {
+            Ok(parse(if file.ends_with("top.kicad_sch") { &root } else { "(kicad_sch (uuid leaf))" }).unwrap())
+        }).unwrap();
+        assert_eq!(tree.nodes.len(), 3);
+        let reply = format!("(export (design (sheet (tstamps /)) (sheet (tstamps /{first}/)) (sheet (tstamps /{second}/))))");
+        checked_netlist(&tree, &reply).unwrap();
+        let short = format!("(export (design (sheet (tstamps /)) (sheet (tstamps /{second}/))))");
+        assert!(checked_netlist(&tree, &short).is_err());
+    }
 }
